@@ -1,0 +1,99 @@
+name: ci
+
+# Fast per-push gate on one Linux job. Deep fuzz/invariant campaigns run on main, nightly, and on demand.
+# Only first-party actions (checkout, cache). Foundry is installed from a pinned release tarball and verified by sha256.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**", "**/*.md", "LICENSE", "THIRD-PARTY-NOTICES"]
+  pull_request:
+    paths-ignore: ["docs/**", "**/*.md", "LICENSE", "THIRD-PARTY-NOTICES"]
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FOUNDRY_VERSION: v1.5.1
+  FOUNDRY_SHA256: 73640b01bd9ed29fdb4965085099371f8cf0dbbec3e2086cf54564efc4dcfe88
+  # EIP-170 limit for deployed bytecode.
+  MAX_RUNTIME_BYTES: "24576"
+
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Cache npm and solc downloads (dependencies, not build output)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.npm
+            ~/.svm
+          key: deps-${{ hashFiles('package-lock.json', 'foundry.toml') }}
+
+      - name: Cache Foundry binaries
+        id: foundry-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.foundry/bin
+          key: foundry-${{ env.FOUNDRY_VERSION }}-${{ env.FOUNDRY_SHA256 }}
+
+      - name: Install Foundry (pinned, sha256-verified)
+        if: steps.foundry-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.foundry/bin
+          f="foundry_${FOUNDRY_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL -o "$f" "https://github.com/foundry-rs/foundry/releases/download/${FOUNDRY_VERSION}/${f}"
+          echo "${FOUNDRY_SHA256}  ${f}" | sha256sum -c -
+          tar -xzf "$f" -C ~/.foundry/bin
+
+      - name: Install JS dependencies (lockfile, no scripts)
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Paths and versions
+        run: |
+          echo "$HOME/.foundry/bin" >> "$GITHUB_PATH"
+          ~/.foundry/bin/forge --version
+
+      - name: Format check
+        run: forge fmt --check src test script
+
+      - name: Build and size gate
+        run: |
+          set -euo pipefail
+          forge build --sizes | tee build.log
+          size=$(grep -E '^\| PopperRegistry ' build.log | awk -F'|' '{gsub(/[ ,]/,"",$3); print $3}')
+          echo "PopperRegistry runtime bytes: ${size}"
+          test -n "$size" && [ "$size" -lt "$MAX_RUNTIME_BYTES" ]
+
+      - name: Test (parallel; default profile)
+        if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
+        run: forge test
+
+      - name: Deep fuzz and invariant campaign (ci profile)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        env:
+          FOUNDRY_PROFILE: ci
+        run: forge test
+
+  client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Client unit tests (Node built-in test runner, zero dependencies)
+        run: node --test client/test/
