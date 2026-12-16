@@ -30,11 +30,11 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
     uint16 public constant YIELD_FEE_BPS = 1000; // 10.00% of yield only, never principal
     uint16 public constant SLASH_FEE_BPS = 300; // 3.00% of slashed shares
     uint16 public constant MAX_TRANCHE_BPS = 1500; // permanently-burned tranche cap (D12)
-    /// @notice Fee/harvest recognise at most this much yield per year of elapsed time (D18). Anything above is
+    /// @notice Fee/harvest recognise at most this much yield per year of elapsed time (D21). Anything above is
     ///         deferred (carried over), never lost: it bounds what a manipulated `convertToAssets` can extract.
     uint16 public constant MAX_YIELD_BPS_PER_YEAR = 10_000;
     /// @notice A deposit must be worth at least `assets` minus this much (plus 1 wei rounding) in the vault's own
-    ///         terms; principal and SCD are booked at that realised value, not the claimed `assets` (D19).
+    ///         terms; principal and SCD are booked at that realised value, not the claimed `assets` (D22).
     uint16 public constant MAX_DEPOSIT_LOSS_BPS = 100;
     uint40 public constant MIN_UNBONDING = 14 days;
     uint40 public constant MAX_UNBONDING = 365 days;
@@ -162,7 +162,7 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
     /// @inheritdoc IPopperRegistry
     /// @dev Moves only *recognised* yield (`baselineAssets - principalAssets`, i.e. already fee-charged and
     ///      rate-capped by {_skim}) out of the bond into the claimant's share credit. Unrecognised excess stays put
-    ///      and still owes its fee, so harvest can neither dodge the fee nor hollow the bond on a price spike (D18).
+    ///      and still owes its fee, so harvest can neither dodge the fee nor hollow the bond on a price spike (D21).
     ///      Remaining shares always cover `principalAssets` (reserve uses `previewWithdraw`, rounded up).
     function harvestYield(uint256 bondId) external nonReentrant returns (uint256 harvested) {
         Bond storage b = _bonds[bondId];
@@ -499,7 +499,7 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
     }
 
     /// @dev Pull `assets` from msg.sender, deposit into the bond's vault, credit *measured* shares (never trusted
-    ///      return values) and book principal at the realised value (D19). Reverts on fee-on-transfer assets, lying
+    ///      return values) and book principal at the realised value (D22). Reverts on fee-on-transfer assets, lying
     ///      vaults, wrong asset, oversized amounts, or entry losses above MAX_DEPOSIT_LOSS_BPS.
     function _deposit(Bond storage b, uint256 assets, uint256 minShares) private returns (uint256 received) {
         IERC4626 vault = b.vault;
@@ -537,7 +537,7 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
         b.baselineAssets = newBase;
     }
 
-    /// @dev Rate-capped high-water-mark yield skim (D4, D18). Recognised yield `y = min(cur - base, cap)` where
+    /// @dev Rate-capped high-water-mark yield skim (D4, D21). Recognised yield `y = min(cur - base, cap)` where
     ///      `cap = base * MAX_YIELD_BPS_PER_YEAR * (now - lastSkimAt) / (BPS * YEAR)`. Charges 10% of `y` in shares
     ///      (floor) and sets the mark to `base + y - fee`, so each unit of yield is charged once however often this
     ///      runs and any excess above the cap carries over to later calls. Returns false (changing nothing) when a
