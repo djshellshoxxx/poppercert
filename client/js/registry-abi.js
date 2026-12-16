@@ -169,7 +169,7 @@ export const REGISTRY_ABI = [
         "type": "address"
       },
       {
-        "name": "proofHash",
+        "name": "proofDigest",
         "type": "bytes32"
       },
       {
