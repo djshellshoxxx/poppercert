@@ -3,7 +3,7 @@
 Notes by paraphrase only. No copy of the document is stored in this repo. The owner holds the PDF and can re-supply it.
 Citation convention: **p.N** = PDF page N of the 10-page file. Printed page numbers equal PDF page numbers. Footnotes are cited as "fn 1" or "fn 2" with their page.
 "Popper inference" marks my own reasoning, which the document does not state. "My derivation" marks arithmetic I did myself.
-Design-doc references: D1..D22 and V1..V14 are in `docs/superpowers/specs/2026-12-16-popper-core-design.md`; SPEC n.n means `docs/SPEC.md`.
+Design-doc references: D1..D23 and V1..V15 are in `docs/superpowers/specs/2026-12-16-popper-core-design.md`; SPEC n.n means `docs/SPEC.md`.
 
 ## 1. Bibliographic block
 

@@ -3,7 +3,7 @@
 Notes by paraphrase only. No copy of the page is stored in this repo. The owner supplied only a URL, so the page can be re-fetched, but a web page can change or vanish; the owner may want to archive a copy outside the repo.
 Citation convention: the source is one unpaginated web page. **Main §N** = the Nth numbered section heading on the page (§1 ProofForge, §2 FalsiShield, §3 MeritForge, §4 DAGFlow, §5 TruthBond), plus "Why" for the section "Why These Solutions Work" and "Concl." for its closing section. Three sibling pages of the same series were also read: **S9** = Atonement #9, **S8** = Atonement #8, **SC** = the series "Conclusions" page. They are cited by their own section numbers.
 "Popper inference" marks my own reasoning, which the source does not state. "My derivation" marks anything computed by me.
-Design-doc references: D1..D22 and V1..V14 are in `docs/superpowers/specs/2026-12-16-popper-core-design.md`; G1..G6 are its goals (section 2); SPEC n.n means `docs/SPEC.md`.
+Design-doc references: D1..D23 and V1..V15 are in `docs/superpowers/specs/2026-12-16-popper-core-design.md`; G1..G6 are its goals (section 2); SPEC n.n means `docs/SPEC.md`.
 
 ## 1. Bibliographic block
 

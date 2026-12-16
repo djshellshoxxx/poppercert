@@ -3,7 +3,7 @@
 Notes by paraphrase only. No copy of the paper or of the catalogue page is stored in this repo. The owner supplied a catalogue URL; the paper is on arXiv and can be re-fetched at any time.
 Citation convention: **p.N** = PDF page N (the PDF's printed page numbers equal the PDF page numbers, 1 to 20). **§N** = numbered section of the paper. **fn.N** = footnote. **Cat** = the catalogue entry `papers/opml.html`; **Cat2** = the catalogue page `alternatives/optimistic.html` ("Optimistic verification, fraud proofs and challenge windows"). Both catalogue pages are secondary sources.
 "Popper inference" marks my own reasoning, which the source does not state. "My derivation" marks anything I computed.
-Design-doc references: D1..D22 and V1..V14 are in `docs/superpowers/specs/2026-12-16-popper-core-design.md` (G1..G6 are its goals, section 2); SPEC n.n means `docs/SPEC.md`.
+Design-doc references: D1..D23 and V1..V15 are in `docs/superpowers/specs/2026-12-16-popper-core-design.md` (G1..G6 are its goals, section 2); SPEC n.n means `docs/SPEC.md`.
 
 ## 1. Bibliographic block
 
@@ -118,7 +118,7 @@ Kinds: core | wrapper | client | docs | phase2.
 2. **The defender cannot be compelled.** opML makes silence a loss through timeouts (source, p.9). A standing bond has a passive claimant; a verifier that read another contract's game state could implement a timeout, but then the verdict depends on mutable external state. That breaks "stateless, no mutable state" in SPEC 3.4 and resembles the flip-contestable class in the design doc section 9. An honest claimant who is offline for one round would lose a whole bond.
 3. **Pinning.** D2, D3 and D16 deliberately avoid any exclusive "challenged" state: commits are independent, the first valid reveal wins, and settlement is held back by at most one reveal window. A multi-round game with per-round timeouts is exactly an exclusive, long-lived state. The source's own liveness bound grows with the number of stalling verifiers (p.13).
 4. **Fixed windows.** Commit maturity (10 minutes), reveal window (24 hours) and unbonding (14 to 365 days) are constants (D7, D15). Game length would be (rounds) x (round timeout), not fixed.
-5. **A public result is stealable.** The registry's commit hash binds the hunter's address (D8), but the verifier is never told who the hunter is (the interface has no hunter argument). If the "proof" is a game outcome visible on chain before the hunter commits, any MEV searcher can commit first with the same public proof and win the "first valid reveal" race (D3). The commit-reveal protection only works for proofs that stay secret until reveal (SPEC 5.1).
+5. **A public result is stealable.** The registry's commit hash binds the hunter's address (D8), but the verifier is never told who the hunter is (the interface has no hunter argument). If the "proof" is a game outcome visible on chain before the hunter commits, any MEV searcher can commit first with the same public proof and win the "first valid reveal" race (D3). The commit-reveal protection only works for proofs that stay secret until reveal (SPEC 5.1); D23 blinds the proof inside the commitment, which helps only when the proof is not already public.
 6. **More censorship surface.** Every round is a timed transaction; one censored move loses the dispute. The design doc already lists sequencer liveness as a residual risk for a single 24-hour reveal (section 11c, CR-6).
 
 ### 5.2 Three ways to put an optimistic or ML claim behind an `IFalsifier`
