@@ -243,6 +243,14 @@ warning (section 9).
 Nothing is deployable with real value until: two independent human audits of the final bytecode; at least 10^6
 invariant runs per property on the final revision; a public testnet bounty; a reproducible build (pinned compiler,
 `bytecode_hash = none`, verifiable on an explorer); and a dogfood bond whose claim is the registry's own solvency.
+Three constants/parameters must be *decided with evidence before deploy* because they cannot change afterwards:
+`REVEAL_WINDOW` against the target chain's forced-inclusion delay (rule: `>= F + COMMIT_MATURITY + margin`; OP Stack
+about 12 h and Arbitrum up to about 24 h per documentation summaries to be re-verified against the live contracts, so
+24 h is about 2x slack on OP Stack and thin on Arbitrum; per-chain bytecode may differ by this one constant; a claimant-
+chosen window is rejected); `VERIFIER_GAS` headroom (measure the intended phase-2 verifier on the target chain; if less
+than about 20% headroom under 300k, raise before deploy, knowing a higher cap raises the minimum gas a revealing hunter
+must supply); and `FEE_SINK` as a plain address or a splitter (a splitter must accept both share pushes and ETH, since
+the sink cannot be changed; counsel item). Research basis: `docs/research/implications.md` A7, A8, A9.
 **Unfixable after deploy** (so reviewed hardest): fee constants, `FEE_SINK`, deposit bounds, the commit-reveal timing,
 the accounting rules in section 7, and anything in a verifier. There is deliberately no on-chain TVL cap. Sweep
 functions are covered by a deploy-script dry run, and sanctions screening of `FEE_SINK` is a counsel item (section 12).
@@ -251,8 +259,23 @@ functions are covered by a deploy-script dry run, and sanctions screening of `FE
 
 - **Sequencer liveness (CR-6):** on an L2 a halted or censoring sequencer can run out a hunter's reveal window.
   `REVEAL_WINDOW` is deliberately not raised further because it pins stakers; hunters should reveal early.
-- **G2 reworded (H2/ZA-3):** a falsification is *ledger-final*. The realisable value of the shares credited to the hunter
-  depends on the vault's share-token transferability and share price at withdrawal.
+- **G2 reworded (H2/ZA-3, A5):** a valid falsification cannot be blocked, stolen or delayed by Popper participants or
+  contract logic; inclusion depends on the host chain's liveness and, on a rollup, its sequencer. It is *ledger-final*:
+  the realisable value of the shares credited to the hunter depends on the vault's share-token transferability and share
+  price at withdrawal.
+- **Ordering-authority proof theft (A5 i, untested):** whoever orders transactions sees a reveal in plaintext, can commit
+  with their own address, delay the hunter's reveal past the 10-minute maturity, and reveal first (D3). Commit-reveal
+  stops copying by mempool observers, not by the ordering authority. A longer window does not help.
+- **Commit delayed past `unbondReadyAt` (A5 ii):** gets no holdback (D16); `settle` can run and the late commit refunds.
+  Client rule: commit at least the forced-inclusion delay plus margin before `unbondReadyAt`.
+- **Forced L1 reveal leaks the proof (A5 iii):** forced inclusion is safe for a *commit* (only a hash is exposed) and
+  unsafe for a *reveal* (the proof is public calldata for the whole delay).
+- **Reveal races (A5 iv), free option (A5 v), visible commits (A5 vi):** races between independent hunters are decided
+  by ordering authority and priority fee; a committed hunter holds a free option to reveal, so the commit deposit is an
+  option premium (D6); a visible commit tells a withholder that someone holds a proof. Contract-wallet sender aliasing
+  on forced paths is **unverified**.
+- **Attention starvation and the price of silence (A3, A4):** see `docs/threat-model.md` section 4. Survival capital-
+  seconds measure time at risk, not diligence; a slash payout is the price of silence, not a measure of protection.
 - **Unharvested yield (CR-7):** only recognised yield is harvestable; the rest is part of the slashable shares.
 - **Insider-provable claims and flip contests (ZA-1/P1V-2/3):** see section 9. A claim's credibility is the public cost
   of failing it, not the absence of a possible self-slash.
@@ -263,7 +286,23 @@ functions are covered by a deploy-script dry run, and sanctions screening of `FE
 ## 12. Open items for the owner
 
 1. Truncated SPEC section 7: send the rest if the launch wedge should drive the first verifier.
-2. `FEE_SINK` address and deployment chain(s); commit-deposit bounds per chain.
-3. Counsel review before routing fees to a personal off-ramp (SPEC 5.8). Not an engineering decision.
-4. Confirm D1 (single-claimant core) or ask for the pooled-units variant.
-5. Independent human audit before holding real value. This repo's reviews are AI-assisted, not an audit.
+2. **Q1 target chain(s)** and whether the bytecode is identical across chains. This fixes `REVEAL_WINDOW` (section 11b)
+   and the commit-deposit bounds per chain.
+3. **Q2 phase-2 scope:** must on-chain proof verifiers (Groth16, RISC Zero) run under the current core? If yes, measure
+   `VERIFIER_GAS` headroom before deploy; if no, say openly that phase 2 would be a new registry (which resets SCD).
+4. **Q3 `FEE_SINK`:** plain address or splitter; counsel review before routing fees to a personal off-ramp (SPEC 5.8).
+   Not an engineering decision.
+5. **Q4 launch wedge framing:** Canary, KeyCompromise and SignedRelease are insider-provable (section 9). Do you accept
+   that framing in public text?
+6. Confirm D1 (single-claimant core; co-underwriting only through wrapper contracts, deviation V1) or ask for the
+   pooled-units variant.
+7. **Q5 tranche cap** (`MAX_TRANCHE_BPS` 1500; a full tranche lowers hunter net by about 18%) and **Q6 unbonding floor**
+   (`MIN_UNBONDING` 14 days; the client tiers by claim type).
+8. **Q7 physical goods** stay out of v1; **Q8 wrapper ownership** (canary or hunt-pool wrappers: yours, others', both).
+9. **Q9 referee documents** to supply when convenient: Luu et al. 2015 (Verifier's Dilemma), the EigenLayer and EIGEN
+   whitepapers, the Hydra extended version (ePrint 2017/1090). Until then those claims carry caveats in the notes.
+10. **Q10 publication:** apply corrected wording to `docs/SPEC.md` (the brief as source of truth) or keep it in the
+    design doc with a deviations list. Currently the latter; `docs/SPEC.md` is untouched.
+11. **Q11 sources** for the SPEC statements about UMA, Kleros, Hats, Sky/Aave vaults, FATF COSI and OECD CARF: no note
+    covers them; do you want a second research pass?
+12. Independent human audit before holding real value. This repo's reviews are AI-assisted, not an audit.
