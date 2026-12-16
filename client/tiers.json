@@ -1,0 +1,7 @@
+{
+  "_readme": "Known-good lists for the Popper client (SPEC 5.3). Entries are matched against codehashes the client computes ITSELF from eth_getCode (keccak-256 of the runtime code). A registry's runtime code embeds its constructor immutables (FEE_SINK, commit-deposit bounds), so every deployment has its own codehash: add one entry per canonical deployment, optionally pinned to chainId + address. Verifiers are stateless, so one codehash covers every deployment of the same compiled contract. Vaults are matched by address per chain. Keys starting with an underscore are ignored. Edit this file, then re-host the client (see client/README.md).",
+  "version": 1,
+  "registries": [],
+  "verifiers": [],
+  "vaults": []
+}
