@@ -169,7 +169,8 @@ contract SeedLocal is Script {
         vm.stopBroadcast();
 
         // hunter commit for bond 3
-        bytes32 commitHash = d.reg.commitHashOf(3, hunter, keccak256(PROOF_FALSIFIED), SALT);
+        bytes32 commitHash =
+            d.reg.commitHashOf(3, hunter, keccak256(abi.encodePacked(SALT, PROOF_FALSIFIED)), SALT);
         vm.startBroadcast(PK_HUNTER);
         d.reg.commitChallenge{value: 0.01 ether, gas: TX_GAS}(3, commitHash);
         vm.stopBroadcast();

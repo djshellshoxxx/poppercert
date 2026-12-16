@@ -148,7 +148,7 @@ contract RegistryAdversarialTest is AdvBase {
         Actor a = new Actor();
         vm.deal(address(a), 1 ether);
         uint256 id = createBond(PRINCIPAL);
-        bytes32 h = reg.commitHashOf(id, address(a), keccak256(PROOF), SALT);
+        bytes32 h = reg.commitHashOf(id, address(a), digestOf(PROOF, SALT), SALT);
         a.exec(address(reg), 0.01 ether, abi.encodeCall(reg.commitChallenge, (id, h)));
         skip(MAT);
         a.exec(address(reg), 0, abi.encodeCall(reg.revealAndFalsify, (id, PROOF, SALT)));

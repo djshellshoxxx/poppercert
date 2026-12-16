@@ -81,7 +81,7 @@ contract RegistrySmokeTest is Base {
     function test_falsify_copiedProofByOtherAddressFails() public {
         uint256 id = createBond(PRINCIPAL);
         bytes32 salt = bytes32(uint256(7));
-        bytes32 h = reg.commitHashOf(id, hunter, keccak256(PROOF), salt);
+        bytes32 h = reg.commitHashOf(id, hunter, digestOf(PROOF, salt), salt);
         vm.prank(hunter);
         reg.commitChallenge{value: 0.01 ether}(id, h);
         skip(reg.COMMIT_MATURITY());
@@ -94,7 +94,7 @@ contract RegistrySmokeTest is Base {
     function test_reveal_beforeMaturityReverts() public {
         uint256 id = createBond(PRINCIPAL);
         bytes32 salt = bytes32(uint256(7));
-        bytes32 h = reg.commitHashOf(id, hunter, keccak256(PROOF), salt);
+        bytes32 h = reg.commitHashOf(id, hunter, digestOf(PROOF, salt), salt);
         vm.prank(hunter);
         reg.commitChallenge{value: 0.01 ether}(id, h);
         vm.prank(hunter);

@@ -9,6 +9,7 @@ import {MockERC20} from "../mocks/MockERC20.sol";
 import {MockVault} from "../mocks/MockVault.sol";
 import {ToggleVault} from "../mocks/inv/ToggleVault.sol";
 import {HashPreimageFalsifier} from "../mocks/MockFalsifiers.sol";
+import {proofDigest} from "../Base.t.sol";
 import {AdvBase} from "../mocks/adv/AdvHelpers.sol";
 import {AdvVault} from "../mocks/adv/AdvVault.sol";
 import {FailMode} from "../mocks/adv/Misbehave.sol";
@@ -33,8 +34,10 @@ import {PopperHandler} from "./Handler.sol";
                                    other actors did earlier, with the exact payout (handler action + invariant)
     TH4  commit commutativity      the bond-level state after two hunters' commits does not depend on their order,
                                    and with both matured the first valid reveal wins, whatever the commit order
-    TH5  sequencer theft           a thief needs a delay >= COMMIT_MATURITY; the loser of any race keeps its ETH
-                                   (the documented residual A5(i) is asserted, not hidden)
+    TH5  sequencer theft           a thief needs the proof AND a delay >= COMMIT_MATURITY: a standing pre-commit built
+                                   from public data only (the claimParams word and salt-derived guesses) never
+                                   wins; the loser of any race keeps its ETH (the documented residual A5(i), a
+                                   thief that sees the proof and withholds it for maturity, is asserted, not hidden)
     TH6  terminal finality and legal transitions, in flow form
 
   TH3 to TH5 are SNAPSHOT-NEUTRAL probes: they run the scenario on the live campaign state, record the verdict in
@@ -428,11 +431,13 @@ contract ThesisHandler is Test {
         if (!ok) _fail(why);
         _hit("probeTheft");
         // verdict bookkeeping happens here, after the probe's `revertToState`, so it persists
-        uint256 mode = (s2 >> 8) % 3;
+        uint256 mode = _theftMode(s2);
         _hit(
             mode == 0
                 ? bytes32("theftDefended")
-                : (mode == 1 ? bytes32("theftDelayedBelowMaturity") : bytes32("theftResidual"))
+                : (mode == 1
+                        ? bytes32("theftDelayedBelowMaturity")
+                        : (mode == 2 ? bytes32("theftResidual") : bytes32("theftPreCommitDefended")))
         );
     }
 
@@ -452,13 +457,22 @@ contract ThesisHandler is Test {
         vm.revertToState(snap);
     }
 
+    /// @dev The commit hash `who` must post to later reveal (`proof`, `salt`) on bond `id`.
+    function _commitHashFor(uint256 id, address who, bytes memory proof, bytes32 salt)
+        internal
+        view
+        returns (bytes32)
+    {
+        return reg.commitHashOf(id, who, proofDigest(proof, salt), salt);
+    }
+
     function _livenessBody(uint256 id, IPopperRegistry.Bond memory b, uint256 s)
         internal
         returns (bool, string memory)
     {
         bytes memory proof = _proof(id);
         bytes32 salt = keccak256(abi.encode("thesis/liveness", s));
-        bytes32 h = reg.commitHashOf(id, PX, keccak256(proof), salt);
+        bytes32 h = _commitHashFor(id, PX, proof, salt);
         // protected: a settle cannot pre-empt this commit (bond ACTIVE, or commit made before unbondReadyAt)
         bool prot = b.state == IPopperRegistry.BondState.ACTIVE || block.timestamp < b.unbondReadyAt;
         if (!_commitAs(PX, id, h)) {
@@ -473,7 +487,7 @@ contract ThesisHandler is Test {
             }
         }
         if (s & 2 != 0) {
-            _commitAs(PY, id, reg.commitHashOf(id, PY, keccak256(proof), keccak256(abi.encode("y", s))));
+            _commitAs(PY, id, _commitHashFor(id, PY, proof, keccak256(abi.encode("y", s))));
         }
         if (s & 4 != 0) vaultA.setMode(uint8(1 + (s >> 8) % 4)); // hostile views on vaultA: the reveal never calls a vault
 
@@ -591,8 +605,8 @@ contract ThesisHandler is Test {
         p.proof = _proof(id);
         p.sX = keccak256(abi.encode("thesis/commute/x", s));
         p.sY = keccak256(abi.encode("thesis/commute/y", s));
-        p.hX = reg.commitHashOf(id, PX, keccak256(p.proof), p.sX);
-        p.hY = reg.commitHashOf(id, PY, keccak256(p.proof), p.sY);
+        p.hX = reg.commitHashOf(id, PX, proofDigest(p.proof, p.sX), p.sX);
+        p.hY = reg.commitHashOf(id, PY, proofDigest(p.proof, p.sY), p.sY);
         p.gap = s % 3 == 0 ? 0 : 1 + uint256(keccak256(abi.encode(s, "gap"))) % 3 hours;
         p.t0 = block.timestamp;
         p.dep = b.commitDepositWei;
@@ -723,27 +737,36 @@ contract ThesisHandler is Test {
         bytes32 sT;
         bytes32 hX;
         bytes32 hT;
+        bytes32[] hMore; // further commits of the loser (mode 3 only), refunded with `hT`
         uint256 tr; // t_r: the hunter's reveal is public
         address winner;
     }
 
-    /// @dev mode 0: mempool copy-cat (cannot delay): the commitment defeats it. mode 1: ordering authority, delay
-    ///      below COMMIT_MATURITY: defeated. mode 2: delay >= COMMIT_MATURITY: the thief WINS (documented residual
-    ///      A5(i); not defended). Either way exactly one party is paid and the loser keeps its ETH.
+    function _theftMode(uint256 s) internal pure returns (uint256) {
+        return (s >> 8) % 4;
+    }
+
+    /// @dev mode 0: mempool copy-cat (cannot delay): the commitment defeats it. mode 1: a thief that commits only
+    ///      once the proof is public, delay below COMMIT_MATURITY: defeated. mode 2: the same thief, delay >=
+    ///      COMMIT_MATURITY: the thief WINS (documented residual A5(i); not defended). mode 3: a thief that never sees
+    ///      the proof parks standing commits BEFORE the hunter commits, built from public data only (the claimParams
+    ///      word, which for a hash-preimage claim IS keccak256(proof), and salt-derived guesses): it must never win
+    ///      (C1/V1). Either way exactly one party is paid and the loser keeps its ETH.
     function _theftBody(uint256 id, IPopperRegistry.Bond memory b, uint256 s)
         internal
         returns (bool, string memory)
     {
+        if (_theftMode(s) == 3) return _theftPreCommit(id, b, s);
         Theft memory t;
         t.proof = _proof(id);
         t.sX = keccak256(abi.encode("thesis/theft/x", s));
         t.sT = keccak256(abi.encode("thesis/theft/t", s));
-        t.hX = reg.commitHashOf(id, PX, keccak256(t.proof), t.sX);
-        t.hT = reg.commitHashOf(id, THIEF, keccak256(t.proof), t.sT);
+        t.hX = reg.commitHashOf(id, PX, proofDigest(t.proof, t.sX), t.sX);
+        t.hT = reg.commitHashOf(id, THIEF, proofDigest(t.proof, t.sT), t.sT);
         if (!_commitAs(PX, id, t.hX)) return (false, "TH5: victim commit reverted");
         vm.warp(block.timestamp + MAT + uint256(keccak256(abi.encode(s, "extra"))) % (WIN / 2));
         t.tr = block.timestamp;
-        uint256 mode = (s >> 8) % 3;
+        uint256 mode = _theftMode(s);
         bool rok;
         bytes4 sel;
 
@@ -786,6 +809,52 @@ contract ThesisHandler is Test {
         return _theftSettle(id, b, t);
     }
 
+    /// @dev mode 3 (C1/V1). The thief commits BEFORE the victim, using only what any observer can read from the chain:
+    ///      the `claimParams` word `pub` (== keccak256(proof) for the hash-preimage verifiers of this campaign) and
+    ///      guesses derived from it and a salt of its own. After the victim has committed and matured, none of the
+    ///      thief's commits may reveal (NoSuchCommit), the victim's reveal lands, and every thief deposit is refunded.
+    function _theftPreCommit(uint256 id, IPopperRegistry.Bond memory b, uint256 s)
+        internal
+        returns (bool, string memory)
+    {
+        Theft memory t;
+        t.proof = _proof(id);
+        t.sX = keccak256(abi.encode("thesis/theft/x", s));
+        bytes32 pub = abi.decode(b.claimParams, (bytes32));
+        bytes32[4] memory salts;
+        t.hMore = new bytes32[](3);
+        for (uint256 i; i < 4; ++i) {
+            salts[i] = keccak256(abi.encode("thesis/theft/pre", s, i));
+            bytes32 guess = i == 0
+                ? pub
+                : (i == 1
+                        ? keccak256(abi.encodePacked(salts[i], pub))
+                        : (i == 2
+                                ? keccak256(abi.encode(pub, salts[i]))
+                                : keccak256(abi.encodePacked(pub, salts[i]))));
+            bytes32 h = reg.commitHashOf(id, THIEF, guess, salts[i]);
+            if (!_commitAs(THIEF, id, h)) return (false, "TH5: standing pre-commit reverted");
+            if (i == 0) t.hT = h;
+            else t.hMore[i - 1] = h;
+        }
+        t.hX = reg.commitHashOf(id, PX, proofDigest(t.proof, t.sX), t.sX);
+        if (!_commitAs(PX, id, t.hX)) return (false, "TH5: victim commit reverted");
+        vm.warp(block.timestamp + MAT + uint256(keccak256(abi.encode(s, "extra"))) % (WIN / 2));
+        t.tr = block.timestamp;
+
+        // the pre-commits are mature and in the window, yet none of them can be revealed with the real proof
+        for (uint256 i; i < 4; ++i) {
+            (bool rok, bytes4 sel) = _revealAs(THIEF, id, t.proof, salts[i]);
+            if (rok || sel != IPopperRegistry.NoSuchCommit.selector) {
+                return (false, "TH5: a pre-commit built from public data was revealed");
+            }
+        }
+        (bool vok,) = _revealAs(PX, id, t.proof, t.sX);
+        if (!vok) return (false, "TH5: the victim's reveal was blocked by a standing pre-commit");
+        t.winner = PX;
+        return _theftSettle(id, b, t);
+    }
+
     function _theftSettle(uint256 id, IPopperRegistry.Bond memory b, Theft memory t)
         internal
         returns (bool, string memory)
@@ -802,7 +871,13 @@ contract ThesisHandler is Test {
         vm.warp(block.timestamp + MAT);
         vm.prank(SEQ);
         reg.resolveCommit(id, loser, loser == PX ? t.hX : t.hT);
-        if (reg.ethCredits(loser) != b.commitDepositWei) return (false, "TH5: the loser lost ETH");
+        for (uint256 i; i < t.hMore.length; ++i) {
+            vm.prank(SEQ);
+            reg.resolveCommit(id, loser, t.hMore[i]);
+        }
+        if (reg.ethCredits(loser) != b.commitDepositWei * (1 + t.hMore.length)) {
+            return (false, "TH5: the loser lost ETH");
+        }
         if (reg.ethCredits(t.winner) != b.commitDepositWei) {
             return (false, "TH5: the winner's deposit not refunded");
         }
@@ -1078,7 +1153,7 @@ contract RegistryThesisInvariantTest is StdInvariant, Test {
         for (uint256 s; s < 24; ++s) {
             th.probeLiveness(s, s * 0x10001 + 7);
             th.probeCommute(s, s * 0x20003 + 11);
-            th.probeTheft(s, ((s % 3) << 8) | (s << 16) | 5);
+            th.probeTheft(s, ((s % 4) << 8) | (s << 16) | 5);
         }
         assertEq(th.violations(), 0, th.firstViolation());
         _need("probeLiveness");
@@ -1087,6 +1162,7 @@ contract RegistryThesisInvariantTest is StdInvariant, Test {
         _need("theftDefended");
         _need("theftDelayedBelowMaturity");
         _need("theftResidual");
+        _need("theftPreCommitDefended");
         _need("probeLivenessHostile");
     }
 }
@@ -1192,7 +1268,7 @@ contract RegistryThesisFuzzTest is AdvBase {
         (address w, address l) = r == 0 ? (hunter, other) : (other, hunter);
         reveal(c.id, w, PROOF, _saltOf(w));
         revealExpectRevert(IPopperRegistry.NotSlashable.selector, c.id, l, PROOF, _saltOf(l));
-        bytes32 hl = reg.commitHashOf(c.id, l, keccak256(PROOF), _saltOf(l));
+        bytes32 hl = reg.commitHashOf(c.id, l, digestOf(PROOF, _saltOf(l)), _saltOf(l));
         reg.resolveCommit(c.id, l, hl);
         assertEq(reg.shareCredits(address(vault), w), SHARES - FEE, "first valid reveal wins");
         return keccak256(
@@ -1328,7 +1404,7 @@ contract RegistryThesisFuzzTest is AdvBase {
 
     function _modelCommit(Model memory m, uint256 id, uint256 who) internal {
         address a = _actors()[who];
-        bytes32 h = reg.commitHashOf(id, a, keccak256(PROOF), SALT);
+        bytes32 h = reg.commitHashOf(id, a, digestOf(PROOF, SALT), SALT);
         (bool ok, bytes4 sel) = _try(a, DEP, abi.encodeCall(IPopperRegistry.commitChallenge, (id, h)));
         if (m.winner >= 0) {
             assertFalse(ok);
@@ -1372,7 +1448,7 @@ contract RegistryThesisFuzzTest is AdvBase {
     ///      window, burn if the window passed with the bond alive, otherwise refused.
     function _modelResolve(Model memory m, uint256 id, uint256 who) internal {
         address a = _actors()[who];
-        bytes32 h = reg.commitHashOf(id, a, keccak256(PROOF), SALT);
+        bytes32 h = reg.commitHashOf(id, a, digestOf(PROOF, SALT), SALT);
         (bool ok, bytes4 sel) = _try(sequencer, 0, abi.encodeCall(IPopperRegistry.resolveCommit, (id, a, h)));
         if (!m.live[who]) {
             assertFalse(ok);

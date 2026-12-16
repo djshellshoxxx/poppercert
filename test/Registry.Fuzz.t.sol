@@ -398,7 +398,7 @@ contract RegistryFuzzTest is Base {
 
         uint96 dep = reg.getBond(id).commitDepositWei;
         {
-            bytes32 h = reg.commitHashOf(id, hunter, keccak256(PROOF), salt);
+            bytes32 h = reg.commitHashOf(id, hunter, digestOf(PROOF, salt), salt);
             vm.prank(hunter);
             reg.commitChallenge{value: dep}(id, h);
         }
@@ -432,32 +432,34 @@ contract RegistryFuzzTest is Base {
     function testFuzz_commitHash_bindsEveryField(
         uint256 bondId,
         address who,
-        bytes32 proofHash,
+        bytes32 proofDigest,
         bytes32 salt,
         uint256 delta,
         uint256 otherChain
     ) public {
-        bytes32 hh = reg.commitHashOf(bondId, who, proofHash, salt);
+        bytes32 hh = reg.commitHashOf(bondId, who, proofDigest, salt);
         assertEq(
             hh,
             keccak256(
                 abi.encode(
-                    keccak256("POPPER/Commit/v1"), block.chainid, address(reg), bondId, who, proofHash, salt
+                    keccak256("POPPER/Commit/v1"), block.chainid, address(reg), bondId, who, proofDigest, salt
                 )
             ),
             "hash is not the documented domain-separated commitment"
         );
 
         uint256 d = bound(delta, 1, type(uint160).max);
-        assertTrue(reg.commitHashOf(bondId ^ d, who, proofHash, salt) != hh, "bondId not bound");
+        assertTrue(reg.commitHashOf(bondId ^ d, who, proofDigest, salt) != hh, "bondId not bound");
         assertTrue(
-            reg.commitHashOf(bondId, address(uint160(who) ^ uint160(d)), proofHash, salt) != hh,
+            reg.commitHashOf(bondId, address(uint160(who) ^ uint160(d)), proofDigest, salt) != hh,
             "hunter not bound"
         );
-        assertTrue(reg.commitHashOf(bondId, who, proofHash ^ bytes32(d), salt) != hh, "proof not bound");
-        assertTrue(reg.commitHashOf(bondId, who, proofHash, salt ^ bytes32(d)) != hh, "salt not bound");
-        if (proofHash != salt) {
-            assertTrue(reg.commitHashOf(bondId, who, salt, proofHash) != hh, "proof/salt interchangeable");
+        assertTrue(
+            reg.commitHashOf(bondId, who, proofDigest ^ bytes32(d), salt) != hh, "proof digest not bound"
+        );
+        assertTrue(reg.commitHashOf(bondId, who, proofDigest, salt ^ bytes32(d)) != hh, "salt not bound");
+        if (proofDigest != salt) {
+            assertTrue(reg.commitHashOf(bondId, who, salt, proofDigest) != hh, "digest/salt interchangeable");
         }
 
         // chain id and deployment address are bound too
@@ -465,17 +467,17 @@ contract RegistryFuzzTest is Base {
         if (oc != block.chainid) {
             uint256 saved = block.chainid;
             vm.chainId(oc);
-            assertTrue(reg.commitHashOf(bondId, who, proofHash, salt) != hh, "chain id not bound");
+            assertTrue(reg.commitHashOf(bondId, who, proofDigest, salt) != hh, "chain id not bound");
             vm.chainId(saved);
         }
         PopperRegistry twin = new PopperRegistry(sink, MIN_DEP, MAX_DEP);
-        assertTrue(twin.commitHashOf(bondId, who, proofHash, salt) != hh, "deployment address not bound");
+        assertTrue(twin.commitHashOf(bondId, who, proofDigest, salt) != hh, "deployment address not bound");
 
         // independent of the caller, of time and of unrelated registry activity
         vm.prank(other);
-        assertEq(reg.commitHashOf(bondId, who, proofHash, salt), hh);
+        assertEq(reg.commitHashOf(bondId, who, proofDigest, salt), hh);
         skip(delta % 400 days);
-        assertEq(reg.commitHashOf(bondId, who, proofHash, salt), hh);
+        assertEq(reg.commitHashOf(bondId, who, proofDigest, salt), hh);
     }
 
     /// @dev Commit hashes of hunter A do not depend on what other hunters commit, and nobody can squat or steal them.
@@ -492,7 +494,7 @@ contract RegistryFuzzTest is Base {
         uint256 id = createBond(1_000_000 * ONE);
         uint96 dep = reg.getBond(id).commitDepositWei;
 
-        bytes32 hh = reg.commitHashOf(id, hunter, keccak256(PROOF), salt);
+        bytes32 hh = reg.commitHashOf(id, hunter, digestOf(PROOF, salt), salt);
         // the squatter commits the hunter's exact hash first, plus unrelated noise
         vm.prank(squatter);
         reg.commitChallenge{value: dep}(id, hh);
@@ -501,7 +503,9 @@ contract RegistryFuzzTest is Base {
             reg.commitChallenge{value: dep}(id, keccak256(abi.encode(extra, i)));
         }
         assertEq(
-            reg.commitHashOf(id, hunter, keccak256(PROOF), salt), hh, "hash depends on other hunters' commits"
+            reg.commitHashOf(id, hunter, digestOf(PROOF, salt), salt),
+            hh,
+            "hash depends on other hunters' commits"
         );
 
         // the real hunter is not blocked by the squat
@@ -530,7 +534,7 @@ contract RegistryFuzzTest is Base {
     function testFuzz_commit_isBoundToItsBond(bytes32 salt) public {
         uint256 a = createBond(1_000_000 * ONE);
         uint256 b = createBond(2_000_000 * ONE);
-        bytes32 hashA = reg.commitHashOf(a, hunter, keccak256(PROOF), salt);
+        bytes32 hashA = reg.commitHashOf(a, hunter, digestOf(PROOF, salt), salt);
         vm.prank(hunter);
         reg.commitChallenge{value: 0.01 ether}(b, hashA); // commit hash for A filed against B
         skip(reg.COMMIT_MATURITY());
@@ -693,7 +697,7 @@ contract RegistryFuzzTest is Base {
         }
         // falsify: commit, wait for maturity, reveal. ACTIVE bonds keep accruing during the maturity wait.
         bytes32 salt = bytes32(gap);
-        bytes32 hh = reg.commitHashOf(id, hunter, keccak256(PROOF), salt);
+        bytes32 hh = reg.commitHashOf(id, hunter, digestOf(PROOF, salt), salt);
         vm.prank(hunter);
         reg.commitChallenge{value: 0.01 ether}(id, hh);
         skip(reg.COMMIT_MATURITY());

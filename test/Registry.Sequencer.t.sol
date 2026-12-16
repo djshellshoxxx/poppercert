@@ -66,8 +66,10 @@ contract ExploitBundler {
 /// @dev Covers research A5 (residual risks i, ii, iv), A6 (a)(b), A7 and design D3, D8, D9, D10, D16, D22:
 ///      (a) copy-cat proof theft, (b) ordering inside one block, (c) delay and censorship past `REVEAL_WINDOW`,
 ///      (d) commit spam, (e) exploit-and-claim bundling and the claimant-as-hunter path, (f) ordering-authority proof
-///      theft with a verifier whose proof is not address-bound. Where the contract does NOT defend, the test pins the
-///      actual behaviour (confirming the documented residual) instead of pretending otherwise.
+///      theft with a verifier whose proof is not address-bound, and standing PRE-commits built from public data
+///      (C1/V1: defended by the salt-blinded proof digest; the state-only verifier that ignores its proof is the
+///      documented exception). Where the contract does NOT defend, the test pins the actual behaviour (confirming
+///      the documented residual) instead of pretending otherwise.
 contract RegistrySequencerTest is AdvBase {
     uint256 internal constant MAT = 10 minutes;
     uint256 internal constant WIN = 24 hours;
@@ -100,7 +102,7 @@ contract RegistrySequencerTest is AdvBase {
         internal
         returns (bool ok, bytes4 sel, bytes32 h)
     {
-        h = reg.commitHashOf(id, who, keccak256(proof), salt);
+        h = reg.commitHashOf(id, who, digestOf(proof, salt), salt);
         (ok, sel) = _tx(
             who, reg.getBond(id).commitDepositWei, abi.encodeCall(IPopperRegistry.commitChallenge, (id, h))
         );
@@ -150,18 +152,43 @@ contract RegistrySequencerTest is AdvBase {
     // ================================================================== (a) copy-cat proof theft
 
     /// @dev The reveal transaction is public: (PROOF, SALT) is visible. Every thief variant that does not control
-    ///      a matured commit made for ITS OWN address fails, in any order inside the block, and the hunter is paid
-    ///      in full afterwards. No thief account is ever credited anything.
+    ///      a matured commit made for ITS OWN address AND blinded with the proof fails, in any order inside the block,
+    ///      and the hunter is paid in full afterwards. No thief account is ever credited anything. Variant 4 (C1/V1) is
+    ///      the one the lemma used to omit: a standing PRE-commit built before the hunter commits, from public data
+    ///      only (the `claimParams` word is keccak256(PROOF) for this verifier).
     function test_a_copycat_everyThiefVariantFails_hunterPaidInFull() public {
         uint256 id = createBond(PRINCIPAL);
+
+        // variant 4: park a standing commit from public data, long before the hunter acts
+        address[3] memory thieves = [thief, sequencer, other];
+        bytes32[3] memory pre;
+        bytes32 pub = abi.decode(reg.getBond(id).claimParams, (bytes32));
+        for (uint256 i; i < 3; ++i) {
+            // the three derived guesses cycle over the thieves: the bare word, salt-first packing, abi.encode
+            bytes32 salt4 = bytes32(uint256(0x8000 + i));
+            bytes32 guess = i == 0
+                ? pub
+                : (i == 1 ? keccak256(abi.encodePacked(salt4, pub)) : keccak256(abi.encode(pub, salt4)));
+            pre[i] = reg.commitHashOf(id, thieves[i], guess, salt4);
+            (bool pok,) = _tx(thieves[i], DEP, abi.encodeCall(IPopperRegistry.commitChallenge, (id, pre[i])));
+            assertTrue(pok, "a standing commit from public data is accepted: the registry cannot tell");
+        }
+        skip(1 hours); // the standing commits are mature long before the hunter's
+
         bytes32 hH = commit(id, hunter, PROOF, SALT);
         skip(MAT); // the hunter's reveal is now broadcast; its calldata is public
 
-        address[3] memory thieves = [thief, sequencer, other];
         bytes32[3] memory copied;
         bytes32[3] memory own;
         for (uint256 i; i < 3; ++i) {
             address t = thieves[i];
+            // variant 4 (continued): reveal the stolen proof through the standing pre-commit
+            (bool ok4, bytes4 sel4) = _revealTx(id, t, PROOF, bytes32(uint256(0x8000 + i)));
+            assertFalse(ok4);
+            assertEq(
+                sel4, IPopperRegistry.NoSuchCommit.selector, "a pre-commit without the proof is worthless"
+            );
+
             // variant 1: replay the hunter's exact calldata from the thief's own address (no commit at all)
             (bool ok, bytes4 sel) = _revealTx(id, t, PROOF, SALT);
             assertFalse(ok);
@@ -204,7 +231,8 @@ contract RegistrySequencerTest is AdvBase {
             // but also bought nothing
             reg.resolveCommit(id, thieves[i], copied[i]);
             reg.resolveCommit(id, thieves[i], own[i]);
-            assertEq(_ec(thieves[i]), 2 * DEP);
+            reg.resolveCommit(id, thieves[i], pre[i]);
+            assertEq(_ec(thieves[i]), 3 * DEP);
         }
         assertEq(_ec(hunter), DEP, "the hunter's deposit is refunded on reveal");
     }
@@ -217,7 +245,7 @@ contract RegistrySequencerTest is AdvBase {
         Actor relayer = new Actor();
         vm.deal(address(wallet), 1 ether);
 
-        bytes32 h = reg.commitHashOf(id, address(wallet), keccak256(PROOF), SALT);
+        bytes32 h = reg.commitHashOf(id, address(wallet), digestOf(PROOF, SALT), SALT);
         wallet.exec(address(reg), DEP, abi.encodeCall(IPopperRegistry.commitChallenge, (id, h)));
         skip(MAT);
 
@@ -458,7 +486,7 @@ contract RegistrySequencerTest is AdvBase {
             assertEq(sel, IPopperRegistry.NotSlashable.selector);
             _assertSplit(first);
             assertEq(_sc(second), 0);
-            bytes32 hs = reg.commitHashOf(id, second, keccak256(PROOF), SALT);
+            bytes32 hs = reg.commitHashOf(id, second, digestOf(PROOF, SALT), SALT);
             reg.resolveCommit(id, second, hs);
             assertEq(_ec(second), DEP, "the beaten hunter keeps its deposit");
             assertEq(_ec(first), DEP);
@@ -595,7 +623,7 @@ contract RegistrySequencerTest is AdvBase {
     function test_d_spam_cannotBlockAValidReveal_cannotLockTheBond() public {
         uint256 id = createBond(PRINCIPAL);
         uint256 n = 120;
-        bytes32 hH = reg.commitHashOf(id, hunter, keccak256(PROOF), SALT);
+        bytes32 hH = reg.commitHashOf(id, hunter, digestOf(PROOF, SALT), SALT);
         for (uint256 i; i < n; ++i) {
             assertTrue(_spam(id, i));
             if (i == n / 2) commit(id, hunter, PROOF, SALT);
@@ -736,8 +764,8 @@ contract RegistrySequencerTest is AdvBase {
             skip(uint256(keccak256(abi.encode(seed, i, "dt"))) % 90);
         }
         // the hunter committed at hunterAt; reveal as soon as it matured (never later than the window)
-        uint256 matured =
-            reg.getCommit(hunter, reg.commitHashOf(id, hunter, keccak256(PROOF), SALT)).committedAt + MAT;
+        uint256 matured = reg.getCommit(hunter, reg.commitHashOf(id, hunter, digestOf(PROOF, SALT), SALT))
+            .committedAt + MAT;
         if (block.timestamp < matured) vm.warp(matured);
         (bool ok,) = _revealTx(id, hunter, PROOF, SALT);
         assertTrue(ok, "no spam pattern can stop a valid mature reveal");
@@ -772,7 +800,7 @@ contract RegistrySequencerTest is AdvBase {
         vm.deal(address(bundler), 1 ether);
 
         bytes memory proof = ""; // the invariant verifier ignores the proof; the commitment still binds the bundler
-        bytes32 h = reg.commitHashOf(id, address(bundler), keccak256(proof), SALT);
+        bytes32 h = reg.commitHashOf(id, address(bundler), digestOf(proof, SALT), SALT);
         bundler.commit{value: DEP}(id, h);
         uint256 ethBefore = address(bundler).balance + DEP;
         skip(MAT);
@@ -813,7 +841,7 @@ contract RegistrySequencerTest is AdvBase {
         uint256 id = _subjectBond(s, inv, 0);
         ExploitBundler bundler = new ExploitBundler(reg);
         vm.deal(address(bundler), 1 ether);
-        bytes32 h = reg.commitHashOf(id, address(bundler), keccak256(""), SALT);
+        bytes32 h = reg.commitHashOf(id, address(bundler), digestOf("", SALT), SALT);
         bundler.commit{value: DEP}(id, h);
         skip(MAT);
 
@@ -917,8 +945,9 @@ contract RegistrySequencerTest is AdvBase {
     /// @dev A mempool observer (it can race by priority fee but cannot hold the hunter's transaction back) sees the
     ///      reveal. The Canary verifier accepts the preimage from ANY caller, so the proof itself is not
     ///      address-bound: the commit-reveal binding (D8) is the only thing standing between the hunter and a
-    ///      thief. It holds: no commit means NoSuchCommit; a fresh commit means CommitNotMature; the hunter's reveal
-    ///      lands and the thief ends with nothing.
+    ///      thief. Against a thief that learns the proof only from the reveal it holds: no commit means NoSuchCommit;
+    ///      a fresh commit means CommitNotMature; the hunter's reveal lands and the thief ends with nothing. A thief
+    ///      that parks a commit BEFORE seeing the proof is covered by the `standingPrecommit` tests below.
     function test_f_canary_mempoolThief_isDefeatedByTheAddressBoundCommitment() public {
         (uint256 id, CanaryPreimageFalsifier canary, bytes memory secret) = _canaryBond();
         bytes memory cp = reg.getBond(id).claimParams;
@@ -951,6 +980,204 @@ contract RegistrySequencerTest is AdvBase {
         assertEq(_sc(thief), 0);
         reg.resolveCommit(id, thief, hT);
         assertEq(_ec(thief), DEP, "the thief is refunded: it lost the race, not its deposit");
+    }
+
+    /// @dev The four digests a thief with NO secret can compute from public chain data alone, for salt `salt`:
+    ///      the `claimParams` word `pub` (== keccak256(secret) for a Canary claim, the pre-fix commit digest) and three
+    ///      natural derivations that mix in a salt of its own.
+    function _publicGuesses(bytes32 pub, bytes32 salt) internal pure returns (bytes32[4] memory g) {
+        g[0] = pub;
+        g[1] = keccak256(abi.encodePacked(salt, pub));
+        g[2] = keccak256(abi.encode(pub, salt));
+        g[3] = keccak256(abi.encodePacked(pub, salt));
+    }
+
+    /// @dev Parks one standing commit per public guess for `who` and returns the salts and commit hashes used.
+    function _parkStandingCommits(uint256 id, address who, bytes32 pub, bytes32 saltBase)
+        internal
+        returns (bytes32[4] memory salts, bytes32[4] memory hs)
+    {
+        for (uint256 i; i < 4; ++i) {
+            salts[i] = bytes32(uint256(saltBase) + i);
+            hs[i] = reg.commitHashOf(id, who, _publicGuesses(pub, salts[i])[i], salts[i]);
+            (bool ok,) = _tx(who, DEP, abi.encodeCall(IPopperRegistry.commitChallenge, (id, hs[i])));
+            assertTrue(ok, "the registry cannot tell a blind commit from a real one at commit time");
+        }
+    }
+
+    /// @dev C1/V1 regression. The thief NEVER learns the secret. The Canary `claimParams` word is public and equals
+    ///      keccak256(secret), so before the fix a commit computed from it matured into a reveal of the secret copied
+    ///      from the hunter's transaction (zero delay, the hunter loses 97%). The commit now binds
+    ///      keccak256(abi.encodePacked(salt, proof)), which cannot be computed without the proof: every standing
+    ///      commit the thief can build is unrevealable, the hunter gets the full split, the thief nothing.
+    function test_f_canary_standingPrecommit_cannotStealWithoutSecret() public {
+        (uint256 id,, bytes memory secret) = _canaryBond();
+        bytes32 pub = abi.decode(reg.getBond(id).claimParams, (bytes32)); // public chain data
+        assertEq(pub, keccak256(secret), "the public word IS the pre-fix commit digest");
+
+        (bytes32[4] memory salts, bytes32[4] memory hs) =
+            _parkStandingCommits(id, thief, pub, bytes32(uint256(0x7ee100)));
+        skip(1 hours); // the standing commits are long mature
+        commit(id, hunter, secret, SALT);
+        skip(MAT); // the hunter's reveal is broadcast: `secret` is public from here on
+
+        for (uint256 i; i < 4; ++i) {
+            (bool ok, bytes4 sel) = _revealTx(id, thief, secret, salts[i]); // ordered first, zero delay
+            assertFalse(ok, "a standing commit built from public data must not reveal");
+            assertEq(sel, IPopperRegistry.NoSuchCommit.selector);
+        }
+        assertEq(uint8(stateOf(id)), uint8(IPopperRegistry.BondState.ACTIVE), "nothing moved");
+
+        reveal(id, hunter, secret, SALT);
+        _assertSplit(hunter);
+        assertEq(_sc(thief), 0, "the thief never held a share credit");
+        assertEq(_ec(hunter), DEP, "the hunter's deposit is refunded on reveal");
+        for (uint256 i; i < 4; ++i) {
+            reg.resolveCommit(id, thief, hs[i]); // bond closed inside the window: refundable, burn-free
+        }
+        assertEq(_ec(thief), 4 * DEP, "the blind commits cost the thief only gas");
+    }
+
+    /// @dev Mirror variant (V1): thief and hunter commit in the SAME block, the thief from public data. After maturity
+    ///      the hunter's reveal is in the mempool; the thief copies the secret and is ordered first. Before the fix
+    ///      that reveal matched the thief's commit and stole the bond; now it reverts and the hunter's lands.
+    function test_f_canary_sameBlockMirrorCommit_cannotStealWithoutSecret() public {
+        (uint256 id,, bytes memory secret) = _canaryBond();
+        bytes32 pub = abi.decode(reg.getBond(id).claimParams, (bytes32));
+
+        commit(id, hunter, secret, SALT);
+        (bytes32[4] memory salts, bytes32[4] memory hs) =
+            _parkStandingCommits(id, thief, pub, bytes32(uint256(0x7ee200))); // same second as the hunter
+        skip(MAT); // both commits mature at the same instant
+
+        for (uint256 i; i < 4; ++i) {
+            (bool ok, bytes4 sel) = _revealTx(id, thief, secret, salts[i]);
+            assertFalse(ok);
+            assertEq(sel, IPopperRegistry.NoSuchCommit.selector, "same-block mirror commit is unrevealable");
+        }
+        reveal(id, hunter, secret, SALT);
+        _assertSplit(hunter);
+        assertEq(_sc(thief), 0);
+        for (uint256 i; i < 4; ++i) {
+            reg.resolveCommit(id, thief, hs[i]);
+        }
+        assertEq(_ec(thief), 4 * DEP);
+    }
+
+    /// @dev "Standing commit parked before the secret leaks" (V1). The thief parks blind commits at t0; later the
+    ///      secret becomes public by any route (a leak, a hunter's reveal) and the thief now KNOWS it. The standing
+    ///      commits are still worthless: it cannot reveal at once, it must commit again like anyone else, and then it
+    ///      is a plain, equal race with the hunter that committed at the same moment: no advantage from parking.
+    function test_f_canary_standingCommit_secretLeaksLater_thiefHasNoHeadStart() public {
+        (uint256 id,, bytes memory secret) = _canaryBond();
+        bytes32 pub = abi.decode(reg.getBond(id).claimParams, (bytes32));
+        (bytes32[4] memory salts,) = _parkStandingCommits(id, thief, pub, bytes32(uint256(0x7ee300)));
+        skip(6 hours); // the secret leaks now; the standing commits have been mature for hours
+
+        for (uint256 i; i < 4; ++i) {
+            (bool bok, bytes4 bsel) = _revealTx(id, thief, secret, salts[i]);
+            assertFalse(bok);
+            assertEq(
+                bsel,
+                IPopperRegistry.NoSuchCommit.selector,
+                "knowing the secret now does not revive a blind commit"
+            );
+        }
+
+        // from the leak on the thief is an ordinary hunter: same maturity as the hunter that commits with it
+        commit(id, hunter, secret, SALT);
+        (bool cok,, bytes32 hT) = _commitTx(id, thief, secret, SALT2);
+        assertTrue(cok);
+        (bool ok, bytes4 sel) = _revealTx(id, thief, secret, SALT2);
+        assertFalse(ok);
+        assertEq(sel, IPopperRegistry.CommitNotMature.selector, "no instant reveal after the leak");
+        skip(MAT);
+        reveal(id, hunter, secret, SALT); // ordering is the only difference now; here the hunter is first
+        _assertSplit(hunter);
+        assertEq(_sc(thief), 0);
+        reg.resolveCommit(id, thief, hT);
+        assertEq(_ec(thief), DEP);
+    }
+
+    /// @dev C1/V1 fuzz: whatever digest the thief builds from the public `claimParams` word and whatever salt it
+    ///      picks (including an arbitrary 32-byte word), a standing pre-commit never reveals, at any delay inside the
+    ///      hunter's window, and the hunter is always paid in full.
+    function testFuzz_f_canary_preCommittedThiefNeverWins(uint256 delayRaw, uint256 variant, bytes32 salt)
+        public
+    {
+        uint256 delay = bound(delayRaw, 0, WIN); // any reveal time inside the hunter's window
+        (uint256 id,, bytes memory secret) = _canaryBond();
+        bytes32 pub = abi.decode(reg.getBond(id).claimParams, (bytes32));
+        bytes32[4] memory g = _publicGuesses(pub, salt);
+        bytes32 guess = variant % 5 == 4 ? bytes32(variant) : g[variant % 5];
+        bytes32 hT = reg.commitHashOf(id, thief, guess, salt);
+        (bool ok,) = _tx(thief, DEP, abi.encodeCall(IPopperRegistry.commitChallenge, (id, hT)));
+        assertTrue(ok);
+
+        skip(1 hours);
+        commit(id, hunter, secret, SALT);
+        skip(MAT + delay);
+        bytes4 sel;
+        (ok, sel) = _revealTx(id, thief, secret, salt);
+        assertFalse(ok, "a pre-commit from public data won a reveal");
+        assertEq(sel, IPopperRegistry.NoSuchCommit.selector);
+
+        reveal(id, hunter, secret, SALT);
+        _assertSplit(hunter);
+        assertEq(_sc(thief), 0);
+    }
+
+    /// @dev C1 note, pinned: the pre-fix digest `keccak256(proof)` is exactly the public Canary word, and a commit
+    ///      posted with it can no longer be revealed by anyone, thief or the honest owner of that stale-format hash.
+    function test_f_canary_publicWordIsTheOldDigest_andNoLongerRevealable() public {
+        (uint256 id,, bytes memory secret) = _canaryBond();
+        bytes32 pub = abi.decode(reg.getBond(id).claimParams, (bytes32));
+        assertEq(pub, keccak256(secret));
+        bytes32 hOld = reg.commitHashOf(id, hunter, pub, SALT); // old format
+        vm.prank(hunter);
+        reg.commitChallenge{value: DEP}(id, hOld);
+        skip(MAT);
+        revealExpectRevert(IPopperRegistry.NoSuchCommit.selector, id, hunter, secret, SALT);
+    }
+
+    /// @dev State-only verifier (X-2). OnChainInvariantFalsifier ignores the proof, so there is no secret to blind:
+    ///      every hunter's digest is a function of (salt, "") and ANY mature standing commit can race. First mature
+    ///      reveal wins (D3); the honest hunter's own commit buys nothing for such claims, because a standing commit
+    ///      parked earlier is already mature the moment the subject breaks. DOCUMENTED RESIDUAL (design A5 / flip-
+    ///      contestable claims), pinned so the docs cannot drift: the C1/V1 fix does not and cannot cover it.
+    function test_f_stateOnlyVerifier_anyMatureStandingCommitWins_hunterCommitBuysNothing() public {
+        MockSubject s = new MockSubject();
+        OnChainInvariantFalsifier inv = new OnChainInvariantFalsifier();
+        uint256 id = _subjectBond(s, inv, 0);
+
+        // the thief parks a standing commit with an EMPTY proof (anything works): nothing to know, nothing to guess
+        (bool cok,,) = _commitTx(id, thief, "", SALT2);
+        assertTrue(cok);
+        skip(1 hours); // mature; the subject is still healthy, so nobody can reveal yet
+        (bool rok, bytes4 rsel) = _revealTx(id, thief, "", SALT2);
+        assertFalse(rok);
+        assertEq(rsel, IPopperRegistry.NotFalsified.selector);
+
+        // the subject breaks (an honest hunter finds it, or it fails on its own); the hunter commits NOW
+        s.exploit();
+        bytes32 hHunter = commit(id, hunter, "", SALT);
+        (rok, rsel) = _revealTx(id, hunter, "", SALT);
+        assertFalse(rok);
+        assertEq(rsel, IPopperRegistry.CommitNotMature.selector, "the hunter must wait the full maturity");
+
+        // the standing committer reveals immediately, ahead of the hunter by a whole COMMIT_MATURITY
+        (rok,) = _revealTx(id, thief, "", SALT2);
+        assertTrue(rok, "any mature commit wins a state-only claim");
+        _assertSplit(thief);
+        assertEq(_sc(hunter), 0, "the hunter's commit bought nothing");
+
+        skip(MAT);
+        (rok, rsel) = _revealTx(id, hunter, "", SALT);
+        assertFalse(rok);
+        assertEq(rsel, IPopperRegistry.NotSlashable.selector);
+        reg.resolveCommit(id, hunter, hHunter);
+        assertEq(_ec(hunter), DEP, "the beaten hunter's deposit is refunded");
+        assertEq(_ec(thief), DEP, "the winner's deposit is refunded on reveal");
     }
 
     /// @dev RESIDUAL, NOT DEFENDED (research A5 item i, now tested). An ordering authority that reads the hunter's
@@ -1002,9 +1229,12 @@ contract RegistrySequencerTest is AdvBase {
     }
 
     /// @dev Oracle for the theft: the hunter's reveal is broadcast at maturity `t_r` and included `delay` seconds
-    ///      later; the thief (the ordering authority) commits at `t_r` and reveals first once its own commit matures.
-    ///      The thief wins iff `delay >= COMMIT_MATURITY`. Below that the hunter lands first and the thief is
-    ///      refunded; the contract never lets a thief win faster than its own maturity.
+    ///      later; the thief (the ordering authority) SEES the proof only from that reveal, so it can commit no
+    ///      earlier than `t_r`, and reveals first once its own commit matures. The thief wins iff
+    ///      `delay >= COMMIT_MATURITY`. Below that the hunter lands first and the thief is refunded; the contract never
+    ///      lets a thief that learned the proof from the reveal win faster than its own maturity. A thief that commits
+    ///      BEFORE `t_r` has no proof to blind its digest with and never wins at any delay (see
+    ///      `testFuzz_f_canary_preCommittedThiefNeverWins`); a state-only verifier is the documented exception.
     function testFuzz_f_theftNeedsADelayOfAtLeastMaturity(uint256 delayRaw) public {
         uint256 delay = bound(delayRaw, 0, MAT + WIN);
         (uint256 id,, bytes memory secret) = _canaryBond();
@@ -1030,7 +1260,7 @@ contract RegistrySequencerTest is AdvBase {
         } else {
             vm.warp(tr + delay);
             (ok,) = _revealTx(id, hunter, secret, SALT);
-            assertTrue(ok, "a delay below maturity cannot be exploited");
+            assertTrue(ok, "a thief that saw the proof at t_r cannot beat a delay below maturity");
             vm.warp(tr + MAT);
             bytes4 sel;
             (ok, sel) = _revealTx(id, sequencer, secret, SALT2);
