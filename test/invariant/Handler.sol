@@ -10,6 +10,7 @@ import {MockERC20} from "../mocks/MockERC20.sol";
 import {MockVault} from "../mocks/MockVault.sol";
 import {ToggleVault} from "../mocks/inv/ToggleVault.sol";
 import {HashPreimageFalsifier} from "../mocks/MockFalsifiers.sol";
+import {proofDigest} from "../Base.t.sol";
 import {Ghost, IVaultLike} from "./Ghost.sol";
 
 /// @dev Stateful-campaign driver. Bounded actors (3 claimants, 3 hunters, 1 other), two honest-or-hostile vaults,
@@ -637,7 +638,7 @@ contract PopperHandler is Ghost {
         bool valid = (s2 >> 8) % 8 != 0;
         bytes32 salt = bytes32(valid ? (s2 >> 16) % 6 : s2);
         bytes32 hash = valid
-            ? reg.commitHashOf(id, hunter, keccak256(_proofOf(id)), salt)
+            ? reg.commitHashOf(id, hunter, proofDigest(_proofOf(id), salt), salt)
             : keccak256(abi.encode("junk", s2));
         uint256 value = (s2 >> 12) % 16 == 0 ? uint256(b.deposit) + 1 : b.deposit;
         bytes32 key = keccak256(abi.encode(hunter, hash));

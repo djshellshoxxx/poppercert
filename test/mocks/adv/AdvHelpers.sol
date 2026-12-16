@@ -92,7 +92,7 @@ abstract contract AdvBase is Base {
     // ------------------------------------------------------------------ commit / reveal
     /// @dev `who` commits to (proof, salt) on `id` with the bond's exact deposit. Returns the commit hash.
     function commit(uint256 id, address who, bytes memory proof, bytes32 salt) internal returns (bytes32 h) {
-        h = reg.commitHashOf(id, who, keccak256(proof), salt); // computed before the prank is armed
+        h = reg.commitHashOf(id, who, digestOf(proof, salt), salt); // computed before the prank is armed
         uint96 dep = reg.getBond(id).commitDepositWei;
         vm.prank(who);
         reg.commitChallenge{value: dep}(id, h);

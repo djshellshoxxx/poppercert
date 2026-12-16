@@ -1149,7 +1149,7 @@ contract RegistryUnitTest is AdvBase {
 
     function test_commitChallenge_storesCommit_emits_holdsDeposit() public {
         uint256 id = createBond(PRINCIPAL);
-        bytes32 h = reg.commitHashOf(id, hunter, keccak256(PROOF), SALT);
+        bytes32 h = reg.commitHashOf(id, hunter, digestOf(PROOF, SALT), SALT);
         uint40 deadline = uint40(block.timestamp + 10 minutes + 24 hours);
 
         vm.expectEmit(true, true, false, true, address(reg));
@@ -1489,10 +1489,16 @@ contract RegistryUnitTest is AdvBase {
         uint256 id = createBond(PRINCIPAL);
         bytes32 expect = keccak256(
             abi.encode(
-                keccak256("POPPER/Commit/v1"), block.chainid, address(reg), id, hunter, keccak256(PROOF), SALT
+                keccak256("POPPER/Commit/v1"),
+                block.chainid,
+                address(reg),
+                id,
+                hunter,
+                digestOf(PROOF, SALT),
+                SALT
             )
         );
-        assertEq(reg.commitHashOf(id, hunter, keccak256(PROOF), SALT), expect);
+        assertEq(reg.commitHashOf(id, hunter, digestOf(PROOF, SALT), SALT), expect);
     }
 
     function test_getCommit_unknownIsZero() public view {

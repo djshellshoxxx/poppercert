@@ -13,11 +13,12 @@ import {SafeCalls} from "./libraries/SafeCalls.sol";
 
 /// @title PopperRegistry
 /// @notice Immutable, zero-admin singleton holding Standing Falsification Bonds: ERC-4626-backed collateral locked
-///         behind a deterministic `IFalsifier`. Anyone who proves the claim false takes the bond (commit-reveal,
-///         MEV-safe). Honest bonds earn yield (10% skimmed to FEE_SINK) and accrue Survival Capital-Seconds.
+///         behind a deterministic `IFalsifier`. Anyone who proves the claim false takes the bond (commit-reveal: the
+///         commitment is bound to the hunter and blinded by a salt, see {commitChallenge} for what that does and
+///         does not stop). Honest bonds earn yield (10% skimmed to FEE_SINK) and accrue Survival Capital-Seconds.
 /// @dev No owner, proxy, pause, setter, allowlist, or oracle. Only `FEE_SINK` and the commit-deposit bounds are
 ///      fixed at deployment (immutables); everything else is a constant. Design: see
-///      docs/superpowers/specs/2026-12-16-popper-core-design.md (decision ids D1..D20 are referenced below).
+///      docs/superpowers/specs/2026-12-16-popper-core-design.md (decision ids D1..D22 are referenced below).
 ///      Falsification and settlement make NO token/vault transfer: they only write ledger credits (design 4c),
 ///      recipients pull. Author: Popper protocol contributors. Licence: MIT.
 contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
@@ -34,8 +35,15 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
     ///         deferred (carried over), never lost: it bounds what a manipulated `convertToAssets` can extract.
     uint16 public constant MAX_YIELD_BPS_PER_YEAR = 10_000;
     /// @notice The rate cap's elapsed time is clamped to this, so a long idle period cannot bank an allowance that a
-    ///         transient price spike could then spend in one skim (D21). Bounds a spoofed-spike fee to about
-    ///         `10% * MAX_YIELD_BPS_PER_YEAR * MAX_SKIM_ELAPSED / year` of the mark (2.5% at 100%/yr and 90 days).
+    ///         transient price spike could then spend in one call (D21). One call recognises at most
+    ///         `cap = MAX_YIELD_BPS_PER_YEAR * MAX_SKIM_ELAPSED / year` of the mark (24.66% at 100%/yr and 90 days),
+    ///         and a spike on a flash-manipulable vault has TWO legs bounded by it, both per call after >= 90 days
+    ///         idle: the fee leg to FEE_SINK, `<= YIELD_FEE_BPS * cap` (~2.47% of the mark), and, when the claimant
+    ///         then calls {harvestYield}, the harvest leg to the claimant, `<= 90% of cap` (~22.2% of the mark, ~17.8%
+    ///         of the shares). The clamp also caps what a long gap can charge: yield accrued over a gap longer than
+    ///         the clamp is recognised only up to `cap(90 days)` (24.66% of the mark per call, not "100%/yr"); the
+    ///         rest carries over to later calls but is forgone if the bond closes first, so someone must skim at
+    ///         least every ~90 days.
     uint40 public constant MAX_SKIM_ELAPSED = 90 days;
     /// @notice A deposit must be worth at least `assets` minus this much (plus 1 wei rounding) in the vault's own
     ///         terms; principal and SCD are booked at that realised value, not the claimed `assets` (D22).
@@ -166,8 +174,13 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
     /// @inheritdoc IPopperRegistry
     /// @dev Moves only *recognised* yield (`baselineAssets - principalAssets`, i.e. already fee-charged and
     ///      rate-capped by {_skim}) out of the bond into the claimant's share credit. Unrecognised excess stays put
-    ///      and still owes its fee, so harvest can neither dodge the fee nor hollow the bond on a price spike (D21).
-    ///      Remaining shares always cover `principalAssets` (reserve uses `previewWithdraw`, rounded up).
+    ///      and still owes its fee, so harvest can neither dodge the fee nor hollow the bond on an unbounded spike
+    ///      (D21). The remaining shares cover `principalAssets` at the price seen in this call (the reserve uses
+    ///      `previewWithdraw`, rounded up); on a flash-manipulable vault that price can be transiently spiked, and
+    ///      the bound is then per call, after >= 90 days idle (`cap` as defined at {MAX_SKIM_ELAPSED}): fee leg to
+    ///      FEE_SINK `<= YIELD_FEE_BPS * cap` (~2.47% of the mark) AND harvest leg to the claimant `<= 90% of cap`
+    ///      (~22.2% of the mark, ~17.8% of the shares). That is the accepted vault-choice residual (the claimant's
+    ///      own collateral, no oracle can remove it) and it emits no {UnbondingStarted} signal.
     function harvestYield(uint256 bondId) external nonReentrant returns (uint256 harvested) {
         Bond storage b = _bonds[bondId];
         if (b.state != BondState.ACTIVE) revert WrongState();
@@ -243,8 +256,18 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
     //////////////////////////////////////////////////////////////*/
 
     /// @inheritdoc IPopperRegistry
-    /// @dev Step 1 of 2. `commitHash` must equal {commitHashOf}(bondId, msg.sender, keccak256(proof), salt). The hash
-    ///      binds the hunter, so a copied commitment or a copied proof is worthless to a thief (D8).
+    /// @dev Step 1 of 2. `commitHash` must equal {commitHashOf}(bondId, msg.sender, proofDigest, salt) with
+    ///      `proofDigest = keccak256(abi.encodePacked(salt, proof))` (salt is a fixed 32 bytes, so the packing is
+    ///      unambiguous). Compute it OFFLINE and never send the proof to an RPC (eth_call) before the reveal. Two
+    ///      bindings, each stopping a different thief (D8):
+    ///      - the hunter address stops a copied COMMITMENT: a commit hash made for another address can never be
+    ///        revealed by you;
+    ///      - the salt-blinded digest stops a standing PRE-commit made without the proof: for a Canary claim
+    ///        `keccak256(proof)` is the public `claimParams` word, so an unblinded digest could be computed by
+    ///        anyone, while `keccak256(abi.encodePacked(salt, proof))` cannot be computed without the proof.
+    ///      What they do not stop (residual A5(i)): an ordering authority that SEES the reveal can withhold it for
+    ///      >= COMMIT_MATURITY, commit its own digest and reveal; and a state-only verifier whose proof is ignored
+    ///      (OnChainInvariant) has no secret to blind, so ANY mature commit can race the first valid reveal.
     function commitChallenge(uint256 bondId, bytes32 commitHash) external payable nonReentrant {
         Bond storage b = _bonds[bondId];
         BondState st = b.state;
@@ -275,7 +298,8 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
         BondState st = b.state;
         if (st != BondState.ACTIVE && st != BondState.UNBONDING) revert NotSlashable();
 
-        bytes32 key = _commitKey(msg.sender, _commitHash(bondId, msg.sender, keccak256(proof), salt));
+        bytes32 proofDigest = keccak256(abi.encodePacked(salt, proof)); // blinded: needs the proof itself (C1/V1)
+        bytes32 key = _commitKey(msg.sender, _commitHash(bondId, msg.sender, proofDigest, salt));
         Commit memory c = _commits[key];
         if (c.committedAt == 0 || c.bondId != bondId) revert NoSuchCommit();
         uint256 matures = uint256(c.committedAt) + COMMIT_MATURITY;
@@ -402,12 +426,12 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
     }
 
     /// @inheritdoc IPopperRegistry
-    function commitHashOf(uint256 bondId, address hunter, bytes32 proofHash, bytes32 salt)
+    function commitHashOf(uint256 bondId, address hunter, bytes32 proofDigest, bytes32 salt)
         external
         view
         returns (bytes32)
     {
-        return _commitHash(bondId, hunter, proofHash, salt);
+        return _commitHash(bondId, hunter, proofDigest, salt);
     }
 
     /// @inheritdoc IPopperRegistry
@@ -438,13 +462,13 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
                                 INTERNALS
     //////////////////////////////////////////////////////////////*/
 
-    function _commitHash(uint256 bondId, address hunter, bytes32 proofHash, bytes32 salt)
+    function _commitHash(uint256 bondId, address hunter, bytes32 proofDigest, bytes32 salt)
         private
         view
         returns (bytes32)
     {
         return keccak256(
-            abi.encode(COMMIT_DOMAIN, block.chainid, address(this), bondId, hunter, proofHash, salt)
+            abi.encode(COMMIT_DOMAIN, block.chainid, address(this), bondId, hunter, proofDigest, salt)
         );
     }
 
@@ -519,7 +543,7 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
             _vaultUint(address(vault), abi.encodeCall(IERC4626.convertToAssets, (received)));
         if (!ok) revert VaultCallFailed();
         if (value > MAX_AMOUNT || received > MAX_AMOUNT) revert AmountTooLarge(); // before any arithmetic on `value`
-        if (value + assets / 100 + 1 < assets) revert DepositLossTooHigh(); // MAX_DEPOSIT_LOSS_BPS == 100 (1%)
+        if (value + assets * MAX_DEPOSIT_LOSS_BPS / BPS + 1 < assets) revert DepositLossTooHigh();
 
         uint256 newShares = b.shares + received;
         uint256 newPrincipal = b.principalAssets + value;

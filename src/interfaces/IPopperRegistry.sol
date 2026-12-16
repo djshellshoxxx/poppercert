@@ -53,7 +53,8 @@ interface IPopperRegistry {
         bytes32 verifierCodehash;
         bytes32 specHash;
         uint256 shares; // vault shares held for this bond
-        uint256 principalAssets; // sum of deposited assets (nominal principal watermark)
+        // sum of realised deposit values (convertToAssets of shares received, D22); events carry the claimed assets
+        uint256 principalAssets;
         uint256 baselineAssets; // fee high-water mark in asset units (design D4)
         uint256 scdAccum; // asset-unit-seconds accrued while ACTIVE
         bytes claimParams;
@@ -153,7 +154,12 @@ interface IPopperRegistry {
     function harvestYield(uint256 bondId) external returns (uint256 shares);
     function initiateUnbond(uint256 bondId) external;
     function settle(uint256 bondId) external;
+    /// @notice Step 1 of 2: post `commitHash` = {commitHashOf}(bondId, msg.sender, proofDigest, salt) with the bond's
+    ///         exact deposit, where `proofDigest = keccak256(abi.encodePacked(salt, proof))`.
     function commitChallenge(uint256 bondId, bytes32 commitHash) external payable;
+    /// @notice Step 2 of 2 (after COMMIT_MATURITY, inside REVEAL_WINDOW): reveal `proof` and `salt`. The registry
+    ///         recomputes `keccak256(abi.encodePacked(salt, proof))`, so a commit can only be revealed with the
+    ///         proof it was built from.
     function revealAndFalsify(uint256 bondId, bytes calldata proof, bytes32 salt) external;
     function resolveCommit(uint256 bondId, address hunter, bytes32 commitHash) external;
     function withdrawShares(address vault, address to, uint256 amount) external;
@@ -167,7 +173,14 @@ interface IPopperRegistry {
     function bondCount() external view returns (uint256);
     function getBond(uint256 bondId) external view returns (Bond memory);
     function getCommit(address hunter, bytes32 commitHash) external view returns (Commit memory);
-    function commitHashOf(uint256 bondId, address hunter, bytes32 proofHash, bytes32 salt)
+    /// @notice The commitment a hunter posts with {commitChallenge}: a domain-separated hash of the chain id, this
+    ///         registry, `bondId`, the `hunter` address, `proofDigest` and `salt`.
+    /// @dev `proofDigest` MUST be `keccak256(abi.encodePacked(salt, proof))` (salt is a fixed 32 bytes, so the
+    ///      packing is unambiguous), the salt-blinded digest {revealAndFalsify} recomputes from its calldata. The
+    ///      hunter binding stops a copied commitment; the blinding stops a standing pre-commit made without the proof
+    ///      (a plain `keccak256(proof)` is the public `claimParams` word for a Canary claim). Compute it OFFLINE
+    ///      and never send the proof to an RPC (eth_call) before the reveal.
+    function commitHashOf(uint256 bondId, address hunter, bytes32 proofDigest, bytes32 salt)
         external
         view
         returns (bytes32);

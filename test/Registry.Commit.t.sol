@@ -40,12 +40,17 @@ contract RegistryCommitTest is AdvBase {
         assertState(id1, IPopperRegistry.BondState.ACTIVE);
 
         // and the hashes themselves differ per field
-        bytes32 base = reg.commitHashOf(id1, hunter, keccak256(PROOF), SALT);
+        bytes32 base = reg.commitHashOf(id1, hunter, digestOf(PROOF, SALT), SALT);
         assertEq(base, h);
-        assertTrue(base != reg.commitHashOf(id2, hunter, keccak256(PROOF), SALT));
-        assertTrue(base != reg.commitHashOf(id1, other, keccak256(PROOF), SALT));
-        assertTrue(base != reg.commitHashOf(id1, hunter, keccak256("x"), SALT));
-        assertTrue(base != reg.commitHashOf(id1, hunter, keccak256(PROOF), bytes32(uint256(SALT) ^ 1)));
+        assertTrue(base != reg.commitHashOf(id2, hunter, digestOf(PROOF, SALT), SALT));
+        assertTrue(base != reg.commitHashOf(id1, other, digestOf(PROOF, SALT), SALT));
+        assertTrue(base != reg.commitHashOf(id1, hunter, digestOf("x", SALT), SALT));
+        assertTrue(
+            base
+                != reg.commitHashOf(
+                    id1, hunter, digestOf(PROOF, bytes32(uint256(SALT) ^ 1)), bytes32(uint256(SALT) ^ 1)
+                )
+        );
 
         reveal(id1, hunter, PROOF, SALT); // the exact tuple works
         assertState(id1, IPopperRegistry.BondState.FALSIFIED);
@@ -56,15 +61,97 @@ contract RegistryCommitTest is AdvBase {
         uint256 b2,
         address h1,
         address h2,
-        bytes32 p1,
-        bytes32 p2,
+        bytes32 d1,
+        bytes32 d2,
         bytes32 s1,
         bytes32 s2
     ) public view {
-        bytes32 x = reg.commitHashOf(b1, h1, p1, s1);
-        bytes32 y = reg.commitHashOf(b2, h2, p2, s2);
-        bool same = b1 == b2 && h1 == h2 && p1 == p2 && s1 == s2;
+        bytes32 x = reg.commitHashOf(b1, h1, d1, s1);
+        bytes32 y = reg.commitHashOf(b2, h2, d2, s2);
+        bool same = b1 == b2 && h1 == h2 && d1 == d2 && s1 == s2;
         assertEq(x == y, same);
+    }
+
+    /// @dev `commitHashOf` sees the proof only through its blinded digest `keccak256(abi.encodePacked(salt, proof))`:
+    ///      two (proof, salt) pairs give the same commit hash iff they are the same pair.
+    function testFuzz_hash_equalIffProofAndSaltEqual(
+        bytes calldata proofA,
+        bytes calldata proofB,
+        bytes32 saltA,
+        bytes32 saltB
+    ) public view {
+        bool samePair = keccak256(proofA) == keccak256(proofB) && saltA == saltB;
+        assertEq(
+            reg.commitHashOf(1, hunter, digestOf(proofA, saltA), saltA)
+                == reg.commitHashOf(1, hunter, digestOf(proofB, saltB), saltB),
+            samePair,
+            "commit hash must equal iff (proof, salt) equal"
+        );
+    }
+
+    /// @dev A commit made for (proof, salt) reveals only with exactly those proof bytes: no suffix, no truncation, and
+    ///      no bytes moved between the 32-byte salt and the proof (the salt is also hashed on its own).
+    function testFuzz_reveal_needsTheExactProofBytes(bytes calldata proof, bytes32 salt, bytes calldata extra)
+        public
+    {
+        uint256 id = createBond(PRINCIPAL);
+        commit(id, hunter, proof, salt);
+        skip(MAT);
+        if (extra.length != 0) {
+            revealExpectRevert(
+                IPopperRegistry.NoSuchCommit.selector, id, hunter, bytes.concat(proof, extra), salt
+            );
+        }
+        if (proof.length != 0) {
+            revealExpectRevert(
+                IPopperRegistry.NoSuchCommit.selector, id, hunter, proof[:proof.length - 1], salt
+            );
+        }
+        revealExpectRevert(
+            IPopperRegistry.NoSuchCommit.selector, id, hunter, bytes.concat(salt, proof), bytes32(0)
+        );
+    }
+
+    /// @dev C1/V1: the pre-fix digest `keccak256(proof)` (and its natural salt-last relatives) no longer opens a
+    ///      commit. A commit posted in the old format matures but can never be revealed, by the poster or anyone
+    ///      else, and the registry stays untouched; only the deposit's refund-or-burn path (D10) is left to it.
+    function test_hash_oldStyleUnblindedDigest_noLongerRevealable() public {
+        uint256 id = createBond(PRINCIPAL);
+        bytes32[3] memory stale = [
+            keccak256(PROOF), // the old digest, which for a hash-preimage claim is the public claimParams word
+            keccak256(abi.encodePacked(PROOF, SALT)), // salt-last packing
+            keccak256(abi.encode(PROOF, SALT)) // abi.encode instead of packing
+        ];
+        bytes32[3] memory hs;
+        for (uint256 i; i < 3; ++i) {
+            bytes32 salt = bytes32(uint256(SALT) + i);
+            hs[i] = reg.commitHashOf(id, hunter, stale[i], salt);
+            assertTrue(hs[i] != reg.commitHashOf(id, hunter, digestOf(PROOF, salt), salt));
+            vm.prank(hunter);
+            reg.commitChallenge{value: 0.01 ether}(id, hs[i]);
+        }
+        assertEq(
+            bytes32(abi.decode(reg.getBond(id).claimParams, (bytes32))), stale[0], "old digest was public"
+        );
+        skip(MAT);
+        for (uint256 i; i < 3; ++i) {
+            revealExpectRevert(
+                IPopperRegistry.NoSuchCommit.selector, id, hunter, PROOF, bytes32(uint256(SALT) + i)
+            );
+            revealExpectRevert(
+                IPopperRegistry.NoSuchCommit.selector, id, other, PROOF, bytes32(uint256(SALT) + i)
+            );
+        }
+        assertState(id, IPopperRegistry.BondState.ACTIVE);
+        assertEq(bond(id).shares, SHARES, "nothing moved");
+
+        // the stale commits are plain deposits: burned after their window, exactly like any unrevealed commit
+        skip(WIN + 1);
+        for (uint256 i; i < 3; ++i) {
+            reg.resolveCommit(id, hunter, hs[i]);
+        }
+        assertEq(reg.ethCredits(BURN), 3 * 0.01 ether);
+        assertEq(reg.ethCredits(hunter), 0);
     }
 
     function testFuzz_reveal_onlyTheExactCommittedTupleReveals(
@@ -90,7 +177,7 @@ contract RegistryCommitTest is AdvBase {
         uint256 id1 = createBond(PRINCIPAL);
         uint256 id2 = createBond(PRINCIPAL);
         // hunter commits, on bond 1, a hash that was computed for bond 2 (cheaper/other bond, same proof)
-        bytes32 hFor2 = reg.commitHashOf(id2, hunter, keccak256(PROOF), SALT);
+        bytes32 hFor2 = reg.commitHashOf(id2, hunter, digestOf(PROOF, SALT), SALT);
         vm.prank(hunter);
         reg.commitChallenge{value: 0.01 ether}(id1, hFor2);
         skip(MAT);
@@ -122,7 +209,7 @@ contract RegistryCommitTest is AdvBase {
 
     function test_copiedHash_isASeparateKey_attackerGainsNothing_hunterStillWins() public {
         uint256 id = createBond(PRINCIPAL);
-        bytes32 h = reg.commitHashOf(id, hunter, keccak256(PROOF), SALT);
+        bytes32 h = reg.commitHashOf(id, hunter, digestOf(PROOF, SALT), SALT);
 
         // attacker sees the hunter's pending commit tx and front-runs with the identical hash
         vm.prank(other);
@@ -175,12 +262,12 @@ contract RegistryCommitTest is AdvBase {
         skip(MAT);
 
         vm.chainId(chain0 + 1);
-        assertTrue(reg.commitHashOf(id, hunter, keccak256(PROOF), SALT) != h, "hash binds chainid");
+        assertTrue(reg.commitHashOf(id, hunter, digestOf(PROOF, SALT), SALT) != h, "hash binds chainid");
         // a registry fork on another chain with the same bond/commit state cannot honour the original commit
         revealExpectRevert(IPopperRegistry.NoSuchCommit.selector, id, hunter, PROOF, SALT);
 
         vm.chainId(chain0);
-        assertEq(reg.commitHashOf(id, hunter, keccak256(PROOF), SALT), h);
+        assertEq(reg.commitHashOf(id, hunter, digestOf(PROOF, SALT), SALT), h);
         reveal(id, hunter, PROOF, SALT);
         assertState(id, IPopperRegistry.BondState.FALSIFIED);
     }
@@ -191,7 +278,7 @@ contract RegistryCommitTest is AdvBase {
 
         bytes32 h = commit(id, hunter, PROOF, SALT);
         assertTrue(
-            reg2.commitHashOf(1, hunter, keccak256(PROOF), SALT) != h, "hash binds the registry address"
+            reg2.commitHashOf(1, hunter, digestOf(PROOF, SALT), SALT) != h, "hash binds the registry address"
         );
 
         // an identical bond #1 on the second deployment
@@ -234,7 +321,7 @@ contract RegistryCommitTest is AdvBase {
         // the earlier committer's valid reveal now reverts: the bond is closed
         revealExpectRevert(IPopperRegistry.NotSlashable.selector, id, early, PROOF, SALT);
         // their deposit comes back (bond closed inside their window)
-        bytes32 hEarly = reg.commitHashOf(id, early, keccak256(PROOF), SALT);
+        bytes32 hEarly = reg.commitHashOf(id, early, digestOf(PROOF, SALT), SALT);
         reg.resolveCommit(id, early, hEarly);
         assertEq(reg.ethCredits(early), 0.01 ether);
         assertEq(reg.ethCredits(hunter), 0.01 ether);
@@ -394,7 +481,8 @@ contract RegistryCommitTest is AdvBase {
         assertFalse(ok);
         assertEq(bytes4(ret), SafeCalls.InsufficientGas.selector);
         assertEq(
-            reg.getCommit(hunter, reg.commitHashOf(id, hunter, keccak256(PROOF), SALT)).deposit, 0.01 ether
+            reg.getCommit(hunter, reg.commitHashOf(id, hunter, digestOf(PROOF, SALT), SALT)).deposit,
+            0.01 ether
         );
         reveal(id, hunter, PROOF, SALT);
         assertState(id, IPopperRegistry.BondState.FALSIFIED);
@@ -488,7 +576,7 @@ contract RegistryCommitTest is AdvBase {
         skip(14 days + WIN + MAT + 1);
         reg.settle(id);
         assertEq(reg.shareCredits(address(vault), claimant), SHARES);
-        bytes32 h = reg.commitHashOf(id, hunter, keccak256(PROOF), SALT);
+        bytes32 h = reg.commitHashOf(id, hunter, digestOf(PROOF, SALT), SALT);
         reg.resolveCommit(id, hunter, h);
         assertEq(reg.ethCredits(BURN), 0.01 ether, "closed after the window: forfeited, not refunded");
     }
