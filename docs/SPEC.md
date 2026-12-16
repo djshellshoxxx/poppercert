@@ -264,6 +264,9 @@ Eight critical failure modes to architect around before any mainnet deployment.
   capped at $500-$2,000 equivalent), where
   `commitHash = keccak256(abi.encodePacked(bondId, hunterAddress, proofHash, salt))`. Hashing `hunterAddress` in makes
   copying the commitment useless.
+  > *[Superseded in the build: the commit hash is domain-separated and binds `chainid`, the registry and a salt-blinded
+  > `proofDigest = keccak256(abi.encodePacked(salt, proof))` instead of `proofHash`; see design decisions D8 and D23
+  > and deviation V15. The original sentence is kept as supplied.]*
 - **Delay and reveal:** after a minimum commit maturity (10-50 blocks, so the commit is final and cannot be re-orged
   cheaply), the Hunter calls `revealAndFalsify(bondId, proof, salt)` within a bounded reveal window (e.g. 24 hours).
   The contract verifies the hash, runs `IFalsifier(bond.verifier).isFalsified(bond.claimParams, proof)`, refunds the

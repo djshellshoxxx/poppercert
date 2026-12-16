@@ -281,11 +281,16 @@ when `unbondReadyAt - now` is less than the forced-inclusion delay plus margin (
 
 Hunt panel (D23). At the review 2 base commit the panel (`client/js/views.js`) said the two steps exist "so that a
 mempool observer cannot steal the proof" and computed `keccak256(proof)`. Under D23 it must compute `proofDigest =
-keccak256(abi.encodePacked(salt, proof))` locally, send only that digest to the registry's `commitHashOf`
-cross-check (never the proof), and state the narrower guarantee of D23 (i)-(iii): a copied commitment is useless and
-nobody can pre-commit to a proof they do not hold, but an ordering authority that sees the plaintext reveal and can
-withhold it for 10 minutes can still steal it, and a state-only verifier is front-runnable by any mature commit. The
-client agent owns that UI change; this document only fixes what it must say.
+keccak256(abi.encodePacked(salt, proof))` locally and state the narrower guarantee of D23 (i)-(iii): a copied
+commitment is useless and nobody can pre-commit to a proof they do not hold, but an ordering authority that sees the
+plaintext reveal and can withhold it for 10 minutes can still steal it, and a state-only verifier is front-runnable by
+any mature commit. Neither the proof, the salt nor the real digest may reach an RPC before the reveal: an RPC operator
+holding `(proofDigest, salt)` can compute its own commit hash for its own address without ever knowing the proof, so the
+digest and salt together are enough to pre-commit and race the reveal. The shipped hunt panel therefore cross-checks the
+registry and chain with a THROWAWAY vector (random salt and random proof, same chain, registry, bond and hunter) through
+`commitHashOf`; the formula is identical, so a match proves the RPC, registry address and chain id are right. Unit and
+end-to-end tests assert that the real values never leave the page (the e2e spy endpoints see only the throwaway
+vector). The only network exposure of the real values is the reveal transaction itself, which is where A5(i) applies.
 
 ## 11. Test plan
 
