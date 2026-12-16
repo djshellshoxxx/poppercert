@@ -12,7 +12,7 @@ import { assessBond, severityOf, drawdownLevel } from './assess.js';
 import { effectiveRisk } from './tiers.js';
 import { STATE, stateName } from './metrics.js';
 import { describeFailure } from './registry.js';
-import { commitHashLocal, proofHashOf, parseHuntInput } from './commit.js';
+import { commitHashLocal, proofDigestOf, parseHuntInput, crossCheckVector } from './commit.js';
 import { bytesToHex } from './bytes.js';
 import { COMMIT_DOMAIN_HASH } from './commit.js';
 import { amountText, capitalDaysText, tierName } from './display.js';
@@ -39,6 +39,7 @@ const LIST_FLAG_CHIPS = [
   ['CLAIM_UNVALIDATED', 'CLAIM UNVALIDATED'],
   ['CLAIM_UNDECODED', 'CLAIM NOT DECODED'],
   ['TOKEN_METADATA', 'TOKEN META'],
+  ['PARTIAL_CROSS_CHECK', 'NOT CROSS-CHECKED'],
 ];
 
 /** Amount of the bond's collateral asset: symbol only if it passed the allow-list, asset address unless the vault is listed. */
@@ -112,7 +113,7 @@ function unbrokenCell(view) {
         el('br'),
         m.settleReady ? 'unbond complete' : 'unbond ready in ' + formatDuration(m.unbondCountdown),
         el('br'),
-        'slashable until ' + formatTimestamp(m.slashableUntil),
+        'slashable until ' + formatTimestamp(m.slashableUntil) + ' and until settle() is called',
       );
     case STATE.FALSIFIED:
       return el('span', {}, chip('BROKEN', 'red'), ' after ' + days);
@@ -307,7 +308,10 @@ export function renderDetail(ctx, view) {
   add('Vault', addr(b.vault), el('br'), vaultCell(view), el('div', { class: 'muted', text: view.vaultCode ? 'local codehash: ' + view.vaultCode.hash + ' (' + view.vaultCode.size + ' bytes)' : 'no code info' }));
   const tk = view.token;
   add('Collateral asset', addr(tk.asset || b.asset), el('div', { class: 'muted', text: 'decimals: ' + (tk.decimals ?? 'unavailable') + ', symbol: ' + (tk.symbol ? tk.symbol : tk.symbolRaw !== null && tk.symbolRaw !== undefined ? 'REJECTED (escaped: ' + sanitizeText(tk.symbolRaw, 40, { ascii: true }) + ')' : 'unavailable') }));
-  if (view.stateHash) add('Bond-state hash', shortHex(view.stateHash, 18, 8), el('div', { class: 'muted', text: view.sources > 1 ? 'identical on ' + view.sources + ' independent RPC endpoints' : 'one RPC endpoint only (single source)' }));
+  if (view.stateHash) {
+    const partial = view.sources > 1 && Array.isArray(view.unchecked) && view.unchecked.length > 0;
+    add('Bond-state hash', shortHex(view.stateHash, 18, 8), el('div', { class: 'muted', text: partial ? 'identical on ' + view.sources + ' RPC endpoints for every part both could read; NOT compared: ' + view.unchecked.join(', ') + ' (retry by opening the bond again)' : view.sources > 1 ? 'identical on ' + view.sources + ' independent RPC endpoints' : 'one RPC endpoint only (single source)' }));
+  }
   root.append(el('dl', { class: 'summary' }, kv));
   root.append(verifierSection(ctx, view));
 
@@ -324,8 +328,21 @@ export function renderDetail(ctx, view) {
 
 /* ------------------------------------------------------------------ hunt */
 
-/** Gas the registry needs for a reveal (it must be able to give the verifier its full 300k cap). */
-const REVEAL_GAS = 500000;
+/**
+ * Gas limit printed with the reveal command. The registry needs about 315,000 gas left at the verifier call (300k * 64/63 +
+ * 10k) and a verifier that burns its whole 300,000 cap needs about 465,000 in total, so 500,000 (review 2 C2). The text of the
+ * panel is built from this constant, so it can never disagree with the printed command.
+ */
+export const REVEAL_GAS = 500000;
+const withCommas = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+
+/** The honest statement of what the commit scheme stops and what it does not (design D8, D23; threat model T5, T12). Plain text only. */
+export const HUNT_PROTECTION_TEXT = Object.freeze({
+  steps: 'A hunter proves a bond false in two steps. Step 1 commits a hash that is bound to your address, the bond, this registry and this chain, and is blinded by a secret salt. Step 2 reveals the proof after the maturity delay. This panel computes the commitment locally with the same formula as the contract and cross-checks it against the registry. It never sends a transaction.',
+  stops: 'What it stops: address binding stops copied commitments (a commit hash made for another address can never be revealed by you or by anyone else for you). The blinded digest keccak256(salt ++ proof) stops pre-commits by anyone who lacks the proof: it cannot be computed without the proof, which matters because for a canary claim keccak256(proof) is the public claimParams word.',
+  doesNot: 'What it does not stop: an ordering authority (block builder, sequencer, any node that sees your reveal before it is included) can withhold your reveal for the whole maturity delay, commit its own digest and reveal first, which delays or takes your hunt. Reveal through a private relay or private mempool where one is available, and reveal promptly once the maturity delay has passed. A state-only verifier (OnChainInvariant: the proof is ignored, so there is no secret to blind) can be raced by any mature commit.',
+  local: 'Privacy of this page: the digest and the commit hash are computed locally in this page. Your proof and your salt are never sent to an RPC or anywhere else, not even by the cross-check (it uses a throwaway test vector, see below). The proof first becomes public when you send the reveal transaction in step 2.',
+});
 
 /** "How to hunt" panel: computes the commit hash locally and cross-checks it with the registry. Read-only. */
 export function renderHunt(ctx, preset = {}) {
@@ -347,8 +364,9 @@ export function renderHunt(ctx, preset = {}) {
     }
     const p = parsed.value;
     try {
-      const proofHash = proofHashOf(p.proof);
-      const local = commitHashLocal({ chainId: ctx.settings.chainId, registry: ctx.settings.registry, bondId: p.bondId, hunter: p.hunter, proofHash, salt: p.salt });
+      // Everything up to here is local: the digest needs the proof, so it is computed in this page and the proof goes nowhere.
+      const proofDigest = proofDigestOf(p.proof, p.salt);
+      const local = commitHashLocal({ chainId: ctx.settings.chainId, registry: ctx.settings.registry, bondId: p.bondId, hunter: p.hunter, proofDigest, salt: p.salt });
       // The hunter address is bound into the hash. Echo its checksummed form FIRST and say loudly if the input carried no checksum.
       const lines = [
         el('div', { class: 'hunter-echo' },
@@ -357,13 +375,21 @@ export function renderHunt(ctx, preset = {}) {
       ];
       if (p.unchecksummed) lines.push(el('div', { class: 'banner banner-amber', role: 'alert', text: 'The address you typed is all one case, so a typo cannot be detected. The commit hash below is bound to exactly this address; if it is not the address that signs the commit transaction, the commit is unrevealable and its deposit is lost.' }));
       lines.push(
-        el('div', {}, el('strong', { text: 'keccak256(proof): ' }), el('code', { text: proofHash })),
+        el('div', {}, el('strong', { text: 'proofDigest = keccak256(salt ++ proof): ' }), el('code', { text: proofDigest })),
         el('div', {}, el('strong', { text: 'commitHash (computed here): ' }), el('code', { text: local })),
+        el('p', { class: 'muted', text: 'Computed locally in this page. The proof and the salt were not sent to any RPC.' }),
       );
       if (crossCheck) {
         try {
-          const onChain = await ctx.reader.commitHashOnChain(p.bondId, p.hunter, proofHash, p.salt);
-          lines.push(onChain === local ? el('div', {}, chip('MATCH', 'ok'), ' registry.commitHashOf returned the same hash.') : el('div', {}, chip('MISMATCH', 'red'), ' registry returned ' + onChain + '. Do NOT commit; the RPC, registry address or chain id is wrong.'));
+          // The registry is asked about a THROWAWAY vector (random salt, random proof; same chain, registry, bond and hunter):
+          // the real salt and digest would let whoever reads the RPC log pre-commit under its own address and race the reveal.
+          const t = crossCheckVector();
+          const tDigest = proofDigestOf(t.proof, t.salt);
+          const tLocal = commitHashLocal({ chainId: ctx.settings.chainId, registry: ctx.settings.registry, bondId: p.bondId, hunter: p.hunter, proofDigest: tDigest, salt: t.salt });
+          const onChain = await ctx.reader.commitHashOnChain(p.bondId, p.hunter, tDigest, t.salt);
+          lines.push(onChain === tLocal
+            ? el('div', {}, chip('MATCH', 'ok'), ' registry.commitHashOf returned the same hash as this page for a throwaway test vector (random salt and random proof, same chain, registry, bond and hunter), so the formula, registry address and chain id agree. Your real proof, salt and digest were not sent to the RPC.')
+            : el('div', {}, chip('MISMATCH', 'red'), ' the registry returned ' + onChain + ' for a throwaway test vector where this page computed ' + tLocal + '. Do NOT commit; the RPC, registry address or chain id is wrong.'));
         } catch (e) {
           lines.push(el('div', {}, chip('CHECK FAILED', 'amber'), ' ' + describeFailure(e)));
         }
@@ -373,7 +399,7 @@ export function renderHunt(ctx, preset = {}) {
       lines.push(
         el('p', { class: 'muted', text: 'Step 1 - commit (with your own wallet or cast; this page never sends transactions):' }),
         el('pre', { class: 'mono', text: 'cast send ' + reg + ' "commitChallenge(uint256,bytes32)" ' + p.bondId + ' ' + local + dep + ' --rpc-url <rpc> --private-key <your key>' }),
-        el('p', { class: 'muted', text: 'Step 2 - wait at least ' + (ctx.info.commitMaturity !== null ? formatDuration(ctx.info.commitMaturity) : 'the commit maturity') + ', then reveal within ' + (ctx.info.revealWindow !== null ? formatDuration(ctx.info.revealWindow) : 'the reveal window') + ' (the reveal needs at least 400,000 gas, so set the gas limit explicitly):' }),
+        el('p', { class: 'muted', text: 'Step 2 - wait at least ' + (ctx.info.commitMaturity !== null ? formatDuration(ctx.info.commitMaturity) : 'the commit maturity') + ', then reveal promptly and within ' + (ctx.info.revealWindow !== null ? formatDuration(ctx.info.revealWindow) : 'the reveal window') + ', through a private relay or private mempool where one is available (the reveal publishes the proof). Set the gas limit explicitly to ' + withCommas(REVEAL_GAS) + ': the registry needs about 315,000 gas left at the verifier call, and a verifier that uses its whole 300,000 gas cap needs about 465,000 in total, so an automatic estimate can fall short and the reveal then fails with no state change:' }),
         el('pre', { class: 'mono', text: 'cast send ' + reg + ' "revealAndFalsify(uint256,bytes,bytes32)" ' + p.bondId + ' ' + bytesToHex(p.proof) + ' ' + p.salt + ' --gas-limit ' + REVEAL_GAS + ' --rpc-url <rpc> --private-key <your key>' }),
       );
       out.append(...lines);
@@ -391,8 +417,11 @@ export function renderHunt(ctx, preset = {}) {
   const field = (label, input) => el('div', { class: 'field' }, el('label', { for: input.getAttribute('id'), text: label }), input);
   return el('section', { class: 'hunt', 'aria-labelledby': 'hunt-title' },
     el('h3', { id: 'hunt-title', text: 'How to hunt' }),
-    el('p', { text: 'A hunter proves a bond false in two steps so that a mempool observer cannot steal the proof. Step 1 commits a hash that is bound to your address, the bond, this registry and this chain. Step 2 reveals the proof after the maturity delay. This panel computes the commitment locally with the same formula as the contract and cross-checks it against the registry. It never sends a transaction.' }),
-    el('p', { class: 'mono muted', text: 'commitHash = keccak256(abi.encode(keccak256("POPPER/Commit/v1") [' + shortHex(COMMIT_DOMAIN_HASH, 10, 6) + '], chainid, registry, bondId, hunter, keccak256(proof), salt))' }),
+    el('p', { text: HUNT_PROTECTION_TEXT.steps }),
+    el('p', { class: 'mono muted', text: 'commitHash = keccak256(abi.encode(keccak256("POPPER/Commit/v1") [' + shortHex(COMMIT_DOMAIN_HASH, 10, 6) + '], chainid, registry, bondId, hunter, proofDigest, salt)),  proofDigest = keccak256(salt ++ proof)  (the 32 salt bytes first, then the raw proof bytes)' }),
+    el('p', { class: 'hunt-stops', text: HUNT_PROTECTION_TEXT.stops }),
+    el('p', { class: 'hunt-doesnot banner banner-amber', text: HUNT_PROTECTION_TEXT.doesNot }),
+    el('p', { class: 'hunt-local', text: HUNT_PROTECTION_TEXT.local }),
     el('form', { class: 'hunt-form', on: { submit: (e) => { e.preventDefault(); compute(false); } } },
       field('Bond id', f.bond), field('Hunter address', f.hunter), field('Proof', f.proof), field('Proof format', f.fmt), field('Salt (bytes32)', f.salt),
       el('div', { class: 'actions' },

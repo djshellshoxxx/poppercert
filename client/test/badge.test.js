@@ -353,3 +353,73 @@ test('R1: a badge driven by RPCs from the link is at most amber "RPC from link";
   assert.equal(badgeFor({ regAssess: REG, view: view({ bond: { state: STATE.WITHDRAWN } }), bondId: 1n, source: mkSource(link) }).level, 'warn');
   assert.match(badgeFor({ regAssess: REG, view: { bond: null, errors: ['x'] }, bondId: 1n, source: mkSource(link) }).text, /unreadable: x · RPC from link$/);
 });
+
+/* ------------------------------------------------------------------ leftover b: the badge loads bonds WITH the claim checks */
+
+import { loadBadgeView } from '../js/badge.js';
+import { claimLoadOpts, claimKindForCodehash } from '../js/tiers.js';
+import { hashCode } from '../js/registry.js';
+import { VERIFIER as FAKE_VERIFIER, VAULT as FAKE_VAULT } from './helpers/fake-node.js';
+
+const FAKE_VERIFIER_HASH = hashCode('0x60016000').hash; // what the fake node returns for any non-registry address
+const claimTiers = (kind) => parseTiers({
+  version: 1, registries: [],
+  vaults: [{ name: 'V', chainId: 31337, address: FAKE_VAULT, source: 's', audited: false }],
+  verifiers: [{ name: 'Fake canary verifier', codehash: FAKE_VERIFIER_HASH, source: 's', audited: false, ...(kind ? { claimKind: kind } : {}) }],
+});
+const claimSources = (validate) => new Sources([
+  new RegistryReader(fakeNode({ decimals: '0x' + (6).toString(16).padStart(64, '0'), symbol: strWord('mUSD'), url: 'https://rpc-a.example', validate, bondOverrides: { verifierCodehash: FAKE_VERIFIER_HASH, principalAssets: 900_000n } }), FAKE_REG),
+  new RegistryReader(fakeNode({ decimals: '0x' + (6).toString(16).padStart(64, '0'), symbol: strWord('mUSD'), url: 'https://rpc-b.example', validate, bondOverrides: { verifierCodehash: FAKE_VERIFIER_HASH, principalAssets: 900_000n } }), FAKE_REG),
+]);
+const connected = async (validate) => {
+  const s = claimSources(validate);
+  await s.connect();
+  return s;
+};
+const goodSource = { conn: { level: 'green', reasons: [], age: { level: 'ok', text: '1s old' } }, hosts: ['a', 'b'], chainId: 31337n, registry: FAKE_REG, block: 5n };
+
+test('leftover b: claimLoadOpts gives the claim kind of the hardcoded Phase-1 table first, tiers.json second, else null (one place builds the options)', async () => {
+  const { PHASE1_BY_CODEHASH } = await import('../js/phase1.js');
+  const [h, rec] = Object.entries(PHASE1_BY_CODEHASH)[0];
+  assert.equal(claimLoadOpts(claimTiers(null)).claimKindOf(h), rec.claimKind, 'a Phase-1 verifier: hardcoded kind even when tiers.json lists nothing about it');
+  assert.equal(claimLoadOpts(claimTiers('canary')).claimKindOf(FAKE_VERIFIER_HASH), 'canary');
+  assert.equal(claimLoadOpts(claimTiers(null)).claimKindOf(FAKE_VERIFIER_HASH), null);
+  assert.equal(claimKindForCodehash(claimTiers('canary'), FAKE_VERIFIER_HASH), 'canary');
+});
+
+test('leftover b: loadBadgeView passes claimKindOf to loadBonds: a rejected claim reaches the badge as CLAIM PARAMS REJECTED (red)', async () => {
+  const tiers = claimTiers('canary');
+  const sources = await connected('false'); // the verifier's own validateClaim says "malformed"
+  assert.equal(sources.agreement.level, 'ok');
+  const view = await loadBadgeView(sources, tiers, 31337n, 1n);
+  assert.ok(view.claim, 'the bond carries a claim check (without claimKindOf there is none)');
+  assert.equal(view.claim.kind, 'canary');
+  assert.equal(view.claim.validated, false);
+  assert.ok(view.assess.flags.some((f) => f.code === 'CLAIM_INVALID' && f.level === 'red'));
+  const b = badgeFor({ regAssess: { known: true }, view, bondId: 1n, source: goodSource });
+  assert.equal(b.level, 'bad');
+  assert.match(b.text, /CLAIM PARAMS REJECTED/);
+  assert.ok(!b.text.includes(ZERO_ADMIN), b.text);
+});
+
+test('leftover b: ... an unreadable validateClaim is CLAIM NOT VALIDATED (amber) and a valid claim adds no claim flag', async () => {
+  const tiers = claimTiers('canary');
+  const bad = await loadBadgeView(await connected('error'), tiers, 31337n, 1n);
+  assert.equal(bad.claim.validated, null);
+  const b = badgeFor({ regAssess: { known: true }, view: bad, bondId: 1n, source: goodSource });
+  assert.match(b.text, /CLAIM NOT VALIDATED/);
+  assert.notEqual(b.level, 'ok');
+  const good = await loadBadgeView(await connected('true'), tiers, 31337n, 1n);
+  assert.equal(good.claim.validated, true);
+  assert.ok(!good.assess.flags.some((f) => /^CLAIM_/.test(f.code)));
+});
+
+test('leftover b: a verifier with no claim kind anywhere gets no claim check (nothing to decode); the badge source passes claimLoadOpts', async () => {
+  const none = await loadBadgeView(await connected('false'), claimTiers(null), 31337n, 1n);
+  assert.equal(none.claim, undefined);
+  const src = readFileSync(new URL('../js/badge.js', import.meta.url), 'utf8');
+  assert.match(src, /sources\.loadBonds\(\[bondId\], claimLoadOpts\(tiers\)\)/);
+  assert.match(src, /await loadBadgeView\(sources, tiers, info\.chainId, bondId\)/, 'run() goes through loadBadgeView, not a private loadBonds call');
+  const app = readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
+  assert.match(app, /return claimLoadOpts\(state\.tiers\)/);
+});

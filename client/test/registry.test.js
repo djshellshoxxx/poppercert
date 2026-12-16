@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import { decodeOutputs, encode } from '../js/abi.js';
 import { REGISTRY_ABI, VERIFIER_ABI } from '../js/registry-abi.js';
 import { toChecksumAddress } from '../js/address.js';
-import { commitHashLocal, proofHashOf, COMMIT_DOMAIN_HASH } from '../js/commit.js';
+import { commitHashLocal, proofDigestOf, crossCheckVector, COMMIT_DOMAIN_HASH } from '../js/commit.js';
 import { utf8ToBytes, bytesToHex } from '../js/bytes.js';
 import { keccak256Hex } from '../js/keccak.js';
 import { computeMetrics, STATE, stateName } from '../js/metrics.js';
@@ -92,26 +92,123 @@ test('golden: truncating or corrupting the captured blob throws, never hangs', (
   assert.throws(() => decodeOutputs(getBond, bad), { code: 'LENGTH' });
 });
 
-test('commit hash: local formula equals registry.commitHashOf (values captured from the live contract)', () => {
-  const registry = '0x5FbDB2315678afecb367f032d93F642f64180aa3'.toLowerCase();
-  const hunter = '0x70997970C51812dc3A010C7d01b50e0d17dc79C8'.toLowerCase();
-  const proofHash = proofHashOf(utf8ToBytes('the black swan'));
-  assert.equal(proofHash, '0xbba6b570a52ac3e1095228f9dfccf91312c0220eb24fb0651b5dfa19c60e2c34');
-  const h = commitHashLocal({ chainId: 31337n, registry, bondId: 3n, hunter, proofHash, salt: '0x82a6dbd1516d4933d956e63722d1b1223c2fe8b8578a952deac84211056d69ce' });
-  assert.equal(h, '0x809593bb32f7bf4d6978593333556a9fdc2a61698968976909c7c31b48e9fde1');
-  const h2 = commitHashLocal({ chainId: 31337n, registry, bondId: 1n, hunter: '0x' + '00'.repeat(19) + '01', proofHash: keccak256Hex(new Uint8Array(0)), salt: '0x' + '00'.repeat(32) });
-  assert.equal(h2, '0x6d4506bf3d488aae19b8bf2f32a97952e5e919343213f2dee0a2f0c60eba2010');
+// Known-answer vectors, computed INDEPENDENTLY of this client with Foundry's cast (cast keccak / cast abi-encode) and
+// confirmed against registry.commitHashOf by the end-to-end run (e2e/e2e.mjs). The commit hash binds
+// proofDigest = keccak256(salt ++ proof) (the 32 salt bytes first, then the raw proof bytes), NOT keccak256(proof):
+//   DOM=$(cast keccak "POPPER/Commit/v1")
+//   D=$(cast keccak "${SALT}${PROOF_HEX#0x}")                      # proofDigest
+//   cast keccak $(cast abi-encode "f(bytes32,uint256,address,uint256,address,bytes32,bytes32)" $DOM $CHAIN $REG $BOND $HUNTER $D $SALT)
+const REGISTRY_LC = '0x5FbDB2315678afecb367f032d93F642f64180aa3'.toLowerCase();
+const HUNTER_LC = '0x70997970C51812dc3A010C7d01b50e0d17dc79C8'.toLowerCase();
+const hexOf = (s) => '0x' + Buffer.from(s).toString('hex');
+const ramp = (n, mul, add) => Uint8Array.from({ length: n }, (_, i) => (i * mul + add) % 256);
+const COMMIT_VECTORS = [
+  {
+    name: 'seed-local hunt: text proof "the black swan", anvil registry and hunter 1, bond 3',
+    chainId: 31337n, registry: REGISTRY_LC, bondId: 3n, hunter: HUNTER_LC, proof: utf8ToBytes('the black swan'),
+    salt: '0x82a6dbd1516d4933d956e63722d1b1223c2fe8b8578a952deac84211056d69ce',
+    digest: '0x2fe0ad43c97397ddf6935dc136d354e0a6771d1f9f4a751078f3b2d9e0e930d6',
+    commit: '0x97fc6c04933288f59f55a6474281ea30379feadda9424dfe68873f5fd7890b87',
+  },
+  {
+    name: 'empty proof, zero salt (the digest is keccak256 of 32 zero bytes)',
+    chainId: 31337n, registry: REGISTRY_LC, bondId: 1n, hunter: '0x' + '00'.repeat(19) + '01', proof: new Uint8Array(0),
+    salt: '0x' + '00'.repeat(32),
+    digest: '0x290decd9548b62a8d60345a988386fc84ba6bc95484008f6362f93160ef3e563',
+    commit: '0x0a6e73a88ddf52fd0138f646eebd800e0a98e748a0f63aaf1346f5d5844fd3f9',
+  },
+  {
+    name: '300-byte proof (several keccak blocks), chain 8453, bond 10',
+    chainId: 8453n, registry: REGISTRY_LC, bondId: 10n, hunter: HUNTER_LC, proof: ramp(300, 7, 3),
+    salt: '0x' + '11'.repeat(32),
+    digest: '0x3003c17e73367268db99b27fff6f722c18ef1d122c9f4eec19088c00d7406dff',
+    commit: '0x1c6bbd64311c128021e1f924de5987e242b2e9a70b4aecb7560aee96138473a5',
+  },
+  {
+    name: '104-byte proof: salt ++ proof is exactly one keccak rate block (136 bytes), chain 1, bond 2',
+    chainId: 1n, registry: REGISTRY_LC, bondId: 2n, hunter: HUNTER_LC, proof: ramp(104, 13, 5),
+    salt: '0x' + 'ab'.repeat(32),
+    digest: '0x7a047ef1916a0b749ff2b4275ed2b7128108d5d80f4cb2eaf751d671ceb04744',
+    commit: '0x7fb783206d540746c9241fc63653c88fb0fc6ff90de239338d0b961563e56fad',
+  },
+];
+
+test('C1: proofDigestOf = keccak256(salt ++ proof) and commitHashLocal match known-answer vectors computed with cast', () => {
   assert.equal(COMMIT_DOMAIN_HASH, '0xb09446441f778c04911c0e58b764cb03a1249a8e6a91b48f5073696039a0a550');
+  for (const v of COMMIT_VECTORS) {
+    const digest = proofDigestOf(v.proof, v.salt);
+    assert.equal(digest, v.digest, v.name + ': proofDigest');
+    const h = commitHashLocal({ chainId: v.chainId, registry: v.registry, bondId: v.bondId, hunter: v.hunter, proofDigest: digest, salt: v.salt });
+    assert.equal(h, v.commit, v.name + ': commitHash');
+  }
+});
+
+test('C1: the digest is BLINDED: it is not keccak256(proof) (the public claimParams word of a canary), depends on the salt, and on every proof byte', () => {
+  const proof = utf8ToBytes('the black swan');
+  const plain = keccak256Hex(proof);
+  assert.equal(plain, '0xbba6b570a52ac3e1095228f9dfccf91312c0220eb24fb0651b5dfa19c60e2c34', 'the public canary-style hash, as before');
+  const salt = '0x82a6dbd1516d4933d956e63722d1b1223c2fe8b8578a952deac84211056d69ce';
+  const d = proofDigestOf(proof, salt);
+  assert.notEqual(d, plain, 'someone who only knows keccak256(proof) can not compute the digest');
+  assert.notEqual(proofDigestOf(proof, '0x' + '00'.repeat(32)), d, 'the salt is part of it');
+  assert.notEqual(proofDigestOf(utf8ToBytes('the black swaN'), salt), d, 'so is every proof byte');
+  // order matters: salt FIRST, then the proof (abi.encodePacked(salt, proof)), not proof ++ salt
+  assert.notEqual(keccak256Hex(new Uint8Array([...proof, ...Buffer.from(salt.slice(2), 'hex')])), d);
+  assert.equal(keccak256Hex(new Uint8Array([...Buffer.from(salt.slice(2), 'hex'), ...proof])), d);
+  assert.throws(() => proofDigestOf('not bytes', salt), TypeError);
+  assert.throws(() => proofDigestOf(proof, '0x12'), TypeError);
+});
+
+test('C1: a commit hash made with the OLD digest keccak256(proof) is not the commit hash (the old API is gone)', () => {
+  const v = COMMIT_VECTORS[0];
+  const old = commitHashLocal({ chainId: v.chainId, registry: v.registry, bondId: v.bondId, hunter: v.hunter, proofDigest: keccak256Hex(v.proof), salt: v.salt });
+  assert.notEqual(old, v.commit);
+  assert.throws(() => commitHashLocal({ chainId: 1n, registry: v.registry, bondId: 1n, hunter: v.hunter, proofHash: keccak256Hex(v.proof), salt: v.salt }), TypeError, 'proofHash is no longer an input');
 });
 
 test('commit hash binds every input', () => {
-  const base = { chainId: 1n, registry: '0x' + '11'.repeat(20), bondId: 1n, hunter: '0x' + '22'.repeat(20), proofHash: '0x' + '33'.repeat(32), salt: '0x' + '44'.repeat(32) };
+  const base = { chainId: 1n, registry: '0x' + '11'.repeat(20), bondId: 1n, hunter: '0x' + '22'.repeat(20), proofDigest: '0x' + '33'.repeat(32), salt: '0x' + '44'.repeat(32) };
   const h = commitHashLocal(base);
-  for (const change of [{ chainId: 2n }, { registry: '0x' + '12'.repeat(20) }, { bondId: 2n }, { hunter: '0x' + '23'.repeat(20) }, { proofHash: '0x' + '34'.repeat(32) }, { salt: '0x' + '45'.repeat(32) }]) {
+  for (const change of [{ chainId: 2n }, { registry: '0x' + '12'.repeat(20) }, { bondId: 2n }, { hunter: '0x' + '23'.repeat(20) }, { proofDigest: '0x' + '34'.repeat(32) }, { salt: '0x' + '45'.repeat(32) }]) {
     assert.notEqual(commitHashLocal({ ...base, ...change }), h);
   }
   assert.throws(() => commitHashLocal({ ...base, salt: '0x12' }), TypeError);
   assert.throws(() => commitHashLocal({ ...base, hunter: 'nope' }), TypeError);
+  assert.throws(() => commitHashLocal({ ...base, proofDigest: '0x12' }), TypeError);
+});
+
+test('C1: the registry cross-check uses a THROWAWAY vector; the real proof, salt and digest never leave the page', () => {
+  const a = crossCheckVector();
+  const b = crossCheckVector();
+  assert.equal(a.proof.length, 32);
+  assert.match(a.salt, /^0x[0-9a-f]{64}$/);
+  assert.notEqual(a.salt, b.salt, 'fresh randomness every call');
+  assert.notDeepEqual([...a.proof], [...b.proof]);
+  // injectable randomness: deterministic for tests
+  const fixed = crossCheckVector((n) => new Uint8Array(n).fill(7));
+  assert.equal(fixed.salt, '0x' + '07'.repeat(32));
+  assert.deepEqual([...fixed.proof], new Array(32).fill(7));
+});
+
+test('C1: commitHashOnChain sends (bondId, hunter, digest, salt) and nothing else: the proof is not an argument', async () => {
+  const seen = [];
+  const fetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    for (const r of Array.isArray(body) ? body : [body]) seen.push(r);
+    const one = (r) => ({ jsonrpc: '2.0', id: r.id, result: r.method === 'eth_chainId' ? '0x7a69' : '0x' + '9'.repeat(64) });
+    return new Response(JSON.stringify(Array.isArray(body) ? body.map(one) : one(body)));
+  };
+  const rd = new RegistryReader(new RpcClient('https://rpc.example', { fetch }), REGISTRY_LC);
+  const v = COMMIT_VECTORS[0];
+  const digest = proofDigestOf(v.proof, v.salt);
+  await rd.commitHashOnChain(v.bondId, v.hunter, digest, v.salt);
+  const call = seen.find((r) => r.method === 'eth_call');
+  const data = call.params[0].data;
+  assert.equal(data.slice(0, 10), selector(REGISTRY_ABI.find((f) => f.name === 'commitHashOf')));
+  assert.equal(data.length, 10 + 4 * 64, 'four 32-byte words: bondId, hunter, proofDigest, salt');
+  assert.ok(data.includes(digest.slice(2)) && data.includes(v.salt.slice(2)));
+  assert.ok(!data.includes(Buffer.from(v.proof).toString('hex')), 'the proof itself is never in the call');
+  assert.equal(REGISTRY_ABI.find((f) => f.name === 'commitHashOf').inputs[2].name, 'proofDigest');
 });
 
 test('metrics: ACTIVE counts up; UNBONDING freezes with countdown; FALSIFIED is broken; drawdown flagged', () => {
@@ -142,6 +239,28 @@ test('metrics: ACTIVE counts up; UNBONDING freezes with countdown; FALSIFIED is 
   assert.equal(f.drawdownBps, null);
   assert.equal(stateName(9n), 'UNKNOWN(9)');
   assert.equal(stateName(1n), 'ACTIVE');
+});
+
+test('DCO-3/C4: settleReady is STRICT like the contract (settle needs now > unbondReadyAt AND now > holdUntil): false at ==, true at +1', () => {
+  const base = { state: STATE.UNBONDING, createdAt: 1000n, unbondingPeriod: 86400n * 14n, unbondReadyAt: 1000n + 86400n * 20n, holdUntil: 0n, closedAt: 0n, principalAssets: 1_000_000n };
+  const ready = (b, now) => computeMetrics(b, now, true, 1_000_000n).settleReady;
+  // the timelock alone
+  assert.equal(ready(base, base.unbondReadyAt - 1n), false);
+  assert.equal(ready(base, base.unbondReadyAt), false, 'at exactly unbondReadyAt the contract still reverts NotYetWithdrawable');
+  assert.equal(ready(base, base.unbondReadyAt + 1n), true);
+  // a hold-back (holdUntil) later than the timelock: it is the binding one
+  const held = { ...base, holdUntil: base.unbondReadyAt + 5n };
+  assert.equal(ready(held, held.holdUntil - 1n), false);
+  assert.equal(ready(held, held.holdUntil), false, 'at exactly holdUntil a reveal is still valid and settle still reverts');
+  assert.equal(ready(held, held.holdUntil + 1n), true);
+  // a hold-back that has already passed does not delay anything: only the timelock boundary matters
+  const old = { ...base, holdUntil: base.unbondReadyAt - 100n };
+  assert.equal(ready(old, old.unbondReadyAt), false);
+  assert.equal(ready(old, old.unbondReadyAt + 1n), true);
+  // both equal: still strict on the one instant
+  const same = { ...base, holdUntil: base.unbondReadyAt };
+  assert.equal(ready(same, same.holdUntil), false);
+  assert.equal(ready(same, same.holdUntil + 1n), true);
 });
 
 /* ---------------------------- RegistryReader against a scripted fake RPC ---------------------------- */

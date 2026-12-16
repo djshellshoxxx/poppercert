@@ -38,7 +38,7 @@ test('L4: the table cannot be edited at run time', () => {
   }, TypeError);
 });
 
-test('L4: the hardcoded table equals a fresh forge build, and the committed js/phase1.js is exactly what the tool generates', { skip: !built && 'run `forge build` first (out/ is missing)' }, () => {
+test('L4: the hardcoded table equals a fresh forge build, and the committed js/phase1.js is exactly what the tool generates', { skip: !built && !process.env.CI_REQUIRE_BUILD && 'run `forge build` first (out/ is missing)' }, () => {
   const entries = phase1Entries();
   assert.deepEqual(diffPhase1Table(PHASE1_BY_CODEHASH, entries), []);
   assert.equal(readFileSync(PHASE1_MODULE_PATH, 'utf8'), renderPhase1Module(phase1Table(entries)));

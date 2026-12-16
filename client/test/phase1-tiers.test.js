@@ -49,7 +49,7 @@ test('classification: a Phase-1 codehash is a KNOWN verifier, a random one is no
   assert.equal(classifyVault(t, 31337n, '0x' + '22'.repeat(20)).known, false);
 });
 
-test('codehashes equal keccak256(forge deployedBytecode), computed independently', { skip: !built && 'run `forge build` first (out/ is missing)' }, () => {
+test('codehashes equal keccak256(forge deployedBytecode), computed independently', { skip: !built && !process.env.CI_REQUIRE_BUILD && 'run `forge build` first (out/ is missing)' }, () => {
   const t = parseTiers(shipped);
   for (const v of t.verifiers) {
     const art = JSON.parse(readFileSync(artifactPath(v.name), 'utf8'));
@@ -61,7 +61,7 @@ test('codehashes equal keccak256(forge deployedBytecode), computed independently
   assert.deepEqual(diffVerifiers(shipped, phase1Entries()), []);
 });
 
-test('tools: mergeVerifiers keeps foreign entries and replaces by name; diffVerifiers reports drift', { skip: !built && 'run `forge build` first (out/ is missing)' }, () => {
+test('tools: mergeVerifiers keeps foreign entries and replaces by name; diffVerifiers reports drift', { skip: !built && !process.env.CI_REQUIRE_BUILD && 'run `forge build` first (out/ is missing)' }, () => {
   const entries = phase1Entries();
   const foreign = { name: 'Other', codehash: '0x' + '99'.repeat(32), source: 's', audited: false };
   const stale = { ...entries[0], codehash: '0x' + '00'.repeat(32) };

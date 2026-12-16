@@ -156,12 +156,16 @@ export class RegistryReader {
   }
 
   /**
-   * Hash the code at each address (cached per connect()). Returns Map(address -> {hash,size} | null).
+   * Hash the code at each address. Returns Map(address -> {hash,size} | null).
    * `null` means the FETCH FAILED (network or RPC error, or a malformed answer): "code unavailable, retry".
    * `{size: 0}` means the RPC answered and there is genuinely no code there. Callers must not conflate the two.
+   * Only ANSWERS are cached (per connect(), the block is pinned): a failed read of the code is never cached, so "retry" really retries
+   * on the next call instead of repeating a connect-time hiccup for the rest of the session.
    */
   async codesFor(addresses) {
-    const todo = [...new Set(addresses.map((a) => a.toLowerCase()))].filter((a) => !this._codes.has(a));
+    const keys = addresses.map((a) => a.toLowerCase());
+    const todo = [...new Set(keys)].filter((a) => !this._codes.has(a));
+    const fetched = new Map();
     if (todo.length) {
       const rs = await this.rpc.batch(todo.map((a) => ({ method: 'eth_getCode', params: [a, this.tag] })));
       todo.forEach((a, i) => {
@@ -173,10 +177,11 @@ export class RegistryReader {
             info = null;
           }
         }
-        this._codes.set(a, info);
+        fetched.set(a, info);
+        if (info !== null) this._codes.set(a, info);
       });
     }
-    return new Map(addresses.map((a) => [a.toLowerCase(), this._codes.get(a.toLowerCase())]));
+    return new Map(keys.map((a) => [a, this._codes.has(a) ? this._codes.get(a) : fetched.get(a)]));
   }
 
   async codeInfo(address) {
@@ -189,7 +194,7 @@ export class RegistryReader {
    * `symbol` is non-null only if it passes the display allow-list (format.js safeSymbol); `symbolRaw` is the unmodified
    * answer (bounded), kept for escaped display. Tolerates reverting / non-standard tokens. `transient` is true when any of
    * the reads failed with a transport / RPC error (see isTransientError), so the token data may be incomplete for a reason
-   * that says nothing about the token.
+   * that says nothing about the token; such a result is NOT cached, so the next load reads it again.
    */
   async tokenInfo(vault, pinnedAsset = null) {
     const pinned = pinnedAsset && /^0x[0-9a-f]{40}$/i.test(pinnedAsset) ? pinnedAsset.toLowerCase() : null;
@@ -208,7 +213,7 @@ export class RegistryReader {
     }
     if (info.asset === null) {
       info.problem = 'Token metadata problem: ' + problems.join('; ') + ' - amounts shown in raw units';
-      this._tokens.set(key, info);
+      if (!info.transient) this._tokens.set(key, info);
       return info;
     }
     const rs = await this.rpc.ethCallBatch(
@@ -245,7 +250,7 @@ export class RegistryReader {
       problems.push('symbol() failed');
     }
     if (problems.length) info.problem = 'Token metadata problem: ' + problems.join('; ') + (info.decimals === null ? ' - amounts shown in raw units' : '');
-    this._tokens.set(key, info);
+    if (!info.transient) this._tokens.set(key, info); // an answer is cached, a transport / RPC failure never is (it is retried on the next load)
     return info;
   }
 
@@ -278,13 +283,15 @@ export class RegistryReader {
     const codes = await this.codesFor(addrs);
     const pairs = new Map();
     for (const v of live) pairs.set(v.bond.vault.toLowerCase() + ':' + v.bond.asset.toLowerCase(), v.bond);
-    await Promise.all([...pairs.values()].map((b) => this.tokenInfo(b.vault, b.asset)));
+    // One read per distinct (vault, asset) pair per call; a failed read is not cached, so it must not be read twice here.
+    const tokens = new Map();
+    await Promise.all([...pairs.entries()].map(async ([k, b]) => tokens.set(k, await this.tokenInfo(b.vault, b.asset))));
     for (const v of live) {
       v.verifierCode = codes.get(v.bond.verifier.toLowerCase());
       v.vaultCode = codes.get(v.bond.vault.toLowerCase());
       if (!v.verifierCode) v.transient.push('verifierCode'); // null = the code FETCH failed (see codesFor)
       if (!v.vaultCode) v.transient.push('vaultCode');
-      v.token = await this.tokenInfo(v.bond.vault, v.bond.asset);
+      v.token = tokens.get(v.bond.vault.toLowerCase() + ':' + v.bond.asset.toLowerCase());
       if (v.token.transient) v.transient.push('token');
       v.tokenProblem = v.token.problem;
       const sl = v.slashable;
@@ -335,10 +342,13 @@ export class RegistryReader {
     }
   }
 
-  /** registry.commitHashOf(bondId, hunter, proofHash, salt) for the cross-check. */
-  async commitHashOnChain(bondId, hunter, proofHash, salt) {
+  /**
+   * registry.commitHashOf(bondId, hunter, proofDigest, salt) for the cross-check. `proofDigest` is the salt-blinded
+   * keccak256(salt ++ proof) (commit.js proofDigestOf); the proof itself is never an argument and never leaves the page.
+   */
+  async commitHashOnChain(bondId, hunter, proofDigest, salt) {
     const fn = fnOf(REGISTRY_ABI, 'commitHashOf');
-    const data = await this.rpc.ethCall(this.registry, encodeCall(fn, [bondId, hunter, proofHash, salt]), this.tag);
+    const data = await this.rpc.ethCall(this.registry, encodeCall(fn, [bondId, hunter, proofDigest, salt]), this.tag);
     return decodeOutputs(fn, data)[0];
   }
 }

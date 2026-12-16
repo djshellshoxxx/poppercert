@@ -99,3 +99,41 @@ test('decoding agrees with the claimParams captured from a real anvil seed run',
   assert.equal(h('seed-local release manifest root'), rows(decodeClaim('signedRelease', fx.claims[9].claimParams))['Manifest root']);
   assert.match(inv['Target codehash'], /^0x[0-9a-f]{64}$/);
 });
+
+test('review 2 V5/V6/V2: the claim-design caveats are printed (claimCaveat output)', () => {
+  const canary = claimCaveat('canary');
+  assert.ok(canary.includes('The preimage must be 1..1024 bytes; a longer secret can never be proven (hash a large file first and bond a hash-of-secret within 1024 bytes).'), canary);
+  assert.ok(canary.includes('The commit digest keeps a thief without the secret from pre-committing.'), canary);
+  assert.match(canary, /high-entropy/, 'the earlier entropy caveat stays');
+  const release = claimCaveat('signedRelease');
+  assert.match(release, /one leaf per \(nameHash, versionHash\)/);
+  assert.match(release, /distinct nameHash per artifact and platform/);
+  assert.match(release, /Publish the manifest at the bond's uri/);
+  assert.match(release, /Whoever holds the release key/, 'the insider caveat stays');
+  const inv = claimCaveat('onChainInvariant');
+  assert.ok(inv.includes('includes the claimant if it controls the target (owner-set gauge, upgradeable proxy, multisig oracle): then it is insider-provable in practice (~10 min self-slash).'), inv);
+  assert.match(inv, /current-block spot predicate/, 'the flip caveat stays');
+  assert.match(claimCaveat('keyCompromise'), /chain-independent/);
+});
+
+test('review 2 V2: the FLIP-CONTESTABLE flag text says the claimant may control the target, but onChainInvariant is NOT hardcoded insider-provable', async () => {
+  const { assessBond } = await import('../js/assess.js');
+  const { phase1Verifier, effectiveRisk } = await import('../js/tiers.js');
+  const { PHASE1_BY_CODEHASH } = await import('../js/phase1.js');
+  const inv = Object.entries(PHASE1_BY_CODEHASH).find(([, v]) => v.claimKind === 'onChainInvariant');
+  assert.ok(inv, 'the Phase-1 table has the invariant verifier');
+  assert.equal(phase1Verifier(inv[0]).insiderProvable, false, 'the client cannot know who controls the target: not hardcoded true');
+  assert.deepEqual(effectiveRisk({ codehash: inv[0] }), { insiderProvable: false, flipContestable: true });
+  const { parseTiers } = await import('../js/tiers.js');
+  const tiers = parseTiers({ version: 1, registries: [], verifiers: [], vaults: [] });
+  const a = assessBond(tiers, 31337n, {
+    bond: { state: 1n, verifierCodehash: inv[0], vault: '0x' + 'bb'.repeat(20) },
+    verifierCode: { hash: inv[0], size: 9 }, vaultCode: { hash: '0x' + '88'.repeat(32), size: 9 },
+    metrics: { liveKnown: true, drawdownBps: null },
+  });
+  const flip = a.flags.find((f) => f.code === 'FLIP_CONTESTABLE');
+  assert.ok(flip);
+  assert.match(flip.text, /includes the claimant if it controls the target \(owner-set gauge, upgradeable proxy, multisig oracle\)/);
+  assert.match(flip.text, /insider-provable in practice \(~10 min self-slash\)/);
+  assert.ok(!a.flags.some((f) => f.code === 'INSIDER_PROVABLE'), 'no INSIDER_PROVABLE flag is raised for the invariant verifier');
+});

@@ -45,6 +45,8 @@ export const FLAGS = deepFreeze({
   FLIP_CONTESTABLE: { level: 'amber', badge: 'FLIP-CONTESTABLE' },
   // activity
   CHALLENGED: { level: 'info', badge: 'CHALLENGED' },
+  // the two RPC endpoints could not be compared on every part of this bond (a read failed on one of them: not a lie, so amber)
+  PARTIAL_CROSS_CHECK: { level: 'amber', badge: 'NOT FULLY CROSS-CHECKED' },
 });
 
 /** Badge level of each severity in the table: the badge's `bad` / `warn` / `ok` are exactly the table's red / amber / info. */
@@ -120,7 +122,7 @@ export function assessBond(tiers, chainId, view) {
       flags.push(flag('INSIDER_PROVABLE', 'INSIDER-PROVABLE: the holder of the key or secret, including the claimant through a burner address, can falsify this bond. Self-slashing costs the protocol fee and the burned tranche, so this is a commitment device with a public cost, not a market-priced guarantee.'));
     }
     if (risk.flipContestable) {
-      flags.push(flag('FLIP_CONTESTABLE', 'FLIP-CONTESTABLE (spot predicate): this checks the CURRENT block only and can be flipped by anyone who can move the target value for one block (flash loan, donation). It proves nothing about history.'));
+      flags.push(flag('FLIP_CONTESTABLE', 'FLIP-CONTESTABLE (spot predicate): this checks the CURRENT block only and can be flipped by anyone who can move the target value for one block (flash loan, donation). It proves nothing about history. That includes the claimant if it controls the target (owner-set gauge, upgradeable proxy, multisig oracle): then it is insider-provable in practice (~10 min self-slash). The client cannot know who controls the target, so read who can move it.'));
     }
     if (verifierCode.hash !== String(bond.verifierCodehash).toLowerCase()) {
       flags.push(flag('VERIFIER_CHANGED', `${MSG.VERIFIER_CHANGED}: stored ${shortHex(bond.verifierCodehash, 10, 6)}, current ${shortHex(verifierCode.hash, 10, 6)}`));
@@ -160,6 +162,10 @@ export function assessBond(tiers, chainId, view) {
   }
   if (view.challenged) flags.push(flag('CHALLENGED', 'CHALLENGED: a hunter commit is inside its reveal window'));
   if (view.tokenProblem) flags.push(flag('TOKEN_METADATA', view.tokenProblem));
+  // Parts that a second endpoint could not read (transport / RPC error) were NOT compared: amber, never green, retried on the next load.
+  if (Array.isArray(view.unchecked) && view.unchecked.length) {
+    flags.push(flag('PARTIAL_CROSS_CHECK', `NOT FULLY CROSS-CHECKED: ${view.unchecked.join(', ')} of this bond could not be read from one of the two RPC endpoints (network or RPC error), so ${view.unchecked.length > 1 ? 'they were' : 'it was'} not compared; open the bond again to retry`));
+  }
 
   return { verifier, vault, flags };
 }

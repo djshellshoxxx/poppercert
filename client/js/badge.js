@@ -20,13 +20,14 @@ import { el, setChildren, localLink } from './dom.js';
 import { RpcClient } from './rpc.js';
 import { RegistryReader, describeFailure } from './registry.js';
 import { Sources, SourceDisagreement, assessConnection, hostKey } from './sources.js';
-import { loadTiers, classifyRpcTrust, claimKindForCodehash } from './tiers.js';
+import { loadTiers, classifyRpcTrust, claimLoadOpts } from './tiers.js';
 import { assessRegistry, assessBond, FLAGS, BADGE_LEVEL, severityOf, drawdownLevel } from './assess.js';
 import { validateSettings, paramsFromLocation, loadSaved } from './config.js';
 import { compactUnits, formatDays, parseBondId, sanitizeText } from './format.js';
 import { shortAddress, toChecksumAddress } from './address.js';
 import { rawAmountText, rpcHostLabel } from './display.js';
 import { STATE, stateName } from './metrics.js';
+import { nowSecondsOf } from './status.js';
 
 const SEP = ' · ';
 const RANK = { ok: 0, warn: 1, bad: 2 };
@@ -148,6 +149,17 @@ export function badgeFor({ regAssess, view, bondId, source }) {
   return done(parts.join(SEP), level);
 }
 
+/**
+ * Load one bond for the badge: from every endpoint (two must agree), WITH the claim checks (claimParams decoded and sent to the
+ * verifier's validateClaim, kind from the hardcoded Phase-1 table or tiers.json), then assessed. Without the claim options the
+ * badge would never see CLAIM PARAMS REJECTED / CLAIM TARGET CHANGED / CLAIM NOT VALIDATED. Exported so a test can drive it.
+ */
+export async function loadBadgeView(sources, tiers, chainId, bondId) {
+  const [view] = await sources.loadBonds([bondId], claimLoadOpts(tiers));
+  if (view.bond && view.bond.state !== STATE.NONE) view.assess = assessBond(tiers, chainId, view);
+  return view;
+}
+
 async function run() {
   const out = document.getElementById('badge');
   const show = (text, level, detail = '', href = null, bondId = null) => {
@@ -174,13 +186,12 @@ async function run() {
     const savedUrls = saved ? [saved.rpc, saved.rpc2].filter(Boolean) : [];
     const rpcClass = [value.rpc, value.rpc2].filter(Boolean).map((u) => ({ url: rpcHostLabel(u), ...classifyRpcTrust(tiers, u, info.chainId, savedUrls) }));
     const conn = assessConnection({
-      info, settings: value, regAssess, rpcClass, nowSeconds: BigInt(Math.floor(Date.now() / 1000)), tiersProblem: tiers.warnings.length > 0,
+      info, settings: value, regAssess, rpcClass, nowSeconds: nowSecondsOf(Date.now()), tiersProblem: tiers.warnings.length > 0,
       sameHost: !!value.rpc2 && hostKey(value.rpc) === hostKey(value.rpc2),
     });
     const source = { conn, hosts, chainId: info.chainId, registry: value.registry, block: info.block.number };
     if (info.agreement.level === 'red') return show('badge: RPC SOURCES DISAGREE - nothing is shown', 'bad', sourceLine(source), link, bondId);
-    const [view] = await sources.loadBonds([bondId], { claimKindOf: (h) => claimKindForCodehash(tiers, h) });
-    if (view.bond && view.bond.state !== STATE.NONE) view.assess = assessBond(tiers, info.chainId, view);
+    const view = await loadBadgeView(sources, tiers, info.chainId, bondId);
     const b = badgeFor({ regAssess, view, bondId, source });
     show(b.text, b.level, b.detail, link, bondId);
     out.setAttribute('title', 'state: ' + (view.bond ? stateName(view.bond.state) : '?'));
