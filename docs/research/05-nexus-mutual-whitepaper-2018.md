@@ -3,7 +3,7 @@
 Notes by paraphrase only. No copy of the document is stored in this repo. The owner holds the PDF and can re-supply it.
 Citation convention: **p.N** = PDF page N of the 16-page file. Printed page numbers (footer "N | Nexus Mutual") equal PDF page numbers. Footnotes are cited as "fn N" with their page.
 "Popper inference" marks my own reasoning, which the document does not state. "My derivation" marks arithmetic I did myself.
-Design-doc references: D1..D22 and V1..V14 are in `docs/superpowers/specs/2026-12-16-popper-core-design.md` (G1..G6 are its goals, section 4a is the co-underwriting fork, 11c the residual risks); SPEC n.n means `docs/SPEC.md`.
+Design-doc references: D1..D23 and V1..V15 are in `docs/superpowers/specs/2026-12-16-popper-core-design.md` (G1..G6 are its goals, section 4a is the co-underwriting fork, 11c the residual risks); SPEC n.n means `docs/SPEC.md`.
 Nothing here is legal advice. Where I restate the paper's legal claims, they are the authors' claims from 2018 and concern UK law only.
 
 ## 1. Bibliographic block
@@ -253,7 +253,7 @@ Popper inference: moving from human assessment to a deterministic verifier remov
 8. **The p.6 third flowchart box** is not explained in the text (4.4).
 9. **Legal claims are the authors' own, UK-only and unverified.** They are not a safe harbour for Popper (5.3). The authors themselves say uncertainty remains (p.14).
 10. **SPEC attribution check.** `docs/SPEC.md` does not cite this paper by name (text search). Nothing in the SPEC is attributed to it, so there is nothing to correct. But SPEC 6's numbers (2 percent premium, +0.5 percent spread, +15 percent, $50,000 and $950,000) and the word "actuarial" do **not** come from this source: the paper has no rates, no spreads and never uses "actuarial" or "warranty".
-11. **Design-doc reference mismatch.** The task brief mentions D1..D20 and V1..V9; the design doc now contains D1..D22 and V1..V14, and this file cites the current numbering.
+11. **Design-doc reference mismatch.** The task brief mentions D1..D20 and V1..V9; the design doc now contains D1..D23 and V1..V15, and this file cites the current numbering.
 12. **Bonding curve.** The paper does not use the term. The price depends on the pool's capitalisation ratio and on the MCR, not directly on token supply (p.4). Calling it a bonding curve is my shorthand, not the paper's.
 
 ## 7. Unverified

@@ -2,9 +2,14 @@
 
 Status: proposal for the owner, written 2026-12-16 from the ten notes files in this folder (`01` to `10`, indexed in
 [`README.md`](README.md)). Nothing here is implemented. Contract facts come from `src/PopperRegistry.sol` as it stood
-on 2026-12-16; design references (D1..D22, V1..V14, G1..G6, CR-n, ZA-n) are in
+on 2026-12-16; design references (D1..D23, V1..V15, G1..G6, CR-n, ZA-n) are in
 `docs/superpowers/specs/2026-12-16-popper-core-design.md`; "SPEC n" is `docs/SPEC.md`. "Popper inference" marks
 reasoning that no source states. Items I could not verify are marked "unverified" and are not to be cited as fact.
+
+Update after the second adversarial review ([`../review-2.md`](../review-2.md)): the commit scheme changed (design D23,
+the proof is blinded inside the commitment), so A5 (i), A21, S11 and the Q5 and A10 arithmetic were corrected, Q12 was
+added, and contract line references were replaced by symbol names. The notes themselves are paraphrases whose
+fidelity to the source PDFs is **unverified** (section 5).
 
 Conservatism rule used throughout: the core is immutable and not yet deployed, so every added line is forever. A
 change goes into the core only if it cannot live in a verifier, wrapper, client or docs. On that test the literature
@@ -107,7 +112,10 @@ A6 (which may change A7), then the docs and client items.
 - **Target:** design doc 11c (known residual risks) and goal G2.
 - **Proposed change:** add entries for: (i) **ordering-authority proof theft**: whoever orders transactions sees a reveal
   in plaintext and can delay it past the 10-minute maturity while committing and revealing with its own address (first
-  valid reveal wins, D3); (ii) **commit delayed past `unbondReadyAt`** gets no holdback by D16, so `settle` can run
+  valid reveal wins, D3). Update (second review, C1/V1): this analysis assumed the thief commits only after seeing the
+  proof; for Canary a thief with no secret could instead pre-commit from the public `claimParams` word and need no
+  delay at all. D23 closes that variant, leaving (i) as written; a state-only verifier, which ignores the proof, stays
+  front-runnable by any mature commit; (ii) **commit delayed past `unbondReadyAt`** gets no holdback by D16, so `settle` can run
   and the late commit reverts (client rule: commit at least the forced-inclusion delay plus margin before
   `unbondReadyAt`); (iii) **forced L1 reveal leaks the proof as calldata** for the whole delay; forced inclusion is
   safe for a commit and unsafe for a reveal; (iv) reveal races between independent hunters are decided by ordering
@@ -116,8 +124,8 @@ A6 (which may change A7), then the docs and client items.
   messages may alias contract-wallet senders: unverified. Reword G2 to: "cannot be blocked, stolen or delayed by Popper
   participants or contract logic; inclusion depends on the host chain's liveness and, on a rollup, its sequencer".
 - **Layer / urgency:** docs / before-any-deploy (the owner should see these before freezing commit-reveal timing, 11b).
-- **Rationale:** 10 section 5.1 items 1 to 5 (items 3 to 5 are inference from reading the contract, medium confidence,
-  untested; item 1 follows from lines 223 to 262 of the contract, high confidence); 02 section 5 items 1, 3, 4;
+- **Rationale:** 10 section 5.1 items 1 to 5 (items 3 to 5 are inference from reading the contract, medium confidence;
+  item 3 is now modelled by the sequencer suite; item 1 follows from `settle` and `commitChallenge` in the contract, high confidence); 02 section 5 items 1, 3, 4;
   03 section 5.2 item 2; 09 section 5.3.
 - **Cost/risk:** none. Risk: false alarms if the sequencer analysis is wrong, which A6 would settle.
 - **Recommendation:** adopt.
@@ -139,7 +147,7 @@ A6 (which may change A7), then the docs and client items.
 - **Recommendation:** adopt.
 
 ### A7. Size `REVEAL_WINDOW` against forced-inclusion delay
-- **Target:** `REVEAL_WINDOW = 24 hours` (contract line 42), design D7, CR-6, release gate "commit-reveal timing is
+- **Target:** `REVEAL_WINDOW = 24 hours` (the constant in `PopperRegistry`), design D7, CR-6, release gate "commit-reveal timing is
   unfixable after deploy" (11b).
 - **Proposed change:** choose the constant at build time per target chain under the rule `REVEAL_WINDOW >=
   forced-inclusion delay F + COMMIT_MATURITY + margin`. Documented values (read only in summary form, re-check against
@@ -161,7 +169,7 @@ A6 (which may change A7), then the docs and client items.
   contracts, not from documentation summaries, before freezing.
 
 ### A8. Check `VERIFIER_GAS` headroom for Phase 2 proof verification
-- **Target:** `VERIFIER_GAS = 300_000` (contract line 47), D13, SPEC 3.4 Phase 2.
+- **Target:** `VERIFIER_GAS = 300_000` (the constant in `PopperRegistry`), D13, SPEC 3.4 Phase 2.
 - **Proposed change:** before deployment, measure the on-chain cost of the intended Phase 2 verifiers on the target L2
   (a pinned-key Groth16 or RISC Zero verification plus signature checks). If the best measured figure leaves less than
   about 20 percent headroom under 300k gas, raise the constant before deploy (an exact value is the owner's call after
@@ -180,7 +188,7 @@ A6 (which may change A7), then the docs and client items.
   release-gate list (11b) so that the decision is made while change is still free.
 
 ### A9. Decide whether `FEE_SINK` is a plain address or a splitter
-- **Target:** constructor immutable `FEE_SINK` (contract lines 61, 78 to 89); SPEC 4.1; SPEC 5.8 "fee and treasury flows".
+- **Target:** constructor immutable `FEE_SINK` (the `PopperRegistry` constructor); SPEC 4.1; SPEC 5.8 "fee and treasury flows".
 - **Proposed change:** make the decision explicit before deployment. If the owner ever wants a share of the 10 percent
   yield skim and 3 percent slash fee to fund a canary or hunt treasury (A18), `FEE_SINK` must be a splitter contract
   from day one, because it cannot be changed. No core code changes: `sweepFees` pushes shares to the address with a plain
@@ -199,7 +207,8 @@ A6 (which may change A7), then the docs and client items.
 - **Proposed change:** (1) show "unfalsified for N days at this depth", never "verified" or "tested"; (2) show hunter
   payout now (from `slashableAssets`, less 3 percent and the bond's tranche, labelled "before gas and vault exit
   haircut") with tranche and commit deposit beside it, and show tranche as a deterrence cost as well as a credibility
-  signal (at the 15 percent cap hunter net falls from 0.97 to 0.82 of value, about 18 percent less); (3) show verifier
+  signal (at the 15 percent cap hunter net falls from 0.97 to 0.82 of value, about 15.5 percent less hunter net, and the
+  depth required to attract hunters rises about 18 percent); (3) show verifier
   check-cost class, unbonding length and the depth required for attention (the c/q table in 08 section 5.3, labelled
   as assumptions), and any hunt or canary coverage; (4) show claim type: conduct of the claimant versus attackable asset;
   (5) never compute a "safe up to" figure or traffic-light from depth alone; a depth ratio is shown only against a named
@@ -374,8 +383,8 @@ A6 (which may change A7), then the docs and client items.
 
 ### A21. Commit-reveal wording; no privacy features; D6 as option premium
 - **Target:** SPEC 5.1; design D6, D8, D9; client copy.
-- **Proposed change:** say that Popper's commitment binds proof authorship (D8) and does not hide the target or time of a
-  challenge; that the thesis critique of commit-reveal concerns ordering fairness and does not apply directly (it neither
+- **Proposed change:** say that Popper's commitment binds proof authorship (D8) and, since D23, hides the proof itself
+  until the reveal, but does not hide the target or time of a challenge; that the thesis critique of commit-reveal concerns ordering fairness and does not apply directly (it neither
   supports nor refutes SPEC 5.1); that no privacy feature (submarine commitments, time-lock or delay encryption,
   threshold encryption, MPC committees) belongs in the core, because each needs a trusted party, exotic hardware or a
   committee (a privacy wrapper would be the hunter); and that "timelock" in SPEC 3.3 means a withdrawal delay, not time-lock
@@ -438,9 +447,9 @@ paragraph the owner pasted when asking for these notes.
 | S8 | Owner message: zkTLS proves an independent lab issued a failing report but not that the sample was untampered | Supported: DECO treats the server's reply as ground truth and covers digital records only (01 section 6); custody is procedural (10 section 4.3) | A13 |
 | S9 | SPEC 3.4: TLSNotary Proxy Mode 1.6 to 4 s; vlayer-style compression about 300k gas | Not in DECO (2020, no gas data) and not checked in any note; 300k equals `VERIFIER_GAS` leaving no headroom (01 section 6; 08 section 5.3) | A8, A14 |
 | S10 | SPEC 3.4: zkVM and Groth16 verifier within the core's cap; deterministic AI-weight bonds | Needs measurement (A8); AI claims need a deterministic reference implementation, quantisation changes the verified object (07 section 6 item 8); V14 already cut them from phase 1 | A8, A16 |
-| S11 | SPEC 5.1: commit-reveal means MEV searchers cannot front-run | True against copying a pending proof or commitment (D8); not against whoever orders transactions and holds the plaintext proof (10 section 5.1 item 3, untested); first-valid-reveal races are ordering contests (02 section 5 item 4) | A5, A6 |
+| S11 | SPEC 5.1: commit-reveal means MEV searchers cannot front-run | Only partly true. A copied commitment is useless (D8) and, since D23, nobody can pre-commit to a proof they do not hold. A copied *proof* is not worthless: whoever orders transactions and sees the plaintext reveal can commit, hold the hunter's reveal for the 10-minute maturity and reveal first (10 section 5.1 item 3, modelled by the sequencer tests); first-valid-reveal races are ordering contests (02 section 5 item 4); a state-only verifier is front-runnable by any mature commit. Before D23 even the pre-commit variant won for Canary with no delay (second review C1/V1); this row used to say "true against copying a pending proof or commitment" | A5, A6 |
 | S12 | SPEC 5.2: slashing yourself is negative-EV because anyone can beat you to the backdoor | Already qualified in design doc section 9 for insider-provable verifiers; Hydra adds prize effect and hush margin as further qualifiers (09 section 5.1) | A4 |
-| S13 | SPEC 5.2: a higher burn tranche signals more credibility | It also lowers hunter net by up to 18 percent and widens the hush margin (09 section 5.3; 08 section 5.3) | A10 |
+| S13 | SPEC 5.2: a higher burn tranche signals more credibility | It also lowers hunter net by up to about 15.5 percent (0.97 to 0.82; required depth rises about 18 percent) and widens the hush margin (09 section 5.3; 08 section 5.3) | A10 |
 | S14 | Design G2: a valid falsification "can never be blocked, censored, stolen, or delayed" | Conditional on host-chain inclusion; already reworded as "ledger-final" in 11c; sequencer ordering can delay and steal (02 section 5 item 3, 10 section 5.1) | A5 |
 | S15 | SPEC 1 and 3.5: "Bond Depth x Survival Time under open global adversarial attack" as a live trust metric | Survival is time without a successful proof, not evidence of testing; an unchallenged claim convinces only those who believe someone was watching (08 section 5.3; 07 Cat2; 09 section 5.5) | A3, A10 |
 | S16 | SPEC 4.3: hunters monitor the canonical event stream (Schelling point) | Nothing in the sources shows attention follows the canonical ledger when checks are costly; attention starvation (08 section 5.1) | A3 |
@@ -462,7 +471,7 @@ paragraph the owner pasted when asking for these notes.
 4. **Q4 Launch wedge.** Canary, KeyCompromise and SignedRelease claims are insider-provable, so depth does not
    function as market-priced security for them (design doc section 9). Do you accept that framing in public text? Please
    send the truncated remainder of SPEC 7 if the wedge should be revisited.
-5. **Q5 Tranche cap.** Keep `MAX_TRANCHE_BPS` at 1500, knowing a full tranche lowers hunter net by about 18 percent?
+5. **Q5 Tranche cap.** Keep `MAX_TRANCHE_BPS` at 1500, knowing a full tranche lowers hunter net by about 15.5 percent (0.97 to 0.82; the depth needed to attract hunters rises about 18 percent)?
    The notes recommend keeping and displaying the cost (R5).
 6. **Q6 Unbonding floor.** Keep `MIN_UNBONDING` at 14 days and tier by claim type in the client (A12), or set a higher floor?
 7. **Q7 Physical goods.** Confirm that physical-world claims stay out of v1 (A13), and whether attestor-consistency bonds
@@ -471,13 +480,21 @@ paragraph the owner pasted when asking for these notes.
 9. **Q9 Referee documents.** Please supply, when convenient: Luu et al. 2015; the EigenLayer and EIGEN whitepapers; the
    Hydra extended version (ePrint 2017/1090). Until then A2, A5 (EigenLayer parts) and README 6.3b carry the caveats noted.
 10. **Q10 Publication.** Should corrected SPEC wording (A1, A3, A4, A20, A22) be applied to `docs/SPEC.md` (the owner's
-   brief, reproduced as source of truth), or kept in the design doc with a deviations list as for V1..V14?
+   brief, reproduced as source of truth), or kept in the design doc with a deviations list as for V1..V15?
 11. **Q11 Source questions for the docs.** UMA, Kleros, Hats and FATF statements in SPEC 2 and 5.8 need sources; do you
    want a second research pass on them?
+12. **Q12 Skim constants.** Keep `MAX_SKIM_ELAPSED` at 90 days and `MAX_YIELD_BPS_PER_YEAR` at 10,000, knowing that on a
+   flash-manipulable vault one call after at least 90 days idle can move about 22.2 percent of the mark to the claimant
+   and about 2.47 percent to the sink (design D21, threat model T8)? A 7-day clamp or a 5,000 rate cap shrinks the
+   spike at the cost of a keeper duty or of sink fee (design section 12, Q12). Added after the second review.
 
 ## 5. What these notes do not settle
 
-- The sequencer-theft and commit-edge findings are reasoning from the contract; they are not tested (A6).
+- **Fidelity of these notes to the source PDFs is UNVERIFIED.** They are paraphrases written by the research pass; nobody
+  has re-checked them page by page against the papers. The owner can re-supply the papers (Q9) so the notes can be audited.
+- The sequencer-theft and commit-edge findings began as reasoning from the contract; the sequencer suite (A6) now models
+  the ordering-authority case, but the L2-specific parts (forced inclusion, sender aliasing) cannot be exercised by an
+  L1-style EVM test and remain unverified.
 - The hunter expected-value tables use assumed inputs and a one-shot model; no source supplies hunt costs or priors (08 section 6).
 - EigenLayer facts are second-hand from web summaries; forced-inclusion figures are from documentation summaries that
   may have changed.

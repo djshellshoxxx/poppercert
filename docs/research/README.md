@@ -1,6 +1,7 @@
 # Research notes: index, reading guide, and the three mechanism-design risks
 
-Status: synthesis of the ten source-notes files in this folder (`01` to `10`), written 2026-12-16. Companion file:
+Status: synthesis of the ten source-notes files in this folder (`01` to `10`), written 2026-12-16 (D23 and the line-reference
+changes were folded in after the second review, `../review-2.md`). Companion file:
 [`implications.md`](implications.md) (decision-ready amendments A1..A23, SPEC claims the literature does not support,
 open questions). Nothing here is legal advice. "Popper inference" always marks reasoning that is ours, not the
 source's. Page and section references point into the individual notes files, which in turn point into the sources.
@@ -17,6 +18,8 @@ source's. Page and section references point into the individual notes files, whi
 - Sources the owner could not find were located on the open web by the workflow (notes 08, 09, 10). Those that are
   open access (TrueBit on arXiv, Hydra at USENIX, the arXiv papers) can be re-fetched; the ones that could not be
   opened are listed in section 4 and are the first things worth re-supplying.
+- **Fidelity of the notes to the source PDFs is UNVERIFIED.** The notes are paraphrases; nobody has re-checked them page
+  by page against the papers, and the owner can re-supply any paper for that check.
 - Notes record what was read in full, skimmed, or not read. A claim marked "Unverified" in a notes file must not be
   cited from here without checking.
 
@@ -73,7 +76,7 @@ the two DECO files are the CCS'20 camera-ready and the arXiv extended print.
   English claim and the verifier, and the choice of which verifier counts, remain human judgments (04 section 5.1,
   05 section 5.4, 07 section 5.3).
 - **Chain ordering authority is a bigger exposure than L1 bribery.** On a single-sequencer L2 the orderer sees a
-  reveal in plaintext (10 section 5.1, Popper inference, untested).
+  reveal in plaintext (10 section 5.1, Popper inference; modelled by the repo's sequencer tests).
 - **Physical-world claims are outside what a deterministic bond can certify.** No source closes the gap between a
   signed lab report and the sample's path (01, 09, 10).
 
@@ -179,21 +182,24 @@ threat entry names this; no client text warns against reading SCD as "tested".
   so fee plus tranche is exactly the margin by which hush money beats being slashed. Enforcement of such a deal is
   poor (no fair exchange), so rated low in practice.
 - *Visible commit.* Hydra shows why visible commits do not stop a withholder who already holds the bug. In Popper
-  the hash binds the hunter (D8), maturity is 10 minutes, and nothing waits on other commits (D3), so copying and
-  late commits lose; what stays open is a same-block or priority-fee commit race and a withholder who learns that
-  someone holds a proof (09 section 5.3).
+  the hash binds the hunter (D8) and a salted digest of the proof (D23), maturity is 10 minutes, and nothing waits on
+  other commits (D3), so copying a commitment, pre-committing to a proof one does not hold, and late commits lose; what
+  stays open is a thief who sees the proof and an ordering authority that can withhold the reveal for the maturity
+  (A5(i)), a withholder who learns that someone holds a proof, and, for state-only verifiers, any mature commit
+  (09 section 5.3).
 - **Exploit gap for Popper claims** can only come from claim design: "tripwire" claims that fail on precursors or
   near-misses and are strictly stronger than the harm users fear (a canary preimage, any admin-slot write, any binary
   mismatch). Then the hunter can collect before the exploit exists. The Case 2 factor must not be imported for an
   ordinary claim (gap 1).
 
-**Current mitigations.** D3 and D8 (copy resistance), maturity (D7), burn-only tranche (D12, which removes a
+**Current mitigations.** D3, D8 and D23 (copy and pre-commit resistance), maturity (D7), burn-only tranche (D12, which removes a
 laundering recipient), insider-provable verifiers flagged for clients (design doc section 9), reveal verdict
 independent of any human (G1, G2).
 
 **Residual risk.** The "bond depth equals security" reading in SPEC 1 and 3.5 is unsupported; no document warns about the prize
 effect, bundling or the hush margin; a higher tranche (a credibility signal in SPEC 5.2) lowers hunter net by up to
-18 percent at the 15 percent cap (09 section 5.3; 08 section 5.3).
+about 15.5 percent at the 15 percent cap (0.97 to 0.82; required depth rises about 18 percent) (09 section 5.3; 08
+section 5.3).
 
 **Ranked mitigations.**
 
@@ -220,7 +226,7 @@ them separately.
   parameters), and the observation that a contract cannot tell censorship from inaction (DAVE p.5). Forced inclusion
   bounds delay rather than removing it: about 12 hours on OP Stack and up to about 24 hours on Arbitrum, per
   documentation read only in summary form (10 section 4.2; the Arbitrum figure has a conflicting search snippet).
-- *How it bites (10 section 5.1, Popper inference, untested, confidence stated there).* (1) A commit delayed past
+- *How it bites (10 section 5.1, Popper inference, confidence stated there; the ordering-authority case is now modelled by the repo's sequencer tests).* (1) A commit delayed past
   `unbondReadyAt` gets no holdback by design (D16), so the claimant can `settle` and the commit reverts; this follows
   from the contract (confidence high); exposure is proofs finished in the last forced-inclusion delay of the minimum
   timelock. (2) A reveal censored for all of `REVEAL_WINDOW` loses the commit deposit by burn (CR-6 already records

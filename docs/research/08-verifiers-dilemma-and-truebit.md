@@ -3,7 +3,7 @@
 Notes by paraphrase only. No copy of any source is stored in this repo. The owner could not find these sources and did not upload them; I located them on the web (section 1). The owner can re-supply any PDF; the arXiv and author-hosted copies named below can be re-fetched.
 Citation convention: **[TB p.N]** = TrueBit whitepaper, PDF page N (printed page = PDF page). **[JSST]** = Jain, Saxena, Stephan, Teutsch 2016. **[KR]** = Koch and Reitwießner 2018. **[ARB]** = Kalodner et al. 2018. **[AL]** = Alharby et al. 2020 (all PDF pages). **[LTKS]** = Luu, Teutsch, Kulkarni, Saxena 2015, which I could NOT read: every [LTKS] statement is second-hand and says so.
 "Popper inference" marks my own reasoning, which no source states. "My derivation" marks arithmetic I did myself. "Assumption" marks an illustrative number I chose, not a sourced one.
-Design-doc references: D1..D22, V1..V14, G1..G6 are in `docs/superpowers/specs/2026-12-16-popper-core-design.md`; SPEC n.n means `docs/SPEC.md`.
+Design-doc references: D1..D23, V1..V15, G1..G6 are in `docs/superpowers/specs/2026-12-16-popper-core-design.md`; SPEC n.n means `docs/SPEC.md`.
 
 ## 1. Bibliographic block
 
@@ -161,7 +161,7 @@ Symbols: P = slashable value at falsification; t = burn tranche in [0, 0.15] (D1
 | 6 | **Claimant verification tax**: wrapper (claimant) routes s% of harvested yield into a canary or hunt fund; clients show s | wrapper, client | Puts the cost on the party who benefits [TB p.19] | At 25% of $34.2k a year this is $8.55k (5.3): cheap automation only |
 | 7 | **Owner treasury policy**: make `FEE_SINK` a splitter that sends a share of the 10% skim and 3% slash fees to a canary treasury. At SPEC 4.2's $550k/yr (at $100M bonded) a 20% share is $110k/yr. Aligns owner revenue with attention | owner policy (outside core code; `FEE_SINK` is just an address) | Funds item 4 without touching core | Fee and treasury flows is a FATF COSI indicator (SPEC 5.8); counsel item; a splitter is another contract to audit |
 | 8 | **Proof of independent execution** attestations to pay stipends for provable diligence on deterministic checks | phase2 (research) | The "no proof of checking" gap [KR p.1] | Speculative; unclear for builds; heavy |
-| 9 | **Core parameters only, no new mechanism**: consider capping the burn tranche below 15% (it costs hunters 18% of payout at the cap), and keep unbonding minimum at 14 d | core (pre-deploy decision) | Hunter margin | Any core attention subsidy needs a payee rule, i.e. governance (G1) |
+| 9 | **Core parameters only, no new mechanism**: consider capping the burn tranche below 15% (it costs hunters about 15.5% of net payout at the cap, 0.97 to 0.82, and raises the depth needed to attract them about 18%), and keep unbonding minimum at 14 d | core (pre-deploy decision) | Hunter margin | Any core attention subsidy needs a payee rule, i.e. governance (G1) |
 
 ### 5.6 What does not transfer from TrueBit (Popper inference)
 - TrueBit **forces** errors on a Solver it controls via protocol; Popper cannot force a vendor to be wrong, so planting must come from third parties and only works at class level.
