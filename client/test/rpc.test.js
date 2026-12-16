@@ -1,0 +1,143 @@
+// rpc.test.js - JSON-RPC client against a scripted fake fetch: shape validation, limits, batch fallback.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { RpcClient, RpcError, validateRpcUrl, parseQuantity } from '../js/rpc.js';
+
+/** Build a fake fetch from a handler (body JSON -> response JSON | Response | throw). */
+function fakeFetch(handler, log = []) {
+  return async (url, init) => {
+    const body = JSON.parse(init.body);
+    log.push(body);
+    const out = await handler(body, init);
+    if (out instanceof Response) return out;
+    return new Response(JSON.stringify(out), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+}
+const ok = (id, result) => ({ jsonrpc: '2.0', id, result });
+const client = (handler, opts = {}) => new RpcClient('https://rpc.example', { fetch: fakeFetch(handler, opts.log), ...opts });
+
+test('validateRpcUrl', () => {
+  assert.ok(validateRpcUrl('https://rpc.example/key'));
+  assert.ok(validateRpcUrl('http://localhost:8545'));
+  assert.ok(validateRpcUrl('http://127.0.0.1:8545'));
+  for (const bad of ['http://rpc.example', 'ftp://x', 'javascript:alert(1)', 'https://u:p@rpc.example', 'not a url', '', 'http://[::1]:8545', 'file:///etc/passwd', 'data:text/plain,hi']) {
+    assert.throws(() => validateRpcUrl(bad), RpcError, bad);
+  }
+});
+
+test('parseQuantity is strict', () => {
+  assert.equal(parseQuantity('0x0'), 0n);
+  assert.equal(parseQuantity('0x7a69'), 31337n);
+  for (const bad of ['0x', '0x00', '0x01', '31337', 31337, null, '0xzz', '0x' + 'f'.repeat(65)]) assert.throws(() => parseQuantity(bad), RpcError, String(bad));
+});
+
+test('chainId / latestBlock happy path', async () => {
+  const c = client((b) => ok(b.id, b.method === 'eth_chainId' ? '0x7a69' : { number: '0x10', timestamp: '0x6553f100' }));
+  assert.equal(await c.chainId(), 31337n);
+  const blk = await c.latestBlock();
+  assert.equal(blk.number, 16n);
+  assert.equal(blk.numberHex, '0x10');
+  assert.equal(blk.timestamp, 0x6553f100n);
+});
+
+test('rejects id mismatch, missing result, non-object, bad JSON', async () => {
+  await assert.rejects(client((b) => ok(b.id + 1, '0x1')).request('eth_chainId', []), { kind: 'shape' });
+  await assert.rejects(client((b) => ({ jsonrpc: '2.0', id: b.id })).request('eth_chainId', []), { kind: 'shape' });
+  await assert.rejects(client(() => 5).request('eth_chainId', []), { kind: 'shape' });
+  await assert.rejects(client(() => new Response('<html>nope</html>')).request('eth_chainId', []), { kind: 'shape' });
+  await assert.rejects(client(() => new Response('{}', { status: 502 })).request('eth_chainId', []), { kind: 'http' });
+});
+
+test('eth_call validates hex, normalises case, maps reverts', async () => {
+  const good = client((b) => ok(b.id, '0xABCD'));
+  assert.equal(await good.ethCall('0x' + '11'.repeat(20), '0x'), '0xabcd');
+  for (const bad of ['0xabc', 'abcd', '0xzz', 5, null, {}]) {
+    await assert.rejects(client((b) => ok(b.id, bad)).ethCall('0x' + '11'.repeat(20), '0x'), { kind: 'shape' }, String(bad));
+  }
+  const rev = client((b) => ({ jsonrpc: '2.0', id: b.id, error: { code: 3, message: 'execution reverted', data: '0x08c379a0' } }));
+  await assert.rejects(rev.ethCall('0x' + '11'.repeat(20), '0x'), (e) => e.kind === 'revert' && e.data === '0x08c379a0');
+  const other = client((b) => ({ jsonrpc: '2.0', id: b.id, error: { code: -32000, message: 'header not found' } }));
+  await assert.rejects(other.ethCall('0x' + '11'.repeat(20), '0x'), { kind: 'rpc' });
+});
+
+test('RPC error text is sanitised and capped', async () => {
+  const c = client((b) => ({ jsonrpc: '2.0', id: b.id, error: { code: -1, message: 'x‮<script>' + 'y'.repeat(1000) } }));
+  await assert.rejects(c.request('eth_chainId', []), (e) => !e.message.includes('‮') && e.message.length < 300);
+});
+
+test('response size guard: streamed body over the limit is cut off', async () => {
+  const big = '{"jsonrpc":"2.0","id":1,"result":"0x' + 'ab'.repeat(5000) + '"}';
+  const c = client(() => new Response(big), { maxResponseBytes: 1000 });
+  await assert.rejects(c.request('eth_getCode', []), { kind: 'size' });
+  const declared = client(() => new Response('{}', { headers: { 'content-length': '999999' } }), { maxResponseBytes: 1000 });
+  await assert.rejects(declared.request('eth_getCode', []), { kind: 'size' });
+});
+
+test('timeout via AbortController', async () => {
+  const hang = (url, init) => new Promise((_, rej) => init.signal.addEventListener('abort', () => rej(new Error('aborted'))));
+  const c = new RpcClient('https://rpc.example', { fetch: hang, timeoutMs: 30 });
+  await assert.rejects(c.request('eth_chainId', []), { kind: 'timeout' });
+});
+
+test('network failure is reported without leaking details', async () => {
+  const c = new RpcClient('https://rpc.example', { fetch: async () => { throw new TypeError('secret internal detail'); } });
+  await assert.rejects(c.request('eth_chainId', []), (e) => e.kind === 'network' && !/secret/.test(e.message));
+});
+
+test('batch: out-of-order responses are matched by id; per-item errors isolated', async () => {
+  const log = [];
+  const c = client(
+    (body) => {
+      assert.ok(Array.isArray(body));
+      const rs = body.map((r, i) => (i === 1 ? { jsonrpc: '2.0', id: r.id, error: { code: 3, message: 'execution reverted', data: '0x' + '11'.repeat(4) } } : ok(r.id, '0x0' + i)));
+      return rs.reverse();
+    },
+    { log },
+  );
+  const r = await c.ethCallBatch([1, 2, 3].map(() => ({ to: '0x' + '11'.repeat(20), data: '0x' })));
+  assert.equal(log.length, 1);
+  assert.deepEqual(r.map((x) => x.ok), [true, false, true]);
+  assert.equal(r[0].data, '0x00');
+  assert.equal(r[2].data, '0x02');
+  assert.equal(r[1].error.kind, 'revert');
+});
+
+test('batch: missing entry and duplicate ids do not crash', async () => {
+  const c = client((body) => [ok(body[0].id, '0x01'), ok(body[0].id, '0x02')]);
+  const r = await c.ethCallBatch([{ to: '0x' + '11'.repeat(20), data: '0x' }, { to: '0x' + '11'.repeat(20), data: '0x' }]);
+  assert.equal(r[0].ok, true);
+  assert.equal(r[0].data, '0x01');
+  assert.equal(r[1].ok, false);
+});
+
+test('batch: falls back to sequential when the server does not support batching', async () => {
+  const log = [];
+  const c = client(
+    (body) => (Array.isArray(body) ? { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid request' } } : ok(body.id, '0x0a')),
+    { log },
+  );
+  const r = await c.ethCallBatch([1, 2, 3].map(() => ({ to: '0x' + '11'.repeat(20), data: '0x' })));
+  assert.deepEqual(r.map((x) => x.data), ['0x0a', '0x0a', '0x0a']);
+  assert.equal(c.batchSupported, false);
+  assert.equal(log.filter((b) => Array.isArray(b)).length, 1);
+  assert.equal(log.filter((b) => !Array.isArray(b)).length, 3);
+  await c.ethCallBatch([1, 2].map(() => ({ to: '0x' + '11'.repeat(20), data: '0x' }))); // does not retry batch
+  assert.equal(log.filter((b) => Array.isArray(b)).length, 1);
+});
+
+test('batch: chunked by maxBatch; oversized batch response rejected', async () => {
+  const log = [];
+  const c = client((body) => (Array.isArray(body) ? body.map((r) => ok(r.id, '0x01')) : ok(body.id, '0x01')), { log, maxBatch: 2 });
+  const r = await c.ethCallBatch(Array.from({ length: 5 }, () => ({ to: '0x' + '11'.repeat(20), data: '0x' })));
+  assert.equal(r.length, 5);
+  assert.equal(log.length, 3);
+  const evil = client((body) => (Array.isArray(body) ? [...body.map((r) => ok(r.id, '0x01')), ok(999, '0x01')] : ok(body.id, '0x01')));
+  const r2 = await evil.ethCallBatch([1, 2].map(() => ({ to: '0x' + '11'.repeat(20), data: '0x' })));
+  assert.equal(r2.every((x) => x.ok), true); // fell back to sequential, answers still valid
+});
+
+test('latestBlock rejects hostile shapes', async () => {
+  for (const bad of [null, 'x', { number: '0x1' }, { number: '1', timestamp: '0x1' }, { number: '0x1', timestamp: '0x01' }]) {
+    await assert.rejects(client((b) => ok(b.id, bad)).latestBlock(), { kind: 'shape' }, JSON.stringify(bad));
+  }
+});
