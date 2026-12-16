@@ -77,7 +77,10 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
 
     constructor(address feeSink, uint256 minCommitDeposit, uint256 maxCommitDeposit) {
         if (feeSink == address(0)) revert ZeroAddress();
-        if (minCommitDeposit == 0 || maxCommitDeposit < minCommitDeposit || maxCommitDeposit > type(uint96).max) {
+        if (
+            minCommitDeposit == 0 || maxCommitDeposit < minCommitDeposit
+                || maxCommitDeposit > type(uint96).max
+        ) {
             revert CommitDepositOutOfRange();
         }
         FEE_SINK = feeSink;
@@ -217,7 +220,9 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
         Bond storage b = _bonds[bondId];
         if (b.state != BondState.UNBONDING) revert WrongState();
         // Strict `>`: a reveal at exactly `holdUntil` / `unbondReadyAt` is still valid, so settle must wait one second.
-        if (block.timestamp <= b.unbondReadyAt || block.timestamp <= b.holdUntil) revert NotYetWithdrawable();
+        if (block.timestamp <= b.unbondReadyAt || block.timestamp <= b.holdUntil) {
+            revert NotYetWithdrawable();
+        }
 
         _skim(bondId, b); // result intentionally ignored (D14)
 
@@ -246,7 +251,8 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
 
         bytes32 key = _commitKey(msg.sender, commitHash);
         if (_commits[key].committedAt != 0) revert CommitExists();
-        _commits[key] = Commit({bondId: bondId, deposit: uint96(msg.value), committedAt: uint40(block.timestamp)});
+        _commits[key] =
+            Commit({bondId: bondId, deposit: uint96(msg.value), committedAt: uint40(block.timestamp)});
 
         uint40 deadline = uint40(block.timestamp) + COMMIT_MATURITY + REVEAL_WINDOW;
         if (deadline > b.challengeDeadline) b.challengeDeadline = deadline;
@@ -443,7 +449,9 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
         view
         returns (bytes32)
     {
-        return keccak256(abi.encode(COMMIT_DOMAIN, block.chainid, address(this), bondId, hunter, proofHash, salt));
+        return keccak256(
+            abi.encode(COMMIT_DOMAIN, block.chainid, address(this), bondId, hunter, proofHash, salt)
+        );
     }
 
     function _commitKey(address hunter, bytes32 commitHash) private pure returns (bytes32) {
@@ -512,7 +520,8 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
         if (minted != received) revert ShareAccountingMismatch();
         if (received == 0 || received < minShares) revert SlippageExceeded();
 
-        (bool ok, uint256 value) = _vaultUint(address(vault), abi.encodeCall(IERC4626.convertToAssets, (received)));
+        (bool ok, uint256 value) =
+            _vaultUint(address(vault), abi.encodeCall(IERC4626.convertToAssets, (received)));
         if (!ok) revert VaultCallFailed();
         if (value + assets / 100 + 1 < assets) revert DepositLossTooHigh(); // MAX_DEPOSIT_LOSS_BPS == 100 (1%)
         if (value > MAX_AMOUNT || received > MAX_AMOUNT) revert AmountTooLarge();
@@ -520,7 +529,9 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
         uint256 newShares = b.shares + received;
         uint256 newPrincipal = b.principalAssets + value;
         uint256 newBase = b.baselineAssets + value;
-        if (newShares > MAX_AMOUNT || newPrincipal > MAX_AMOUNT || newBase > MAX_AMOUNT) revert AmountTooLarge();
+        if (newShares > MAX_AMOUNT || newPrincipal > MAX_AMOUNT || newBase > MAX_AMOUNT) {
+            revert AmountTooLarge();
+        }
         b.shares = newShares;
         b.principalAssets = newPrincipal;
         b.baselineAssets = newBase;
@@ -542,7 +553,8 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
         if (cur <= base) return true; // no yield, or drawdown: no fee
 
         uint256 y = cur - base;
-        uint256 cap = Math.mulDiv(base, uint256(MAX_YIELD_BPS_PER_YEAR) * (block.timestamp - b.lastSkimAt), BPS * YEAR);
+        uint256 cap =
+            Math.mulDiv(base, uint256(MAX_YIELD_BPS_PER_YEAR) * (block.timestamp - b.lastSkimAt), BPS * YEAR);
         if (y > cap) y = cap;
         uint256 feeAssets = Math.mulDiv(y, YIELD_FEE_BPS, BPS);
         if (feeAssets == 0) return true;
