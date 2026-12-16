@@ -12,6 +12,10 @@ import {StrictSig} from "../libraries/StrictSig.sol";
 ///      is universal, so one signature falsifies the claim on every chain. INSIDER-PROVABLE: whoever holds `K` can
 ///      sign, including the claimant through a burner (cost: protocol fees + burn). Smart-contract-wallet keys
 ///      (ERC-1271) are not supported. No state, no admin, no external call beyond the ecrecover precompile.
+///      LINT vs VERIFIER: `validateClaim` accepts exactly the claims `isFalsified` does not reject with
+///      {BadClaimParams} (64 bytes, clean non-zero address word, any tag); both read the claim through the same rule.
+///      A pure check cannot know whether `key` is held by anyone: a contract / smart-wallet or precompile address
+///      lints true yet can never be falsified.
 ///      Author: Popper protocol contributors. Licence: MIT.
 contract KeyCompromiseFalsifier is IFalsifier {
     bytes32 public constant DOMAIN = keccak256("POPPER/KeyCompromise/v1");
@@ -33,7 +37,9 @@ contract KeyCompromiseFalsifier is IFalsifier {
         return keccak256(abi.encode(DOMAIN, key, tag));
     }
 
-    /// @notice Client lint: true iff `claimParams` is well-formed for this verifier.
+    /// @notice Client lint: true iff `claimParams` is exactly 64 bytes with a clean, non-zero `key` word (the same
+    ///         claim gate {isFalsified} applies, so it never disagrees with it); never reverts. Does not (cannot) check
+    ///         that `key` is a key anyone controls.
     function validateClaim(bytes calldata claimParams) external pure returns (bool) {
         if (claimParams.length != 64) return false;
         uint256 w = uint256(bytes32(claimParams[0:32]));

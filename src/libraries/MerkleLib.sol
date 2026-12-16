@@ -14,15 +14,18 @@ library MerkleLib {
         return keccak256(bytes.concat(bytes1(0x00), data));
     }
 
+    /// @notice `keccak256(0x01 ++ min(a, b) ++ max(a, b))`: the inner node over two children, order-independent.
+    function nodeHash(bytes32 a, bytes32 b) internal pure returns (bytes32) {
+        return
+            a < b ? keccak256(bytes.concat(bytes1(0x01), a, b)) : keccak256(bytes.concat(bytes1(0x01), b, a));
+    }
+
     /// @notice Verify `leaf` (already passed through {leafHash}) against `root`. An empty proof means `root == leaf`.
     function verify(bytes32[] memory proof, bytes32 root, bytes32 leaf) internal pure returns (bool) {
         if (proof.length > MAX_DEPTH) return false;
         bytes32 h = leaf;
         for (uint256 i; i < proof.length; ++i) {
-            bytes32 p = proof[i];
-            h = h < p
-                ? keccak256(bytes.concat(bytes1(0x01), h, p))
-                : keccak256(bytes.concat(bytes1(0x01), p, h));
+            h = nodeHash(h, proof[i]);
         }
         return h == root;
     }
