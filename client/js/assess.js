@@ -47,6 +47,28 @@ export const FLAGS = deepFreeze({
   CHALLENGED: { level: 'info', badge: 'CHALLENGED' },
 });
 
+/** Badge level of each severity in the table: the badge's `bad` / `warn` / `ok` are exactly the table's red / amber / info. */
+export const BADGE_LEVEL = Object.freeze({ red: 'bad', amber: 'warn', info: 'ok' });
+
+/** A live drawdown of at least this many basis points of principal (10%) is red, anything below it amber. */
+export const DRAWDOWN_RED_BPS = 1000n;
+
+/** Severity of a drawdown: the one dynamic entry of the table. */
+export function drawdownLevel(bps) {
+  return bps >= DRAWDOWN_RED_BPS ? 'red' : 'amber';
+}
+
+/**
+ * Severity ('red' | 'amber' | 'info') of a flag code, in one place for everything that colours a flag: the full client's
+ * chips and banners (views.js) and the badge (badge.js). `level` is the flag's own level when it carries one (assessBond
+ * and assessRegistry always set it; DRAWDOWN's is dynamic); otherwise the table decides. A code the table does not know is
+ * at least amber, never silent. The chip class `chip-<severity>` and the banner class `banner-<severity>` use these names.
+ */
+export function severityOf(code, level) {
+  if (level === 'red' || level === 'amber' || level === 'info') return level;
+  return (Object.prototype.hasOwnProperty.call(FLAGS, code) && FLAGS[code].level) || 'amber';
+}
+
 /** Build a flag. The code MUST be in FLAGS; the severity defaults to the table's (DRAWDOWN passes its own). */
 function flag(code, text, level = FLAGS[code] && FLAGS[code].level) {
   if (!FLAGS[code]) throw new Error('flag code not in the severity table: ' + code);
@@ -89,16 +111,16 @@ export function assessBond(tiers, chainId, view) {
   } else {
     verifier = classifyVerifier(tiers, verifierCode.hash);
     if (!verifier.known) flags.push(flag('UNAUDITED_VERIFIER', MSG.UNAUDITED_VERIFIER));
-    else {
-      if (!verifier.entry.audited) flags.push(flag('VERIFIER_AUDIT_PENDING', `Known verifier "${verifier.entry.name}" (independent audit: pending)`));
-      // Risk class: the hardcoded per-claimKind defaults plus whatever tiers.json adds (never fewer; see tiers.js).
-      const risk = effectiveRisk(verifier.entry);
-      if (risk.insiderProvable) {
-        flags.push(flag('INSIDER_PROVABLE', 'INSIDER-PROVABLE: the holder of the key or secret, including the claimant through a burner address, can falsify this bond. Self-slashing costs the protocol fee and the burned tranche, so this is a commitment device with a public cost, not a market-priced guarantee.'));
-      }
-      if (risk.flipContestable) {
-        flags.push(flag('FLIP_CONTESTABLE', 'FLIP-CONTESTABLE (spot predicate): this checks the CURRENT block only and can be flipped by anyone who can move the target value for one block (flash loan, donation). It proves nothing about history.'));
-      }
+    else if (!verifier.entry.audited) flags.push(flag('VERIFIER_AUDIT_PENDING', `Known verifier "${verifier.entry.name}" (independent audit: pending)`));
+    // Risk class: a property of the code the client hashed itself. The four Phase-1 codehashes are hardcoded (phase1.js), so
+    // a tiers.json that omits or mislabels the entry, or lists no entry at all, cannot take the flag away; whatever it
+    // adds on top is added (never fewer; see tiers.js effectiveRisk).
+    const risk = effectiveRisk({ ...(verifier.entry || {}), codehash: verifierCode.hash });
+    if (risk.insiderProvable) {
+      flags.push(flag('INSIDER_PROVABLE', 'INSIDER-PROVABLE: the holder of the key or secret, including the claimant through a burner address, can falsify this bond. Self-slashing costs the protocol fee and the burned tranche, so this is a commitment device with a public cost, not a market-priced guarantee.'));
+    }
+    if (risk.flipContestable) {
+      flags.push(flag('FLIP_CONTESTABLE', 'FLIP-CONTESTABLE (spot predicate): this checks the CURRENT block only and can be flipped by anyone who can move the target value for one block (flash loan, donation). It proves nothing about history.'));
     }
     if (verifierCode.hash !== String(bond.verifierCodehash).toLowerCase()) {
       flags.push(flag('VERIFIER_CHANGED', `${MSG.VERIFIER_CHANGED}: stored ${shortHex(bond.verifierCodehash, 10, 6)}, current ${shortHex(verifierCode.hash, 10, 6)}`));
@@ -134,7 +156,7 @@ export function assessBond(tiers, chainId, view) {
   if (open && !metrics.liveKnown) flags.push(flag('VAULT_VIEW_FAILED', 'VAULT VALUE UNAVAILABLE - the vault reverted on convertToAssets; slashable value unknown'));
   if (metrics.drawdownBps !== null) {
     const pct = formatRatio(metrics.drawdownBps, 100n, 2) + '%';
-    flags.push(flag('DRAWDOWN', `DRAWDOWN: live slashable value is ${pct} below nominal principal`, metrics.drawdownBps >= 1000n ? 'red' : 'amber'));
+    flags.push(flag('DRAWDOWN', `DRAWDOWN: live slashable value is ${pct} below nominal principal`, drawdownLevel(metrics.drawdownBps)));
   }
   if (view.challenged) flags.push(flag('CHALLENGED', 'CHALLENGED: a hunter commit is inside its reveal window'));
   if (view.tokenProblem) flags.push(flag('TOKEN_METADATA', view.tokenProblem));

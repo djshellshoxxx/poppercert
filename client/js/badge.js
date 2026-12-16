@@ -20,8 +20,8 @@ import { el, setChildren, localLink } from './dom.js';
 import { RpcClient } from './rpc.js';
 import { RegistryReader, describeFailure } from './registry.js';
 import { Sources, SourceDisagreement, assessConnection, hostKey } from './sources.js';
-import { loadTiers, classifyRpcTrust } from './tiers.js';
-import { assessRegistry, assessBond, FLAGS } from './assess.js';
+import { loadTiers, classifyRpcTrust, claimKindForCodehash } from './tiers.js';
+import { assessRegistry, assessBond, FLAGS, BADGE_LEVEL, severityOf, drawdownLevel } from './assess.js';
 import { validateSettings, paramsFromLocation, loadSaved } from './config.js';
 import { compactUnits, formatDays, parseBondId, sanitizeText } from './format.js';
 import { shortAddress, toChecksumAddress } from './address.js';
@@ -36,11 +36,14 @@ const ZERO_ADMIN = 'registry: 0 admin keys (verifier/vault not covered)';
 /** Is this connection reason "the RPCs came from the link"? (reasons carry a code; the text is a fallback) */
 const isLinkReason = (r) => r.code === 'RPC_FROM_LINK' || /^RPCs come from the link/.test(r.text || '');
 
-/** Badge level of one assess flag: its own `level` if it has one, else the severity table's (assess.js FLAGS). */
+/**
+ * Badge level of one assess flag: its severity from the shared table (assess.js severityOf: the flag's own `level` if it has
+ * one, else the table's; the full client's chips read the very same function) mapped to the badge's words (BADGE_LEVEL).
+ * A bare DRAWDOWN code is dynamic: red from 10% (assess.js drawdownLevel).
+ */
 function flagLevel(f, view) {
-  const lvl = f.level || (FLAGS[f.code] && FLAGS[f.code].level) || 'amber'; // a code the table does not know is at least a warning
-  if (!f.level && f.code === 'DRAWDOWN' && view.metrics && view.metrics.drawdownBps >= 1000n) return 'bad';
-  return lvl === 'red' ? 'bad' : lvl === 'amber' ? 'warn' : 'ok';
+  const dynamic = !f.level && f.code === 'DRAWDOWN' && view.metrics && typeof view.metrics.drawdownBps === 'bigint' ? drawdownLevel(view.metrics.drawdownBps) : undefined;
+  return BADGE_LEVEL[severityOf(f.code, f.level || dynamic)];
 }
 
 /** Relative link to this client's bond view (never a hosted URL). */
@@ -176,11 +179,7 @@ async function run() {
     });
     const source = { conn, hosts, chainId: info.chainId, registry: value.registry, block: info.block.number };
     if (info.agreement.level === 'red') return show('badge: RPC SOURCES DISAGREE - nothing is shown', 'bad', sourceLine(source), link, bondId);
-    const kindOf = (h) => {
-      const e = tiers.verifiers.find((x) => x.codehash === h);
-      return e ? e.claimKind : null;
-    };
-    const [view] = await sources.loadBonds([bondId], { claimKindOf: kindOf });
+    const [view] = await sources.loadBonds([bondId], { claimKindOf: (h) => claimKindForCodehash(tiers, h) });
     if (view.bond && view.bond.state !== STATE.NONE) view.assess = assessBond(tiers, info.chainId, view);
     const b = badgeFor({ regAssess, view, bondId, source });
     show(b.text, b.level, b.detail, link, bondId);

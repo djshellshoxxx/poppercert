@@ -1,7 +1,7 @@
 // fake-node.js - scripted fake JSON-RPC node for the client tests (answers eth_chainId, eth_getBlockByNumber,
 // eth_getCode and eth_call by (to, selector)). TEST ONLY.
 import { encode, selector } from '../../js/abi.js';
-import { REGISTRY_ABI, VERIFIER_ABI } from '../../js/registry-abi.js';
+import { REGISTRY_ABI, VERIFIER_ABI, VAULT_ABI, TOKEN_ABI } from '../../js/registry-abi.js';
 import { bytesToHex } from '../../js/bytes.js';
 import { RpcClient } from '../../js/rpc.js';
 
@@ -25,9 +25,11 @@ export function word(v) {
  * makes pinned-block reads fail ("header not found"); `validate` = 'true' | 'false' | 'revert' | 'error' for
  * validateClaim; `bondOverrides` patch the bond struct (every id); `bondOverridesById` {"2": {...}} patch one id only. `blockOf(n, tag)` replaces the whole block object an
  * eth_getBlockByNumber answers with (return null for "no such block"); `consts` patch the registry-level values
- * (bondCount, feeSink, minDeposit, maxDeposit).
+ * (bondCount, feeSink, minDeposit, maxDeposit). `failCalls` / `revertCalls` are lists of function names (registry, vault, token or verifier):
+ * every eth_call to that function answers with a node-side RPC error ("upstream timeout", a transient failure that says nothing about the
+ * chain) or with a revert (the EVM's own deterministic answer), respectively.
  */
-export function fakeNode({ decimals, symbol, assetReverts = false, vaultAsset = ASSET, codeFails = false, latestOnly = false, validate = 'true', bondOverrides = {}, bondOverridesById = {}, latest = 5n, hashOf = defaultHash, chainIdHex = '0x7a69', url = 'https://rpc.example', timestamp = 100 + 86400 * 3, registryCode = '0x6001600101', blockOf = null, consts = {} }) {
+export function fakeNode({ decimals, symbol, assetReverts = false, vaultAsset = ASSET, codeFails = false, latestOnly = false, validate = 'true', bondOverrides = {}, bondOverridesById = {}, latest = 5n, hashOf = defaultHash, chainIdHex = '0x7a69', url = 'https://rpc.example', timestamp = 100 + 86400 * 3, registryCode = '0x6001600101', blockOf = null, consts = {}, failCalls = [], revertCalls = [] }) {
   const K = { bondCount: 1, feeSink: 7, minDeposit: 10n ** 15n, maxDeposit: 10n ** 18n, ...consts };
   const blobFor = (id) => bytesToHex(encode(getBond.outputs, [{
     claimant: '0x' + '01'.repeat(20), state: 1n, createdAt: 100n, unbondReadyAt: 0n, unbondingPeriod: 1209600n, holdUntil: 0n,
@@ -38,6 +40,13 @@ export function fakeNode({ decimals, symbol, assetReverts = false, vaultAsset = 
     ...(bondOverridesById[String(id)] || {}),
   }]));
   const sel = (name, abi = REGISTRY_ABI) => abi.find((f) => f.name === name);
+  const selectorsOf = (names) => new Set(names.map((n) => {
+    const f = [REGISTRY_ABI, VERIFIER_ABI, VAULT_ABI, TOKEN_ABI].map((abi) => abi.find((i) => i.type === 'function' && i.name === n)).find(Boolean);
+    if (!f) throw new Error('fake node: unknown function ' + n);
+    return selector(f);
+  }));
+  const failSel = selectorsOf(failCalls);
+  const revertSel = selectorsOf(revertCalls);
   const fetch = async (url, init) => {
     const reqs = JSON.parse(init.body);
     const handle = (r) => {
@@ -54,6 +63,8 @@ export function fakeNode({ decimals, symbol, assetReverts = false, vaultAsset = 
       if (latestOnly && r.params[1] !== 'latest') return { jsonrpc: '2.0', id: r.id, error: { code: -32000, message: 'header not found' } };
       const { to, data } = r.params[0];
       const s = data.slice(0, 10);
+      if (failSel.has(s)) return { jsonrpc: '2.0', id: r.id, error: { code: -32000, message: 'upstream timeout' } };
+      if (revertSel.has(s)) return err('execution reverted');
       if (to === REG) {
         if (s === encodeSel(sel('bondCount'))) return ok(word(K.bondCount));
         if (s === encodeSel(sel('getBond'))) return ok(blobFor(BigInt('0x' + data.slice(10, 74))));

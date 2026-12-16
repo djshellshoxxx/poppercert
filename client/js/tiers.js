@@ -4,6 +4,7 @@
 
 import { isHexN } from './bytes.js';
 import { parseAddress } from './address.js';
+import { PHASE1_BY_CODEHASH } from './phase1.js';
 
 /** Thrown when tiers.json is malformed. Callers fail closed (treat everything as unknown). */
 export class TiersError extends Error {
@@ -18,11 +19,28 @@ export const EMPTY_TIERS = Object.freeze({ version: 1, registries: [], verifiers
 /** How the client decodes claimParams for a verifier (js/claims.js). tiers.json is NON-AUTHORITATIVE: this only picks a decoder. */
 export const CLAIM_KINDS = Object.freeze(['canary', 'keyCompromise', 'signedRelease', 'onChainInvariant']);
 
+const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+
 /**
- * Risk class of each Phase-1 claim kind, HARDCODED in the client. tiers.json can only ADD a risk flag to an entry, never
- * take one away: the file is hosted next to the page, so whoever hosts it could otherwise hide the chip by omitting (or
- * setting to false) the flag. Canary / key compromise / signed release can be falsified by whoever holds the secret or
- * key (including the claimant through a burner address); the on-chain invariant is a current-block spot predicate.
+ * The hardcoded record of a Phase-1 verifier (js/phase1.js, generated from the forge build and re-checked by
+ * `tools/verifier-codehashes.mjs --check`) for a runtime codehash, or null. This is the AUTHORITATIVE source of a Phase-1
+ * verifier's risk class and claim decoder: it is keyed by the codehash the client computed itself, never by anything the
+ * (host-controlled, non-authoritative) tiers.json says about the entry.
+ * @returns {{name: string, claimKind: string, insiderProvable: boolean, flipContestable: boolean}|null}
+ */
+export function phase1Verifier(codehash) {
+  if (typeof codehash !== 'string') return null;
+  const h = codehash.toLowerCase();
+  return hasOwn(PHASE1_BY_CODEHASH, h) ? PHASE1_BY_CODEHASH[h] : null;
+}
+
+/**
+ * Risk class per claim kind, for verifiers that are NOT one of the four hardcoded Phase-1 codehashes (a redeployed or
+ * forked verifier an operator lists in tiers.json with a `claimKind`): a convenience default that, like everything from
+ * tiers.json, can only ADD a flag. For the four Phase-1 verifiers themselves the table in phase1.js decides and the
+ * entry's `claimKind` is not consulted at all (a missing or lying `claimKind` cannot change anything). Canary / key
+ * compromise / signed release can be falsified by whoever holds the secret or key (including the claimant through a
+ * burner address); the on-chain invariant is a current-block spot predicate.
  */
 export const RISK_DEFAULTS = Object.freeze({
   canary: Object.freeze({ insiderProvable: true, flipContestable: false }),
@@ -32,13 +50,31 @@ export const RISK_DEFAULTS = Object.freeze({
 });
 
 /**
- * Effective risk flags of a verifier entry: the hardcoded per-claimKind defaults OR what the (non-authoritative)
- * tiers.json entry says. Never fewer flags than the defaults. Safe on entries that did not go through parseTiers.
+ * Effective risk flags of a verifier entry: the hardcoded class of its CODEHASH if it is one of the four Phase-1 verifiers
+ * (else the per-`claimKind` defaults) OR what the (non-authoritative) tiers.json entry says. Never fewer flags than the
+ * hardcoded ones, whatever the entry's flags or `claimKind` say. Safe on entries that did not go through parseTiers.
+ * @param {{codehash?: string, claimKind?: string|null, insiderProvable?: boolean, flipContestable?: boolean}|null} entry
  * @returns {{insiderProvable: boolean, flipContestable: boolean}}
  */
 export function effectiveRisk(entry) {
-  const d = (entry && Object.prototype.hasOwnProperty.call(RISK_DEFAULTS, entry.claimKind) && RISK_DEFAULTS[entry.claimKind]) || { insiderProvable: false, flipContestable: false };
+  const none = { insiderProvable: false, flipContestable: false };
+  const fixed = entry ? phase1Verifier(entry.codehash) : null;
+  const d = fixed || (entry && hasOwn(RISK_DEFAULTS, entry.claimKind) && RISK_DEFAULTS[entry.claimKind]) || none;
   return { insiderProvable: !!(entry && entry.insiderProvable) || d.insiderProvable, flipContestable: !!(entry && entry.flipContestable) || d.flipContestable };
+}
+
+/**
+ * Which claimParams decoder / validateClaim check applies to a verifier with this codehash: the hardcoded kind for the four
+ * Phase-1 verifiers (even when tiers.json omits or mislabels the entry, or does not list it at all), else the tiers.json
+ * entry's `claimKind`, else null. A decoder picked by tiers.json alone could otherwise switch off the claim flags
+ * (CLAIM_INVALID, CLAIM_TARGET_CHANGED, ...) by leaving the kind out.
+ */
+export function claimKindForCodehash(tiers, codehash) {
+  const fixed = phase1Verifier(codehash);
+  if (fixed) return fixed.claimKind;
+  const h = String(codehash).toLowerCase();
+  const e = tiers.verifiers.find((x) => x.codehash === h);
+  return e ? e.claimKind : null;
 }
 
 export const MSG = Object.freeze({

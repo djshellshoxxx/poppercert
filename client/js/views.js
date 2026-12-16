@@ -8,7 +8,7 @@ import {
 } from './format.js';
 import { toChecksumAddress, shortAddress, isAddress } from './address.js';
 import { REGISTRY_ABI } from './registry-abi.js';
-import { assessBond } from './assess.js';
+import { assessBond, severityOf, drawdownLevel } from './assess.js';
 import { effectiveRisk } from './tiers.js';
 import { STATE, stateName } from './metrics.js';
 import { describeFailure } from './registry.js';
@@ -22,6 +22,25 @@ export const PAGE_SIZE = 10;
 
 const addr = (a) => (isAddress(a) ? toChecksumAddress(a) : String(a));
 
+/**
+ * A chip for an assess flag. Its level is the flag's severity from the one shared table (assess.js severityOf, the same
+ * function the badge reads), never a literal in this file, so a flag can not be amber here and red (or info) in the badge.
+ * `level` is the flag's own level where it has one (DRAWDOWN is dynamic). Chips that are not flags (state, hunt results,
+ * load errors) are built with chip() directly.
+ */
+const flagChip = (code, text, level) => chip(text, severityOf(code, level));
+
+/** Chips of the bond list's "Flags" column: [flag code, label], in this order, each at the severity of the flag the bond actually carries. */
+const LIST_FLAG_CHIPS = [
+  ['CHALLENGED', 'CHALLENGED'],
+  ['VERIFIER_CHANGED', 'VERIFIER CHANGED'],
+  ['CLAIM_INVALID', 'CLAIM INVALID'],
+  ['CLAIM_TARGET_CHANGED', 'CLAIM TARGET CHANGED'],
+  ['CLAIM_UNVALIDATED', 'CLAIM UNVALIDATED'],
+  ['CLAIM_UNDECODED', 'CLAIM NOT DECODED'],
+  ['TOKEN_METADATA', 'TOKEN META'],
+];
+
 /** Amount of the bond's collateral asset: symbol only if it passed the allow-list, asset address unless the vault is listed. */
 function amount(view, v) {
   return amountText(view.token, v, !!(view.assess && view.assess.vault.known));
@@ -33,14 +52,14 @@ function chipCaveat(entry) {
 }
 
 /**
- * INSIDER-PROVABLE / FLIP-CONTESTABLE chips of a known verifier: the client's hardcoded per-claimKind defaults plus any
- * flags tiers.json adds (it can never remove one; see tiers.js effectiveRisk).
+ * INSIDER-PROVABLE / FLIP-CONTESTABLE chips of a known verifier: the client's hardcoded risk class of its codehash (js/phase1.js)
+ * plus any flags tiers.json adds (it can never remove one; see tiers.js effectiveRisk).
  */
 function riskChips(entry) {
   const out = [];
   const risk = entry ? effectiveRisk(entry) : { insiderProvable: false, flipContestable: false };
-  if (risk.insiderProvable) out.push(chip('INSIDER-PROVABLE', 'amber'));
-  if (risk.flipContestable) out.push(chip('FLIP-CONTESTABLE (spot predicate)', 'amber'));
+  if (risk.insiderProvable) out.push(flagChip('INSIDER_PROVABLE', 'INSIDER-PROVABLE'));
+  if (risk.flipContestable) out.push(flagChip('FLIP_CONTESTABLE', 'FLIP-CONTESTABLE (spot predicate)'));
   return out.flatMap((c) => [c, ' ']);
 }
 
@@ -56,18 +75,18 @@ function codeId(view) {
 
 function verifierCell(view) {
   const a = view.assess;
-  if (view.verifierCode === null || view.verifierCode === undefined) return el('span', {}, chip('CODE UNAVAILABLE', 'amber'), ' retry');
-  if (view.verifierCode.size === 0) return chip('NO CODE', 'red');
-  if (!a.verifier.known) return el('span', {}, chip('UNAUDITED', 'red'), codeId(view));
+  if (view.verifierCode === null || view.verifierCode === undefined) return el('span', {}, flagChip('VERIFIER_CODE_UNAVAILABLE', 'CODE UNAVAILABLE'), ' retry');
+  if (view.verifierCode.size === 0) return flagChip('NO_VERIFIER_CODE', 'NO CODE');
+  if (!a.verifier.known) return el('span', {}, flagChip('UNAUDITED_VERIFIER', 'UNAUDITED'), codeId(view));
   const e = a.verifier.entry;
   return el('span', {}, chip(e.audited ? 'AUDITED' : 'KNOWN', 'ok'), ' ' + tierName(e), el('br'), riskChips(e), el('div', { class: 'muted', text: chipCaveat(e) }), codeId(view));
 }
 
 function vaultCell(view) {
   const a = view.assess;
-  if (view.vaultCode === null || view.vaultCode === undefined) return el('span', {}, chip('CODE UNAVAILABLE', 'amber'), ' retry');
-  if (view.vaultCode.size === 0) return chip('NO CODE', 'red');
-  if (!a.vault.known) return chip('UNVETTED', 'amber');
+  if (view.vaultCode === null || view.vaultCode === undefined) return el('span', {}, flagChip('VAULT_CODE_UNAVAILABLE', 'CODE UNAVAILABLE'), ' retry');
+  if (view.vaultCode.size === 0) return flagChip('NO_VAULT_CODE', 'NO CODE');
+  if (!a.vault.known) return flagChip('UNVETTED_VAULT', 'UNVETTED');
   return el('span', {}, chip(a.vault.entry.audited ? 'AUDITED' : 'KNOWN', 'ok'), ' ' + tierName(a.vault.entry));
 }
 
@@ -75,9 +94,9 @@ function liveCell(view) {
   const b = view.bond;
   if (b.state !== STATE.ACTIVE && b.state !== STATE.UNBONDING) return '-';
   const sl = view.slashable;
-  if (!sl || !sl.ok) return chip('UNAVAILABLE', 'red'); // VAULT_VIEW_FAILED is red in the severity table (assess.js)
+  if (!sl || !sl.ok) return flagChip('VAULT_VIEW_FAILED', 'UNAVAILABLE');
   const bits = [amount(view, sl.assets)];
-  if (view.metrics.drawdownBps !== null) bits.push(' ', chip('DRAWDOWN -' + formatPercent(view.metrics.drawdownBps, 10000n), view.metrics.drawdownBps >= 1000n ? 'red' : 'amber'));
+  if (view.metrics.drawdownBps !== null) bits.push(' ', flagChip('DRAWDOWN', 'DRAWDOWN -' + formatPercent(view.metrics.drawdownBps, 10000n), drawdownLevel(view.metrics.drawdownBps)));
   return el('span', {}, bits);
 }
 
@@ -132,14 +151,10 @@ export function renderList(ctx, views, page, pages, count) {
     if (!v.bond) return el('tr', {}, idCell, el('td', { colspan: 10 }, chip('ERROR', 'red'), ' ' + v.errors.join('; ')));
     if (v.bond.state === STATE.NONE) return el('tr', {}, idCell, el('td', { colspan: 10, text: 'does not exist (state NONE)' }));
     const b = v.bond;
-    const flags = [];
-    if (v.challenged) flags.push(chip('CHALLENGED', 'amber'));
-    if (v.assess.flags.some((f) => f.code === 'VERIFIER_CHANGED')) flags.push(chip('VERIFIER CHANGED', 'red'));
-    if (v.assess.flags.some((f) => f.code === 'CLAIM_INVALID')) flags.push(chip('CLAIM INVALID', 'red'));
-    if (v.assess.flags.some((f) => f.code === 'CLAIM_TARGET_CHANGED')) flags.push(chip('CLAIM TARGET CHANGED', 'red'));
-    if (v.assess.flags.some((f) => f.code === 'CLAIM_UNVALIDATED')) flags.push(chip('CLAIM UNVALIDATED', 'amber'));
-    if (v.assess.flags.some((f) => f.code === 'CLAIM_UNDECODED')) flags.push(chip('CLAIM NOT DECODED', 'amber'));
-    if (v.tokenProblem) flags.push(chip('TOKEN META', 'amber'));
+    const flags = LIST_FLAG_CHIPS.flatMap(([code, label]) => {
+      const f = v.assess.flags.find((x) => x.code === code);
+      return f ? [flagChip(code, label, f.level)] : [];
+    });
     return el('tr', {},
       idCell,
       el('td', {}, chip(stateName(b.state), b.state === STATE.ACTIVE ? 'ok' : b.state === STATE.FALSIFIED ? 'red' : 'info')),
@@ -235,7 +250,7 @@ function verifierSection(ctx, view) {
     const risks = riskChips(e);
     if (risks.length) add('Risk class', risks);
   } else {
-    add('Tier label', code && code.size > 0 ? chip('UNAUDITED', 'red') : chip('NO CODE / UNAVAILABLE', code ? 'red' : 'amber'));
+    add('Tier label', code && code.size > 0 ? flagChip('UNAUDITED_VERIFIER', 'UNAUDITED') : flagChip(code ? 'NO_VERIFIER_CODE' : 'VERIFIER_CODE_UNAVAILABLE', 'NO CODE / UNAVAILABLE'));
   }
   sec.append(el('dl', { class: 'summary' }, rows));
   if (view.claim) sec.append(claimBlock(view.claim));
@@ -248,7 +263,7 @@ function claimBlock(claim) {
   const v = claim.validated;
   out.append(el('p', {},
     el('strong', { text: 'validateClaim(claimParams) on the verifier: ' }),
-    v === true ? chip('VALID', 'ok') : v === false ? chip('REJECTED', 'red') : chip('UNKNOWN', 'amber'),
+    v === true ? chip('VALID', 'ok') : v === false ? flagChip('CLAIM_INVALID', 'REJECTED') : flagChip('CLAIM_UNVALIDATED', 'UNKNOWN'),
     claim.validateError ? ' ' + claim.validateError : '',
   ));
   if (claim.decoded && claim.decoded.ok) {
@@ -256,10 +271,10 @@ function claimBlock(claim) {
     const caveat = claimCaveat(claim.kind);
     if (caveat) out.append(el('p', { class: 'muted', text: caveat }));
     if (claim.targetCodeMatches !== null && claim.targetCodeMatches !== undefined) {
-      out.append(el('p', {}, el('strong', { text: 'Target code today: ' }), claim.targetCodeMatches ? chip('MATCHES the pinned codehash', 'ok') : chip('DIFFERS from the pinned codehash', 'red')));
+      out.append(el('p', {}, el('strong', { text: 'Target code today: ' }), claim.targetCodeMatches ? chip('MATCHES the pinned codehash', 'ok') : flagChip('CLAIM_TARGET_CHANGED', 'DIFFERS from the pinned codehash')));
     }
   } else {
-    out.append(el('p', {}, chip('NOT DECODED', 'amber'), ' ' + (claim.decoded ? claim.decoded.error : 'no decoder')));
+    out.append(el('p', {}, flagChip('CLAIM_UNDECODED', 'NOT DECODED'), ' ' + (claim.decoded ? claim.decoded.error : 'no decoder')));
   }
   return out;
 }
@@ -281,7 +296,7 @@ export function renderDetail(ctx, view) {
 
   const kv = [];
   const add = (k, ...v) => kv.push(el('div', { class: 'kv' }, el('dt', { text: k }), el('dd', {}, v)));
-  add('State', chip(m.state, b.state === STATE.ACTIVE ? 'ok' : b.state === STATE.FALSIFIED ? 'red' : 'info'), view.challenged ? ' ' : '', view.challenged ? chip('CHALLENGED', 'amber') : '');
+  add('State', chip(m.state, b.state === STATE.ACTIVE ? 'ok' : b.state === STATE.FALSIFIED ? 'red' : 'info'), view.challenged ? ' ' : '', view.challenged ? flagChip('CHALLENGED', 'CHALLENGED') : '');
   add('Bonded (principal)', amount(view, b.principalAssets), view.assess.vault.known ? '' : el('div', { class: 'muted', text: 'Principal is booked at the vault\'s own convertToAssets(shares received); a vault that misreports can inflate it. This vault is not in tiers.json.' }));
   add('Live slashable value', liveCell(view));
   add('Days unbroken', unbrokenCell(view), el('div', { class: 'muted', text: m.unbrokenLabel }));

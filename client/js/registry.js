@@ -28,6 +28,18 @@ export function describeFailure(e) {
   return sanitizeLine(e && e.message ? e.message : String(e), 120);
 }
 
+/**
+ * Did this read fail for a reason that says nothing about the chain? A timeout, network or HTTP failure, an oversized or
+ * malformed JSON-RPC envelope, or a node-side error ("rate limited", "header not found") is TRANSIENT: the value is unknown,
+ * not different. An EVM revert is the node's own deterministic answer to the call, and a return value that does not decode
+ * is an answer too; two honest nodes at the same block give the same one, so a difference there is a real disagreement.
+ * The cross-check (sources.js) treats a transient failure as "could not cross-check" (amber) and only answers that differ
+ * as a lie (red).
+ */
+export function isTransientError(e) {
+  return e instanceof RpcError && e.kind !== 'revert';
+}
+
 /** keccak-256 of runtime code returned by eth_getCode, computed here. Returns {hash, size}. */
 export function hashCode(codeHex) {
   if (!isHex(codeHex)) throw new RpcError('shape', 'code is not hex');
@@ -73,13 +85,13 @@ export class RegistryReader {
     this._tokens = new Map();
   }
 
-  /** Decode one batched eth_call result using `fn`. Returns {ok, value} | {ok:false, error}. */
+  /** Decode one batched eth_call result using `fn`. Returns {ok, value} | {ok:false, error, transient}. */
   _decoded(fn, r) {
-    if (!r.ok) return { ok: false, error: describeFailure(r.error) };
+    if (!r.ok) return { ok: false, error: describeFailure(r.error), transient: isTransientError(r.error) };
     try {
       return { ok: true, value: decodeOutputs(fn, r.data) };
     } catch (e) {
-      return { ok: false, error: describeFailure(e) };
+      return { ok: false, error: describeFailure(e), transient: false };
     }
   }
 
@@ -122,12 +134,17 @@ export class RegistryReader {
     const [count, maturity, window_, sink, minDep, maxDep] = await this._many(
       ['bondCount', 'COMMIT_MATURITY', 'REVEAL_WINDOW', 'FEE_SINK', 'MIN_COMMIT_DEPOSIT', 'MAX_COMMIT_DEPOSIT'].map((n) => ({ to: this.registry, fn: fnOf(REGISTRY_ABI, n) })),
     );
+    // Constants whose read failed with a transport / RPC error (not a revert): unknown, so a cross-check cannot compare them.
+    const unreadable = Object.entries({ bondCount: count, commitMaturity: maturity, revealWindow: window_, feeSink: sink, minCommitDeposit: minDep, maxCommitDeposit: maxDep })
+      .filter(([, r]) => !r.ok && r.transient)
+      .map(([k]) => k);
     return {
       chainId,
       block: this.block,
       tag: this.tag,
       pinned: this.tag !== 'latest',
       registryCode,
+      unreadable,
       bondCount: count.ok ? count.value[0] : null,
       bondCountError: count.ok ? null : count.error,
       commitMaturity: maturity.ok ? maturity.value[0] : null,
@@ -170,15 +187,18 @@ export class RegistryReader {
    * (vault, pinned asset) -> {asset, vaultAsset, decimals, symbol, symbolRaw, problem}. `asset` is the asset PINNED in
    * the bond at creation (bond.asset); `vault.asset()` is read only to detect a vault that now answers differently.
    * `symbol` is non-null only if it passes the display allow-list (format.js safeSymbol); `symbolRaw` is the unmodified
-   * answer (bounded), kept for escaped display. Tolerates reverting / non-standard tokens.
+   * answer (bounded), kept for escaped display. Tolerates reverting / non-standard tokens. `transient` is true when any of
+   * the reads failed with a transport / RPC error (see isTransientError), so the token data may be incomplete for a reason
+   * that says nothing about the token.
    */
   async tokenInfo(vault, pinnedAsset = null) {
     const pinned = pinnedAsset && /^0x[0-9a-f]{40}$/i.test(pinnedAsset) ? pinnedAsset.toLowerCase() : null;
     const key = vault.toLowerCase() + ':' + (pinned || '-');
     if (this._tokens.has(key)) return this._tokens.get(key);
-    const info = { asset: pinned, vaultAsset: null, decimals: null, symbol: null, symbolRaw: null, problem: null };
+    const info = { asset: pinned, vaultAsset: null, decimals: null, symbol: null, symbolRaw: null, problem: null, transient: false };
     const [a] = await this._many([{ to: vault.toLowerCase(), fn: fnOf(VAULT_ABI, 'asset') }]);
     const problems = [];
+    if (!a.ok && a.transient) info.transient = true;
     if (a.ok) {
       info.vaultAsset = a.value[0];
       if (info.asset === null) info.asset = info.vaultAsset;
@@ -196,6 +216,7 @@ export class RegistryReader {
       this.tag,
     );
     const [dec, sym] = rs;
+    if ((!dec.ok && isTransientError(dec.error)) || (!sym.ok && isTransientError(sym.error))) info.transient = true;
     if (dec.ok) {
       try {
         const d = Number(decodeOutputs(fnOf(TOKEN_ABI, 'decimals'), dec.data)[0]);
@@ -241,7 +262,9 @@ export class RegistryReader {
     const res = await this._many(specs);
     const views = ids.map((id, i) => {
       const [b, scs, slash, ch] = res.slice(i * 4, i * 4 + 4);
-      const v = { id, bond: b.ok ? b.value[0] : null, scs: scs.ok ? scs.value[0] : null, slashable: null, challenged: ch.ok ? ch.value[0] : null, errors: [] };
+      const v = { id, bond: b.ok ? b.value[0] : null, scs: scs.ok ? scs.value[0] : null, slashable: null, challenged: ch.ok ? ch.value[0] : null, errors: [], transient: [] };
+      // `transient` names the reads that failed with a transport / RPC error: unknown, not different (see sources.js compareViews).
+      for (const [name, r] of [['getBond', b], ['survivalCapitalSeconds', scs], ['slashableAssets', slash], ['isChallenged', ch]]) if (!r.ok && r.transient) v.transient.push(name);
       if (!b.ok) v.errors.push('getBond: ' + b.error);
       if (!scs.ok) v.errors.push('survivalCapitalSeconds: ' + scs.error);
       if (slash.ok) v.slashable = { ok: slash.value[0], assets: slash.value[1] };
@@ -259,7 +282,10 @@ export class RegistryReader {
     for (const v of live) {
       v.verifierCode = codes.get(v.bond.verifier.toLowerCase());
       v.vaultCode = codes.get(v.bond.vault.toLowerCase());
+      if (!v.verifierCode) v.transient.push('verifierCode'); // null = the code FETCH failed (see codesFor)
+      if (!v.vaultCode) v.transient.push('vaultCode');
       v.token = await this.tokenInfo(v.bond.vault, v.bond.asset);
+      if (v.token.transient) v.transient.push('token');
       v.tokenProblem = v.token.problem;
       const sl = v.slashable;
       v.metrics = computeMetrics(v.bond, this.block.timestamp, !!(sl && sl.ok), sl ? sl.assets : 0n);
@@ -294,6 +320,7 @@ export class RegistryReader {
         v.claim.validateError = 'validateClaim reverted: ' + describeFailure(r.error);
       } else {
         v.claim.validateError = describeFailure(r.error); // transient: unknown, not "invalid"
+        v.transient.push('claim');
       }
     });
     // OnChainInvariant: does the target still have the code the claim pins?
@@ -303,6 +330,7 @@ export class RegistryReader {
       for (const v of inv) {
         const c = codes.get(v.claim.decoded.target.toLowerCase());
         v.claim.targetCodeMatches = c ? c.hash === v.claim.decoded.targetCodehash.toLowerCase() : null;
+        if (!c && !v.transient.includes('claim')) v.transient.push('claim'); // the target code FETCH failed
       }
     }
   }

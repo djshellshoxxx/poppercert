@@ -6,7 +6,7 @@ import { el, setChildren, chip, banners } from './dom.js';
 import { RpcClient } from './rpc.js';
 import { RegistryReader, describeFailure } from './registry.js';
 import { Sources, SourceDisagreement, assessConnection, hostKey } from './sources.js';
-import { loadTiers, EMPTY_TIERS, classifyRpcTrust } from './tiers.js';
+import { loadTiers, EMPTY_TIERS, classifyRpcTrust, claimKindForCodehash } from './tiers.js';
 import { assessRegistry } from './assess.js';
 import { validateSettings, paramsFromLocation, loadSaved, save, clearSaved } from './config.js';
 import { toChecksumAddress } from './address.js';
@@ -190,7 +190,7 @@ function renderStatus() {
   for (const r of verdict.reasons) if (!flags.some((f) => f.text === r.text)) flags.push({ level: r.level, code: 'CONN', text: r.text });
   const headline = verdict.level === 'green'
     ? '2 independent RPC endpoints, saved by you or allow-listed, agree on headers, registry code and registry constants (bond data is checked per bond when opened); the registry is pinned and recognised; the data is fresh'
-    : verdict.reasons[0].text;
+    : verdict.headline; // the first RED reason when red (never an amber one listed above it), else the first reason
   setChildren($('status'),
     el('p', { class: 'verdict verdict-' + verdict.level, role: 'status' }, chip('CONNECTION: ' + verdict.level.toUpperCase(), verdict.level === 'green' ? 'ok' : verdict.level === 'red' ? 'red' : 'amber'), ' ' + headline),
     inUse,
@@ -217,12 +217,7 @@ function parseRoute() {
 }
 
 function loadOpts() {
-  return {
-    claimKindOf: (hash) => {
-      const e = state.tiers.verifiers.find((v) => v.codehash === hash);
-      return e ? e.claimKind : null;
-    },
-  };
+  return { claimKindOf: (hash) => claimKindForCodehash(state.tiers, hash) };
 }
 
 /**

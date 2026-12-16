@@ -68,9 +68,16 @@ the browser can detect that, so the connection verdict is **amber "single source
 3. registry-level data is cross-checked **at connect time**, so it also covers `#/hunt`, where no bond page is ever
    loaded: chain id, registry runtime code, `bondCount`, `COMMIT_MATURITY`, `REVEAL_WINDOW`, `FEE_SINK`,
    `MIN_COMMIT_DEPOSIT`, `MAX_COMMIT_DEPOSIT` and the full bond-state hash of the **last bond** (if there is one).
-   Any difference is red. A registry code fetch that merely *failed* on one endpoint is not a disagreement: it is
-   amber "not fully cross-checked ... retry". The status line says what was compared: "headers, registry code and
-   registry constants agree, and so does the last bond (#N); bond data is checked per bond when opened";
+   Any difference is red. **Only an answer can be a lie**: a read that *failed* with a transport or RPC error on either
+   endpoint (timeout, HTTP error, malformed envelope, a node-side error such as "rate limited" or "header not found";
+   everything except an EVM revert) says nothing about the chain, so that value is amber "could not cross-check ...
+   retry", never red. This covers the registry code fetch, each registry constant, and every read of the last bond (the
+   bond struct, `survivalCapitalSeconds`, `slashableAssets`, `isChallenged`, the verifier and vault code fetches, the
+   vault's `asset()` and the token's `decimals()` / `symbol()`). An answer that differs is still red, a revert on one
+   endpoint against a value on the other included, and a part that could not be read never hides a difference in a part
+   that was compared. The status line says what was compared: "headers, registry code and registry constants agree, and
+   so does the last bond (#N); bond data is checked per bond when opened" (the last bond is not claimed when part of it
+   could not be read). Per bond, when you open it, the two bond-state hashes must still be identical (point 4);
 4. every other bond is fetched from both when it is opened and compared by a keccak "bond-state hash" over all
    decoded fields, vault values, code hashes and token info; any difference is red `SOURCES DISAGREE` and **nothing
    from either endpoint is shown**;
@@ -85,7 +92,13 @@ The status box starts with `CONNECTION: GREEN | AMBER | RED`. Green only when **
 different hosts with nothing missing from the cross-check, **both endpoints saved by you or allow-listed in
 `tiers.json` `rpcs[]`** (never merely taken from a link), a registry recognised by a **pinned** `tiers.json` entry,
 block-pinned reads, data fresher than five minutes, no `rpcs[]` allow-list violation and no `tiers.json` warning. Everything else is amber or red, with the
-reasons listed. The "Data as of" row shows block number, hash, timestamp and age; data older than five minutes is
+reasons listed in one fixed order (`CONNECTION_REASON_ORDER` in `js/sources.js`): chain mismatch; the registry (code
+unavailable, no code, or not recognised); whether the two endpoints agree (disagree, partly cross-checked, or single
+source); RPCs that came from a link; same host; RPC not on the `rpcs[]` allow-list; not pinned to a block; data age;
+`tiers.json` problem. That is the order of the banners, not an order of severity. The one-line **headline** next to
+`CONNECTION: RED` is the first *red* reason, so an amber reason that happens to be listed earlier (say "code unavailable")
+can never sit above the red one ("sources disagree") that makes the verdict red; for amber it is the first reason. The
+"Data as of" row shows block number, hash, timestamp and age; data older than five minutes is
 `STALE DATA` (amber), and a block time more than two minutes **ahead** of your clock is `AHEAD of your clock`
 (amber; either your clock is wrong or the chain's time is not real time, as on a local anvil that was time-warped).
 
@@ -102,9 +115,13 @@ reasons listed. The "Data as of" row shows block number, hash, timestamp and age
   says nothing about what the verifier or the vault will do;
 * the badge has **no severity table of its own**: `js/assess.js` exports `FLAGS`, the single table of every flag
   (severity and badge wording), and both the full client and the badge read it. Every flag the client shows is written
-  into the badge text at the client's severity (red is `bad`, amber is `warn`), including `CLAIM TARGET CHANGED (bond
-  can no longer be falsified)`, `CLAIM NOT DECODED` and `CLAIM NOT VALIDATED`; only `info` flags (audit pending) are
-  silent. `test/badge.test.js` enumerates the table, and scans `assess.js` for flags that are not in it;
+  into the badge text at the client's severity (red is `bad`, amber is `warn`, info is `ok`), including `CLAIM TARGET
+  CHANGED (bond can no longer be falsified)`, `CLAIM NOT DECODED` and `CLAIM NOT VALIDATED`; only `info` flags (audit
+  pending) are silent. The **chips** of the full client read the same table through the same function (`severityOf` in
+  `js/assess.js`; `views.js` has no severity literal for a flag chip, e.g. `CHALLENGED` is `info` in the page and in the
+  badge, and the 10% drawdown threshold lives in `assess.js` only). `test/badge.test.js` enumerates the table and scans
+  `assess.js` for flags that are not in it; `test/chips.test.js` renders the list and detail views and compares every
+  flag chip with the table and with the badge;
 * an unvetted vault (`UNVETTED VAULT`), a vault whose value cannot be read (`VAULT VALUE UNKNOWN`, red), token
   metadata problems, missing or unreadable code, an unaudited verifier, a rejected claim, `INSIDER-PROVABLE` and
   `FLIP-CONTESTABLE` verifiers and drawdowns are written into the text and never read as clean;
@@ -131,10 +148,14 @@ reasons listed. The "Data as of" row shows block number, hash, timestamp and age
   ADDRESS`) and from code that no pinned entry matches (red `registry not recognised`).
 * Verifier code not in `tiers.json`: red `UNAUDITED VERIFIER - MAY BE UNFALSIFIABLE` (also red if there is no code at
   the verifier address, or if the code hash differs from the `verifierCodehash` recorded in the bond).
-* The risk class of the four Phase-1 verifiers is **hardcoded per `claimKind`** in the client (`RISK_DEFAULTS` in
-  `js/tiers.js`: canary, keyCompromise and signedRelease are INSIDER-PROVABLE, onChainInvariant is FLIP-CONTESTABLE).
-  `tiers.json` can only **add** flags: omitting `insiderProvable` / `flipContestable`, or setting them to `false`, never
-  hides a chip.
+* The four Phase-1 verifiers are **hardcoded by runtime codehash** in the client (`js/phase1.js`, generated from the forge
+  build by `tools/verifier-codehashes.mjs --write` and verified by `--check`): their risk class (canary, keyCompromise and
+  signedRelease are INSIDER-PROVABLE, onChainInvariant is FLIP-CONTESTABLE) and their claim decoder / `validateClaim`
+  check come from that table, keyed by the codehash the client computed itself. `tiers.json` can only **add** information:
+  omitting `insiderProvable` / `flipContestable`, setting them to `false`, omitting or falsifying `claimKind`, or not
+  listing the verifier at all, never removes a chip, a flag or a claim check (an unlisted verifier is additionally red
+  `UNAUDITED VERIFIER`). For a verifier that is *not* one of the four (a fork you list yourself) the `claimKind` of its
+  entry still gives the default class and decoder (`RISK_DEFAULTS` in `js/tiers.js`), and the flags of the entry add to it.
 * Vault not in `tiers.json`: amber `UNVETTED VAULT`. The registry books `principalAssets` at the vault's own
   `convertToAssets(shares received)`, so for a vault that lies the principal is **influenced by the claimant**; for an
   unvetted vault the page says so, prints the asset address beside every amount (a token symbol is just a label chosen
@@ -193,12 +214,14 @@ predicate: anyone who can move the target value for one block (flash loan, donat
 nothing about history. `validateClaim` reverting or returning false is shown as `REJECTED` (red): the bond may be
 impossible to falsify. For the invariant the client also compares the target's code today with the pinned codehash.
 
-Regenerate or verify those entries after a contract change:
+The same four codehashes (with their claim kind and risk class) are also **hardcoded in the client**, in the generated
+`js/phase1.js`, so that nothing in the host-controlled `tiers.json` can take their flags or claim checks away (see the
+trust model). Regenerate or verify both after a contract change:
 
 ```sh
 forge build
-node client/tools/verifier-codehashes.mjs --check    # exit 1 if tiers.json is stale
-node client/tools/verifier-codehashes.mjs --write    # rewrite the four entries (others untouched)
+node client/tools/verifier-codehashes.mjs --check    # exit 1 if tiers.json OR the hardcoded js/phase1.js differs from the build
+node client/tools/verifier-codehashes.mjs --write    # rewrite the four tiers.json entries (others untouched) and js/phase1.js
 ```
 
 ## Adding tiers
@@ -228,7 +251,8 @@ file makes everything show as UNKNOWN):
 
 * `registries[]`: `chainId` and `address` are **required** (entries without them are ignored with a warning).
 * `verifiers[]`: `tier`, `insiderProvable`, `flipContestable` and `claimKind` (`canary`, `keyCompromise`,
-  `signedRelease`, `onChainInvariant`) are optional. The flags can only add to the hardcoded per-`claimKind` defaults.
+  `signedRelease`, `onChainInvariant`) are optional. The flags can only add to the hardcoded risk class: of the four
+  Phase-1 codehashes (their `claimKind` is not even consulted) or, for any other verifier, of its `claimKind`.
 * `vaults[]` match by `(chainId, address)`.
 * `rpcs[]` is an optional allow-list of RPC **origins**. An RPC on it counts as trusted for a green verdict even when it
   arrives in a link (the file's host vouches for it, exactly as for the pinned registry). When it is non-empty, any RPC
@@ -291,7 +315,8 @@ js/registry-abi.js            GENERATED subset of the ABI (tools/gen-abi.mjs)
 js/rpc.js                     fetch JSON-RPC: timeout, size cap, shape and hex validation, batch with fallback
 js/registry.js                read-only registry access, local code hashing, token metadata, validateClaim
 js/sources.js                 two-endpoint cross-check (headers, constants, last bond), bond-state hash, data age, connection verdict
-js/tiers.js, assess.js        trust lists (pinning, hardcoded risk defaults, rpcs[], RPC trust), matching; assess.js FLAGS = the one severity table
+js/tiers.js, assess.js        trust lists (pinning, hardcoded risk classes, rpcs[], RPC trust), matching; assess.js FLAGS = the one severity table
+js/phase1.js                  GENERATED: the four Phase-1 verifier codehashes, hardcoded (tools/verifier-codehashes.mjs --write / --check)
 js/claims.js                  claimParams decoders for the four Phase-1 verifiers
 js/metrics.js, format.js      days unbroken / countdown / drawdown; exact BigInt formatting; sanitiser
 js/display.js                 RPC URL redaction, amounts that always name their asset
@@ -301,7 +326,7 @@ js/config.js, address.js, bytes.js   settings (blocked-storage safe), EIP-55 add
 js/badge.js                   badge page logic
 tools/gen-abi.mjs             regenerate js/registry-abi.js from out/ (forge build first)
 tools/phase1.mjs              the four Phase-1 verifiers and their runtime codehash from forge output
-tools/verifier-codehashes.mjs print / check / write the Phase-1 tiers.json entries
+tools/verifier-codehashes.mjs print / check / write the Phase-1 tiers.json entries and the hardcoded js/phase1.js
 tools/pin-registry.mjs        print the pinned registry entry for a deployment, from an RPC
 tools/capture-fixture.mjs     regenerate test/fixtures/getbond-anvil.json from a fresh anvil + the seed script
 e2e/e2e.mjs                   end-to-end run against anvil + headless Chromium (test only)
@@ -332,7 +357,8 @@ node --test client/test/*.test.js          # the same, from the repository root
 **Node 22: pass a glob (or `npm test`), not a directory.** `node --test test/` makes Node 22 try to load `test` as a
 module and fail; the shell (or a quoted glob) must expand to the files. Node 20+ is required.
 
-End to end (needs Foundry, Python 3 and Playwright with Chromium; starts and stops its own anvil and servers):
+End to end (needs Foundry, Python 3 and Playwright with Chromium, resolvable by `require('playwright')`, e.g. through
+`NODE_PATH`; starts and stops its own anvil and servers):
 
 ```sh
 forge build
@@ -343,7 +369,9 @@ The run covers: two agreeing endpoints (green) vs one (amber) vs a lying endpoin
 saved, then green), a wrong block number and lying registry constants on `#/hunt`, the Phase-1 bonds with their
 decoded claims and `validateClaim` results, unvetted vaults, a hostile token symbol, unpinned and unknown registries,
 `CODE UNAVAILABLE`, the badge's claim and token flags, a `tiers.json` without risk flags, blocked `localStorage`,
-link-prefilled settings, rapid navigation, stale and future block times and the hunt panel's address checks.
+link-prefilled settings, rapid navigation, stale and future block times and the hunt panel's address checks, a red
+headline above an amber reason, transient per-call RPC errors during the connect-time cross-check (amber, never red), flag
+chip levels, and a `tiers.json` that omits, falsifies or drops the Phase-1 flags and claim kinds.
 
 `script/SeedLocal.s.sol` seeds the local anvil used by the e2e run: eleven bonds, including one of each Phase-1 verifier
 against a mock vault, the theater verifier and the hostile-vault bonds. It is for local testing only and refuses to run
