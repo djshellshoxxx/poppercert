@@ -6,7 +6,7 @@ import { el, setChildren, chip, banners } from './dom.js';
 import { RpcClient } from './rpc.js';
 import { RegistryReader, describeFailure } from './registry.js';
 import { Sources, SourceDisagreement, assessConnection, hostKey } from './sources.js';
-import { loadTiers, EMPTY_TIERS, classifyRpc } from './tiers.js';
+import { loadTiers, EMPTY_TIERS, classifyRpcTrust } from './tiers.js';
 import { assessRegistry } from './assess.js';
 import { validateSettings, paramsFromLocation, loadSaved, save, clearSaved } from './config.js';
 import { toChecksumAddress } from './address.js';
@@ -32,7 +32,7 @@ const state = {
 
 const FIELDS = [
   ['rpc', 'in-rpc', 'JSON-RPC URL', 'https://... or http://localhost:8545', 'Your own node or a public RPC. Shown on this page without its path or query (those often hold an API key).'],
-  ['rpc2', 'in-rpc2', 'Second JSON-RPC URL (independent provider)', 'https://... a different provider', 'Needed for a green verdict: both endpoints are queried at the same block and must agree. With one endpoint the page says "single source".'],
+  ['rpc2', 'in-rpc2', 'Second JSON-RPC URL (independent provider)', 'https://... a different provider', 'Needed for a green verdict: both endpoints are queried at the same block and must agree, and both must be saved by you (press Connect and save) or listed in tiers.json rpcs[]. With one endpoint the page says "single source".'],
   ['registry', 'in-registry', 'Registry address', '0x... PopperRegistry', 'The PopperRegistry deployment to read. Mixed-case addresses must carry a valid EIP-55 checksum.'],
   ['chain', 'in-chain', 'Expected chain ID', 'e.g. 8453', 'Decimal or 0x. The RPC must report exactly this chain.'],
 ];
@@ -126,6 +126,21 @@ function blocked() {
   return chainMismatch() || (state.sources && state.sources.agreement.level === 'red');
 }
 
+/**
+ * RPC URLs the USER saved in this browser. Settings from the form or from storage are the user's own; settings that came in
+ * a link count only for URLs that equal what is already saved (a link can never make its own RPCs "saved").
+ */
+function savedRpcUrls() {
+  const { settings, source } = state;
+  if (source === 'form' || source === 'saved') return [settings.rpc, settings.rpc2].filter(Boolean);
+  const saved = loadSaved();
+  return saved ? [saved.rpc, saved.rpc2].filter(Boolean) : [];
+}
+
+function rpcClassOf(u) {
+  return { url: redactRpcUrl(u), ...classifyRpcTrust(state.tiers, u, state.info.chainId, savedRpcUrls()) };
+}
+
 function connectionVerdict() {
   const { settings, info, regAssess, tiers, sources } = state;
   const rpcs = [settings.rpc, settings.rpc2].filter(Boolean);
@@ -133,7 +148,7 @@ function connectionVerdict() {
     info: { ...info, agreement: sources.agreement },
     settings,
     regAssess,
-    rpcClass: rpcs.map((u) => ({ url: redactRpcUrl(u), ...classifyRpc(tiers, u, info.chainId) })),
+    rpcClass: rpcs.map(rpcClassOf),
     nowSeconds: BigInt(Math.floor(Date.now() / 1000)),
     tiersProblem: !!state.tiersError || tiers.warnings.length > 0,
     sameHost: !!settings.rpc2 && hostKey(settings.rpc) === hostKey(settings.rpc2),
@@ -151,9 +166,10 @@ function renderStatus() {
   const mismatch = chainMismatch();
   const ag = sources.agreement;
   const rpcRows = [settings.rpc, settings.rpc2].filter(Boolean).map((u, i) => {
-    const c = classifyRpc(tiers, u, info.chainId);
+    const c = rpcClassOf(u);
     const tag = c.restricted ? (c.listed ? chip('LISTED in tiers.json', 'ok') : chip('NOT in tiers.json rpcs[] allow-list', 'amber')) : '';
-    return kv(i === 0 ? 'RPC in use' : 'Second RPC in use', redactRpcUrl(u), ' ', tag);
+    const origin = c.saved ? chip('SAVED by you', 'ok') : c.listed ? '' : chip('FROM LINK: not saved, not in tiers.json rpcs[]', 'amber');
+    return kv(i === 0 ? 'RPC in use' : 'Second RPC in use', redactRpcUrl(u), ' ', origin, ' ', tag);
   });
   const age = verdict.age;
   const inUse = el('dl', { class: 'inuse' },
@@ -161,7 +177,7 @@ function renderStatus() {
     kv('Registry in use', toChecksumAddress(settings.registry)),
     kv('Chain', 'expected ' + settings.chainId + ', RPC reports ' + info.chainId + ' ', mismatch ? chip('MISMATCH', 'red') : chip('OK', 'ok')),
     kv('Data as of', 'block ' + info.block.number + (info.block.hash ? ' (' + shortHex(info.block.hash, 10, 6) + ')' : '') + ', ' + formatTimestamp(info.block.timestamp) + ', age: ' + age.text + ' ', age.level === 'ok' ? chip('FRESH', 'ok') : chip('CHECK AGE', 'amber'), info.pinned ? '' : ' ', info.pinned ? '' : chip('NOT PINNED TO A BLOCK', 'amber')),
-    kv('Sources', ag.level === 'ok' ? chip('2 RPC ENDPOINTS AGREE', 'ok') : ag.level === 'red' ? chip('DISAGREE', 'red') : chip('SINGLE SOURCE', 'amber'), ' ' + (ag.text || ''), info.stateHash ? ' registry state hash ' + shortHex(info.stateHash, 10, 6) : ''),
+    kv('Sources', ag.level === 'ok' ? chip('2 RPC ENDPOINTS AGREE', 'ok') : ag.level === 'red' ? chip('DISAGREE', 'red') : ag.code === 'PARTIAL_CHECK' ? chip('NOT FULLY CROSS-CHECKED', 'amber') : chip('SINGLE SOURCE', 'amber'), ' ' + (ag.text || ''), info.stateHash ? ' registry state hash ' + shortHex(info.stateHash, 10, 6) : ''),
     kv('Registry code', info.registryCode ? info.registryCode.size + ' bytes, keccak256 ' + info.registryCode.hash : 'unavailable (the RPC did not return the code; retry)'),
     kv('Bonds', info.bondCount === null ? 'unavailable (' + info.bondCountError + ')' : String(info.bondCount)),
     kv('Settings source', srcNote),
@@ -172,7 +188,9 @@ function renderStatus() {
   if (state.tiersError) flags.push({ level: 'amber', code: 'TIERS', text: state.tiersError });
   for (const w of tiers.warnings) flags.push({ level: 'amber', code: 'TIERS_WARNING', text: w });
   for (const r of verdict.reasons) if (!flags.some((f) => f.text === r.text)) flags.push({ level: r.level, code: 'CONN', text: r.text });
-  const headline = verdict.level === 'green' ? '2 independent RPC endpoints agree, the registry is pinned and recognised, the data is fresh' : verdict.reasons[0].text;
+  const headline = verdict.level === 'green'
+    ? '2 independent RPC endpoints, saved by you or allow-listed, agree on headers, registry code and registry constants (bond data is checked per bond when opened); the registry is pinned and recognised; the data is fresh'
+    : verdict.reasons[0].text;
   setChildren($('status'),
     el('p', { class: 'verdict verdict-' + verdict.level, role: 'status' }, chip('CONNECTION: ' + verdict.level.toUpperCase(), verdict.level === 'green' ? 'ok' : verdict.level === 'red' ? 'red' : 'amber'), ' ' + headline),
     inUse,

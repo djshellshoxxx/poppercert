@@ -29,6 +29,8 @@ const REGISTRY_FUNCTIONS = [
   'COMMIT_MATURITY',
   'REVEAL_WINDOW',
   'FEE_SINK',
+  'MIN_COMMIT_DEPOSIT',
+  'MAX_COMMIT_DEPOSIT',
 ];
 const REGISTRY_EVENTS = []; // the client reads state with eth_call only; no log scanning
 const VAULT_FUNCTIONS = ['asset'];

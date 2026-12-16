@@ -171,6 +171,8 @@ const SELECTOR_GOLDENS = {
   'COMMIT_MATURITY()': '0xce02f8cb',
   'REVEAL_WINDOW()': '0x17e931cf',
   'FEE_SINK()': '0x12bb5fd4',
+  'MIN_COMMIT_DEPOSIT()': '0xbcc51290', // cast sig
+  'MAX_COMMIT_DEPOSIT()': '0x936d2ec1', // cast sig
   'asset()': '0x38d52e0f',
   'decimals()': '0x313ce567',
   'symbol()': '0x95d89b41',

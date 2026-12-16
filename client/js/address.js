@@ -35,7 +35,9 @@ export function parseAddress(input) {
   const hasUpper = /[A-F]/.test(body);
   const checksum = toChecksumAddress(s);
   if (hasLower && hasUpper && checksum !== s) {
-    return { ok: false, error: 'bad EIP-55 checksum (mixed-case address does not match its checksum; expected ' + checksum + ')' };
+    // Deliberately NO corrected address in this message: a "did you mean 0x..." hint is the checksum of the DIGITS that were
+    // typed, so copying it yields a checksum-valid but still wrong address. Go back to the original source instead.
+    return { ok: false, error: 'bad EIP-55 checksum: the mixed-case address does not match its checksum and was not accepted' };
   }
   return { ok: true, address: s.toLowerCase(), checksum, unchecksummed: !(hasLower && hasUpper) && (hasLower || hasUpper) };
 }

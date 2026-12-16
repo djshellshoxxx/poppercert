@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { parseTiers, loadTiers, classifyRegistry, classifyVerifier, classifyVault, classifyRpc, TiersError, EMPTY_TIERS, MSG } from '../js/tiers.js';
+import { parseTiers, loadTiers, classifyRegistry, classifyVerifier, classifyVault, classifyRpc, classifyRpcTrust, TiersError, EMPTY_TIERS, MSG } from '../js/tiers.js';
 import { toChecksumAddress } from '../js/address.js';
 import { assessRegistry, assessBond } from '../js/assess.js';
 import { STATE } from '../js/metrics.js';
@@ -149,6 +149,30 @@ test('verifier entries: insiderProvable / flipContestable / claimKind / tier are
   assert.equal(classifyRpc(t, 'https://evil.example', 8453n).restricted, true);
   assert.equal(classifyRpc(t, 'http://127.0.0.1:8545', 31337n).listed, true);
   assert.equal(classifyRpc(t, 'not a url', 1n).listed, false);
+});
+
+test('R1: classifyRpcTrust - saved by the user or allow-listed is trusted, a link RPC never is', () => {
+  const t = parseTiers({ version: 1, registries: [], verifiers: [], vaults: [], rpcs: [{ name: 'Base public', origin: 'https://mainnet.base.org', chainId: 8453 }] });
+  const none = parseTiers({ version: 1, registries: [], verifiers: [], vaults: [] });
+  const saved = ['https://node.example/key-1', 'https://other.example/'];
+  // allow-listed by origin (path and query do not matter, as before)
+  assert.deepEqual(['listed', 'saved', 'trusted'].map((k) => classifyRpcTrust(t, 'https://mainnet.base.org/x?k=1', 8453n, [])[k]), [true, false, true]);
+  // saved: the WHOLE normalised URL must be one of the saved ones
+  assert.deepEqual(['listed', 'saved', 'trusted'].map((k) => classifyRpcTrust(t, 'https://node.example/key-1', 8453n, saved)[k]), [false, true, true]);
+  assert.equal(classifyRpcTrust(none, 'https://other.example', 1n, saved).saved, true, 'a trailing slash is normalised');
+  assert.equal(classifyRpcTrust(none, 'https://node.example/key-2', 1n, saved).trusted, false, 'same host, different path: not what the user saved');
+  assert.equal(classifyRpcTrust(none, 'https://node.example', 1n, saved).trusted, false);
+  // the attack link: attacker hosts, nothing saved, no allow-list
+  for (const u of ['https://attacker-a.example', 'https://attacker-b.example']) {
+    const c = classifyRpcTrust(none, u, 8453n, []);
+    assert.deepEqual([c.saved, c.listed, c.trusted], [false, false, false], u);
+  }
+  assert.equal(classifyRpcTrust(none, 'https://attacker-a.example', 8453n).trusted, false, 'savedUrls is optional');
+  assert.equal(classifyRpcTrust(none, 'not a url', 1n, ['not a url']).trusted, false, 'unparsable URLs are never trusted');
+  // the allow-list chain pin still applies
+  assert.equal(classifyRpcTrust(t, 'https://mainnet.base.org', 1n, []).trusted, false);
+  // classifyRpc itself is unchanged
+  assert.deepEqual(classifyRpc(none, 'https://x.example', 1n), { restricted: false, listed: false, entry: null });
 });
 
 test('registry assessment: exact banner texts', () => {

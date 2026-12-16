@@ -1,9 +1,57 @@
 // assess.js - turns (tiers + locally hashed bytecode + bond data) into a list of warning flags.
 // Pure; every flag carries a severity ('red' | 'amber' | 'info') and exact text. Licence: MIT.
 
-import { MSG, classifyRegistry, classifyVerifier, classifyVault } from './tiers.js';
+import { MSG, classifyRegistry, classifyVerifier, classifyVault, effectiveRisk } from './tiers.js';
 import { shortHex, formatRatio } from './format.js';
 import { STATE } from './metrics.js';
+
+const deepFreeze = (o) => Object.freeze(Object.fromEntries(Object.entries(o).map(([k, v]) => [k, Object.freeze(v)])));
+
+/**
+ * THE severity table: every flag this module can raise, its severity and the short wording the badge prints for it.
+ * The full client (banners, chips) and the badge BOTH read severities from here (a flag carries `level`, defaulting to this
+ * table; only DRAWDOWN is dynamic: amber, red from 10%), so a flag can never be red in one and invisible in the other.
+ * `badge: null` is allowed ONLY for `info` flags, which never change the badge level. test/badge.test.js enumerates this
+ * table and also scans this file for flag codes that are not in it.
+ * Order matters: it is the order in which the badge lists them.
+ */
+export const FLAGS = deepFreeze({
+  // registry
+  UNKNOWN_REGISTRY: { level: 'red', badge: 'unverified registry' },
+  NO_REGISTRY_CODE: { level: 'red', badge: 'NO CODE AT REGISTRY' },
+  CODE_UNAVAILABLE: { level: 'amber', badge: 'REGISTRY CODE UNAVAILABLE, retry' },
+  REGISTRY_UNAUDITED: { level: 'info', badge: null },
+  // verifier
+  NO_VERIFIER_CODE: { level: 'red', badge: 'NO VERIFIER CODE' },
+  UNAUDITED_VERIFIER: { level: 'red', badge: 'UNAUDITED VERIFIER' },
+  VERIFIER_CHANGED: { level: 'red', badge: 'VERIFIER CODE CHANGED' },
+  VERIFIER_CODE_UNAVAILABLE: { level: 'amber', badge: 'VERIFIER CODE UNAVAILABLE' },
+  VERIFIER_AUDIT_PENDING: { level: 'info', badge: null },
+  // claim
+  CLAIM_INVALID: { level: 'red', badge: 'CLAIM PARAMS REJECTED' },
+  CLAIM_TARGET_CHANGED: { level: 'red', badge: 'CLAIM TARGET CHANGED (bond can no longer be falsified)' },
+  CLAIM_UNDECODED: { level: 'amber', badge: 'CLAIM NOT DECODED' },
+  CLAIM_UNVALIDATED: { level: 'amber', badge: 'CLAIM NOT VALIDATED (the verifier check failed)' },
+  // vault and token
+  NO_VAULT_CODE: { level: 'red', badge: 'NO VAULT CODE' },
+  VAULT_CODE_UNAVAILABLE: { level: 'amber', badge: 'VAULT CODE UNAVAILABLE' },
+  UNVETTED_VAULT: { level: 'amber', badge: 'UNVETTED VAULT' },
+  VAULT_AUDIT_PENDING: { level: 'info', badge: null },
+  VAULT_VIEW_FAILED: { level: 'red', badge: 'VAULT VALUE UNKNOWN' },
+  TOKEN_METADATA: { level: 'amber', badge: 'TOKEN METADATA PROBLEM' },
+  DRAWDOWN: { level: 'amber', badge: 'DRAWDOWN' },
+  // verifier risk class
+  INSIDER_PROVABLE: { level: 'amber', badge: 'INSIDER-PROVABLE' },
+  FLIP_CONTESTABLE: { level: 'amber', badge: 'FLIP-CONTESTABLE' },
+  // activity
+  CHALLENGED: { level: 'info', badge: 'CHALLENGED' },
+});
+
+/** Build a flag. The code MUST be in FLAGS; the severity defaults to the table's (DRAWDOWN passes its own). */
+function flag(code, text, level = FLAGS[code] && FLAGS[code].level) {
+  if (!FLAGS[code]) throw new Error('flag code not in the severity table: ' + code);
+  return { level, code, text };
+}
 
 /**
  * Assess the registry deployment itself.
@@ -13,12 +61,12 @@ import { STATE } from './metrics.js';
  * @param {{chainId: bigint, address: string, code: {hash: string, size: number}|null}} reg
  */
 export function assessRegistry(tiers, reg) {
-  if (reg.code === null || reg.code === undefined) return { known: false, entry: null, flags: [{ level: 'amber', code: 'CODE_UNAVAILABLE', text: MSG.CODE_UNAVAILABLE }] };
-  if (reg.code.size === 0) return { known: false, entry: null, flags: [{ level: 'red', code: 'NO_REGISTRY_CODE', text: MSG.NO_REGISTRY_CODE }] };
+  if (reg.code === null || reg.code === undefined) return { known: false, entry: null, flags: [flag('CODE_UNAVAILABLE', MSG.CODE_UNAVAILABLE)] };
+  if (reg.code.size === 0) return { known: false, entry: null, flags: [flag('NO_REGISTRY_CODE', MSG.NO_REGISTRY_CODE)] };
   const c = classifyRegistry(tiers, { chainId: reg.chainId, address: reg.address, codehash: reg.code.hash });
   const flags = [];
-  if (!c.known) flags.push({ level: 'red', code: 'UNKNOWN_REGISTRY', text: MSG.UNKNOWN_REGISTRY });
-  else if (!c.entry.audited) flags.push({ level: 'info', code: 'REGISTRY_UNAUDITED', text: `Known registry "${c.entry.name}" (independent audit: pending)` });
+  if (!c.known) flags.push(flag('UNKNOWN_REGISTRY', MSG.UNKNOWN_REGISTRY));
+  else if (!c.entry.audited) flags.push(flag('REGISTRY_UNAUDITED', `Known registry "${c.entry.name}" (independent audit: pending)`));
   return { known: c.known, entry: c.entry, flags };
 }
 
@@ -35,63 +83,61 @@ export function assessBond(tiers, chainId, view) {
   let vault = { known: false, entry: null };
 
   if (verifierCode === null || verifierCode === undefined) {
-    flags.push({ level: 'amber', code: 'VERIFIER_CODE_UNAVAILABLE', text: MSG.VERIFIER_CODE_UNAVAILABLE });
+    flags.push(flag('VERIFIER_CODE_UNAVAILABLE', MSG.VERIFIER_CODE_UNAVAILABLE));
   } else if (verifierCode.size === 0) {
-    flags.push({ level: 'red', code: 'NO_VERIFIER_CODE', text: MSG.NO_VERIFIER_CODE });
+    flags.push(flag('NO_VERIFIER_CODE', MSG.NO_VERIFIER_CODE));
   } else {
     verifier = classifyVerifier(tiers, verifierCode.hash);
-    if (!verifier.known) flags.push({ level: 'red', code: 'UNAUDITED_VERIFIER', text: MSG.UNAUDITED_VERIFIER });
+    if (!verifier.known) flags.push(flag('UNAUDITED_VERIFIER', MSG.UNAUDITED_VERIFIER));
     else {
-      if (!verifier.entry.audited) flags.push({ level: 'info', code: 'VERIFIER_AUDIT_PENDING', text: `Known verifier "${verifier.entry.name}" (independent audit: pending)` });
-      if (verifier.entry.insiderProvable) {
-        flags.push({ level: 'amber', code: 'INSIDER_PROVABLE', text: 'INSIDER-PROVABLE: the holder of the key or secret, including the claimant through a burner address, can falsify this bond. Self-slashing costs the protocol fee and the burned tranche, so this is a commitment device with a public cost, not a market-priced guarantee.' });
+      if (!verifier.entry.audited) flags.push(flag('VERIFIER_AUDIT_PENDING', `Known verifier "${verifier.entry.name}" (independent audit: pending)`));
+      // Risk class: the hardcoded per-claimKind defaults plus whatever tiers.json adds (never fewer; see tiers.js).
+      const risk = effectiveRisk(verifier.entry);
+      if (risk.insiderProvable) {
+        flags.push(flag('INSIDER_PROVABLE', 'INSIDER-PROVABLE: the holder of the key or secret, including the claimant through a burner address, can falsify this bond. Self-slashing costs the protocol fee and the burned tranche, so this is a commitment device with a public cost, not a market-priced guarantee.'));
       }
-      if (verifier.entry.flipContestable) {
-        flags.push({ level: 'amber', code: 'FLIP_CONTESTABLE', text: 'FLIP-CONTESTABLE (spot predicate): this checks the CURRENT block only and can be flipped by anyone who can move the target value for one block (flash loan, donation). It proves nothing about history.' });
+      if (risk.flipContestable) {
+        flags.push(flag('FLIP_CONTESTABLE', 'FLIP-CONTESTABLE (spot predicate): this checks the CURRENT block only and can be flipped by anyone who can move the target value for one block (flash loan, donation). It proves nothing about history.'));
       }
     }
     if (verifierCode.hash !== String(bond.verifierCodehash).toLowerCase()) {
-      flags.push({
-        level: 'red',
-        code: 'VERIFIER_CHANGED',
-        text: `${MSG.VERIFIER_CHANGED}: stored ${shortHex(bond.verifierCodehash, 10, 6)}, current ${shortHex(verifierCode.hash, 10, 6)}`,
-      });
+      flags.push(flag('VERIFIER_CHANGED', `${MSG.VERIFIER_CHANGED}: stored ${shortHex(bond.verifierCodehash, 10, 6)}, current ${shortHex(verifierCode.hash, 10, 6)}`));
     }
   }
 
   if (vaultCode === null || vaultCode === undefined) {
-    flags.push({ level: 'amber', code: 'VAULT_CODE_UNAVAILABLE', text: MSG.VAULT_CODE_UNAVAILABLE });
+    flags.push(flag('VAULT_CODE_UNAVAILABLE', MSG.VAULT_CODE_UNAVAILABLE));
   } else if (vaultCode.size === 0) {
-    flags.push({ level: 'red', code: 'NO_VAULT_CODE', text: MSG.NO_VAULT_CODE });
+    flags.push(flag('NO_VAULT_CODE', MSG.NO_VAULT_CODE));
   } else {
     vault = classifyVault(tiers, chainId, bond.vault);
-    if (!vault.known) flags.push({ level: 'amber', code: 'UNVETTED_VAULT', text: MSG.UNVETTED_VAULT });
-    else if (!vault.entry.audited) flags.push({ level: 'info', code: 'VAULT_AUDIT_PENDING', text: `Known vault "${vault.entry.name}" (independent audit: pending)` });
+    if (!vault.known) flags.push(flag('UNVETTED_VAULT', MSG.UNVETTED_VAULT));
+    else if (!vault.entry.audited) flags.push(flag('VAULT_AUDIT_PENDING', `Known vault "${vault.entry.name}" (independent audit: pending)`));
   }
 
   const claim = view.claim;
   if (claim) {
     if (claim.validated === false) {
-      flags.push({ level: 'red', code: 'CLAIM_INVALID', text: 'CLAIM PARAMS REJECTED BY THE VERIFIER: validateClaim(claimParams) says these claim parameters are malformed, so this bond may be impossible to falsify' });
+      flags.push(flag('CLAIM_INVALID', 'CLAIM PARAMS REJECTED BY THE VERIFIER: validateClaim(claimParams) says these claim parameters are malformed, so this bond may be impossible to falsify'));
     } else if (claim.validated === null) {
-      flags.push({ level: 'amber', code: 'CLAIM_UNVALIDATED', text: 'validateClaim(claimParams) could not be read from the verifier (' + (claim.validateError || 'no answer') + '); the claim is not validated' });
+      flags.push(flag('CLAIM_UNVALIDATED', 'validateClaim(claimParams) could not be read from the verifier (' + (claim.validateError || 'no answer') + '); the claim is not validated'));
     }
     if (claim.decoded && claim.decoded.ok === false) {
-      flags.push({ level: 'amber', code: 'CLAIM_UNDECODED', text: 'claimParams could not be decoded for display (' + claim.decoded.error + ')' });
+      flags.push(flag('CLAIM_UNDECODED', 'claimParams could not be decoded for display (' + claim.decoded.error + ')'));
     }
     if (claim.targetCodeMatches === false) {
-      flags.push({ level: 'red', code: 'CLAIM_TARGET_CHANGED', text: 'The invariant target no longer has the codehash pinned in the claim: the verifier will treat the claim as not falsified' });
+      flags.push(flag('CLAIM_TARGET_CHANGED', 'The invariant target no longer has the codehash pinned in the claim: the verifier will treat the claim as not falsified'));
     }
   }
 
   const open = bond.state === STATE.ACTIVE || bond.state === STATE.UNBONDING;
-  if (open && !metrics.liveKnown) flags.push({ level: 'amber', code: 'VAULT_VIEW_FAILED', text: 'VAULT VALUE UNAVAILABLE - the vault reverted on convertToAssets; slashable value unknown' });
+  if (open && !metrics.liveKnown) flags.push(flag('VAULT_VIEW_FAILED', 'VAULT VALUE UNAVAILABLE - the vault reverted on convertToAssets; slashable value unknown'));
   if (metrics.drawdownBps !== null) {
     const pct = formatRatio(metrics.drawdownBps, 100n, 2) + '%';
-    flags.push({ level: metrics.drawdownBps >= 1000n ? 'red' : 'amber', code: 'DRAWDOWN', text: `DRAWDOWN: live slashable value is ${pct} below nominal principal` });
+    flags.push(flag('DRAWDOWN', `DRAWDOWN: live slashable value is ${pct} below nominal principal`, metrics.drawdownBps >= 1000n ? 'red' : 'amber'));
   }
-  if (view.challenged) flags.push({ level: 'info', code: 'CHALLENGED', text: 'CHALLENGED: a hunter commit is inside its reveal window' });
-  if (view.tokenProblem) flags.push({ level: 'amber', code: 'TOKEN_METADATA', text: view.tokenProblem });
+  if (view.challenged) flags.push(flag('CHALLENGED', 'CHALLENGED: a hunter commit is inside its reveal window'));
+  if (view.tokenProblem) flags.push(flag('TOKEN_METADATA', view.tokenProblem));
 
   return { verifier, vault, flags };
 }
