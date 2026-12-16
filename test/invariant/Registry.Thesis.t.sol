@@ -40,6 +40,11 @@ import {PopperHandler} from "./Handler.sol";
                                    thief that sees the proof and withholds it for maturity, is asserted, not hidden)
     TH6  terminal finality and legal transitions, in flow form
 
+  TH3's interleavings reach the exact seconds of the D16 hold boundary only by chance (a random clock, random
+  commit times). The deterministic counterpart, which pins every boundary second against literals and kills every
+  hold, reveal-window and refund/burn comparison mutant on every run (two state-equivalent `>` to `>=` mutants
+  excepted, see its header), is test/Registry.HoldBoundary.t.sol.
+
   TH3 to TH5 are SNAPSHOT-NEUTRAL probes: they run the scenario on the live campaign state, record the verdict in
   memory, and `revertToState` before returning, so the oracle model in `Ghost` stays in sync and the original
   invariants still apply unchanged to the same campaign.
