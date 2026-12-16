@@ -1,0 +1,62 @@
+# Popper: Standing Falsification Bonds
+
+An immutable, zero-admin EVM registry. A **claimant** locks ERC-4626 vault shares behind a deterministic on-chain
+verifier (`IFalsifier`). Anyone who can produce a proof the claim is false takes the bond, using a MEV-safe
+commit-reveal. Bonds that survive earn yield (10% skimmed to a hardcoded `FEE_SINK`) and accrue *Survival
+Capital-Seconds*. There is no owner, proxy, pause switch, allowlist, oracle, governance token or upgrade path.
+
+> **Status: pre-audit, not deployed.** Reviews so far are AI-assisted (adversarial multi-agent review plus
+> tests); they are not an independent audit and not a guarantee of security. Do not put real value in it before the
+> release gates in [the design](docs/superpowers/specs/2026-12-16-popper-core-design.md) (section 11b) are met.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `src/PopperRegistry.sol` | the singleton registry (the only stateful contract) |
+| `src/falsifiers/` | phase-1 verifiers: `CanaryPreimage`, `KeyCompromise`, `SignedRelease`, `OnChainInvariant` |
+| `src/libraries/` | `SafeCalls` (gas-bounded strict STATICCALL), `StrictSig`, `MerkleLib` |
+| `test/` | unit, boundary, adversarial, fuzz and invariant suites; dependency-free mocks |
+| `script/Deploy.s.sol` | deploy with env-supplied operational values, dry-run first; `script/SeedLocal.s.sol` seeds a local anvil |
+| `client/` | static, zero-backend, read-only browser client (no build step, no third-party code) |
+| `docs/SPEC.md` | the original brief (cleaned; truncated at section 7 as received) |
+| `docs/superpowers/specs/` | the design: decisions D1-D22, deviations V1-V14, normative accounting, release gates |
+| `docs/research/` | paraphrased reading notes on the papers behind the hardest risks (no copies of the papers) |
+| `docs/threat-model.md` | assets, adversaries, threats, mitigations, residual risk |
+| `NOTES.md` | working notes and pitfalls |
+
+## Build and test
+
+Foundry (pinned in CI to v1.5.1), Solidity 0.8.28, `evm_version = shanghai`.
+
+```bash
+npm ci --ignore-scripts --no-audit --no-fund   # OpenZeppelin 5.6.1 (interfaces, SafeERC20, Math, ReentrancyGuard)
+forge build --sizes                            # PopperRegistry must stay under 24,576 bytes
+forge test                                     # default profile
+FOUNDRY_PROFILE=ci forge test                  # deep fuzz/invariant campaign (what CI runs on main and nightly)
+(cd client && node --test test/*.test.js)      # client unit tests, zero dependencies
+```
+
+## Deploy (dry run first)
+
+Every operational value is required and never defaulted; the fee sink and deposit bounds are **immutable forever**.
+
+```bash
+export FEE_SINK=0x...            # verify it twice
+export MIN_COMMIT_DEPOSIT=...    # wei, per chain
+export MAX_COMMIT_DEPOSIT=...    # wei, per chain
+forge script script/Deploy.s.sol --rpc-url "$RPC_URL"                         # simulation only
+forge script script/Deploy.s.sol --rpc-url "$RPC_URL" --account <keystore> --broadcast   # real
+```
+
+Then pin the printed registry codehash with its `chainId` and address in `client/tiers.json`.
+
+## What the protocol does and does not promise
+
+- **Does:** guarantee that a valid proof against the immutable verifier takes the whole bond (less the 3% sink fee and a
+  burn tranche of at most 15%) in a ledger-final way, that nobody can censor the reveal on-chain, that a hostile vault
+  or verifier cannot trap the claimant's withdrawal or brick the registry, and that nobody holds an admin key.
+- **Does not:** make a claim *true*, make a verifier *good*, make a vault *solvent*, or make a bond *deep enough*. A
+  bond is a public, priced commitment. Claims whose proof only the claimant (or a key/preimage holder) can produce are
+  **insider-provable**: slashing yourself costs about 3% plus the burn tranche, so those bonds measure commitment, not
+  market-tested safety. The client labels each case. Read [the threat model](docs/threat-model.md) before relying on one.
