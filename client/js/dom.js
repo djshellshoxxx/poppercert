@@ -63,6 +63,21 @@ export function link(text, url) {
   return a;
 }
 
+/**
+ * A link to another page of THIS client (relative URL only: `index.html` + optional query and hash). It resolves against
+ * whatever origin served the current page, so a badge always links to the client you are running and never to a hosted
+ * copy. Anything that is not a plain relative client URL becomes a text span.
+ */
+export function localLink(text, rel) {
+  if (typeof rel !== 'string' || rel.length > 4096 || !/^index\.html(\?[^#\s]*)?(#[^\s]*)?$/.test(rel) || rel.includes('//')) return el('span', { text });
+  const a = el('a', { text });
+  const href = rel;
+  a.setAttribute('href', href);
+  a.setAttribute('rel', 'noopener noreferrer');
+  a.setAttribute('target', '_blank');
+  return a;
+}
+
 /** Status chip: text always carries the meaning; colour is secondary. */
 export function chip(text, level = 'info') {
   return el('span', { class: 'chip chip-' + level, text });

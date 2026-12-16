@@ -114,6 +114,59 @@ test('every .setAttribute("href") call goes through a fixed route or safeUrl', (
   }
 });
 
+test('finding 11: localLink only ever produces relative links into this client', async () => {
+  // minimal fake DOM: enough for el() / localLink() to run under node
+  const mkEl = (tag) => ({ tag, attrs: {}, children: [], setAttribute(k, v) { this.attrs[k] = v; }, appendChild(c) { this.children.push(c); }, addEventListener() {}, set textContent(v) { this.text = v; } });
+  const saved = globalThis.document;
+  globalThis.document = { createElement: mkEl, createTextNode: (t) => ({ text: t }) };
+  try {
+    const { localLink } = await import('../js/dom.js');
+    const good = ['index.html', 'index.html?rpc=http%3A%2F%2F127.0.0.1%3A8545&chain=31337', 'index.html?chain=1#/bond/4', 'index.html#/bond/4'];
+    for (const g of good) {
+      const a = localLink('open', g);
+      assert.equal(a.tag, 'a', g);
+      assert.equal(a.attrs.href, g);
+      assert.equal(a.attrs.rel, 'noopener noreferrer');
+    }
+    const bad = [
+      'https://evil.example/index.html', '//evil.example/index.html', 'http://127.0.0.1/index.html', 'javascript:alert(1)', 'data:text/html,x',
+      '/index.html', '../index.html', 'index.html/../x', 'other.html', 'index.htm', 'index.html?a=//evil.example', 'index.html#//evil.example',
+      'index.html?x= y', 'index.html\n', '', null, undefined, 42, 'index.html?' + 'a'.repeat(5000),
+    ];
+    for (const b of bad) {
+      const a = localLink('open', b);
+      assert.equal(a.tag, 'span', String(b).slice(0, 60));
+      assert.equal(a.attrs.href, undefined);
+    }
+  } finally {
+    if (saved === undefined) delete globalThis.document;
+    else globalThis.document = saved;
+  }
+});
+
+test('finding 11: no hosted-URL constants in client code (badge/index links are relative to the local client)', () => {
+  const hits = [];
+  for (const f of [...jsFiles, ...htmlFiles]) {
+    // strip comments, then look for any absolute http(s) URL literal that is not loopback
+    const text = read(f).replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/[^\n]*/g, '$1');
+    for (const m of text.matchAll(/https?:\/\/[A-Za-z0-9.-]+/g)) {
+      if (!/^https?:\/\/(localhost|127\.0\.0\.1)$/.test(m[0])) hits.push(`${f}: ${m[0]}`);
+    }
+  }
+  // example.* hosts only appear in user-facing placeholder text (e.g. an RPC URL hint), never as a link target
+  assert.deepEqual(hits.filter((h) => !/https?:\/\/(rpc\.)?example\.(com|org|net)|https:\/\/\.\.\./.test(h) && !/registry-abi/.test(h)), []);
+  for (const f of htmlFiles) assert.ok(!/<a\s[^>]*href="https?:/i.test(read(f)), f + ': no absolute anchors');
+});
+
+test('finding 11: bond uri is event-only; the client never reads logs and never links a uri; specHash is never grouped on', () => {
+  for (const f of jsFiles) {
+    const code = read(f).replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/[^\n]*/g, '$1');
+    assert.ok(!/eth_getLogs|eth_getFilterLogs|eth_newFilter/.test(code), f + ' must not read logs');
+    assert.ok(!/\.uri\b|\buri\s*:/.test(code) || f === 'js/registry-abi.js', f + ': a bond uri must not be rendered');
+    assert.ok(!/groupBy|byHash|specHash\s*\]/.test(code), f + ': no grouping by specHash');
+  }
+});
+
 test('test-suite sanity: scanner would catch a violation', () => {
   const bad = 'el.innerHTML = x; eval("1"); new Function("y")';
   assert.ok(/innerHTML/.test(bad) && /(^|[^\w.$])eval\s*\(/.test(bad) && /new\s+Function\b/.test(bad));

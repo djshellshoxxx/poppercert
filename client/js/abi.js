@@ -9,6 +9,7 @@
 
 import { isHex, isHexN, hexToBytes, bytesToHex, utf8ToBytes, bytesToUtf8, concatBytes, bigintToBytes, bytesToBigint } from './bytes.js';
 import { keccak256 } from './keccak.js';
+import { sanitizeLine } from './format.js';
 
 /** Typed ABI error. `code` is one of TYPE, ENCODE, TRUNCATED, OFFSET, LENGTH, DIRTY, BUDGET, DEPTH, SIZE. */
 export class AbiError extends Error {
@@ -373,17 +374,25 @@ const PANIC = '0x4e487b71';
 
 /**
  * Describe revert data from an eth_call. Understands Error(string), Panic(uint256), and custom errors present in
- * `abi` (array of ABI items). Never throws; falls back to the raw selector.
+ * `abi` (array of ABI items). Never throws; falls back to the raw selector. The result is ATTACKER-INFLUENCED text
+ * (a hostile contract or RPC chooses the revert reason), so every return path goes through sanitizeLine: at most
+ * 120 characters, one line (line breaks collapse to spaces, so no forged "Error:" lines), no bidi / zero-width /
+ * combining characters, non-ASCII shown as visible escapes. The reason string is also quoted, so it cannot pass for
+ * client-authored text.
  */
 export function describeRevert(data, abi = []) {
+  return sanitizeLine(describeRevertRaw(data, abi), 120);
+}
+
+function describeRevertRaw(data, abi) {
   try {
     if (!isHex(data) || data.length < 10) return 'reverted without reason';
     const sel = data.slice(0, 10).toLowerCase();
     const body = '0x' + data.slice(10);
-    if (sel === ERROR_STRING) return 'Error: ' + decode([{ type: 'string' }], body)[0].slice(0, 200);
+    if (sel === ERROR_STRING) return 'Error: "' + decode([{ type: 'string' }], body)[0] + '"';
     if (sel === PANIC) return 'Panic 0x' + decode([{ type: 'uint256' }], body)[0].toString(16);
     for (const item of abi) {
-      if (item.type === 'error' && selector(item) === sel) return item.name;
+      if (item.type === 'error' && selector(item) === sel) return String(item.name);
     }
     return 'reverted with unknown error ' + sel;
   } catch (_) {

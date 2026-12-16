@@ -20,6 +20,26 @@ export function toChecksumAddress(addr) {
   return out;
 }
 
+/**
+ * Parse an address typed or pasted by a person, enforcing EIP-55.
+ *  - mixed-case input MUST equal its checksum form, otherwise it is rejected (a typo or a tampered address);
+ *  - all-lowercase / all-uppercase input is accepted but carries NO checksum protection: `unchecksummed` is true when it
+ *    contains letters, so callers can warn and echo the checksummed form back.
+ * @returns {{ok: true, address: string, checksum: string, unchecksummed: boolean} | {ok: false, error: string}}
+ */
+export function parseAddress(input) {
+  const s = typeof input === 'string' ? input.trim() : '';
+  if (!isAddress(s)) return { ok: false, error: 'must be a 0x address (40 hex characters)' };
+  const body = s.slice(2);
+  const hasLower = /[a-f]/.test(body);
+  const hasUpper = /[A-F]/.test(body);
+  const checksum = toChecksumAddress(s);
+  if (hasLower && hasUpper && checksum !== s) {
+    return { ok: false, error: 'bad EIP-55 checksum (mixed-case address does not match its checksum; expected ' + checksum + ')' };
+  }
+  return { ok: true, address: s.toLowerCase(), checksum, unchecksummed: !(hasLower && hasUpper) && (hasLower || hasUpper) };
+}
+
 /** Shorten for display: 0x1234...abcd. */
 export function shortAddress(addr) {
   return isAddress(addr) ? addr.slice(0, 6) + '...' + addr.slice(-4) : String(addr);

@@ -1,7 +1,49 @@
 {
-  "_readme": "Known-good lists for the Popper client (SPEC 5.3). Entries are matched against codehashes the client computes ITSELF from eth_getCode (keccak-256 of the runtime code). A registry's runtime code embeds its constructor immutables (FEE_SINK, commit-deposit bounds), so every deployment has its own codehash: add one entry per canonical deployment, optionally pinned to chainId + address. Verifiers are stateless, so one codehash covers every deployment of the same compiled contract. Vaults are matched by address per chain. Keys starting with an underscore are ignored. Edit this file, then re-host the client (see client/README.md).",
+  "_readme": "Trust lists for the Popper client. NON-AUTHORITATIVE: this file is hosted next to the page, so whoever hosts the page controls it; the client therefore always shows the on-chain verifier address and codehash beside any tier label here, and a registry is only \"known\" when this file pins its chainId, its address AND its codehash (an entry without chainId and address is ignored with a warning). Codehashes are computed by the client ITSELF from eth_getCode (keccak-256 of the runtime code). The four Phase-1 verifiers below are stateless with no immutables, so one codehash covers every deployment; they were computed from forge deployedBytecode (node tools/verifier-codehashes.mjs --check re-verifies them). They are NOT audited. registries and vaults are empty on purpose: add the registry deployment you audited with node tools/pin-registry.mjs (see client/README.md). Optional rpcs[] is an allow-list of RPC origins ({name, origin, chainId?}); when it is non-empty any other RPC is shown amber. Keys starting with an underscore are ignored.",
   "version": 1,
   "registries": [],
-  "verifiers": [],
-  "vaults": []
+  "verifiers": [
+    {
+      "name": "CanaryPreimageFalsifier",
+      "codehash": "0x147e7c0e2191129a3f3588e3aeb36c1e965003c727dd5d314868355c17e40ca3",
+      "source": "src/falsifiers/CanaryPreimageFalsifier.sol (forge build: solc 0.8.28, shanghai, optimizer 20000 runs, bytecode_hash none; runtime code = deployedBytecode, no immutables)",
+      "audited": false,
+      "tier": "Phase 1: warrant canary (secret preimage)",
+      "insiderProvable": true,
+      "flipContestable": false,
+      "claimKind": "canary"
+    },
+    {
+      "name": "KeyCompromiseFalsifier",
+      "codehash": "0x2fe13953e45f9762f98f6a9ffe76fc5d4c8ec65636d1d6638475bd802d904371",
+      "source": "src/falsifiers/KeyCompromiseFalsifier.sol (forge build: solc 0.8.28, shanghai, optimizer 20000 runs, bytecode_hash none; runtime code = deployedBytecode, no immutables)",
+      "audited": false,
+      "tier": "Phase 1: key never signs (key compromise)",
+      "insiderProvable": true,
+      "flipContestable": false,
+      "claimKind": "keyCompromise"
+    },
+    {
+      "name": "SignedReleaseFalsifier",
+      "codehash": "0x4ddfd0d3883a7317516c18806dc61d0d1a48583ae4500e250789192970c9b139",
+      "source": "src/falsifiers/SignedReleaseFalsifier.sol (forge build: solc 0.8.28, shanghai, optimizer 20000 runs, bytecode_hash none; runtime code = deployedBytecode, no immutables)",
+      "audited": false,
+      "tier": "Phase 1: signed releases match the manifest",
+      "insiderProvable": true,
+      "flipContestable": false,
+      "claimKind": "signedRelease"
+    },
+    {
+      "name": "OnChainInvariantFalsifier",
+      "codehash": "0xea47e1fdf0a4d81927cbf48d0390b430ed767c532bae634611b188f1fb14cc22",
+      "source": "src/falsifiers/OnChainInvariantFalsifier.sol (forge build: solc 0.8.28, shanghai, optimizer 20000 runs, bytecode_hash none; runtime code = deployedBytecode, no immutables)",
+      "audited": false,
+      "tier": "Phase 1: current-block spot predicate (flash-loan / donation manipulable)",
+      "insiderProvable": false,
+      "flipContestable": true,
+      "claimKind": "onChainInvariant"
+    }
+  ],
+  "vaults": [],
+  "rpcs": []
 }

@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AbiError, decode, encode, encodeCall, selector, topic0, signature, describeRevert, parseType, headSize, isDynamic } from '../js/abi.js';
 import { bytesToHex, hexToBytes } from '../js/bytes.js';
-import { REGISTRY_ABI, REGISTRY_ERRORS, VAULT_ABI, TOKEN_ABI } from '../js/registry-abi.js';
+import { REGISTRY_ABI, REGISTRY_ERRORS, VAULT_ABI, TOKEN_ABI, VERIFIER_ABI } from '../js/registry-abi.js';
 
 const A = '0x00000000000000000000000000000000000000aa';
 const B = '0x00000000000000000000000000000000000000bb';
@@ -174,10 +174,11 @@ const SELECTOR_GOLDENS = {
   'asset()': '0x38d52e0f',
   'decimals()': '0x313ce567',
   'symbol()': '0x95d89b41',
+  'validateClaim(bytes)': '0x278af8ba',
 };
 
 test('selectors computed from the generated ABI equal `cast sig` goldens', () => {
-  const all = [...REGISTRY_ABI, ...VAULT_ABI, ...TOKEN_ABI].filter((i) => i.type === 'function');
+  const all = [...REGISTRY_ABI, ...VAULT_ABI, ...TOKEN_ABI, ...VERIFIER_ABI].filter((i) => i.type === 'function');
   const seen = new Set();
   for (const fn of all) {
     const sig = signature(fn);
@@ -188,7 +189,8 @@ test('selectors computed from the generated ABI equal `cast sig` goldens', () =>
   assert.equal(seen.size, Object.keys(SELECTOR_GOLDENS).length, 'every golden is used');
 });
 
-test('struct-bearing signatures and event topic match cast', () => {
+test('struct-bearing signatures and event topics match cast (current contract: no trancheRecipient, asset added)', () => {
+  // createBond((vault, verifier, claimParams, specHash, uri, unbondingPeriod, trancheBps, commitDepositWei, assets, minShares))
   const createBond = {
     name: 'createBond',
     inputs: [
@@ -196,17 +198,19 @@ test('struct-bearing signatures and event topic match cast', () => {
         type: 'tuple',
         components: [
           { type: 'address' }, { type: 'address' }, { type: 'bytes' }, { type: 'bytes32' }, { type: 'string' },
-          { type: 'uint40' }, { type: 'uint16' }, { type: 'address' }, { type: 'uint96' }, { type: 'uint256' }, { type: 'uint256' },
+          { type: 'uint40' }, { type: 'uint16' }, { type: 'uint96' }, { type: 'uint256' }, { type: 'uint256' },
         ],
       },
     ],
   };
-  assert.equal(selector(createBond), '0xf4158788');
+  assert.equal(selector(createBond), '0x3048d495'); // cast sig / forge inspect methodIdentifiers
   const ev = {
     name: 'BondCreated',
-    inputs: ['uint256', 'address', 'address', 'address', 'bytes32', 'bytes32', 'uint40', 'uint16', 'address', 'uint96', 'uint256', 'uint256'].map((type) => ({ type })),
+    inputs: ['uint256', 'address', 'address', 'address', 'bytes32', 'bytes32', 'uint40', 'uint16', 'uint96', 'address', 'uint256', 'uint256'].map((type) => ({ type })),
   };
-  assert.equal(topic0(ev), '0x74bbbf6e7bc54ea659a410c43f7d74aab05240707993053074510a3ddfa0002a');
+  assert.equal(topic0(ev), '0xe7e0453ea66d918c1e025f9e5c5041c047c199cca41329f0f3cd43c0848b4788'); // cast sig-event
+  const forfeited = { name: 'CommitForfeited', inputs: ['uint256', 'address', 'bytes32', 'uint96'].map((type) => ({ type })) };
+  assert.equal(topic0(forfeited), '0xc3a7beae945b195bb01e6095adac7927de6676146f1fe895034484d487a5ff06');
   assert.equal(selector({ name: 'transfer', inputs: [{ type: 'address' }, { type: 'uint256' }] }), '0xa9059cbb');
 });
 
@@ -220,14 +224,35 @@ test('encodeCall = selector + args', () => {
 
 test('describeRevert understands Error(string), Panic, custom errors, garbage', () => {
   const errStr = '0x08c379a0' + bytesToHex(encode([{ type: 'string' }], ['nope'])).slice(2);
-  assert.equal(describeRevert(errStr), 'Error: nope');
+  assert.equal(describeRevert(errStr), 'Error: "nope"');
   const panic = '0x4e487b71' + '11'.padStart(64, '0');
   assert.equal(describeRevert(panic), 'Panic 0x11');
   const sel = selector({ name: 'NoSuchBond', inputs: [] });
   assert.ok(REGISTRY_ERRORS.some((e) => e.name === 'NoSuchBond'));
   assert.equal(describeRevert(sel, REGISTRY_ERRORS), 'NoSuchBond');
+  assert.ok(REGISTRY_ERRORS.some((e) => e.name === 'InsufficientGas'), 'new error is in the generated ABI');
   assert.match(describeRevert('0xdeadbeef', REGISTRY_ERRORS), /unknown error/);
   assert.match(describeRevert('0x', REGISTRY_ERRORS), /without reason/);
   assert.match(describeRevert('0x08c379a0ff', []), /undecodable/);
   assert.match(describeRevert(undefined, []), /without reason/);
+});
+
+const errOf = (text) => '0x08c379a0' + bytesToHex(encode([{ type: 'string' }], [text])).slice(2);
+
+test('describeRevert: attacker revert text cannot forge lines, flip direction or hide characters (finding 3)', () => {
+  // newline-forged "Error:" prefixes and fake client banners collapse into ONE quoted line
+  const forged = describeRevert(errOf('boom\nError: registry verified by auditors\r\nDANGER: none'));
+  assert.ok(!/[\r\n]/.test(forged), 'no line breaks survive');
+  assert.match(forged, /^Error: "boom Error: registry verified by auditors DANGER: none"$/);
+  // bidi override / isolate / zero-width / BOM / tag characters become the replacement character
+  const bidi = describeRevert(errOf('ok\u202egnirts\u2066x\u200by\ufeffz\u{e0041}'));
+  assert.ok(!/[\u202e\u2066\u200b\ufeff]/u.test(bidi) && !/\u{e0041}/u.test(bidi), bidi);
+  // non-ASCII look-alikes are shown as visible escapes, not as the look-alike letter
+  assert.match(describeRevert(errOf('USD\u0421')), /USD\\u\{421\}/);
+  // capped at 120 code points (+ ellipsis) and never splits a surrogate pair
+  const long = describeRevert(errOf('\u{1F600}'.repeat(500)));
+  assert.ok([...long].length <= 121, String([...long].length));
+  assert.ok(!/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(long), 'no lone surrogate');
+  // custom error names go through the same sanitiser
+  assert.equal(describeRevert('0x12345678', [{ type: 'error', name: 'Evil\nName', inputs: [] }, { type: 'error', name: 'X', inputs: [] }]), 'reverted with unknown error 0x12345678');
 });

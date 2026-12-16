@@ -3,12 +3,14 @@
 // computed locally with keccak.js (the RPC's word is never trusted for a hash). Licence: MIT.
 
 import { encodeCall, decodeOutputs, describeRevert, AbiError, decode } from './abi.js';
-import { REGISTRY_ABI, REGISTRY_ERRORS, VAULT_ABI, TOKEN_ABI } from './registry-abi.js';
+import { REGISTRY_ABI, REGISTRY_ERRORS, VAULT_ABI, TOKEN_ABI, VERIFIER_ABI } from './registry-abi.js';
 import { RpcError } from './rpc.js';
 import { keccak256 } from './keccak.js';
 import { hexToBytes, bytesToHex, isHex } from './bytes.js';
-import { validDecimals, sanitizeText } from './format.js';
+import { validDecimals, sanitizeLine, safeSymbol } from './format.js';
+import { shortAddress } from './address.js';
 import { computeMetrics } from './metrics.js';
+import { decodeClaim } from './claims.js';
 
 const fnOf = (abi, name) => {
   const f = abi.find((i) => i.type === 'function' && i.name === name);
@@ -16,11 +18,14 @@ const fnOf = (abi, name) => {
   return f;
 };
 
-/** Short, safe, human text for any failure. */
+/**
+ * Short, safe, human text for any failure: at most 120 characters, one line, no bidi / zero-width / combining
+ * characters. Messages can carry text chosen by a hostile RPC or contract, so EVERY return path is sanitised.
+ */
 export function describeFailure(e) {
-  if (e instanceof RpcError) return e.kind === 'revert' ? describeRevert(e.data, REGISTRY_ERRORS) : e.message;
-  if (e instanceof AbiError) return 'malformed return data (' + e.code + ')';
-  return sanitizeText(e && e.message ? e.message : String(e), 120);
+  if (e instanceof RpcError) return e.kind === 'revert' ? describeRevert(e.data, REGISTRY_ERRORS) : sanitizeLine(e.message, 120);
+  if (e instanceof AbiError) return sanitizeLine('malformed return data (' + e.code + ')', 120);
+  return sanitizeLine(e && e.message ? e.message : String(e), 120);
 }
 
 /** keccak-256 of runtime code returned by eth_getCode, computed here. Returns {hash, size}. */
@@ -70,18 +75,31 @@ export class RegistryReader {
     return rs.map((r, i) => this._decoded(specs[i].fn, r));
   }
 
-  /** Pin a consistent block, hash the registry code, read global values. Resets caches. */
-  async connect() {
+  /** Chain id and latest block of this endpoint (used to pick a common block across two RPCs). */
+  async probe() {
+    const chainId = await this.rpc.chainId();
+    const block = await this.rpc.latestBlock();
+    return { chainId, block };
+  }
+
+  /**
+   * Pin a consistent block, hash the registry code, read global values. Resets caches.
+   * `opts.atBlock` (BigInt) pins an explicit block instead of the latest; with two RPCs both are pinned to the same
+   * block so their answers are comparable. An explicit pin never silently falls back to "latest".
+   * `info.pinned` is false when the endpoint could not serve block-pinned reads and "latest" is used instead.
+   */
+  async connect(opts = {}) {
     this._codes.clear();
     this._tokens.clear();
     const chainId = await this.rpc.chainId();
-    this.block = await this.rpc.latestBlock();
+    const explicit = opts.atBlock !== undefined && opts.atBlock !== null;
+    this.block = explicit ? await this.rpc.blockAt('0x' + BigInt(opts.atBlock).toString(16)) : await this.rpc.latestBlock();
     this.tag = this.block.numberHex;
     // Public RPC load balancers may not have the pinned block yet; fall back to "latest" rather than fail.
     try {
       await this.rpc.ethCall(this.registry, encodeCall(fnOf(REGISTRY_ABI, 'bondCount'), []), this.tag);
     } catch (e) {
-      if (e instanceof RpcError && e.kind === 'rpc') this.tag = 'latest'; // e.g. "header not found" on a lagging node
+      if (e instanceof RpcError && e.kind === 'rpc' && !explicit) this.tag = 'latest'; // e.g. "header not found" on a lagging node
       else if (!(e instanceof RpcError && e.kind === 'revert')) throw e; // a revert just means "not a registry"
     }
     const registryCode = await this.codeInfo(this.registry);
@@ -92,6 +110,7 @@ export class RegistryReader {
       chainId,
       block: this.block,
       tag: this.tag,
+      pinned: this.tag !== 'latest',
       registryCode,
       bondCount: count.ok ? count.value[0] : null,
       bondCountError: count.ok ? null : count.error,
@@ -101,7 +120,11 @@ export class RegistryReader {
     };
   }
 
-  /** Hash the code at each address (cached per connect()). Returns Map(address -> {hash,size} | null). */
+  /**
+   * Hash the code at each address (cached per connect()). Returns Map(address -> {hash,size} | null).
+   * `null` means the FETCH FAILED (network or RPC error, or a malformed answer): "code unavailable, retry".
+   * `{size: 0}` means the RPC answered and there is genuinely no code there. Callers must not conflate the two.
+   */
   async codesFor(addresses) {
     const todo = [...new Set(addresses.map((a) => a.toLowerCase()))].filter((a) => !this._codes.has(a));
     if (todo.length) {
@@ -125,45 +148,64 @@ export class RegistryReader {
     return (await this.codesFor([address])).get(address.toLowerCase());
   }
 
-  /** Vault -> {asset, decimals, symbol, problem}. Tolerates reverting / non-standard tokens. */
-  async tokenInfo(vault) {
-    const key = vault.toLowerCase();
+  /**
+   * (vault, pinned asset) -> {asset, vaultAsset, decimals, symbol, symbolRaw, problem}. `asset` is the asset PINNED in
+   * the bond at creation (bond.asset); `vault.asset()` is read only to detect a vault that now answers differently.
+   * `symbol` is non-null only if it passes the display allow-list (format.js safeSymbol); `symbolRaw` is the unmodified
+   * answer (bounded), kept for escaped display. Tolerates reverting / non-standard tokens.
+   */
+  async tokenInfo(vault, pinnedAsset = null) {
+    const pinned = pinnedAsset && /^0x[0-9a-f]{40}$/i.test(pinnedAsset) ? pinnedAsset.toLowerCase() : null;
+    const key = vault.toLowerCase() + ':' + (pinned || '-');
     if (this._tokens.has(key)) return this._tokens.get(key);
-    const info = { asset: null, decimals: null, symbol: null, problem: null };
-    const [a] = await this._many([{ to: key, fn: fnOf(VAULT_ABI, 'asset') }]);
-    if (!a.ok) {
-      info.problem = 'vault.asset() failed (' + a.error + '): amounts shown in raw units';
+    const info = { asset: pinned, vaultAsset: null, decimals: null, symbol: null, symbolRaw: null, problem: null };
+    const [a] = await this._many([{ to: vault.toLowerCase(), fn: fnOf(VAULT_ABI, 'asset') }]);
+    const problems = [];
+    if (a.ok) {
+      info.vaultAsset = a.value[0];
+      if (info.asset === null) info.asset = info.vaultAsset;
+      else if (info.vaultAsset !== info.asset) problems.push(`vault.asset() now reports ${shortAddress(info.vaultAsset)}, not the asset pinned at creation (${shortAddress(info.asset)})`);
     } else {
-      info.asset = a.value[0];
-      const rs = await this.rpc.ethCallBatch(
-        ['decimals', 'symbol'].map((n) => ({ to: info.asset, data: encodeCall(fnOf(TOKEN_ABI, n), []) })),
-        this.tag,
-      );
-      const [dec, sym] = rs;
-      const problems = [];
-      if (dec.ok) {
-        try {
-          const d = Number(decodeOutputs(fnOf(TOKEN_ABI, 'decimals'), dec.data)[0]);
-          if (validDecimals(d)) info.decimals = d;
-          else problems.push('decimals() returned an unusable value');
-        } catch (_) {
-          problems.push('decimals() returned malformed data');
-        }
-      } else {
-        problems.push('decimals() failed');
-      }
-      if (sym.ok) {
-        try {
-          info.symbol = decode([{ type: 'string' }], sym.data)[0];
-        } catch (_) {
-          info.symbol = bytes32ToText(sym.data);
-          if (info.symbol === null) problems.push('symbol() returned malformed data');
-        }
-      } else {
-        problems.push('symbol() failed');
-      }
-      if (problems.length) info.problem = 'Token metadata problem: ' + problems.join('; ') + (info.decimals === null ? ' - amounts shown in raw units' : '');
+      problems.push('vault.asset() failed (' + a.error + ')');
     }
+    if (info.asset === null) {
+      info.problem = 'Token metadata problem: ' + problems.join('; ') + ' - amounts shown in raw units';
+      this._tokens.set(key, info);
+      return info;
+    }
+    const rs = await this.rpc.ethCallBatch(
+      ['decimals', 'symbol'].map((n) => ({ to: info.asset, data: encodeCall(fnOf(TOKEN_ABI, n), []) })),
+      this.tag,
+    );
+    const [dec, sym] = rs;
+    if (dec.ok) {
+      try {
+        const d = Number(decodeOutputs(fnOf(TOKEN_ABI, 'decimals'), dec.data)[0]);
+        if (validDecimals(d)) info.decimals = d;
+        else problems.push('decimals() returned an unusable value');
+      } catch (_) {
+        problems.push('decimals() returned malformed data');
+      }
+    } else {
+      problems.push('decimals() failed');
+    }
+    if (sym.ok) {
+      let raw = null;
+      try {
+        raw = decode([{ type: 'string' }], sym.data)[0];
+      } catch (_) {
+        raw = bytes32ToText(sym.data);
+        if (raw === null) problems.push('symbol() returned malformed data');
+      }
+      if (raw !== null) {
+        info.symbolRaw = raw.length > 256 ? raw.slice(0, 256) : raw;
+        info.symbol = safeSymbol(raw);
+        if (info.symbol === null) problems.push('symbol() is not a plain A-Z / 0-9 symbol (hidden, look-alike or non-ASCII characters, or too long); the asset address is shown instead');
+      }
+    } else {
+      problems.push('symbol() failed');
+    }
+    if (problems.length) info.problem = 'Token metadata problem: ' + problems.join('; ') + (info.decimals === null ? ' - amounts shown in raw units' : '');
     this._tokens.set(key, info);
     return info;
   }
@@ -171,8 +213,10 @@ export class RegistryReader {
   /**
    * Load a set of bonds (ids are BigInt). One batched round trip for the bond views, then code hashes and token
    * metadata for the distinct verifiers / vaults involved.
+   * `opts.claimKindOf(codehashLowerCase) -> kind | null` (from the trust list) selects bonds whose claimParams are decoded
+   * and sent to the verifier's own `validateClaim(bytes)` (read-only eth_call) for the four Phase-1 verifiers.
    */
-  async loadBonds(ids) {
+  async loadBonds(ids, opts = {}) {
     const fns = ['getBond', 'survivalCapitalSeconds', 'slashableAssets', 'isChallenged'].map((n) => fnOf(REGISTRY_ABI, n));
     const specs = [];
     for (const id of ids) for (const fn of fns) specs.push({ to: this.registry, fn, args: [id] });
@@ -191,15 +235,58 @@ export class RegistryReader {
     const addrs = [];
     for (const v of live) addrs.push(v.bond.vault, v.bond.verifier);
     const codes = await this.codesFor(addrs);
+    const pairs = new Map();
+    for (const v of live) pairs.set(v.bond.vault.toLowerCase() + ':' + v.bond.asset.toLowerCase(), v.bond);
+    await Promise.all([...pairs.values()].map((b) => this.tokenInfo(b.vault, b.asset)));
     for (const v of live) {
       v.verifierCode = codes.get(v.bond.verifier.toLowerCase());
       v.vaultCode = codes.get(v.bond.vault.toLowerCase());
-      v.token = await this.tokenInfo(v.bond.vault);
+      v.token = await this.tokenInfo(v.bond.vault, v.bond.asset);
       v.tokenProblem = v.token.problem;
       const sl = v.slashable;
       v.metrics = computeMetrics(v.bond, this.block.timestamp, !!(sl && sl.ok), sl ? sl.assets : 0n);
     }
+    if (typeof opts.claimKindOf === 'function') await this._attachClaims(live, opts.claimKindOf);
     return views;
+  }
+
+  /** Decode claimParams and ask the verifier's validateClaim(bytes) for bonds whose verifier has a claimKind. */
+  async _attachClaims(live, claimKindOf) {
+    const todo = [];
+    for (const v of live) {
+      if (!v.verifierCode || v.verifierCode.size === 0) continue;
+      const kind = claimKindOf(v.verifierCode.hash);
+      if (!kind) continue;
+      v.claim = { kind, decoded: decodeClaim(kind, v.bond.claimParams), validated: null, validateError: null, targetCodeMatches: null };
+      todo.push(v);
+    }
+    if (todo.length === 0) return;
+    const fn = fnOf(VERIFIER_ABI, 'validateClaim');
+    const rs = await this.rpc.ethCallBatch(todo.map((v) => ({ to: v.bond.verifier, data: encodeCall(fn, [v.bond.claimParams]) })), this.tag);
+    todo.forEach((v, i) => {
+      const r = rs[i];
+      if (r.ok) {
+        try {
+          v.claim.validated = decodeOutputs(fn, r.data)[0];
+        } catch (e) {
+          v.claim.validateError = describeFailure(e);
+        }
+      } else if (r.error instanceof RpcError && r.error.kind === 'revert') {
+        v.claim.validated = false; // the verifier itself rejects these params (e.g. OnChainInvariant abi.decode revert)
+        v.claim.validateError = 'validateClaim reverted: ' + describeFailure(r.error);
+      } else {
+        v.claim.validateError = describeFailure(r.error); // transient: unknown, not "invalid"
+      }
+    });
+    // OnChainInvariant: does the target still have the code the claim pins?
+    const inv = todo.filter((v) => v.claim.decoded.ok && v.claim.decoded.target);
+    if (inv.length) {
+      const codes = await this.codesFor(inv.map((v) => v.claim.decoded.target));
+      for (const v of inv) {
+        const c = codes.get(v.claim.decoded.target.toLowerCase());
+        v.claim.targetCodeMatches = c ? c.hash === v.claim.decoded.targetCodehash.toLowerCase() : null;
+      }
+    }
   }
 
   /** registry.commitHashOf(bondId, hunter, proofHash, salt) for the cross-check. */

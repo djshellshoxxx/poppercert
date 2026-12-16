@@ -105,3 +105,12 @@ footer { margin-top: 2rem; font-size: .85rem; }
 .badge-ok { background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-line); }
 .badge-warn { background: var(--amber-bg); color: var(--amber-fg); border-color: var(--amber-line); }
 .badge-bad { background: var(--red-bg); color: var(--red-fg); border-color: var(--red-line); }
+
+/* connection verdict, link-prefill notes, claim blocks */
+.verdict { margin: .5rem 0; padding: .4rem .6rem; border: 1px solid var(--line); border-radius: 4px; font-weight: 600; }
+.verdict-green { background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-line); }
+.verdict-amber { background: var(--amber-bg); color: var(--amber-fg); border-color: var(--amber-line); }
+.verdict-red { background: var(--red-bg); color: var(--red-fg); border-color: var(--red-line); }
+.prefill-note { min-height: 0; }
+.claim table.fields th { width: 12rem; }
+.badge-detail { margin-top: .15rem; font-size: 12px; }

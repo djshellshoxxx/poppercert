@@ -3,40 +3,62 @@
 
 import { el, chip, banners, link } from './dom.js';
 import {
-  formatUnits, formatAmount, formatCapitalDays, formatDays, formatDuration, formatNative, formatPercent, formatTimestamp, rawUnits,
-  shortHex, sanitizeText, parseBondId,
+  formatUnits, formatCapitalDays, formatDays, formatDuration, formatNative, formatPercent, formatTimestamp, rawUnits,
+  shortHex, sanitizeText,
 } from './format.js';
-import { toChecksumAddress, shortAddress, isAddress, ZERO_ADDRESS } from './address.js';
+import { toChecksumAddress, shortAddress, isAddress } from './address.js';
 import { REGISTRY_ABI } from './registry-abi.js';
 import { assessBond } from './assess.js';
 import { STATE, stateName } from './metrics.js';
 import { describeFailure } from './registry.js';
-import { commitHashLocal, proofHashOf } from './commit.js';
-import { hexToBytes, utf8ToBytes, isHex, isHexN, bytesToHex } from './bytes.js';
+import { commitHashLocal, proofHashOf, parseHuntInput } from './commit.js';
+import { bytesToHex } from './bytes.js';
 import { COMMIT_DOMAIN_HASH } from './commit.js';
+import { amountText, tierName } from './display.js';
+import { claimCaveat } from './claims.js';
 
 export const PAGE_SIZE = 10;
 
 const addr = (a) => (isAddress(a) ? toChecksumAddress(a) : String(a));
 
-/** Amount of the bond's collateral asset with its (sanitised) symbol. */
+/** Amount of the bond's collateral asset: symbol only if it passed the allow-list, asset address unless the vault is listed. */
 function amount(view, v) {
-  const t = view.token || { decimals: null, symbol: null };
-  return formatAmount(v, t.decimals, t.symbol);
+  return amountText(view.token, v, !!(view.assess && view.assess.vault.known));
+}
+
+/** Static caveat printed beside every verifier chip: the chip certifies CODE, never the claim. */
+function chipCaveat(entry) {
+  return entry.audited ? 'verifier code audited; claim semantics NOT verified' : 'verifier code known (not audited); claim semantics NOT verified';
+}
+
+/** INSIDER-PROVABLE / FLIP-CONTESTABLE chips from the (non-authoritative) tiers.json flags of a known verifier. */
+function riskChips(entry) {
+  const out = [];
+  if (entry && entry.insiderProvable) out.push(chip('INSIDER-PROVABLE', 'amber'));
+  if (entry && entry.flipContestable) out.push(chip('FLIP-CONTESTABLE (spot predicate)', 'amber'));
+  return out.flatMap((c) => [c, ' ']);
+}
+
+function codeId(view) {
+  const c = view.verifierCode;
+  return el('div', { class: 'muted mono wrap', text: 'on-chain ' + shortAddress(view.bond.verifier) + (c ? ' - codehash ' + shortHex(c.hash, 10, 6) : ' - codehash unavailable') });
 }
 
 function verifierCell(view) {
   const a = view.assess;
-  if (!view.verifierCode || view.verifierCode.size === 0) return chip('NO CODE', 'red');
-  if (!a.verifier.known) return chip('UNAUDITED', 'red');
-  return el('span', {}, chip(a.verifier.entry.audited ? 'AUDITED' : 'KNOWN', 'ok'), ' ' + sanitizeText(a.verifier.entry.name, 40));
+  if (view.verifierCode === null || view.verifierCode === undefined) return el('span', {}, chip('CODE UNAVAILABLE', 'amber'), ' retry');
+  if (view.verifierCode.size === 0) return chip('NO CODE', 'red');
+  if (!a.verifier.known) return el('span', {}, chip('UNAUDITED', 'red'), codeId(view));
+  const e = a.verifier.entry;
+  return el('span', {}, chip(e.audited ? 'AUDITED' : 'KNOWN', 'ok'), ' ' + tierName(e), el('br'), riskChips(e), el('div', { class: 'muted', text: chipCaveat(e) }), codeId(view));
 }
 
 function vaultCell(view) {
   const a = view.assess;
-  if (!view.vaultCode || view.vaultCode.size === 0) return chip('NO CODE', 'red');
+  if (view.vaultCode === null || view.vaultCode === undefined) return el('span', {}, chip('CODE UNAVAILABLE', 'amber'), ' retry');
+  if (view.vaultCode.size === 0) return chip('NO CODE', 'red');
   if (!a.vault.known) return chip('UNVETTED', 'amber');
-  return el('span', {}, chip(a.vault.entry.audited ? 'AUDITED' : 'KNOWN', 'ok'), ' ' + sanitizeText(a.vault.entry.name, 40));
+  return el('span', {}, chip(a.vault.entry.audited ? 'AUDITED' : 'KNOWN', 'ok'), ' ' + tierName(a.vault.entry));
 }
 
 function liveCell(view) {
@@ -45,7 +67,7 @@ function liveCell(view) {
   const sl = view.slashable;
   if (!sl || !sl.ok) return chip('UNAVAILABLE', 'amber');
   const bits = [amount(view, sl.assets)];
-  if (view.metrics.drawdownBps !== null) bits.push(' ', chip('DRAWDOWN -' + formatPercent(view.metrics.drawdownBps, 10000n) , view.metrics.drawdownBps >= 1000n ? 'red' : 'amber'));
+  if (view.metrics.drawdownBps !== null) bits.push(' ', chip('DRAWDOWN -' + formatPercent(view.metrics.drawdownBps, 10000n), view.metrics.drawdownBps >= 1000n ? 'red' : 'amber'));
   return el('span', {}, bits);
 }
 
@@ -72,10 +94,10 @@ function unbrokenCell(view) {
   }
 }
 
+/** The tranche is a share of a slash that the registry burns (credited to the dead address); there is no recipient. */
 function trancheText(b) {
-  const pct = formatPercent(b.trancheBps, 10000n);
   if (b.trancheBps === 0n) return '0%';
-  return pct + (b.trancheRecipient.toLowerCase() === ZERO_ADDRESS ? ' (burned)' : ' to ' + shortAddress(b.trancheRecipient));
+  return formatPercent(b.trancheBps, 10000n) + ' of a slash, burned';
 }
 
 /** Attach metrics and assessment to loaded views. */
@@ -103,6 +125,7 @@ export function renderList(ctx, views, page, pages, count) {
     const flags = [];
     if (v.challenged) flags.push(chip('CHALLENGED', 'amber'));
     if (v.assess.flags.some((f) => f.code === 'VERIFIER_CHANGED')) flags.push(chip('VERIFIER CHANGED', 'red'));
+    if (v.assess.flags.some((f) => f.code === 'CLAIM_INVALID')) flags.push(chip('CLAIM INVALID', 'red'));
     if (v.tokenProblem) flags.push(chip('TOKEN META', 'amber'));
     return el('tr', {},
       idCell,
@@ -110,7 +133,7 @@ export function renderList(ctx, views, page, pages, count) {
       el('td', { text: amount(v, b.principalAssets) }),
       el('td', {}, liveCell(v)),
       el('td', {}, unbrokenCell(v)),
-      el('td', { text: v.scs === null ? '?' : formatCapitalDays(v.scs, v.token.decimals) + ' ' + (v.token.symbol ? sanitizeText(v.token.symbol, 12) + '-days' : 'capital-days') }),
+      el('td', { text: v.scs === null ? '?' : formatCapitalDays(v.scs, v.token.decimals) + ' ' + (v.token.symbol ? v.token.symbol + '-days' : 'capital-days') }),
       el('td', { text: formatUnits(b.commitDepositWei, 18, 6) + ' native' }),
       el('td', { text: trancheText(b) }),
       el('td', {}, verifierCell(v)),
@@ -147,28 +170,28 @@ const FIELD_LABELS = {
   createdAt: 'Created at',
   unbondReadyAt: 'Unbond ready at',
   unbondingPeriod: 'Unbonding period',
-  holdUntil: 'Withdrawal hold until (D16)',
+  holdUntil: 'Withdrawal hold until (settle needs now > this and now > unbond ready at)',
   challengeDeadline: 'Challenge deadline (latest reveal window)',
   scdCheckpoint: 'SCD checkpoint',
   closedAt: 'Closed at',
-  trancheBps: 'Tranche (bps of a slash)',
+  lastSkimAt: 'Last yield skim at',
+  trancheBps: 'Tranche (bps of a slash, burned)',
   vault: 'Vault (ERC-4626)',
   verifier: 'Verifier (IFalsifier)',
-  trancheRecipient: 'Tranche recipient',
-  commitDepositWei: 'Hunter commit deposit (wei)',
+  asset: 'Asset pinned at creation (vault.asset())',
+  commitDepositWei: 'Hunter commit deposit (wei; forfeited deposits are burned)',
   verifierCodehash: 'Verifier codehash recorded at creation',
-  specHash: 'Spec hash',
+  specHash: 'Spec hash (displayed only; bonds are never grouped by it)',
   shares: 'Vault shares held',
-  principalAssets: 'Principal (nominal, asset units)',
+  principalAssets: 'Principal (booked at realised vault value, asset units)',
   baselineAssets: 'Fee high-water mark (asset units)',
   scdAccum: 'SCD accumulator (asset-unit-seconds)',
-  claimParams: 'Claim params (hex, never interpreted)',
+  claimParams: 'Claim params (raw hex)',
 };
 
-const TIME_FIELDS = new Set(['createdAt', 'unbondReadyAt', 'holdUntil', 'challengeDeadline', 'scdCheckpoint', 'closedAt']);
+const TIME_FIELDS = new Set(['createdAt', 'unbondReadyAt', 'holdUntil', 'challengeDeadline', 'scdCheckpoint', 'closedAt', 'lastSkimAt']);
 
 function fieldValue(view, name, v) {
-  const b = view.bond;
   if (name === 'state') return stateName(v) + '  (raw ' + v + ')';
   if (TIME_FIELDS.has(name)) return formatTimestamp(v) + '  (raw ' + v + ')';
   if (name === 'unbondingPeriod') return formatDuration(v) + '  (raw ' + v + ' s)';
@@ -179,6 +202,53 @@ function fieldValue(view, name, v) {
   if (name === 'claimParams') return v.length === 2 ? '(empty)' : v.length + ' hex chars (' + (v.length - 2) / 2 + ' bytes): ' + v;
   if (typeof v === 'string' && isAddress(v)) return addr(v);
   return typeof v === 'bigint' ? rawUnits(v) : String(v);
+}
+
+/** Verifier block: on-chain identity first, tier label second (it comes from a non-authoritative file). */
+function verifierSection(ctx, view) {
+  const b = view.bond;
+  const a = view.assess;
+  const code = view.verifierCode;
+  const sec = el('section', { class: 'verifier', 'aria-label': 'Verifier' });
+  sec.append(el('h3', { text: 'Verifier and claim' }));
+  const rows = [];
+  const add = (k, ...v) => rows.push(el('div', { class: 'kv' }, el('dt', { text: k }), el('dd', { class: 'mono wrap' }, v)));
+  add('Verifier address (on chain)', addr(b.verifier));
+  add('Verifier codehash (computed here)', code ? code.hash + ' (' + code.size + ' bytes)' : 'unavailable (the RPC did not return the code; retry)');
+  add('Verifier codehash stored in the bond', b.verifierCodehash);
+  if (a.verifier.known) {
+    const e = a.verifier.entry;
+    add('Tier label (tiers.json, NOT authoritative)', chip(e.audited ? 'AUDITED' : 'KNOWN', 'ok'), ' ' + tierName(e) + (e.tier ? ' - ' + sanitizeText(e.tier, 120) : ''), el('div', { class: 'muted', text: chipCaveat(e) }), el('div', { class: 'muted', text: 'Check the address and codehash above against the verifier source; this label is only as good as the tiers.json that came with this page.' }));
+    const risks = riskChips(e);
+    if (risks.length) add('Risk class', risks);
+  } else {
+    add('Tier label', code && code.size > 0 ? chip('UNAUDITED', 'red') : chip('NO CODE / UNAVAILABLE', code ? 'red' : 'amber'));
+  }
+  sec.append(el('dl', { class: 'summary' }, rows));
+  if (view.claim) sec.append(claimBlock(view.claim));
+  return sec;
+}
+
+function claimBlock(claim) {
+  const out = el('div', { class: 'claim' });
+  out.append(el('h4', { text: 'Claim parameters (decoded by this client for display; the verifier is the authority)' }));
+  const v = claim.validated;
+  out.append(el('p', {},
+    el('strong', { text: 'validateClaim(claimParams) on the verifier: ' }),
+    v === true ? chip('VALID', 'ok') : v === false ? chip('REJECTED', 'red') : chip('UNKNOWN', 'amber'),
+    claim.validateError ? ' ' + claim.validateError : '',
+  ));
+  if (claim.decoded && claim.decoded.ok) {
+    out.append(el('table', { class: 'fields' }, el('caption', { text: 'Decoded claim (' + claim.kind + ')' }), el('tbody', {}, claim.decoded.rows.map(([k, val]) => el('tr', {}, el('th', { scope: 'row', text: k }), el('td', { class: 'mono wrap', text: val }))))));
+    const caveat = claimCaveat(claim.kind);
+    if (caveat) out.append(el('p', { class: 'muted', text: caveat }));
+    if (claim.targetCodeMatches !== null && claim.targetCodeMatches !== undefined) {
+      out.append(el('p', {}, el('strong', { text: 'Target code today: ' }), claim.targetCodeMatches ? chip('MATCHES the pinned codehash', 'ok') : chip('DIFFERS from the pinned codehash', 'red')));
+    }
+  } else {
+    out.append(el('p', {}, chip('NOT DECODED', 'amber'), ' ' + (claim.decoded ? claim.decoded.error : 'no decoder')));
+  }
+  return out;
 }
 
 export function renderDetail(ctx, view) {
@@ -199,16 +269,19 @@ export function renderDetail(ctx, view) {
   const kv = [];
   const add = (k, ...v) => kv.push(el('div', { class: 'kv' }, el('dt', { text: k }), el('dd', {}, v)));
   add('State', chip(m.state, b.state === STATE.ACTIVE ? 'ok' : b.state === STATE.FALSIFIED ? 'red' : 'info'), view.challenged ? ' ' : '', view.challenged ? chip('CHALLENGED', 'amber') : '');
-  add('Bonded (principal)', amount(view, b.principalAssets));
+  add('Bonded (principal)', amount(view, b.principalAssets), view.assess.vault.known ? '' : el('div', { class: 'muted', text: 'Principal is booked at the vault\'s own convertToAssets(shares received); a vault that misreports can inflate it. This vault is not in tiers.json.' }));
   add('Live slashable value', liveCell(view));
   add('Days unbroken', unbrokenCell(view), el('div', { class: 'muted', text: m.unbrokenLabel }));
-  add('Survival capital-days', view.scs === null ? '?' : formatCapitalDays(view.scs, view.token.decimals) + (view.token.symbol ? ' ' + sanitizeText(view.token.symbol, 12) + '-days' : ''), el('div', { class: 'muted', text: 'raw survivalCapitalSeconds: ' + (view.scs === null ? '?' : rawUnits(view.scs)) }));
-  add('Hunter commit deposit', formatNative(b.commitDepositWei));
+  add('Survival capital-days', view.scs === null ? '?' : formatCapitalDays(view.scs, view.token.decimals) + (view.token.symbol ? ' ' + view.token.symbol + '-days' : ''), el('div', { class: 'muted', text: 'raw survivalCapitalSeconds: ' + (view.scs === null ? '?' : rawUnits(view.scs)) }));
+  add('Hunter commit deposit', formatNative(b.commitDepositWei), el('div', { class: 'muted', text: 'exactly this value must be sent with a commit; a deposit that is forfeited is burned' }));
   add('Tranche', trancheText(b));
-  add('Verifier tier', verifierCell(view), el('div', { class: 'muted', text: 'local codehash: ' + (view.verifierCode ? view.verifierCode.hash : 'unavailable') + (view.verifierCode ? ' (' + view.verifierCode.size + ' bytes)' : '') }));
-  add('Vault tier', vaultCell(view), el('div', { class: 'muted', text: view.vaultCode ? 'local codehash: ' + view.vaultCode.hash + ' (' + view.vaultCode.size + ' bytes)' : 'no code info' }));
-  add('Collateral asset', view.token.asset ? addr(view.token.asset) : 'unknown', el('div', { class: 'muted', text: 'decimals: ' + (view.token.decimals ?? 'unavailable') + ', symbol: ' + (view.token.symbol ? sanitizeText(view.token.symbol, 24) : 'unavailable') }));
+  add('Verifier tier', verifierCell(view));
+  add('Vault', addr(b.vault), el('br'), vaultCell(view), el('div', { class: 'muted', text: view.vaultCode ? 'local codehash: ' + view.vaultCode.hash + ' (' + view.vaultCode.size + ' bytes)' : 'no code info' }));
+  const tk = view.token;
+  add('Collateral asset', addr(tk.asset || b.asset), el('div', { class: 'muted', text: 'decimals: ' + (tk.decimals ?? 'unavailable') + ', symbol: ' + (tk.symbol ? tk.symbol : tk.symbolRaw !== null && tk.symbolRaw !== undefined ? 'REJECTED (escaped: ' + sanitizeText(tk.symbolRaw, 40, { ascii: true }) + ')' : 'unavailable') }));
+  if (view.stateHash) add('Bond-state hash', shortHex(view.stateHash, 18, 8), el('div', { class: 'muted', text: view.sources > 1 ? 'identical on ' + view.sources + ' independent RPC endpoints' : 'one RPC endpoint only (single source)' }));
   root.append(el('dl', { class: 'summary' }, kv));
+  root.append(verifierSection(ctx, view));
 
   const comps = REGISTRY_ABI.find((i) => i.name === 'getBond').outputs[0].components;
   const rows = comps.map((c) => el('tr', {}, el('th', { scope: 'row', text: FIELD_LABELS[c.name] || c.name }), el('td', { class: 'mono wrap', text: fieldValue(view, c.name, b[c.name]) })));
@@ -223,43 +296,42 @@ export function renderDetail(ctx, view) {
 
 /* ------------------------------------------------------------------ hunt */
 
+/** Gas the registry needs for a reveal (it must be able to give the verifier its full 300k cap). */
+const REVEAL_GAS = 500000;
+
 /** "How to hunt" panel: computes the commit hash locally and cross-checks it with the registry. Read-only. */
 export function renderHunt(ctx, preset = {}) {
   const f = {
     bond: el('input', { id: 'h-bond', type: 'text', inputmode: 'numeric', autocomplete: 'off', value: preset.bondId ? String(preset.bondId) : '' }),
-    hunter: el('input', { id: 'h-hunter', type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: '0x... your hunting address' }),
+    hunter: el('input', { id: 'h-hunter', type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: '0x... your hunting address (checksummed)' }),
     proof: el('textarea', { id: 'h-proof', rows: 3, spellcheck: 'false', placeholder: 'the proof exactly as the verifier expects it' }),
     fmt: el('select', { id: 'h-fmt' }, el('option', { value: 'utf8', text: 'proof is UTF-8 text' }), el('option', { value: 'hex', text: 'proof is 0x hex bytes' })),
     salt: el('input', { id: 'h-salt', type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: '0x + 64 hex chars (keep secret)' }),
   };
   const out = el('div', { id: 'h-out', role: 'status', 'aria-live': 'polite' });
 
-  const parse = () => {
-    const bondId = parseBondId(f.bond.value.trim());
-    if (bondId === null) throw new Error('Bond id must be a positive integer');
-    const hunter = f.hunter.value.trim().toLowerCase();
-    if (!isAddress(hunter)) throw new Error('Hunter must be a 0x address');
-    const salt = f.salt.value.trim().toLowerCase();
-    if (!isHexN(salt, 32)) throw new Error('Salt must be 32 bytes of hex (0x + 64 chars)');
-    let proof;
-    if (f.fmt.value === 'hex') {
-      const h = f.proof.value.trim();
-      if (!isHex(h)) throw new Error('Proof hex must be 0x followed by an even number of hex digits');
-      proof = hexToBytes(h);
-    } else proof = utf8ToBytes(f.proof.value);
-    return { bondId, hunter, salt, proof };
-  };
-
   const compute = async (crossCheck) => {
     out.replaceChildren();
+    const parsed = parseHuntInput({ bond: f.bond.value, hunter: f.hunter.value, salt: f.salt.value, proof: f.proof.value, fmt: f.fmt.value });
+    if (!parsed.ok) {
+      out.append(el('div', { class: 'banner banner-amber', role: 'alert', text: parsed.error }));
+      return;
+    }
+    const p = parsed.value;
     try {
-      const p = parse();
       const proofHash = proofHashOf(p.proof);
       const local = commitHashLocal({ chainId: ctx.settings.chainId, registry: ctx.settings.registry, bondId: p.bondId, hunter: p.hunter, proofHash, salt: p.salt });
+      // The hunter address is bound into the hash. Echo its checksummed form FIRST and say loudly if the input carried no checksum.
       const lines = [
+        el('div', { class: 'hunter-echo' },
+          el('strong', { text: 'Hunter address (checksummed): ' }), el('code', { text: p.hunterChecksum }), ' ',
+          p.unchecksummed ? chip('NO CHECKSUM - compare every character with your wallet', 'amber') : chip('CHECKSUM OK', 'ok')),
+      ];
+      if (p.unchecksummed) lines.push(el('div', { class: 'banner banner-amber', role: 'alert', text: 'The address you typed is all one case, so a typo cannot be detected. The commit hash below is bound to exactly this address; if it is not the address that signs the commit transaction, the commit is unrevealable and its deposit is lost.' }));
+      lines.push(
         el('div', {}, el('strong', { text: 'keccak256(proof): ' }), el('code', { text: proofHash })),
         el('div', {}, el('strong', { text: 'commitHash (computed here): ' }), el('code', { text: local })),
-      ];
+      );
       if (crossCheck) {
         try {
           const onChain = await ctx.reader.commitHashOnChain(p.bondId, p.hunter, proofHash, p.salt);
@@ -268,12 +340,13 @@ export function renderHunt(ctx, preset = {}) {
           lines.push(el('div', {}, chip('CHECK FAILED', 'amber'), ' ' + describeFailure(e)));
         }
       }
-      const dep = preset.deposit !== undefined ? ' --value ' + preset.deposit + ' (wei, the bond\'s commitDepositWei)' : ' --value <the bond\'s commitDepositWei>';
+      const reg = toChecksumAddress(ctx.settings.registry);
+      const dep = preset.deposit !== undefined ? ' --value ' + preset.deposit + ' (wei: exactly the bond\'s commitDepositWei)' : ' --value <exactly the bond\'s commitDepositWei>';
       lines.push(
         el('p', { class: 'muted', text: 'Step 1 - commit (with your own wallet or cast; this page never sends transactions):' }),
-        el('pre', { class: 'mono', text: 'cast send ' + ctx.settings.registry + ' "commitChallenge(uint256,bytes32)" ' + p.bondId + ' ' + local + dep + ' --rpc-url <rpc> --private-key <your key>' }),
-        el('p', { class: 'muted', text: 'Step 2 - wait at least ' + (ctx.info.commitMaturity !== null ? formatDuration(ctx.info.commitMaturity) : 'the commit maturity') + ', then reveal within ' + (ctx.info.revealWindow !== null ? formatDuration(ctx.info.revealWindow) : 'the reveal window') + ':' }),
-        el('pre', { class: 'mono', text: 'cast send ' + ctx.settings.registry + ' "revealAndFalsify(uint256,bytes,bytes32)" ' + p.bondId + ' ' + bytesToHex(p.proof) + ' ' + p.salt + ' --rpc-url <rpc> --private-key <your key>' }),
+        el('pre', { class: 'mono', text: 'cast send ' + reg + ' "commitChallenge(uint256,bytes32)" ' + p.bondId + ' ' + local + dep + ' --rpc-url <rpc> --private-key <your key>' }),
+        el('p', { class: 'muted', text: 'Step 2 - wait at least ' + (ctx.info.commitMaturity !== null ? formatDuration(ctx.info.commitMaturity) : 'the commit maturity') + ', then reveal within ' + (ctx.info.revealWindow !== null ? formatDuration(ctx.info.revealWindow) : 'the reveal window') + ' (the reveal needs at least 400,000 gas, so set the gas limit explicitly):' }),
+        el('pre', { class: 'mono', text: 'cast send ' + reg + ' "revealAndFalsify(uint256,bytes,bytes32)" ' + p.bondId + ' ' + bytesToHex(p.proof) + ' ' + p.salt + ' --gas-limit ' + REVEAL_GAS + ' --rpc-url <rpc> --private-key <your key>' }),
       );
       out.append(...lines);
     } catch (e) {

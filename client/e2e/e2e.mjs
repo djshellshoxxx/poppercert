@@ -2,24 +2,35 @@
 //
 //   export PATH=/root/.foundry/bin:$PATH; forge build; node client/e2e/e2e.mjs [screenshot.png]
 //
-// Starts anvil, seeds it with script/SeedLocal.s.sol, warps time over JSON-RPC (anvil_increaseTime), serves a
-// temporary copy of client/ with a tiers.json built for the seeded deployment, drives headless Chromium through
-// the UI (including a hostile RPC that tries markup injection), and kills every process it started. Licence: MIT.
+// Starts anvil, seeds it with script/SeedLocal.s.sol, serves temporary copies of client/ (trusted tiers for this
+// deployment, the shipped tiers, an unpinned-registry tiers), drives headless Chromium through the UI, and kills every
+// process it started. Besides the happy paths it runs the adversarial cases of the review: two independent RPC
+// endpoints (green) vs one (amber) vs two that disagree (red), a hostile token symbol, a lying RPC, stale / future
+// block times, unvetted vaults, blocked localStorage, a stale-render race, link-prefilled settings that are not saved,
+// and lowercase / bad-checksum hunter addresses. Time-sensitive "fresh data" checks run BEFORE the chain is warped
+// forward (afterwards the chain is days ahead of the wall clock, which is itself checked to be amber). Licence: MIT.
 
 import { spawn, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { createRequire } from 'node:module';
-import { cpSync, mkdtempSync, writeFileSync, rmSync, existsSync } from 'node:fs';
+import { cpSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { selector } from '../js/abi.js';
+import { REGISTRY_ABI } from '../js/registry-abi.js';
 
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright');
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '..', '..');
 const SHOT = process.argv[2] || '/tmp/claude-0/s/088334262647/scratchpad/client-e2e.png';
+
+const GETBOND = REGISTRY_ABI.find((f) => f.name === 'getBond');
+const GETBOND_SEL = selector(GETBOND);
+const FIELD_COUNT = GETBOND.outputs[0].components.length;
+const PRINCIPAL_WORD = 1 + GETBOND.outputs[0].components.findIndex((c) => c.name === 'principalAssets'); // word 0 = tuple offset
 
 const children = [];
 const servers = [];
@@ -83,11 +94,17 @@ async function waitFor(fn, what, ms = 20000) {
   }
 }
 
-/** A hostile RPC: proxies to anvil but answers symbol() with markup and decimals() with garbage. */
-function hostileProxy(upstream, port, symbolHex) {
+/* ---------------------------------------------------------------- RPC stand-ins (all forward to anvil) */
+
+/**
+ * A JSON-RPC proxy in front of anvil with CORS. `mutate` functions may rewrite each (request, response) pair; `delayMs`
+ * delays every answer. With no mutators it is a faithful second endpoint.
+ */
+function proxy(upstream, port, { delayMs = 0, mutate = [] } = {}) {
   const srv = createServer((req, res) => {
+    const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'POST' };
     if (req.method === 'OPTIONS') {
-      res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'POST' });
+      res.writeHead(204, cors);
       res.end();
       return;
     }
@@ -98,19 +115,50 @@ function hostileProxy(upstream, port, symbolHex) {
       const out = await Promise.all(
         (Array.isArray(reqs) ? reqs : [reqs]).map(async (r) => {
           const resp = await (await fetch(upstream, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(r) })).json();
-          const data = r.method === 'eth_call' ? r.params[0].data : '';
-          if (data === '0x95d89b41') resp.result = symbolHex;
-          if (data === '0x313ce567') resp.result = '0x' + 'ff'.repeat(32);
+          for (const m of mutate) m(r, resp);
           return resp;
         }),
       );
-      res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' });
+      if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+      res.writeHead(200, { 'content-type': 'application/json', ...cors });
       res.end(JSON.stringify(Array.isArray(reqs) ? out : out[0]));
     });
   });
   srv.listen(port, '127.0.0.1');
   servers.push(srv);
+  return `http://127.0.0.1:${port}`;
 }
+
+const isCall = (r, dataPrefix) => r.method === 'eth_call' && String(r.params[0].data).startsWith(dataPrefix);
+const rpcError = (resp, message) => {
+  delete resp.result;
+  resp.error = { code: -32000, message };
+};
+
+/** symbol() answers with markup, decimals() with garbage. */
+const evilToken = (symbolHex) => (r, resp) => {
+  if (isCall(r, '0x95d89b41')) resp.result = symbolHex;
+  if (isCall(r, '0x313ce567')) resp.result = '0x' + 'ff'.repeat(32);
+};
+/** getBond answers with a one-bit different principalAssets (everything else, including bondCount, is honest). */
+const lyingPrincipal = (r, resp) => {
+  if (isCall(r, GETBOND_SEL) && typeof resp.result === 'string') {
+    const pos = 2 + PRINCIPAL_WORD * 64 + 62;
+    const last = parseInt(resp.result.slice(pos, pos + 2), 16) ^ 1;
+    resp.result = resp.result.slice(0, pos) + last.toString(16).padStart(2, '0') + resp.result.slice(pos + 2);
+  }
+};
+/** Block timestamps `seconds` earlier than the chain says (a stale node, or a node that serves old blocks). */
+const shiftTime = (seconds) => (r, resp) => {
+  if (r.method === 'eth_getBlockByNumber' && resp.result && resp.result.timestamp) resp.result.timestamp = '0x' + (BigInt(resp.result.timestamp) - BigInt(seconds)).toString(16);
+};
+const failCodeOf = (addr) => (r, resp) => {
+  if (r.method === 'eth_getCode' && String(r.params[0]).toLowerCase() === addr.toLowerCase()) rpcError(resp, 'upstream timeout');
+};
+/** A node that only serves "latest" (rejects block-pinned reads), like some load-balanced public RPCs. */
+const latestOnly = (r, resp) => {
+  if ((r.method === 'eth_call' || r.method === 'eth_getCode') && r.params[1] !== 'latest') rpcError(resp, 'header not found');
+};
 
 for (const sig of ['uncaughtException', 'unhandledRejection', 'SIGINT', 'SIGTERM']) {
   process.on(sig, (e) => {
@@ -120,6 +168,11 @@ for (const sig of ['uncaughtException', 'unhandledRejection', 'SIGINT', 'SIGTERM
   });
 }
 
+const flipOneLetter = (a) => {
+  const i = [...a.slice(2)].findIndex((c) => /[a-fA-F]/.test(c)) + 2;
+  return a.slice(0, i) + (a[i] === a[i].toUpperCase() ? a[i].toLowerCase() : a[i].toUpperCase()) + a.slice(i + 1);
+};
+
 async function main() {
   // 1. anvil
   const aPort = await freePort();
@@ -128,43 +181,64 @@ async function main() {
   children.push(anvil);
   await waitFor(() => rpc(rpcUrl, 'eth_chainId'), 'anvil');
   log('anvil pid', anvil.pid, 'on', rpcUrl);
+  const mine = () => rpc(rpcUrl, 'evm_mine');
 
   // 2. seed
   const out = execFileSync('forge', ['script', 'script/SeedLocal.s.sol', '--rpc-url', rpcUrl, '--broadcast'], { cwd: repo, encoding: 'utf8', env: process.env, maxBuffer: 1 << 26 });
   const seed = JSON.parse(/SEED_JSON=(\{.*\})/.exec(out)[1]);
   log('seeded:', seed.registry, 'bonds', seed.bondCount);
+  check(Number(seed.bondCount) === 11, 'seed created 11 bonds', String(seed.bondCount));
+  const stateOf = async (id) => parseInt((await rpc(rpcUrl, 'eth_call', [{ to: seed.registry, data: GETBOND_SEL + id.toString(16).padStart(64, '0') }, 'latest'])).slice(2 + 2 * 64 + 62, 2 + 3 * 64), 16);
 
-  // 3. time travel: let the hunter commit mature, falsify bond 3, then pass the 14-day unbond and settle bond 4
-  await rpc(rpcUrl, 'anvil_increaseTime', [11 * 60]);
-  await rpc(rpcUrl, 'evm_mine');
-  const proofHex = '0x' + Buffer.from(seed.falsifyProof).toString('hex');
-  cast('send', seed.registry, 'revealAndFalsify(uint256,bytes,bytes32)', String(seed.falsifyBond), proofHex, seed.falsifySalt, '--private-key', seed.hunterKey, '--rpc-url', rpcUrl);
-  await rpc(rpcUrl, 'anvil_increaseTime', [15 * 86400]);
-  await rpc(rpcUrl, 'evm_mine');
-  cast('send', seed.registry, 'settle(uint256)', String(seed.settleBond), '--private-key', seed.hunterKey, '--rpc-url', rpcUrl);
-  log('state after warps:', [1, 2, 3, 4, 5, 6].map((i) => cast('call', seed.registry, 'getBond(uint256)((address,uint8,uint40,uint40,uint40,uint40,uint40,uint40,uint40,uint16,address,address,address,uint96,bytes32,bytes32,uint256,uint256,uint256,uint256,bytes))', String(i), '--rpc-url', rpcUrl).split(', ')[1]).join(','));
+  // 3. second endpoints and adversarial stand-ins (all in front of the same anvil)
+  const P = {};
+  for (const n of ['honest2', 'lying', 'evil', 'slow', 'noCode', 'latestOnly', 'shiftA', 'shiftB']) P[n] = await freePort();
+  const rpc2Secret = `http://127.0.0.1:${P.honest2}/secret-key-123?apikey=hunter2`;
+  proxy(rpcUrl, P.honest2);
+  const evilText = '<img src=x onerror=window.__pwned=1><script>window.__pwned=2</script>';
+  const evilHex = '0x' + Buffer.concat([Buffer.from('20'.padStart(64, '0'), 'hex'), Buffer.from(evilText.length.toString(16).padStart(64, '0'), 'hex'), Buffer.from(evilText), Buffer.alloc((32 - (evilText.length % 32)) % 32)]).toString('hex');
+  const evilUrl = proxy(rpcUrl, P.evil, { mutate: [evilToken(evilHex)] });
+  const lyingUrl = proxy(rpcUrl, P.lying, { mutate: [lyingPrincipal] });
+  const slowUrl = proxy(rpcUrl, P.slow, { delayMs: 500 });
+  const noCodeUrl = proxy(rpcUrl, P.noCode, { mutate: [failCodeOf(seed.registry)] });
+  const latestUrl = proxy(rpcUrl, P.latestOnly, { mutate: [latestOnly] });
 
-  // 4. client copies: one with tiers for this deployment, one with the shipped (empty) tiers
+  // 4. client copies: trusted tiers for this deployment (shipped Phase-1 verifiers + the pins this deployment needs),
+  //    the shipped tiers.json as is, and a tiers.json whose registry entry is NOT pinned.
   const tmp = mkdtempSync(join(tmpdir(), 'popper-e2e-'));
-  const trusted = join(tmp, 'trusted');
-  const shipped = join(tmp, 'shipped');
-  for (const d of [trusted, shipped]) cpSync(join(repo, 'client'), d, { recursive: true, filter: (s) => !/\/(test|e2e)(\/|$)/.test(s) });
+  const dirs = { trusted: join(tmp, 'trusted'), shipped: join(tmp, 'shipped'), unpinned: join(tmp, 'unpinned') };
+  for (const d of Object.values(dirs)) cpSync(join(repo, 'client'), d, { recursive: true, filter: (s) => !/\/(test|e2e|tools)(\/|$)/.test(s) });
   const hashOf = (a) => cast('keccak', cast('code', a, '--rpc-url', rpcUrl));
-  writeFileSync(join(trusted, 'tiers.json'), JSON.stringify({
-    version: 1,
-    registries: [{ name: 'PopperRegistry (local e2e)', codehash: hashOf(seed.registry), chainId: 31337, address: seed.registry, source: 'https://example.invalid/local', audited: false }],
-    verifiers: [{ name: 'HashPreimageFalsifier (mock)', codehash: hashOf(seed.honestVerifier), source: 'https://example.invalid/mock', audited: false }],
-    vaults: [{ name: 'MockVault A', chainId: 31337, address: seed.vaultA, source: 'https://example.invalid/vault', audited: false }],
+  const shippedTiers = JSON.parse(readFileSync(join(repo, 'client', 'tiers.json'), 'utf8'));
+  const regCodehash = hashOf(seed.registry);
+  writeFileSync(join(dirs.trusted, 'tiers.json'), JSON.stringify({
+    ...shippedTiers,
+    registries: [{ name: 'PopperRegistry (local e2e)', codehash: regCodehash, chainId: 31337, address: seed.registry, source: 'local e2e', audited: false }],
+    verifiers: [...shippedTiers.verifiers, { name: 'HashPreimageFalsifier (mock)', codehash: hashOf(seed.honestVerifier), source: 'test/mocks/MockFalsifiers.sol', audited: false }],
+    vaults: [{ name: 'MockVault A', chainId: 31337, address: seed.vaultA, source: 'test/mocks/MockVault.sol', audited: false }],
+    rpcs: [{ name: 'local anvil', origin: rpcUrl, chainId: 31337 }, { name: 'second local endpoint', origin: `http://127.0.0.1:${P.honest2}`, chainId: 31337 }],
   }));
-  const tPort = await freePort();
-  const sPort = await freePort();
-  serveDir(trusted, tPort);
-  serveDir(shipped, sPort);
-  await waitFor(async () => (await fetch(`http://127.0.0.1:${tPort}/index.html`)).ok, 'trusted http server');
-  await waitFor(async () => (await fetch(`http://127.0.0.1:${sPort}/index.html`)).ok, 'shipped http server');
-
-  const q = (extra = '') => `?rpc=${encodeURIComponent(rpcUrl)}&registry=${seed.registry}&chain=31337${extra}`;
-  const base = `http://127.0.0.1:${tPort}`;
+  writeFileSync(join(dirs.unpinned, 'tiers.json'), JSON.stringify({
+    ...shippedTiers,
+    registries: [{ name: 'PopperRegistry (UNPINNED)', codehash: regCodehash, source: 'local e2e', audited: false }],
+  }));
+  const ports = {};
+  for (const k of Object.keys(dirs)) {
+    ports[k] = await freePort();
+    serveDir(dirs[k], ports[k]);
+    await waitFor(async () => (await fetch(`http://127.0.0.1:${ports[k]}/index.html`)).ok, k + ' http server');
+  }
+  const base = `http://127.0.0.1:${ports.trusted}`;
+  const q = (opts = {}) => {
+    const p = new URLSearchParams();
+    p.set('rpc', opts.rpc ?? rpcUrl);
+    if (opts.rpc2) p.set('rpc2', opts.rpc2);
+    p.set('registry', opts.registry ?? seed.registry);
+    p.set('chain', opts.chain ?? '31337');
+    if (opts.bond) p.set('bond', String(opts.bond));
+    return '?' + p.toString();
+  };
+  const two = { rpc2: rpc2Secret };
 
   // 5. browser
   const browser = await chromium.launch({ args: ['--no-sandbox'] });
@@ -172,102 +246,272 @@ async function main() {
     const ctx = await browser.newContext({ viewport: { width: 1500, height: 1050 }, deviceScaleFactor: 1 });
     const page = await ctx.newPage();
     const problems = [];
+    const consoleWarnings = [];
     page.on('pageerror', (e) => problems.push('pageerror: ' + e.message));
     page.on('console', (m) => {
       if (m.type() === 'error' || /Content Security Policy/i.test(m.text())) problems.push('console: ' + m.text());
+      if (m.type() === 'warning') consoleWarnings.push(m.text());
     });
     const text = async (sel = 'body') => (await page.locator(sel).innerText()).replace(/\s+/g, ' ');
+    const loadList = async (url, rows = 10) => {
+      await page.goto(url);
+      await page.waitForFunction((n) => document.querySelectorAll('table.bonds tbody tr').length === n, rows, { timeout: 25000 });
+    };
+    const loadDetail = async (url) => {
+      await page.goto(url);
+      await page.waitForSelector('section.verifier', { timeout: 25000 });
+      return text();
+    };
+    const verdictText = async () => text('.verdict');
 
-    // 5a. list view with trusted tiers
-    await page.goto(`${base}/index.html${q()}`);
-    await page.waitForSelector('table.bonds tbody tr', { timeout: 20000 });
-    await page.waitForFunction(() => document.querySelectorAll('table.bonds tbody tr').length === 6, null, { timeout: 20000 });
+    // ---- 5a. fresh data (the chain has not been warped yet) ---------------------------------------------------
+    await mine();
+    await loadList(`${base}/index.html${q(two)}`);
     let t = await text();
-    check(!t.includes('UNKNOWN REGISTRY BYTECODE'), 'known registry: no red banner');
-    check(/Known registry "PopperRegistry \(local e2e\)"/.test(t), 'known registry note shown');
-    check(t.includes(rpcUrl) && t.includes('31337'), 'RPC and chain shown prominently');
-    check(['ACTIVE', 'UNBONDING', 'FALSIFIED', 'WITHDRAWN'].every((s) => t.includes(s)), 'all four lifecycle states present');
-    check(/DRAWDOWN -20%/.test(t), 'drawdown flag on bond 6');
-    check(/unbond ready in 74d/.test(t) || /unbond ready in 75d/.test(t), 'UNBONDING countdown (bond 2)', t.match(/unbond ready in [^ ]+ ?[^ ]*/g)?.join('|'));
-    check(/slashable until/.test(t), 'slashable-until shown');
-    check(/BROKEN/.test(t), 'falsified bond shows BROKEN');
+    check(/CONNECTION: GREEN/.test(await verdictText()), 'two agreeing RPC endpoints, pinned registry, fresh data: CONNECTION GREEN', await verdictText());
+    check(/2 RPC ENDPOINTS AGREE/.test(t), 'sources row: 2 endpoints agree');
+    check(/Data as of block \d+/.test(t) && /FRESH/.test(t) && /age: \d+s old/.test(t), 'data age shown with block number, FRESH', t.match(/Data as of[^]{0,160}/)?.[0]);
+    check(!t.includes('UNKNOWN REGISTRY BYTECODE') && /Known registry "PopperRegistry \(local e2e\)"/.test(t), 'known registry: no red banner, note shown');
+    check(t.includes(rpcUrl) && t.includes(`http://127.0.0.1:${P.honest2}/...`) && t.includes('31337'), 'RPC hosts and chain shown prominently');
+    check(!t.includes('secret-key-123') && !t.includes('apikey') && !t.includes('hunter2'), 'RPC URL path and query are redacted everywhere on the page');
+    check((await page.locator('.prefill-note').allInnerTexts()).filter((x) => /from link, not yet saved/.test(x)).length === 4, 'values taken from the link are marked "from link, not yet saved" (4 fields)');
+    check((await page.evaluate(() => localStorage.getItem('popper-client/v1/settings'))) === null, 'link values are NOT silently saved to localStorage');
+    check(/Settings source from the page URL \(a link\): used for this visit, NOT saved/.test(t), 'status says the settings came from a link and are not saved');
+    check(/NOT in tiers.json rpcs\[\] allow-list/.test(t) === false, 'both RPCs are on the rpcs[] allow-list: no allow-list warning');
+
     const rows = await page.locator('table.bonds tbody tr').allInnerTexts();
+    check(rows.length === 10, 'page 1 lists 10 of 11 bonds', String(rows.length));
+    check(/Page 1 of 2/.test(t), 'pager says page 1 of 2');
+    check(/KNOWN/.test(rows[0]) && !/UNAUDITED/.test(rows[0]) && /1,000,000 mUSD/.test(rows[0]), 'bond 1: known verifier, vault A, amount normalised by 6 decimals', rows[0]);
     check(/UNAUDITED/.test(rows[4]), 'bond 5 (theater verifier) flagged UNAUDITED', rows[4]);
-    check(!/DRAWDOWN/.test(rows[1]) && !/DRAWDOWN/.test(rows[4]), 'rounding dust (1 unit) is not flagged as drawdown', rows[1] + ' || ' + rows[4]);
-    check(/UNVETTED/.test(rows[5]), 'bond 6 (second vault) flagged UNVETTED', rows[5]);
-    check(/KNOWN/.test(rows[0]) && !/UNAUDITED/.test(rows[0]), 'bond 1 verifier KNOWN', rows[0]);
-    check(/1,000,000 mUSD/.test(rows[0]) && /1,?05\d,\d{3}/.test(rows[0]) === false || /1,000,000 mUSD/.test(rows[0]), 'bond 1 amount normalised by 6 decimals');
-    check(/15\.\d d/.test(rows[0]) || /15\.0 d/.test(rows[0]) || /15 d/.test(rows[0]), 'bond 1 days unbroken ~15', rows[0]);
-    await page.screenshot({ path: SHOT, fullPage: true });
-    log('screenshot', SHOT);
+    check(/DRAWDOWN -20%/.test(rows[5]) && /UNVETTED/.test(rows[5]), 'bond 6: drawdown and UNVETTED vault', rows[5]);
+    check(/\[asset 0x[0-9A-Za-z]{4}\.\.\.[0-9A-Za-z]{4}\]/.test(rows[5]), 'bond 6 (unvetted vault): the asset address is printed next to the amount', rows[5]);
+    check(!/\[asset/.test(rows[0]), 'bond 1 (vault in tiers.json): no extra asset tag');
+    for (const [i, kind] of [[6, 'INSIDER-PROVABLE'], [7, 'INSIDER-PROVABLE'], [8, 'INSIDER-PROVABLE'], [9, 'FLIP-CONTESTABLE']]) {
+      check(rows[i].includes(kind) && /claim semantics NOT verified/.test(rows[i]) && /on-chain 0x/.test(rows[i]) && /codehash 0x/.test(rows[i]), `bond ${i + 1}: ${kind} chip, claim-semantics caveat, on-chain address + codehash`, rows[i]);
+    }
+    check(/KNOWN/.test(rows[6]) && !/AUDITED /.test(rows[6].replace('NOT audited', '')), 'Phase-1 verifiers are KNOWN (never AUDITED)', rows[6]);
+    check(rows.slice(0, 10).every((r) => !/CLAIM INVALID/.test(r)), 'no claim is rejected by its verifier (validateClaim true for bonds 7-10)');
 
-    // 5b. detail view
-    await page.goto(`${base}/index.html${q('#/bond/6')}`);
-    await page.waitForSelector('table.fields', { timeout: 20000 });
+    await page.goto(`${base}/index.html${q(two)}#/?page=2`);
+    await page.waitForFunction(() => document.querySelectorAll('table.bonds tbody tr').length === 1, null, { timeout: 25000 });
     t = await text();
-    check(/DRAWDOWN: live slashable value is 20% below nominal principal/.test(t), 'detail: drawdown banner');
-    check(/UNVETTED VAULT/.test(t), 'detail: UNVETTED VAULT banner');
-    check(/Claim params \(hex, never interpreted\)/.test(t) && /0x6cb76255ec266af6/.test(t), 'detail: claimParams as hex');
-    check((await page.locator('table.fields tbody tr').count()) === 21, 'detail: all 21 Bond fields listed', String(await page.locator('table.fields tbody tr').count()));
-    await page.goto(`${base}/index.html${q('#/bond/5')}`);
-    await page.waitForSelector('table.fields', { timeout: 20000 });
-    t = await text();
-    check(/UNAUDITED VERIFIER - MAY BE UNFALSIFIABLE/.test(t), 'detail: UNAUDITED VERIFIER banner (bond 5)');
+    check(/Bonds #11 to #11 of 11/.test(t) && /UNVETTED/.test(t), 'page 2 lists bond 11 (canary verifier in the unvetted vault)');
 
-    // 5c. How to hunt: local hash and on-chain cross-check
-    await page.goto(`${base}/index.html${q('#/hunt')}`);
-    await page.waitForSelector('#h-bond', { timeout: 20000 });
-    await page.fill('#h-bond', String(seed.falsifyBond));
-    await page.fill('#h-hunter', seed.hunter);
-    await page.fill('#h-proof', seed.falsifyProof);
-    await page.fill('#h-salt', seed.falsifySalt);
-    await page.getByRole('button', { name: 'Compute and cross-check with registry' }).click();
-    await page.waitForSelector('#h-out .chip', { timeout: 20000 });
-    t = await text('#h-out');
-    const want = cast('call', seed.registry, 'commitHashOf(uint256,address,bytes32,bytes32)(bytes32)', String(seed.falsifyBond), seed.hunter, cast('keccak', seed.falsifyProof), seed.falsifySalt, '--rpc-url', rpcUrl);
-    check(t.includes(want) && t.includes('MATCH') && !t.includes('MISMATCH'), 'hunt panel: local commit hash == registry.commitHashOf', t.slice(0, 200));
-
-    // 5d. unknown registry (shipped, empty tiers) and chain mismatch
-    await page.goto(`http://127.0.0.1:${sPort}/index.html${q()}`);
-    await page.waitForSelector('table.bonds tbody tr', { timeout: 20000 });
+    // single endpoint: amber
+    await loadList(`${base}/index.html${q()}`);
     t = await text();
-    check(/UNKNOWN REGISTRY BYTECODE - NOT THE CANONICAL IMMUTABLE DEPLOYMENT/.test(t), 'unknown registry: red banner');
-    check((await page.locator('.banner-red').count()) >= 1, 'red banner element present');
-    await page.goto(`${base}/index.html?rpc=${encodeURIComponent(rpcUrl)}&registry=${seed.registry}&chain=1`);
-    await page.waitForSelector('.banner-red', { timeout: 20000 });
+    check(/CONNECTION: AMBER/.test(await verdictText()) && /SINGLE SOURCE/.test(t), 'one RPC endpoint: CONNECTION AMBER "single source"', await verdictText());
+    check(/one RPC endpoint only|SINGLE SOURCE/.test(t), 'single source is spelled out');
+
+    // ---- 5b. detail views of the Phase-1 bonds -----------------------------------------------------------------
+    t = await loadDetail(`${base}/index.html${q(two)}#/bond/7`);
+    const nFields = await page.locator('table.fields').last().locator('tbody tr').count();
+    check(nFields === FIELD_COUNT && FIELD_COUNT === 22, `detail: all ${FIELD_COUNT} Bond fields listed`, String(nFields));
+    check(/Claim params \(raw hex\)/.test(t) && /Last yield skim at/.test(t) && /Asset pinned at creation/.test(t), 'detail: new fields (lastSkimAt, asset) and the claimParams label');
+    check(!/trancheRecipient|Tranche recipient/.test(t), 'detail: no trancheRecipient anywhere');
+    check(/Tranche \d+(\.\d+)?% of a slash, burned/.test(t) || /0%/.test(t), 'detail: tranche is described as burned');
+    check(/INSIDER-PROVABLE/.test(t) && !/FLIP-CONTESTABLE/.test(t), 'bond 7: INSIDER-PROVABLE chip, no flip chip');
+    check(/verifier code known \(not audited\); claim semantics NOT verified/.test(t), 'bond 7: static "claim semantics NOT verified" caveat beside the verifier chip');
+    check(t.includes('Verifier address (on chain)') && t.includes(seed.canaryVerifier) && /Verifier codehash \(computed here\) 0x[0-9a-f]{64}/.test(t), 'bond 7: on-chain verifier address and locally computed codehash shown');
+    check(/Tier label \(tiers.json, NOT authoritative\)/.test(t), 'bond 7: tier label is marked NOT authoritative');
+    check(/validateClaim\(claimParams\) on the verifier: VALID/.test(t) && t.includes('Canary hash') && t.includes(seed.canaryHash), 'bond 7: validateClaim VALID and the decoded canary hash matches the seed', t.match(/Decoded claim[^]{0,200}/)?.[0]);
+    check(/Bond-state hash/.test(t) && /identical on 2 independent RPC endpoints/.test(t), 'detail: bond-state hash identical on 2 RPC endpoints');
+    t = await loadDetail(`${base}/index.html${q(two)}#/bond/8`);
+    check(t.includes('Key ' + seed.keyAddress) && t.includes('Tag ' + seed.keyTag) && /validateClaim\(claimParams\) on the verifier: VALID/.test(t), 'bond 8 (KeyCompromise): key and tag decoded, validateClaim VALID');
+    t = await loadDetail(`${base}/index.html${q(two)}#/bond/9`);
+    check(t.includes('Release key ' + seed.releaseKey) && t.includes('Manifest root ' + seed.releaseRoot) && /VALID/.test(t), 'bond 9 (SignedRelease): release key and manifest root decoded');
+    t = await loadDetail(`${base}/index.html${q(two)}#/bond/10`);
+    check(/FLIP-CONTESTABLE \(spot predicate\)/.test(t) && !/INSIDER-PROVABLE/.test(t), 'bond 10: FLIP-CONTESTABLE (spot predicate) chip, not insider-provable');
+    check(t.includes('Target ' + seed.vaultA) && t.includes('Target codehash ' + seed.invariantCodehash) && /Selector 0x01e1d114/.test(t) && /Op >= \(3\)/.test(t) && /Bound 1000000000000/.test(t), 'bond 10: target, codehash, selector, op and bound decoded', t.match(/Decoded claim[^]{0,400}/)?.[0]);
+    check(/Target code today: MATCHES the pinned codehash/.test(t) && /VALID/.test(t), 'bond 10: target code matches and validateClaim VALID');
+    check(/current-block spot predicate/.test(t), 'bond 10: the spot-predicate caveat is printed');
+
+    // unvetted vaults: bonds 6 and 11
+    t = await loadDetail(`${base}/index.html${q(two)}#/bond/11`);
+    check(/UNVETTED VAULT/.test(t) && /Principal is booked at the vault's own convertToAssets/.test(t) && /\[asset 0x/.test(t), 'bond 11 detail: UNVETTED VAULT, principal caveat, asset address beside the amount');
+    t = await loadDetail(`${base}/index.html${q(two)}#/bond/5`);
+    check(/UNAUDITED VERIFIER - MAY BE UNFALSIFIABLE/.test(t), 'bond 5 detail: UNAUDITED VERIFIER banner');
+
+    // ---- 5c. badges --------------------------------------------------------------------------------------------
+    const badge = async (host, bond, opts = {}) => {
+      await page.goto(`http://127.0.0.1:${host}/badge.html${q({ ...opts, bond })}`);
+      await page.waitForFunction(() => document.documentElement.hasAttribute('data-ready'), null, { timeout: 25000 });
+      return { t: await text('#badge'), cls: await page.locator('#badge .badge').first().getAttribute('class') };
+    };
+    await mine();
+    let b = await badge(ports.trusted, 1, two);
+    check(/^1M mUSD bonded · (<0\.1|0) days unbroken · registry: 0 admin keys \(verifier\/vault not covered\)/.test(b.t) && /badge-ok/.test(b.cls), 'badge bond 1 (2 RPCs, known registry+verifier+vault, fresh): positive wording with the coverage caveat, green', b.t + ' | ' + b.cls);
+    check(/chain 31337/.test(b.t) && /registry 0x5FbD\.\.\.0aa3/.test(b.t) && /rpc 127\.0\.0\.1:\d+ \+ 127\.0\.0\.1:\d+/.test(b.t) && /block \d+, \d+s old/.test(b.t), 'badge: chain, registry, both rpc hosts, block and age', b.t);
+    check(!b.t.includes('secret-key-123') && !b.t.includes('apikey'), 'badge: RPC path / query not shown');
+    const href = await page.locator('#badge a').first().getAttribute('href');
+    check(/^index\.html\?/.test(href) && !/^[a-z]+:|^\/\//i.test(href) && /#\/bond\/1$/.test(href), 'badge link is a relative link into the LOCAL client', href);
+    b = await badge(ports.trusted, 1);
+    check(/single source/.test(b.t) && /badge-warn/.test(b.cls) && /registry: 0 admin keys \(verifier\/vault not covered\)/.test(b.t), 'badge with ONE rpc: amber, "single source"', b.t + ' | ' + b.cls);
+    b = await badge(ports.shipped, 1, two);
+    check(!b.t.includes('0 admin keys') && /unverified registry/.test(b.t) && /badge-bad/.test(b.cls), 'badge, unknown registry: unverified, red, no "0 admin keys"', b.t);
+    b = await badge(ports.trusted, 5, two);
+    check(/UNAUDITED VERIFIER/.test(b.t) && !b.t.includes('0 admin keys') && /badge-bad/.test(b.cls), 'badge bond 5: theater verifier called out', b.t);
+    for (const bond of [6, 11]) {
+      b = await badge(ports.trusted, bond, two);
+      check(/UNVETTED VAULT/.test(b.t) && !/badge-ok/.test(b.cls) && !b.t.includes('0 admin keys') && !b.t.includes('mUSD') && /raw units of 0x/.test(b.t), `badge bond ${bond}: UNVETTED VAULT, not green, no symbol, no "0 admin keys", raw units + asset address`, b.t + ' | ' + b.cls);
+    }
+    b = await badge(ports.trusted, 7, two);
+    check(/INSIDER-PROVABLE/.test(b.t) && !/badge-ok/.test(b.cls), 'badge bond 7: INSIDER-PROVABLE, not green', b.t);
+    b = await badge(ports.trusted, 10, two);
+    check(/FLIP-CONTESTABLE/.test(b.t) && !/badge-ok/.test(b.cls), 'badge bond 10: FLIP-CONTESTABLE, not green', b.t);
+    b = await badge(ports.trusted, 1, { rpc: lyingUrl, rpc2: rpc2Secret });
+    check(/DISAGREE/.test(b.t) && /badge-bad/.test(b.cls) && !b.t.includes('0 admin keys'), 'badge: a lying RPC against an honest one is RED and shows nothing', b.t);
+
+    // ---- 5d. adversarial RPCs ---------------------------------------------------------------------------------
+    await page.goto(`${base}/index.html${q({ rpc: lyingUrl, rpc2: rpc2Secret })}`);
+    await page.waitForSelector('.banner-red', { timeout: 25000 });
+    await page.waitForFunction(() => /different data for bond/.test(document.body.innerText), null, { timeout: 25000 });
+    t = await text();
+    check((await page.locator('table.bonds').count()) === 0 && /different data for bond #1/.test(t), 'lying RPC (changed principal) vs honest RPC: red, no bond data shown', t.slice(0, 300));
+    check(/CONNECTION: RED/.test(await verdictText()), 'verdict is RED when the endpoints disagree', await verdictText());
+
+    await page.goto(`${base}/index.html${q({ rpc: evilUrl })}#/bond/1`);
+    await page.waitForSelector('section.verifier', { timeout: 25000 });
+    t = await text();
+    check((await page.evaluate(() => window.__pwned)) === undefined, 'hostile symbol(): no script executed');
+    check((await page.locator('#main img, #main script').count()) === 0, 'hostile symbol(): no injected elements');
+    check(/symbol: REJECTED \(escaped: /.test(t) , 'hostile symbol: rejected, only an inert escaped excerpt is shown (as text, never as elements)', t.match(/symbol:[^]{0,120}/)?.[0]);
+    check(/decimals: unavailable/.test(t) && /raw units of 0x/.test(t), 'hostile decimals: raw units with the asset address, never a formatted amount', t.match(/Bonded[^]{0,160}/)?.[0]);
+    check(/NOT in tiers.json rpcs\[\] allow-list/.test(t) && /CONNECTION: AMBER/.test(await verdictText()), 'an RPC outside the rpcs[] allow-list is amber');
+
+    await page.goto(`${base}/index.html${q({ rpc: noCodeUrl })}`);
+    await page.waitForSelector('.banner', { timeout: 25000 });
+    await page.waitForFunction(() => /CODE UNAVAILABLE/.test(document.body.innerText), null, { timeout: 25000 });
+    t = await text();
+    check(/CODE UNAVAILABLE/.test(t) && /retry/.test(t) && !/NO CODE AT REGISTRY ADDRESS/.test(t) && !/UNKNOWN REGISTRY BYTECODE/.test(t), 'code fetch failure is "CODE UNAVAILABLE, retry", not "no code" / "unknown registry"', t.slice(0, 300));
+
+    await page.goto(`${base}/index.html${q({ rpc: latestUrl })}`);
+    await page.waitForFunction(() => /NOT PINNED TO A BLOCK/.test(document.body.innerText), null, { timeout: 25000 });
+    check(/CONNECTION: AMBER/.test(await verdictText()), 'an RPC that cannot serve block-pinned reads: "not pinned to a block", amber', await verdictText());
+
+    // ---- 5e. unknown / unpinned registry, chain mismatch, file:// -------------------------------------------------
+    await loadList(`http://127.0.0.1:${ports.shipped}/index.html${q(two)}`);
+    t = await text();
+    check(/UNKNOWN REGISTRY BYTECODE - NOT THE CANONICAL IMMUTABLE DEPLOYMENT/.test(t) && /CONNECTION: RED/.test(await verdictText()), 'shipped tiers (no registry pinned): red unknown-registry banner and RED connection');
+    const shippedRows = await page.locator('table.bonds tbody tr').allInnerTexts();
+    check(!/UNAUDITED/.test(shippedRows[6]) && /UNAUDITED/.test(shippedRows[0]), 'shipped tiers: the Phase-1 verifiers are recognised (bond 7), the mock verifier is not (bond 1)', shippedRows[0] + ' || ' + shippedRows[6]);
+    consoleWarnings.length = 0;
+    await loadList(`http://127.0.0.1:${ports.unpinned}/index.html${q(two)}`);
+    t = await text();
+    check(/UNKNOWN REGISTRY BYTECODE/.test(t) && /registry entry "PopperRegistry \(UNPINNED\)" ignored/.test(t) && /not pinned/.test(t), 'tiers registry entry without chainId/address is ignored with a visible warning; the registry shows as unknown', t.match(/ignored[^]{0,160}/)?.[0]);
+    check(consoleWarnings.some((w) => /ignored: chainId and address not pinned/.test(w)), 'the unpinned-entry warning is also written to the console', consoleWarnings.join(' | '));
+    await page.goto(`${base}/index.html${q({ chain: '1' })}`);
+    await page.waitForSelector('.banner-red', { timeout: 25000 });
     t = await text();
     check(/CHAIN MISMATCH/.test(t) && (await page.locator('table.bonds').count()) === 0, 'chain mismatch: warned and nothing loaded');
-
-    // 5e. badges
-    const badge = async (host, bond) => {
-      await page.goto(`http://127.0.0.1:${host}/badge.html${q('&bond=' + bond)}`);
-      await page.waitForFunction(() => document.documentElement.hasAttribute('data-ready'), null, { timeout: 20000 });
-      return text('#badge');
-    };
-    t = await badge(tPort, 1);
-    check(/^1M mUSD bonded · 1[45](\.\d)? days unbroken · 0 admin keys$/.test(t) || /1M mUSD bonded · 1[45] days unbroken · 0 admin keys/.test(t), 'badge: known registry says 0 admin keys', t);
-    t = await badge(sPort, 1);
-    check(!t.includes('0 admin keys') && /unverified registry/.test(t), 'badge: unknown registry says unverified', t);
-    t = await badge(tPort, 5);
-    check(/UNAUDITED VERIFIER/.test(t), 'badge: theater verifier called out', t);
-
-    // 5f. hostile RPC: markup in symbol(), garbage decimals
-    const hPort = await freePort();
-    const evil = '<img src=x onerror=window.__pwned=1><script>window.__pwned=2</script>';
-    const evilWord = '0x' + (await import('node:buffer')).Buffer.concat([Buffer.from('20'.padStart(64, '0'), 'hex'), Buffer.from(evil.length.toString(16).padStart(64, '0'), 'hex'), Buffer.from(evil).subarray(0), Buffer.alloc((32 - (evil.length % 32)) % 32)]).toString('hex');
-    hostileProxy(rpcUrl, hPort, evilWord);
-    await page.goto(`${base}/index.html?rpc=${encodeURIComponent('http://127.0.0.1:' + hPort)}&registry=${seed.registry}&chain=31337`);
-    await page.waitForSelector('table.bonds tbody tr', { timeout: 20000 });
-    check((await page.evaluate(() => window.__pwned)) === undefined, 'hostile symbol(): no script executed');
-    check((await page.locator('table.bonds img, #main img, #main script').count()) === 0, 'hostile symbol(): no injected elements');
-    t = await text('table.bonds');
-    check(/raw units/.test(t) || /decimals/.test(t) || t.includes('TOKEN META'), 'hostile decimals: shown as raw units / flagged', t.slice(0, 200));
-
-    // 5g. file:// degrades with a message
     await page.goto('file://' + join(repo, 'client', 'index.html'));
     await page.waitForTimeout(500);
     t = await text('#boot-msg');
     check(/file:\/\//.test(t), 'file://: clear message shown', t.slice(0, 160));
+
+    // ---- 5f. hunt panel -----------------------------------------------------------------------------------------
+    await page.goto(`${base}/index.html${q(two)}#/hunt`);
+    await page.waitForSelector('#h-bond', { timeout: 25000 });
+    await page.fill('#h-bond', String(seed.falsifyBond));
+    await page.fill('#h-proof', seed.falsifyProof);
+    await page.fill('#h-salt', seed.falsifySalt);
+    await page.fill('#h-hunter', seed.hunter.toLowerCase());
+    await page.getByRole('button', { name: 'Compute commit hash' }).click();
+    await page.waitForSelector('#h-out .hunter-echo', { timeout: 10000 });
+    t = await text('#h-out');
+    check(t.includes(seed.hunter) && /NO CHECKSUM/.test(t) && /all one case/.test(t), 'hunt: a lowercase hunter address is warned about and the CHECKSUMMED address is echoed first', t.slice(0, 260));
+    await page.fill('#h-hunter', flipOneLetter(seed.hunter));
+    await page.getByRole('button', { name: 'Compute commit hash' }).click();
+    await page.waitForSelector('#h-out .banner-amber', { timeout: 10000 });
+    t = await text('#h-out');
+    check(/bad EIP-55 checksum/.test(t) && !t.includes('cast send'), 'hunt: a mixed-case address with a bad checksum is rejected and no command is printed', t.slice(0, 200));
+    await page.fill('#h-hunter', seed.hunter);
+    await page.getByRole('button', { name: 'Compute and cross-check with registry' }).click();
+    await page.waitForSelector('#h-out .chip', { timeout: 25000 });
+    await page.waitForFunction(() => /MATCH|MISMATCH|CHECK FAILED/.test(document.querySelector('#h-out').innerText), null, { timeout: 25000 });
+    t = await text('#h-out');
+    const want = cast('call', seed.registry, 'commitHashOf(uint256,address,bytes32,bytes32)(bytes32)', String(seed.falsifyBond), seed.hunter, cast('keccak', seed.falsifyProof), seed.falsifySalt, '--rpc-url', rpcUrl);
+    check(t.includes(want) && t.includes('MATCH') && !t.includes('MISMATCH') && /CHECKSUM OK/.test(t), 'hunt: local commit hash == registry.commitHashOf on both RPCs, checksum OK', t.slice(0, 220));
+    check(t.includes(`cast send ${seed.registry} "commitChallenge(uint256,bytes32)"`) && /--gas-limit 500000/.test(t), 'hunt: cast commands use the checksummed registry and an explicit reveal gas limit');
+
+    // ---- 5g. link values are only saved when the user submits -------------------------------------------------
+    await page.goto(`${base}/index.html${q(two)}`);
+    await page.waitForSelector('table.bonds', { timeout: 25000 });
+    check((await page.evaluate(() => localStorage.getItem('popper-client/v1/settings'))) === null, 'before submit: nothing saved');
+    await page.getByRole('button', { name: 'Connect and save' }).click();
+    await page.waitForFunction(() => document.querySelectorAll('.prefill-note .chip').length === 0, null, { timeout: 10000 });
+    check((await page.evaluate(() => localStorage.getItem('popper-client/v1/settings'))) !== null && (await page.locator('.prefill-note .chip').count()) === 0, 'after "Connect and save": saved, and the "from link" marks are gone');
+    await page.evaluate(() => localStorage.clear());
+
+    // ---- 5h. blocked localStorage (SecurityError) does not break startup ---------------------------------------
+    const ctx2 = await browser.newContext({ viewport: { width: 1200, height: 900 } });
+    await ctx2.addInitScript(() => {
+      Object.defineProperty(window, 'localStorage', { configurable: true, get() { throw new DOMException('The operation is insecure.', 'SecurityError'); } });
+    });
+    const p2 = await ctx2.newPage();
+    const errors2 = [];
+    p2.on('pageerror', (e) => errors2.push(e.message));
+    await p2.goto(`${base}/index.html`);
+    await p2.waitForSelector('#in-rpc', { timeout: 15000 });
+    check((await p2.locator('#boot-msg').count()) === 0 && errors2.length === 0, 'blocked localStorage: the page still starts (no startup failure, no page error)', errors2.join('|'));
+    await p2.fill('#in-rpc', rpcUrl);
+    await p2.fill('#in-registry', seed.registry);
+    await p2.fill('#in-chain', '31337');
+    await p2.getByRole('button', { name: 'Connect and save' }).click();
+    await p2.waitForSelector('table.bonds tbody tr', { timeout: 25000 });
+    check(/Browser storage is unavailable or blocked/.test((await p2.locator('#form-errors').innerText()).replace(/\s+/g, ' ')), 'blocked localStorage: says the settings are kept for this tab only', await p2.locator('#form-errors').innerText());
+    check(errors2.length === 0, 'blocked localStorage: no page errors while connecting', errors2.join('|'));
+    await ctx2.close();
+
+    // ---- 5i. stale-render race: a slow render of route A must not overwrite route B -------------------------
+    await loadList(`${base}/index.html${q({ rpc: slowUrl })}`);
+    await page.evaluate(() => {
+      location.hash = '#/bond/7';
+      setTimeout(() => (location.hash = '#/hunt'), 60);
+    });
+    await page.waitForTimeout(6000);
+    t = await text('#main');
+    check((await page.locator('#view-title').innerText()) === 'How to hunt' && !/Bond #7/.test(t), 'rapid navigation: the slow bond-7 render does not overwrite the later "How to hunt" route', t.slice(0, 120));
+
+    // ---- 6. time travel: let the hunter commit mature, falsify bond 3, then pass the 14-day unbond and settle bond 4
+    await rpc(rpcUrl, 'anvil_increaseTime', [11 * 60]);
+    await mine();
+    const proofHex = '0x' + Buffer.from(seed.falsifyProof).toString('hex');
+    cast('send', seed.registry, 'revealAndFalsify(uint256,bytes,bytes32)', String(seed.falsifyBond), proofHex, seed.falsifySalt, '--gas-limit', '500000', '--private-key', seed.hunterKey, '--rpc-url', rpcUrl);
+    await rpc(rpcUrl, 'anvil_increaseTime', [15 * 86400]);
+    await mine();
+    cast('send', seed.registry, 'settle(uint256)', String(seed.settleBond), '--gas-limit', '3000000', '--private-key', seed.hunterKey, '--rpc-url', rpcUrl);
+    const states = [];
+    for (let i = 1; i <= 6; i++) states.push(await stateOf(i));
+    log('raw bond states after warps (bonds 1-6):', states.join(','));
+
+    // ---- 7. after the warps ------------------------------------------------------------------------------------
+    await loadList(`${base}/index.html${q(two)}`);
+    t = await text();
+    check(['ACTIVE', 'UNBONDING', 'FALSIFIED', 'WITHDRAWN'].every((s) => t.includes(s)), 'all four lifecycle states present');
+    check(/DRAWDOWN -20%/.test(t), 'drawdown flag on bond 6');
+    check(/unbond ready in 7[45]d/.test(t), 'UNBONDING countdown (bond 2)', t.match(/unbond ready in [^ ]+ ?[^ ]*/g)?.join('|'));
+    check(/slashable until/.test(t) && /BROKEN/.test(t), 'slashable-until shown; falsified bond shows BROKEN');
+    const rows2 = await page.locator('table.bonds tbody tr').allInnerTexts();
+    check(/15(\.\d)? d/.test(rows2[0]), 'bond 1 days unbroken ~15', rows2[0]);
+    check(!/DRAWDOWN/.test(rows2[1]) && !/DRAWDOWN/.test(rows2[4]), 'rounding dust (1 unit) is not flagged as drawdown', rows2[1] + ' || ' + rows2[4]);
+    const v = await verdictText();
+    check(/CONNECTION: AMBER/.test(v) && /AHEAD of your clock/.test(await text()), 'chain time ~15 days ahead of the wall clock: AMBER, "AHEAD of your clock"', v);
+    await page.screenshot({ path: SHOT, fullPage: true });
+    log('screenshot', SHOT);
+
+    // stale data: two honest endpoints that both serve a block 30 minutes older than their chain says
+    const latestTs = BigInt((await rpc(rpcUrl, 'eth_getBlockByNumber', ['latest', false])).timestamp);
+    const shift = Number(latestTs - BigInt(Math.floor(Date.now() / 1000))) + 1800;
+    const staleA = proxy(rpcUrl, P.shiftA, { mutate: [shiftTime(shift)] });
+    const staleB = proxy(rpcUrl, P.shiftB, { mutate: [shiftTime(shift)] });
+    await page.goto(`${base}/index.html${q({ rpc: staleA, rpc2: staleB })}`);
+    await page.waitForFunction(() => /Data as of/.test(document.body.innerText), null, { timeout: 25000 });
+    t = await text();
+    check(/STALE DATA/.test(t) && /CHECK AGE/.test(t) && /CONNECTION: AMBER/.test(await verdictText()), 'data older than 5 minutes: "STALE DATA", amber', t.match(/Data as of[^]{0,200}/)?.[0]);
+    b = await badge(ports.trusted, 1, { rpc: staleA, rpc2: staleB });
+    check(/STALE DATA/.test(b.t) && /badge-warn/.test(b.cls), 'badge with stale data: amber with the age in the text', b.t);
 
     const relevant = problems.filter((p) => !/Failed to load resource/.test(p) && !/file:\/\//.test(p) && !/CORS|origin 'null'/i.test(p));
     check(relevant.length === 0, 'no page errors / CSP violations on http pages', relevant.join(' | '));

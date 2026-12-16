@@ -11,6 +11,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { PHASE1_VERIFIERS } from './phase1.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..', '..');
@@ -31,6 +32,9 @@ const REGISTRY_FUNCTIONS = [
 ];
 const REGISTRY_EVENTS = []; // the client reads state with eth_call only; no log scanning
 const VAULT_FUNCTIONS = ['asset'];
+// The four Phase-1 verifiers each expose `validateClaim(bytes) pure returns (bool)` as a client lint (design 9). The
+// generator refuses to emit anything unless all four artifacts agree on that exact function.
+const VERIFIER_FUNCTIONS = ['validateClaim'];
 const TOKEN_FUNCTIONS = ['decimals', 'symbol'];
 
 function loadAbi(file) {
@@ -68,6 +72,14 @@ const registry = loadAbi('PopperRegistry.sol/PopperRegistry.json');
 const vault = loadAbi('IERC4626.sol/IERC4626.json');
 const token = loadAbi('IERC20Metadata.sol/IERC20Metadata.json');
 
+const verifierAbis = PHASE1_VERIFIERS.map(({ name: n }) => ({ n, abi: loadAbi(`${n}.sol/${n}.json`) }));
+const verifierItems = verifierAbis.map(({ n, abi }) => ({ n, items: pick(abi, 'function', VERIFIER_FUNCTIONS) }));
+for (const v of verifierItems.slice(1)) {
+  if (JSON.stringify(v.items) !== JSON.stringify(verifierItems[0].items)) {
+    throw new Error(`${v.n}.validateClaim differs from ${verifierItems[0].n}.validateClaim; the client assumes one shared signature`);
+  }
+}
+
 const errors = registry
   .filter((i) => i.type === 'error')
   .map((i) => ({ type: 'error', name: i.name, inputs: i.inputs.map(slimParam) }));
@@ -84,7 +96,9 @@ const text =
   '\n' +
   render('VAULT_ABI', pick(vault, 'function', VAULT_FUNCTIONS)) +
   '\n' +
-  render('TOKEN_ABI', pick(token, 'function', TOKEN_FUNCTIONS));
+  render('TOKEN_ABI', pick(token, 'function', TOKEN_FUNCTIONS)) +
+  '\n// validateClaim(bytes) is identical in all four Phase-1 verifiers (checked by the generator).\n' +
+  render('VERIFIER_ABI', verifierItems[0].items);
 
 if (process.argv.includes('--check')) {
   const cur = readFileSync(OUT, 'utf8');
