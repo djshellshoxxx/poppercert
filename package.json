@@ -1,0 +1,14 @@
+{
+  "name": "poppercert",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Popperian Market Certification: immutable zero-admin Standing Falsification Bonds",
+  "license": "MIT",
+  "scripts": {
+    "build": "forge build",
+    "test": "forge test"
+  },
+  "dependencies": {
+    "@openzeppelin/contracts": "5.6.1"
+  }
+}

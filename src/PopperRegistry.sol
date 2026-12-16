@@ -1,0 +1,517 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.28;
+
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IERC4626} from "@openzeppelin/contracts/interfaces/IERC4626.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+
+import {IFalsifier} from "./interfaces/IFalsifier.sol";
+import {IPopperRegistry} from "./interfaces/IPopperRegistry.sol";
+import {SafeCalls} from "./libraries/SafeCalls.sol";
+
+/// @title PopperRegistry
+/// @notice Immutable, zero-admin singleton holding Standing Falsification Bonds: ERC-4626-backed collateral locked
+///         behind a deterministic `IFalsifier`. Anyone who proves the claim false takes the bond (commit-reveal,
+///         MEV-safe). Honest bonds earn yield (10% skimmed to FEE_SINK) and accrue Survival Capital-Seconds.
+/// @dev No owner, proxy, pause, setter, allowlist, or oracle. Only `FEE_SINK` and the commit-deposit bounds are
+///      fixed at deployment (immutables); everything else is a constant. Design: see
+///      docs/superpowers/specs/2026-12-16-popper-core-design.md (decision ids D1..D20 are referenced below).
+///      Falsification and settlement make NO token/vault transfer: they only write ledger credits (design 4c),
+///      recipients pull. Author: Popper protocol contributors. Licence: MIT.
+contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
+    using SafeERC20 for IERC20;
+
+    /*//////////////////////////////////////////////////////////////
+                                CONSTANTS
+    //////////////////////////////////////////////////////////////*/
+
+    uint16 public constant YIELD_FEE_BPS = 1000; // 10.00% of yield only, never principal
+    uint16 public constant SLASH_FEE_BPS = 300; // 3.00% of slashed shares
+    uint16 public constant MAX_TRANCHE_BPS = 1500; // burn / victim tranche cap
+    uint16 public constant FORFEIT_CLAIMANT_BPS = 5000; // claimant share of a forfeited commit deposit
+    uint40 public constant MIN_UNBONDING = 14 days;
+    uint40 public constant MAX_UNBONDING = 365 days;
+    uint40 public constant COMMIT_MATURITY = 10 minutes;
+    uint40 public constant REVEAL_WINDOW = 24 hours;
+    uint256 public constant MAX_CLAIM_PARAMS = 2048;
+    uint256 public constant VAULT_VIEW_GAS = 500_000;
+    address public constant BURN_ADDRESS = 0x000000000000000000000000000000000000dEaD;
+
+    uint256 private constant BPS = 10_000;
+    bytes32 private constant COMMIT_DOMAIN = keccak256("POPPER/Commit/v1");
+
+    /*//////////////////////////////////////////////////////////////
+                               IMMUTABLES
+    //////////////////////////////////////////////////////////////*/
+
+    /// @notice Hardcoded creator fee recipient. Cannot be changed. Receives credits only; pull via {sweepFees}.
+    address public immutable FEE_SINK;
+    /// @notice Inclusive bounds (wei) for a bond's per-commit hunter deposit.
+    uint256 public immutable MIN_COMMIT_DEPOSIT;
+    uint256 public immutable MAX_COMMIT_DEPOSIT;
+
+    /*//////////////////////////////////////////////////////////////
+                                 STORAGE
+    //////////////////////////////////////////////////////////////*/
+
+    uint256 public bondCount;
+    mapping(uint256 bondId => Bond) private _bonds;
+    mapping(bytes32 key => Commit) private _commits;
+    /// @inheritdoc IPopperRegistry
+    mapping(address vault => mapping(address account => uint256)) public shareCredits;
+    /// @inheritdoc IPopperRegistry
+    mapping(address account => uint256) public ethCredits;
+
+    constructor(address feeSink, uint256 minCommitDeposit, uint256 maxCommitDeposit) {
+        if (feeSink == address(0)) revert ZeroAddress();
+        if (minCommitDeposit == 0 || maxCommitDeposit < minCommitDeposit || maxCommitDeposit > type(uint96).max) {
+            revert CommitDepositOutOfRange();
+        }
+        FEE_SINK = feeSink;
+        MIN_COMMIT_DEPOSIT = minCommitDeposit;
+        MAX_COMMIT_DEPOSIT = maxCommitDeposit;
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                         BOND CREATION / PRINCIPAL
+    //////////////////////////////////////////////////////////////*/
+
+    /// @inheritdoc IPopperRegistry
+    function createBond(CreateParams calldata p) external nonReentrant returns (uint256 bondId) {
+        if (p.assets == 0) revert ZeroAmount();
+        if (address(p.vault).code.length == 0 || address(p.verifier).code.length == 0) revert NotAContract();
+        if (p.claimParams.length > MAX_CLAIM_PARAMS) revert ClaimParamsTooLarge();
+        if (p.unbondingPeriod < MIN_UNBONDING || p.unbondingPeriod > MAX_UNBONDING) {
+            revert UnbondingPeriodOutOfRange();
+        }
+        if (p.trancheBps > MAX_TRANCHE_BPS || (p.trancheBps == 0 && p.trancheRecipient != address(0))) {
+            revert TrancheOutOfRange();
+        }
+        if (p.commitDepositWei < MIN_COMMIT_DEPOSIT || p.commitDepositWei > MAX_COMMIT_DEPOSIT) {
+            revert CommitDepositOutOfRange();
+        }
+
+        bondId = ++bondCount;
+        Bond storage b = _bonds[bondId];
+        b.claimant = msg.sender;
+        b.state = BondState.ACTIVE;
+        b.createdAt = uint40(block.timestamp);
+        b.scdCheckpoint = uint40(block.timestamp);
+        b.unbondingPeriod = p.unbondingPeriod;
+        b.trancheBps = p.trancheBps;
+        b.vault = p.vault;
+        b.verifier = p.verifier;
+        b.trancheRecipient = p.trancheRecipient;
+        b.commitDepositWei = p.commitDepositWei;
+        b.verifierCodehash = address(p.verifier).codehash;
+        b.specHash = p.specHash;
+        b.claimParams = p.claimParams;
+
+        uint256 received = _deposit(b, p.assets, p.minShares);
+
+        emit BondCreated(
+            bondId,
+            msg.sender,
+            address(p.vault),
+            address(p.verifier),
+            b.verifierCodehash,
+            p.specHash,
+            p.unbondingPeriod,
+            p.trancheBps,
+            p.trancheRecipient,
+            p.commitDepositWei,
+            p.assets,
+            received
+        );
+        emit BondMetadata(bondId, p.claimParams, p.uri);
+    }
+
+    /// @inheritdoc IPopperRegistry
+    /// @dev Open to anyone, but the stake belongs to the claimant (D1). Yield earned so far is charged first so the
+    ///      new principal never shares in (or is charged for) older yield.
+    function topUp(uint256 bondId, uint256 assets, uint256 minShares)
+        external
+        nonReentrant
+        returns (uint256 received)
+    {
+        Bond storage b = _bonds[bondId];
+        if (b.state != BondState.ACTIVE) revert WrongState();
+        if (assets == 0) revert ZeroAmount();
+        if (!_skim(bondId, b)) revert VaultCallFailed();
+        _accrueScd(b);
+        received = _deposit(b, assets, minShares);
+        emit ToppedUp(bondId, msg.sender, assets, received);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                              YIELD ENGINE
+    //////////////////////////////////////////////////////////////*/
+
+    /// @inheritdoc IPopperRegistry
+    function skimYield(uint256 bondId) external nonReentrant {
+        Bond storage b = _bonds[bondId];
+        BondState st = b.state;
+        if (st != BondState.ACTIVE && st != BondState.UNBONDING) revert WrongState();
+        if (!_skim(bondId, b)) revert VaultCallFailed();
+    }
+
+    /// @inheritdoc IPopperRegistry
+    /// @dev Moves value above principal out of the bond into the claimant's share credit. Principal stays reserved
+    ///      using `previewWithdraw` (rounds up), so remaining shares always cover `principalAssets`.
+    function harvestYield(uint256 bondId) external nonReentrant returns (uint256 harvested) {
+        Bond storage b = _bonds[bondId];
+        if (b.state != BondState.ACTIVE) revert WrongState();
+        if (msg.sender != b.claimant) revert NotClaimant();
+        if (!_skim(bondId, b)) revert VaultCallFailed();
+
+        IERC4626 vault = b.vault;
+        (bool ok, uint256 reserved) = _vaultUint(
+            address(vault), abi.encodeCall(IERC4626.previewWithdraw, (b.principalAssets))
+        );
+        if (!ok) revert VaultCallFailed();
+        uint256 s = b.shares;
+        if (s <= reserved) revert NothingToHarvest();
+        harvested = s - reserved;
+
+        uint256 hv;
+        (ok, hv) = _vaultUint(address(vault), abi.encodeCall(IERC4626.convertToAssets, (harvested)));
+        if (!ok) revert VaultCallFailed();
+
+        b.shares = reserved;
+        uint256 base = b.baselineAssets;
+        b.baselineAssets = hv >= base ? 0 : base - hv; // keep the high-water-mark semantics
+        shareCredits[address(vault)][b.claimant] += harvested;
+        emit YieldHarvested(bondId, harvested);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                               UNBONDING
+    //////////////////////////////////////////////////////////////*/
+
+    /// @inheritdoc IPopperRegistry
+    /// @dev Irreversible (D15). Freezes Survival accrual. Bond stays fully slashable.
+    function initiateUnbond(uint256 bondId) external {
+        Bond storage b = _bonds[bondId];
+        if (b.state != BondState.ACTIVE) revert WrongState();
+        if (msg.sender != b.claimant) revert NotClaimant();
+        _accrueScd(b);
+        uint40 readyAt = uint40(block.timestamp) + b.unbondingPeriod;
+        b.state = BondState.UNBONDING;
+        b.unbondReadyAt = readyAt;
+        emit UnbondingStarted(bondId, readyAt);
+    }
+
+    /// @inheritdoc IPopperRegistry
+    /// @dev Permissionless once the timelock and any holdback have passed. The final skim is failure-tolerant so a
+    ///      hostile vault can never trap the claimant's shares (D14).
+    function settle(uint256 bondId) external nonReentrant {
+        Bond storage b = _bonds[bondId];
+        if (b.state != BondState.UNBONDING) revert WrongState();
+        if (block.timestamp < b.unbondReadyAt || block.timestamp < b.holdUntil) revert NotYetWithdrawable();
+
+        _skim(bondId, b); // result intentionally ignored (D14)
+
+        uint256 s = b.shares;
+        b.shares = 0;
+        b.state = BondState.WITHDRAWN;
+        b.closedAt = uint40(block.timestamp);
+        shareCredits[address(b.vault)][b.claimant] += s;
+        emit BondWithdrawn(bondId, s);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                            CHALLENGE / FALSIFY
+    //////////////////////////////////////////////////////////////*/
+
+    /// @inheritdoc IPopperRegistry
+    /// @dev Step 1 of 2. `commitHash` must equal {commitHashOf}(bondId, msg.sender, keccak256(proof), salt). The hash
+    ///      binds the hunter, so a copied commitment or a copied proof is worthless to a thief (D8).
+    function commitChallenge(uint256 bondId, bytes32 commitHash) external payable {
+        Bond storage b = _bonds[bondId];
+        BondState st = b.state;
+        if (st != BondState.ACTIVE && st != BondState.UNBONDING) revert NotSlashable();
+        if (msg.value != b.commitDepositWei) revert WrongDeposit();
+
+        bytes32 key = _commitKey(msg.sender, commitHash);
+        if (_commits[key].committedAt != 0) revert CommitExists();
+        _commits[key] = Commit({bondId: bondId, deposit: uint96(msg.value), committedAt: uint40(block.timestamp)});
+
+        uint40 deadline = uint40(block.timestamp) + COMMIT_MATURITY + REVEAL_WINDOW;
+        if (deadline > b.challengeDeadline) b.challengeDeadline = deadline;
+        // Spam can delay settlement by at most one window past the timelock (D16).
+        if (st == BondState.UNBONDING && block.timestamp < b.unbondReadyAt && deadline > b.holdUntil) {
+            b.holdUntil = deadline;
+        }
+        emit ChallengeCommitted(bondId, msg.sender, commitHash, deadline);
+    }
+
+    /// @inheritdoc IPopperRegistry
+    /// @dev Step 2 of 2. First valid reveal wins (D3). Reverts (no state change) on an invalid proof (D9). No token or
+    ///      vault call happens here: only the bounded verifier STATICCALL and ledger arithmetic (G2).
+    function revealAndFalsify(uint256 bondId, bytes calldata proof, bytes32 salt) external nonReentrant {
+        Bond storage b = _bonds[bondId];
+        BondState st = b.state;
+        if (st != BondState.ACTIVE && st != BondState.UNBONDING) revert NotSlashable();
+
+        bytes32 key = _commitKey(msg.sender, _commitHash(bondId, msg.sender, keccak256(proof), salt));
+        Commit memory c = _commits[key];
+        if (c.committedAt == 0 || c.bondId != bondId) revert NoSuchCommit();
+        uint256 matures = uint256(c.committedAt) + COMMIT_MATURITY;
+        if (block.timestamp < matures) revert CommitNotMature();
+        if (block.timestamp > matures + REVEAL_WINDOW) revert RevealWindowClosed();
+
+        _requireFalsified(b, proof);
+
+        delete _commits[key];
+        _slash(bondId, b, c.deposit);
+    }
+
+    /// @dev Bounded, strictly-decoded verifier STATICCALL. Reverts unless the verifier cleanly returns `true`.
+    function _requireFalsified(Bond storage b, bytes calldata proof) private view {
+        address verifier = address(b.verifier);
+        if (verifier.codehash != b.verifierCodehash) revert VerifierCodeChanged();
+        (bool ok, bool falsified) = SafeCalls.staticBool(
+            verifier, abi.encodeCall(IFalsifier.isFalsified, (b.claimParams, proof)), 0
+        );
+        if (!ok) revert VerifierCallFailed();
+        if (!falsified) revert NotFalsified();
+    }
+
+    /// @dev Terminal slash: ledger writes only (no token, vault, or ETH transfer). Rounding dust favours the hunter.
+    function _slash(uint256 bondId, Bond storage b, uint96 deposit) private {
+        _accrueScd(b); // exact final Survival value; no-op if UNBONDING
+        b.state = BondState.FALSIFIED;
+        b.closedAt = uint40(block.timestamp);
+
+        uint256 s = b.shares;
+        b.shares = 0;
+        uint256 feeShares = Math.mulDiv(s, SLASH_FEE_BPS, BPS);
+        uint256 trancheShares = Math.mulDiv(s, b.trancheBps, BPS);
+        uint256 hunterShares = s - feeShares - trancheShares;
+
+        address vault = address(b.vault);
+        shareCredits[vault][FEE_SINK] += feeShares;
+        if (trancheShares != 0) {
+            address r = b.trancheRecipient == address(0) ? BURN_ADDRESS : b.trancheRecipient;
+            shareCredits[vault][r] += trancheShares;
+        }
+        shareCredits[vault][msg.sender] += hunterShares;
+        ethCredits[msg.sender] += deposit;
+
+        emit BondFalsified(bondId, msg.sender, hunterShares, feeShares, trancheShares);
+    }
+
+    /// @inheritdoc IPopperRegistry
+    /// @dev Anyone may resolve. Refund if the bond closed inside the hunter's window (not their fault); forfeit if the
+    ///      bond was alive for the entire window and no reveal came (D10); otherwise the commit is still live.
+    function resolveCommit(uint256 bondId, address hunter, bytes32 commitHash) external {
+        bytes32 key = _commitKey(hunter, commitHash);
+        Commit memory c = _commits[key];
+        if (c.committedAt == 0 || c.bondId != bondId) revert NoSuchCommit();
+
+        Bond storage b = _bonds[bondId];
+        uint256 deadline = uint256(c.committedAt) + COMMIT_MATURITY + REVEAL_WINDOW;
+        uint40 closedAt = b.closedAt;
+
+        if (closedAt != 0 && closedAt <= deadline) {
+            delete _commits[key];
+            ethCredits[hunter] += c.deposit;
+            emit CommitRefunded(bondId, hunter, commitHash, c.deposit);
+        } else if (block.timestamp > deadline) {
+            delete _commits[key];
+            uint96 toClaimant = uint96((uint256(c.deposit) * FORFEIT_CLAIMANT_BPS) / BPS);
+            uint96 toSink = c.deposit - toClaimant;
+            ethCredits[b.claimant] += toClaimant;
+            ethCredits[FEE_SINK] += toSink;
+            emit CommitForfeited(bondId, hunter, commitHash, toClaimant, toSink);
+        } else {
+            revert CommitStillLive();
+        }
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                              PULL PAYMENTS
+    //////////////////////////////////////////////////////////////*/
+
+    /// @inheritdoc IPopperRegistry
+    function withdrawShares(address vault, address to, uint256 amount) external nonReentrant {
+        if (to == address(0)) revert ZeroAddress();
+        uint256 bal = shareCredits[vault][msg.sender];
+        if (amount > bal) revert InsufficientCredit();
+        unchecked {
+            shareCredits[vault][msg.sender] = bal - amount;
+        }
+        IERC20(vault).safeTransfer(to, amount);
+        emit SharesWithdrawn(vault, msg.sender, to, amount);
+    }
+
+    /// @inheritdoc IPopperRegistry
+    function withdrawEth(address to, uint256 amount) external nonReentrant {
+        if (to == address(0)) revert ZeroAddress();
+        uint256 bal = ethCredits[msg.sender];
+        if (amount > bal) revert InsufficientCredit();
+        unchecked {
+            ethCredits[msg.sender] = bal - amount;
+        }
+        (bool sent,) = to.call{value: amount}("");
+        if (!sent) revert EthTransferFailed();
+        emit EthWithdrawn(msg.sender, to, amount);
+    }
+
+    /// @inheritdoc IPopperRegistry
+    /// @dev Permissionless keeper hook: pushes the sink's whole share credit for `vault` to FEE_SINK.
+    function sweepFees(address vault) external nonReentrant {
+        uint256 amount = shareCredits[vault][FEE_SINK];
+        if (amount == 0) revert ZeroAmount();
+        shareCredits[vault][FEE_SINK] = 0;
+        IERC20(vault).safeTransfer(FEE_SINK, amount);
+        emit SharesWithdrawn(vault, FEE_SINK, FEE_SINK, amount);
+    }
+
+    /// @inheritdoc IPopperRegistry
+    function sweepEth() external nonReentrant {
+        uint256 amount = ethCredits[FEE_SINK];
+        if (amount == 0) revert ZeroAmount();
+        ethCredits[FEE_SINK] = 0;
+        (bool sent,) = FEE_SINK.call{value: amount}("");
+        if (!sent) revert EthTransferFailed();
+        emit EthWithdrawn(FEE_SINK, FEE_SINK, amount);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                                  VIEWS
+    //////////////////////////////////////////////////////////////*/
+
+    /// @inheritdoc IPopperRegistry
+    function getBond(uint256 bondId) external view returns (Bond memory) {
+        return _bonds[bondId];
+    }
+
+    /// @inheritdoc IPopperRegistry
+    function getCommit(address hunter, bytes32 commitHash) external view returns (Commit memory) {
+        return _commits[_commitKey(hunter, commitHash)];
+    }
+
+    /// @inheritdoc IPopperRegistry
+    function commitHashOf(uint256 bondId, address hunter, bytes32 proofHash, bytes32 salt)
+        external
+        view
+        returns (bytes32)
+    {
+        return _commitHash(bondId, hunter, proofHash, salt);
+    }
+
+    /// @inheritdoc IPopperRegistry
+    /// @dev Asset-unit-seconds of nominal principal while ACTIVE (D17). Divide by 86_400 * 10**decimals for
+    ///      capital-days in whole asset units.
+    function survivalCapitalSeconds(uint256 bondId) external view returns (uint256) {
+        Bond storage b = _bonds[bondId];
+        uint256 acc = b.scdAccum;
+        if (b.state == BondState.ACTIVE) acc += b.principalAssets * (block.timestamp - b.scdCheckpoint);
+        return acc;
+    }
+
+    /// @inheritdoc IPopperRegistry
+    /// @dev Live asset value of the bond's shares per its vault; `ok == false` if the vault view fails.
+    function slashableAssets(uint256 bondId) external view returns (bool ok, uint256 assets) {
+        Bond storage b = _bonds[bondId];
+        return _vaultUint(address(b.vault), abi.encodeCall(IERC4626.convertToAssets, (b.shares)));
+    }
+
+    /// @inheritdoc IPopperRegistry
+    function isChallenged(uint256 bondId) external view returns (bool) {
+        Bond storage b = _bonds[bondId];
+        BondState st = b.state;
+        return (st == BondState.ACTIVE || st == BondState.UNBONDING) && block.timestamp < b.challengeDeadline;
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                                INTERNALS
+    //////////////////////////////////////////////////////////////*/
+
+    function _commitHash(uint256 bondId, address hunter, bytes32 proofHash, bytes32 salt)
+        private
+        view
+        returns (bytes32)
+    {
+        return keccak256(abi.encode(COMMIT_DOMAIN, block.chainid, address(this), bondId, hunter, proofHash, salt));
+    }
+
+    function _commitKey(address hunter, bytes32 commitHash) private pure returns (bytes32) {
+        return keccak256(abi.encode(hunter, commitHash));
+    }
+
+    function _accrueScd(Bond storage b) private {
+        if (b.state == BondState.ACTIVE) {
+            b.scdAccum += b.principalAssets * (block.timestamp - b.scdCheckpoint);
+            b.scdCheckpoint = uint40(block.timestamp);
+        }
+    }
+
+    /// @dev Bounded vault view; the vault is attacker-chosen, so never trust it with unbounded gas or returndata.
+    function _vaultUint(address vault, bytes memory data) private view returns (bool ok, uint256 v) {
+        return SafeCalls.staticWord(vault, data, VAULT_VIEW_GAS);
+    }
+
+    /// @dev Pull `assets` from msg.sender, deposit into the bond's vault, credit measured shares (never the vault's
+    ///      return value). Balance-diff on both legs rejects fee-on-transfer assets and lying vaults' return values.
+    function _deposit(Bond storage b, uint256 assets, uint256 minShares) private returns (uint256 received) {
+        IERC4626 vault = b.vault;
+        IERC20 asset = IERC20(vault.asset());
+        if (address(asset) == address(vault)) revert AssetIsVault();
+
+        uint256 assetsBefore = asset.balanceOf(address(this));
+        asset.safeTransferFrom(msg.sender, address(this), assets);
+        if (asset.balanceOf(address(this)) - assetsBefore != assets) revert AssetTransferMismatch();
+
+        asset.forceApprove(address(vault), assets);
+        uint256 sharesBefore = vault.balanceOf(address(this));
+        vault.deposit(assets, address(this));
+        received = vault.balanceOf(address(this)) - sharesBefore;
+        asset.forceApprove(address(vault), 0); // never leave an allowance behind
+
+        if (received == 0 || received < minShares) revert SlippageExceeded();
+
+        (bool ok, uint256 valueAdded) =
+            _vaultUint(address(vault), abi.encodeCall(IERC4626.convertToAssets, (received)));
+        if (!ok) revert VaultCallFailed();
+
+        b.shares += received;
+        b.principalAssets += assets;
+        b.baselineAssets += valueAdded;
+    }
+
+    /// @dev High-water-mark yield skim (D4). Charges 10% of value above `baselineAssets`, then moves the mark to the
+    ///      post-fee value, so a given unit of yield is charged exactly once no matter how often this is called.
+    ///      Returns false (and changes nothing) if any vault view fails.
+    function _skim(uint256 bondId, Bond storage b) private returns (bool) {
+        address vault = address(b.vault);
+        uint256 s = b.shares;
+
+        (bool ok, uint256 cur) = _vaultUint(vault, abi.encodeCall(IERC4626.convertToAssets, (s)));
+        if (!ok) return false;
+        uint256 base = b.baselineAssets;
+        if (cur <= base) return true; // no yield, or drawdown: no fee
+
+        uint256 feeAssets = Math.mulDiv(cur - base, YIELD_FEE_BPS, BPS);
+        if (feeAssets == 0) return true;
+
+        uint256 feeShares;
+        (ok, feeShares) = _vaultUint(vault, abi.encodeCall(IERC4626.convertToShares, (feeAssets)));
+        if (!ok) return false;
+        if (feeShares == 0 || feeShares >= s) return true; // floor rounding: never take more than due
+
+        uint256 newShares = s - feeShares;
+        uint256 newBase;
+        (ok, newBase) = _vaultUint(vault, abi.encodeCall(IERC4626.convertToAssets, (newShares)));
+        if (!ok) return false;
+
+        b.shares = newShares;
+        b.baselineAssets = newBase;
+        shareCredits[vault][FEE_SINK] += feeShares;
+        emit YieldSkimmed(bondId, feeShares, newBase);
+        return true;
+    }
+}

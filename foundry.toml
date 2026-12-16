@@ -1,0 +1,44 @@
+[profile.default]
+src = "src"
+out = "out"
+libs = ["lib", "node_modules"]
+test = "test"
+script = "script"
+# Pinned compiler. Downloaded from binaries.soliditylang.org on first build.
+solc_version = "0.8.28"
+# Shanghai: no MCOPY/TSTORE, so the same bytecode runs on any EVM L2 (Base, Arbitrum, ...).
+evm_version = "shanghai"
+optimizer = true
+optimizer_runs = 20000
+bytecode_hash = "none"
+cbor_metadata = false
+via_ir = false
+# Deterministic, hostile-input friendly defaults.
+fs_permissions = []
+ffi = false
+verbosity = 2
+
+[fmt]
+line_length = 110
+tab_width = 4
+bracket_spacing = false
+int_types = "long"
+multiline_func_header = "attributes_first"
+
+[fuzz]
+runs = 512
+max_test_rejects = 262144
+
+[invariant]
+runs = 128
+depth = 80
+fail_on_revert = false
+shrink_run_limit = 2000
+
+# CI profile: deeper campaigns, run on main / nightly.
+[profile.ci.fuzz]
+runs = 2048
+
+[profile.ci.invariant]
+runs = 512
+depth = 200

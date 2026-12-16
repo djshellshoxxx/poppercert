@@ -1,0 +1,17 @@
+Third-party code used by this repository. Each entry: what, where it is used, version/commit, source, licence.
+
+1. OpenZeppelin Contracts 5.6.1
+   Used in: src/ (SafeERC20, ReentrancyGuard, Math, IERC20, IERC4626 interfaces) and test/mocks (Math, interfaces).
+   Not vendored: installed by `npm ci` from package-lock.json (sha512 integrity pinned).
+   Source: https://github.com/OpenZeppelin/openzeppelin-contracts  (npm: @openzeppelin/contracts@5.6.1)
+   Licence: MIT
+
+2. forge-std v1.12.0 (commit 7117c90c8cf6c68e5acce4f09a6b24715cea4de6)
+   Used in: test/ and script/ only (never in deployed bytecode).
+   Vendored at: lib/forge-std (src/ only; see lib/forge-std/VENDORED.txt)
+   Source: https://github.com/foundry-rs/forge-std
+   Licence: MIT OR Apache-2.0 (lib/forge-std/LICENSE-MIT, LICENSE-APACHE)
+
+3. Foundry (forge/anvil/cast) 1.5.1-stable
+   Used in: build, test, CI tooling only. Not a source dependency.
+   Source: https://github.com/foundry-rs/foundry   Licence: MIT OR Apache-2.0
