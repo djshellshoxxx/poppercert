@@ -2,8 +2,8 @@
 pragma solidity 0.8.28;
 
 /*
- * ADVERSARIAL MOCKS (test/mocks/adv). TEST ONLY. Every contract here is hostile or broken on purpose and must
- * never be deployed. All are dependency-free (no OpenZeppelin ERC20/ERC4626: they need `mcopy`, the build targets
+ * ADVERSARIAL MOCKS (test/mocks/adv). TEST ONLY. Every contract here is hostile, broken or quirky on purpose and
+ * must never be deployed. All are dependency-free (no OpenZeppelin ERC20/ERC4626: they need `mcopy`, the build targets
  * Shanghai).
  *
  *   Misbehave.sol         FailMode + `_misbehave`: one place that defines how a callee fails (revert, burn all gas,
@@ -12,25 +12,32 @@ pragma solidity 0.8.28;
  *                         records whether each call died with ReentrancyGuardReentrantCall, then lets the outer
  *                         call continue. Inherited by the vault, asset and ETH-receiver mocks.
  *   AdvAsset.sol          ERC-20 asset: fee-on-transfer (tax), reentrant transferFrom/approve hooks, unrestricted mint.
- *   AdvVault.sol          Configurable ERC-4626-ish vault: offset-0 inflation surface, entry fee, lying deposit()
- *                         return, asset() override, failing/gas-burning/bomb views (per view), spoofed or fixed
- *                         convertToAssets (inflate, 2^255), taxed / rebasing / blocklisting share token,
- *                         reentrant deposit() and transfer().
+ *   AdvVault.sol          Configurable ERC-4626-ish vault: offset-0 inflation surface, entry fee (bps and/or a flat
+ *                         amount), over-pulling deposit(), lying deposit() return, asset() override, failing/gas-burning/
+ *                         bomb views (per view), spoofed or fixed convertToAssets (inflate, 2^255), taxed / rebasing /
+ *                         blocklisting share token, reentrant deposit() and transfer().
  *   AdvVerifiers.sol      MisbehavingVerifier (raw returndata / gas / revert modes), CallerDependentVerifier
  *                         (msg.sender), OriginGatedVerifier (tx.origin), SwitchVerifier (mutable owner switch),
  *                         ReentrantVerifier (tries to mutate the registry from inside the STATICCALL).
+ *   CapBurnVerifier.sol   Verifier that spends its whole 300k gas cap before answering true/false (gas-floor pin).
  *   AdvReceivers.sol      Actor (generic account that can act as hunter/claimant and receive ETH; probes the registry
  *                         from inside receive() when `hookReceive` is set), RevertingReceiver, GasBurnReceiver.
+ *   TokenQuirks.sol       Legal-in-the-wild quirks: UsdtLike (no return values, strict approve), FalseReturnToken,
+ *                         PartialPullVault (pulls less than approved), NoReturnShareVault / FalseShareVault (share
+ *                         token returns no data / false on transfer).
  *   SafeCallsHarness.sol  External wrapper so SafeCalls' reverts and gas floor can be driven directly.
- *   AdvHelpers.sol        Shared test fixture (`AdvBase`) used by the four Registry.* suites.
+ *   AdvHelpers.sol        Shared test fixture (`AdvBase`) used by the Registry.* suites.
  *
- * MUTATION NOTES. The four suites were checked by hand-applied single-token mutations of src/PopperRegistry.sol and
- * src/libraries/SafeCalls.sol (every comparison flipped at its boundary, every revert guard removed, every ledger
- * `+=` turned into `=`, every constant bumped by one, nonReentrant removed from each of the 13 entry points, event
- * arguments swapped, the commit hash stripped of chainid / registry / hunter / bond / salt, the SafeCalls gas floor
- * and returndata length check removed). Each mutant is killed by at least one test, except four equivalent ones:
- * `cur <= base` -> `cur < base` and `s <= reserved` -> `s < reserved` (the next line returns the same result), and
- * `deadline > challengeDeadline` / `deadline > holdUntil` -> `>=` (assigning an equal value).
+ * MUTATION NOTES. No mutation-kill rate is claimed. While the Unit / Boundary / Commit / Adversarial suites were
+ * written, hand-applied single-token edits of src/PopperRegistry.sol and src/libraries/SafeCalls.sol (flipped
+ * comparison boundaries, removed revert guards, `+=` turned into `=`, constants bumped by one, a commit-hash field
+ * dropped, the SafeCalls gas floor or returndata length check removed) were used to find missing assertions, but the
+ * mutant list was not kept, so those runs cannot be reproduced from this repository. A later sweep of 73 accounting
+ * mutants left survivors, among them dropping the `+ 1` of the D22 deposit-loss check and approving the vault
+ * `assets + 1`; a separate check found that replacing SafeERC20 by raw calls, or deleting the post-deposit allowance
+ * reset, kept the suites green. Those are now pinned by test/Registry.AccountingPins.t.sol and
+ * test/Registry.TokenQuirks.t.sol, whose headers list the mutants each one kills.
+ * The reentrancy probe attempts all 12 state-changing, `nonReentrant` entry points (ReentrancyProbe.PROBE_N == 12).
  */
 
 /// @dev How a hostile callee fails. `NONE` means "behave normally" and each mock defines what that is.

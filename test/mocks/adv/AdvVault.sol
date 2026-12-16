@@ -15,7 +15,8 @@ interface IUnderlying {
 
 /// @dev TEST ONLY. Configurable hostile ERC-4626 vault. Honest by default (OpenZeppelin virtual-share maths with
 ///      `offset_`; offset 0 reproduces the classic first-depositor inflation surface). Every knob below turns one
-///      specific lie on. The registry only ever calls: asset, balanceOf, deposit, convertToAssets, convertToShares,
+///      specific lie on (entry fee as bps and/or a flat wei amount, over-pulling deposit, lying deposit() return,
+///      ...). The registry only ever calls: asset, balanceOf, deposit, convertToAssets, convertToShares,
 ///      previewWithdraw and the share token's transfer, so those are the ones that can misbehave.
 contract AdvVault is SimpleERC20, ReentrancyProbe, Misbehave {
     uint8 public constant BIT_ASSET = 1;
@@ -40,6 +41,8 @@ contract AdvVault is SimpleERC20, ReentrancyProbe, Misbehave {
 
     // --- deposit knobs ---
     uint16 public entryFeeBps; // fee skimmed to `feeTreasury`; shares are minted for `assets - fee`
+    uint256 public entryFeeFlat; // extra flat entry fee in asset units, added to the bps fee (exact loss control)
+    uint256 public pullExtra; // deposit() pulls `assets + pullExtra` from the caller (over-pull; extra stays here)
     address public feeTreasury = address(0xFEE);
     int256 public depositReturnDelta; // deposit() returns minted shares + delta (a lie)
 
@@ -90,6 +93,14 @@ contract AdvVault is SimpleERC20, ReentrancyProbe, Misbehave {
 
     function setEntryFeeBps(uint16 v) external {
         entryFeeBps = v;
+    }
+
+    function setEntryFeeFlat(uint256 v) external {
+        entryFeeFlat = v;
+    }
+
+    function setPullExtra(uint256 v) external {
+        pullExtra = v;
     }
 
     function setDepositReturnDelta(int256 d) external {
@@ -161,9 +172,9 @@ contract AdvVault is SimpleERC20, ReentrancyProbe, Misbehave {
 
     function deposit(uint256 assets, address receiver) external returns (uint256 shares) {
         if (hookDeposit) _probe();
-        uint256 fee = (assets * entryFeeBps) / 10_000;
+        uint256 fee = (assets * entryFeeBps) / 10_000 + entryFeeFlat;
         shares = Math.mulDiv(assets - fee, totalSupply + _virtualShares, totalAssets() + 1);
-        require(underlying.transferFrom(msg.sender, address(this), assets), "pull");
+        require(underlying.transferFrom(msg.sender, address(this), assets + pullExtra), "pull");
         if (fee != 0) require(underlying.transfer(feeTreasury, fee), "fee");
         _mint(receiver, shares);
         int256 r = int256(shares) + depositReturnDelta;
