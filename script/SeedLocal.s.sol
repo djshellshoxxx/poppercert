@@ -21,7 +21,7 @@ import {HashPreimageFalsifier, AlwaysFalseFalsifier} from "../test/mocks/MockFal
 ///         The last stdout line starting with `SEED_JSON=` carries all addresses and the pending-hunter data.
 ///
 ///         Seeded bonds (all created by anvil account 0, "claimant"):
-///           1  ACTIVE, 1,000,000 mUSD, yield added and skimmed, honest verifier, vault A, 5% tranche to a wallet
+///           1  ACTIVE, 1,000,000 mUSD, yield added and skimmed, honest verifier, vault A, 5% burn tranche
 ///           2  UNBONDING, 250,000 mUSD, 90 day unbonding period (still unbonding after the harness warps ~15 days)
 ///           3  ACTIVE with a pending hunter commit; the harness warps 11 minutes and calls revealAndFalsify
 ///           4  UNBONDING with a 14 day period; the harness warps 15 days and calls settle -> WITHDRAWN
@@ -34,7 +34,6 @@ contract SeedLocal is Script {
         0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80;
     uint256 internal constant PK_HUNTER = 0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d;
     address internal constant FEE_SINK = 0x90F79bf6EB2c4f870365E785982E1f101E93b906; // anvil account 3
-    address internal constant TRANCHE_WALLET = 0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65; // anvil account 5
 
     uint256 internal constant ONE = 1e6; // 6-decimal mock USD
     bytes internal constant PROOF_FALSIFIED = "the black swan";
@@ -67,18 +66,7 @@ contract SeedLocal is Script {
 
         // 1: ACTIVE with yield
         bytes memory honestParams = abi.encode(keccak256("proof one"));
-        _create(
-            d,
-            d.vaultA,
-            d.honest,
-            honestParams,
-            "spec one",
-            30 days,
-            500,
-            TRANCHE_WALLET,
-            0.01 ether,
-            1_000_000 * ONE
-        );
+        _create(d, d.vaultA, d.honest, honestParams, "spec one", 30 days, 500, 0.01 ether, 1_000_000 * ONE);
         d.vaultA.simulateYield(50_000 * ONE);
         d.reg.skimYield(1);
 
@@ -91,7 +79,6 @@ contract SeedLocal is Script {
             "spec two",
             90 days,
             0,
-            address(0),
             0.005 ether,
             250_000 * ONE
         );
@@ -106,7 +93,6 @@ contract SeedLocal is Script {
             "spec three",
             30 days,
             1000,
-            address(0),
             0.01 ether,
             100_000 * ONE
         );
@@ -120,14 +106,13 @@ contract SeedLocal is Script {
             "spec four",
             14 days,
             0,
-            address(0),
             0.002 ether,
             50_000 * ONE
         );
         d.reg.initiateUnbond(4);
 
         // 5: theater verifier (never falsifiable)
-        _create(d, d.vaultA, d.theater, hex"", "spec five", 30 days, 0, address(0), 0.01 ether, 400_000 * ONE);
+        _create(d, d.vaultA, d.theater, hex"", "spec five", 30 days, 0, 0.01 ether, 400_000 * ONE);
 
         // 6: separate vault, then a 20% loss
         _create(
@@ -138,7 +123,6 @@ contract SeedLocal is Script {
             "spec six",
             30 days,
             0,
-            address(0),
             0.01 ether,
             600_000 * ONE
         );
@@ -185,7 +169,6 @@ contract SeedLocal is Script {
         string memory spec,
         uint40 unbonding,
         uint16 trancheBps,
-        address trancheRecipient,
         uint96 commitDeposit,
         uint256 assets
     ) internal {
@@ -199,7 +182,6 @@ contract SeedLocal is Script {
                     uri: "ipfs://seed-local",
                     unbondingPeriod: unbonding,
                     trancheBps: trancheBps,
-                    trancheRecipient: trancheRecipient,
                     commitDepositWei: commitDeposit,
                     assets: assets,
                     minShares: 0
