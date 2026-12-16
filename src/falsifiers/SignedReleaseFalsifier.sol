@@ -17,6 +17,13 @@ import {MerkleLib} from "../libraries/MerkleLib.sol";
 ///      `keccak256(0x01 ++ min(a,b) ++ max(a,b))`. Signature digest = `keccak256(abi.encode(DOMAIN, nameHash,
 ///      versionHash, signedHash))`, 65-byte canonical low-s. INSIDER-PROVABLE (whoever holds the key can sign a
 ///      deviating release). No state, no admin, no external call beyond ecrecover.
+///      LINT vs VERIFIER: `validateClaim` accepts exactly the claims `isFalsified` does not reject with
+///      {BadClaimParams} (64 bytes, clean non-zero key word, non-zero root); both read the claim through the same
+///      rule. A pure check cannot see the manifest behind `manifestRoot`: a root that commits to no usable leaf lints
+///      true yet can never be falsified. CLAIM DESIGN: the signed digest does not bind the leaf, only
+///      `(nameHash, versionHash, signedHash)`, so give every artifact its own `nameHash` and keep `(name, version)`
+///      unique across leaves; if two leaves share a pair, the key's own legitimate signature over one of them
+///      falsifies the other. Publish the manifest: a hunter needs the sibling hashes to build a Merkle path.
 ///      Author: Popper protocol contributors. Licence: MIT.
 contract SignedReleaseFalsifier is IFalsifier {
     bytes32 public constant DOMAIN = keccak256("POPPER/Release/v1");
@@ -63,7 +70,8 @@ contract SignedReleaseFalsifier is IFalsifier {
         return keccak256(abi.encode(DOMAIN, nameHash, versionHash, signedHash));
     }
 
-    /// @notice Client lint: true iff `claimParams` is well-formed for this verifier.
+    /// @notice Client lint: true iff `claimParams` is exactly 64 bytes with a clean, non-zero `releaseKey` word and a
+    ///         non-zero root (the same claim gate {isFalsified} applies, so it never disagrees with it); never reverts.
     function validateClaim(bytes calldata claimParams) external pure returns (bool) {
         if (claimParams.length != 64) return false;
         uint256 k = uint256(bytes32(claimParams[0:32]));
