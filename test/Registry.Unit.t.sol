@@ -21,8 +21,8 @@ import {IERC4626} from "@openzeppelin/contracts/interfaces/IERC4626.sol";
 ///        NotClaimant, NothingToHarvest, NotYetWithdrawable, NotSlashable, WrongDeposit, CommitExists, NoSuchCommit,
 ///        CommitNotMature, RevealWindowClosed, CommitStillLive, VerifierCodeChanged, VerifierCallFailed,
 ///        NotFalsified, InsufficientCredit, EthTransferFailed, SafeCalls.InsufficientGas.
-///      NoSuchBond is declared in the interface but the registry never throws it (see
-///      test_nonexistentBond_revertsWithStateErrorsNotNoSuchBond).
+///      There is deliberately no NoSuchBond error: a never-created bond id has state NONE, so operations revert with
+///      WrongState / NotSlashable / NoSuchCommit (see test_nonexistentBond_revertsWithStateErrors).
 contract RegistryUnitTest is AdvBase {
     uint256 internal constant MAX_AMOUNT = type(uint128).max;
 
@@ -1556,10 +1556,8 @@ contract RegistryUnitTest is AdvBase {
         assertFalse(reg.isChallenged(id));
     }
 
-    function test_nonexistentBond_revertsWithStateErrorsNotNoSuchBond() public {
-        // SUSPECTED CONTRACT BUG (low, dead code): IPopperRegistry declares NoSuchBond but no function ever throws it.
-        // Operations on bond ids that were never created revert with WrongState / NotSlashable / NoSuchCommit.
-        // This test pins the behaviour that actually ships; if NoSuchBond is wired in later it must be updated.
+    function test_nonexistentBond_revertsWithStateErrors() public {
+        // A never-created bond id has state NONE: operations revert with WrongState / NotSlashable / NoSuchCommit.
         uint256 ghost = 31337;
         vm.expectRevert(IPopperRegistry.WrongState.selector);
         reg.topUp(ghost, 1, 0);

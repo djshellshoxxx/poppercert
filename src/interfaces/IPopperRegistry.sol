@@ -126,7 +126,6 @@ interface IPopperRegistry {
     error DelegatedVerifier();
     error SlippageExceeded();
     error VaultCallFailed();
-    error NoSuchBond();
     error WrongState();
     error NotClaimant();
     error NothingToHarvest();

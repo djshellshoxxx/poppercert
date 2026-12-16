@@ -229,9 +229,9 @@ test('describeRevert understands Error(string), Panic, custom errors, garbage', 
   assert.equal(describeRevert(errStr), 'Error: "nope"');
   const panic = '0x4e487b71' + '11'.padStart(64, '0');
   assert.equal(describeRevert(panic), 'Panic 0x11');
-  const sel = selector({ name: 'NoSuchBond', inputs: [] });
-  assert.ok(REGISTRY_ERRORS.some((e) => e.name === 'NoSuchBond'));
-  assert.equal(describeRevert(sel, REGISTRY_ERRORS), 'NoSuchBond');
+  const sel = selector({ name: 'NotSlashable', inputs: [] });
+  assert.ok(REGISTRY_ERRORS.some((e) => e.name === 'NotSlashable'));
+  assert.equal(describeRevert(sel, REGISTRY_ERRORS), 'NotSlashable');
   assert.ok(REGISTRY_ERRORS.some((e) => e.name === 'InsufficientGas'), 'new error is in the generated ABI');
   assert.match(describeRevert('0xdeadbeef', REGISTRY_ERRORS), /unknown error/);
   assert.match(describeRevert('0x', REGISTRY_ERRORS), /without reason/);

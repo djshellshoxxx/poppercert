@@ -376,11 +376,6 @@ export const REGISTRY_ERRORS = [
   },
   {
     "type": "error",
-    "name": "NoSuchBond",
-    "inputs": []
-  },
-  {
-    "type": "error",
     "name": "NoSuchCommit",
     "inputs": []
   },
