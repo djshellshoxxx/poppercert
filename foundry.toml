@@ -6,7 +6,7 @@ test = "test"
 script = "script"
 # Pinned compiler. Downloaded from binaries.soliditylang.org on first build.
 solc_version = "0.8.28"
-# Shanghai: no MCOPY/TSTORE, so the same bytecode runs on any EVM L2 (Base, Arbitrum, ...).
+# Shanghai: no MCOPY/TSTORE, so the same bytecode runs on any chain with Shanghai (PUSH0): Base, Arbitrum, ...
 evm_version = "shanghai"
 optimizer = true
 optimizer_runs = 20000
@@ -42,3 +42,14 @@ runs = 2048
 [profile.ci.invariant]
 runs = 512
 depth = 200
+
+# Real-vault compatibility profile: `FOUNDRY_PROFILE=realvault forge test`. Runs the registry against real OpenZeppelin
+# ERC-4626 vaults (decimals offset 0 and 6) and a USDT-like no-return asset. OZ 5.6.1 ERC20/ERC4626 pull Memory.sol,
+# which uses `mcopy`, so everything in this profile compiles for Cancun. That includes PopperRegistry itself: this
+# profile tests compatibility, NOT the shipped bytecode (the default profile stays Shanghai and is what CI size-gates
+# and what gets deployed). Own out/cache dirs so it never clobbers or invalidates the default artifacts.
+[profile.realvault]
+evm_version = "cancun"
+test = "test-realvault"
+out = "out-realvault"
+cache_path = "cache-realvault"
