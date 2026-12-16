@@ -3,18 +3,19 @@
 
 import { el, chip, banners, link } from './dom.js';
 import {
-  formatUnits, formatCapitalDays, formatDays, formatDuration, formatNative, formatPercent, formatTimestamp, rawUnits,
+  formatUnits, formatDays, formatDuration, formatNative, formatPercent, formatTimestamp, rawUnits,
   shortHex, sanitizeText,
 } from './format.js';
 import { toChecksumAddress, shortAddress, isAddress } from './address.js';
 import { REGISTRY_ABI } from './registry-abi.js';
 import { assessBond } from './assess.js';
+import { effectiveRisk } from './tiers.js';
 import { STATE, stateName } from './metrics.js';
 import { describeFailure } from './registry.js';
 import { commitHashLocal, proofHashOf, parseHuntInput } from './commit.js';
 import { bytesToHex } from './bytes.js';
 import { COMMIT_DOMAIN_HASH } from './commit.js';
-import { amountText, tierName } from './display.js';
+import { amountText, capitalDaysText, tierName } from './display.js';
 import { claimCaveat } from './claims.js';
 
 export const PAGE_SIZE = 10;
@@ -31,12 +32,21 @@ function chipCaveat(entry) {
   return entry.audited ? 'verifier code audited; claim semantics NOT verified' : 'verifier code known (not audited); claim semantics NOT verified';
 }
 
-/** INSIDER-PROVABLE / FLIP-CONTESTABLE chips from the (non-authoritative) tiers.json flags of a known verifier. */
+/**
+ * INSIDER-PROVABLE / FLIP-CONTESTABLE chips of a known verifier: the client's hardcoded per-claimKind defaults plus any
+ * flags tiers.json adds (it can never remove one; see tiers.js effectiveRisk).
+ */
 function riskChips(entry) {
   const out = [];
-  if (entry && entry.insiderProvable) out.push(chip('INSIDER-PROVABLE', 'amber'));
-  if (entry && entry.flipContestable) out.push(chip('FLIP-CONTESTABLE (spot predicate)', 'amber'));
+  const risk = entry ? effectiveRisk(entry) : { insiderProvable: false, flipContestable: false };
+  if (risk.insiderProvable) out.push(chip('INSIDER-PROVABLE', 'amber'));
+  if (risk.flipContestable) out.push(chip('FLIP-CONTESTABLE (spot predicate)', 'amber'));
   return out.flatMap((c) => [c, ' ']);
+}
+
+/** Survival capital-days of a view; for an unvetted vault the short asset address is always appended. */
+function capitalDays(view) {
+  return capitalDaysText(view.token, view.scs, !!(view.assess && view.assess.vault.known));
 }
 
 function codeId(view) {
@@ -65,7 +75,7 @@ function liveCell(view) {
   const b = view.bond;
   if (b.state !== STATE.ACTIVE && b.state !== STATE.UNBONDING) return '-';
   const sl = view.slashable;
-  if (!sl || !sl.ok) return chip('UNAVAILABLE', 'amber');
+  if (!sl || !sl.ok) return chip('UNAVAILABLE', 'red'); // VAULT_VIEW_FAILED is red in the severity table (assess.js)
   const bits = [amount(view, sl.assets)];
   if (view.metrics.drawdownBps !== null) bits.push(' ', chip('DRAWDOWN -' + formatPercent(view.metrics.drawdownBps, 10000n), view.metrics.drawdownBps >= 1000n ? 'red' : 'amber'));
   return el('span', {}, bits);
@@ -126,6 +136,9 @@ export function renderList(ctx, views, page, pages, count) {
     if (v.challenged) flags.push(chip('CHALLENGED', 'amber'));
     if (v.assess.flags.some((f) => f.code === 'VERIFIER_CHANGED')) flags.push(chip('VERIFIER CHANGED', 'red'));
     if (v.assess.flags.some((f) => f.code === 'CLAIM_INVALID')) flags.push(chip('CLAIM INVALID', 'red'));
+    if (v.assess.flags.some((f) => f.code === 'CLAIM_TARGET_CHANGED')) flags.push(chip('CLAIM TARGET CHANGED', 'red'));
+    if (v.assess.flags.some((f) => f.code === 'CLAIM_UNVALIDATED')) flags.push(chip('CLAIM UNVALIDATED', 'amber'));
+    if (v.assess.flags.some((f) => f.code === 'CLAIM_UNDECODED')) flags.push(chip('CLAIM NOT DECODED', 'amber'));
     if (v.tokenProblem) flags.push(chip('TOKEN META', 'amber'));
     return el('tr', {},
       idCell,
@@ -133,7 +146,7 @@ export function renderList(ctx, views, page, pages, count) {
       el('td', { text: amount(v, b.principalAssets) }),
       el('td', {}, liveCell(v)),
       el('td', {}, unbrokenCell(v)),
-      el('td', { text: v.scs === null ? '?' : formatCapitalDays(v.scs, v.token.decimals) + ' ' + (v.token.symbol ? v.token.symbol + '-days' : 'capital-days') }),
+      el('td', { text: capitalDays(v) }),
       el('td', { text: formatUnits(b.commitDepositWei, 18, 6) + ' native' }),
       el('td', { text: trancheText(b) }),
       el('td', {}, verifierCell(v)),
@@ -272,7 +285,7 @@ export function renderDetail(ctx, view) {
   add('Bonded (principal)', amount(view, b.principalAssets), view.assess.vault.known ? '' : el('div', { class: 'muted', text: 'Principal is booked at the vault\'s own convertToAssets(shares received); a vault that misreports can inflate it. This vault is not in tiers.json.' }));
   add('Live slashable value', liveCell(view));
   add('Days unbroken', unbrokenCell(view), el('div', { class: 'muted', text: m.unbrokenLabel }));
-  add('Survival capital-days', view.scs === null ? '?' : formatCapitalDays(view.scs, view.token.decimals) + (view.token.symbol ? ' ' + view.token.symbol + '-days' : ''), el('div', { class: 'muted', text: 'raw survivalCapitalSeconds: ' + (view.scs === null ? '?' : rawUnits(view.scs)) }));
+  add('Survival capital-days', capitalDays(view), el('div', { class: 'muted', text: 'raw survivalCapitalSeconds: ' + (view.scs === null ? '?' : rawUnits(view.scs)) }));
   add('Hunter commit deposit', formatNative(b.commitDepositWei), el('div', { class: 'muted', text: 'exactly this value must be sent with a commit; a deposit that is forfeited is burned' }));
   add('Tranche', trancheText(b));
   add('Verifier tier', verifierCell(view));

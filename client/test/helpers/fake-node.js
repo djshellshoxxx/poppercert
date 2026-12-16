@@ -21,17 +21,21 @@ export function word(v) {
 
 /**
  * Fake node: answers by (to, selector). Options: `decimals` / `symbol` control how the asset misbehaves; `vaultAsset`
- * overrides what vault.asset() answers (default: the pinned asset); `codeFails` makes eth_getCode fail; `latestOnly`
+ * overrides what vault.asset() answers (default: the pinned asset); `codeFails` makes eth_getCode fail (true = every address, or an array of the addresses that fail); `latestOnly`
  * makes pinned-block reads fail ("header not found"); `validate` = 'true' | 'false' | 'revert' | 'error' for
- * validateClaim; `bondOverrides` patch the bond struct.
+ * validateClaim; `bondOverrides` patch the bond struct (every id); `bondOverridesById` {"2": {...}} patch one id only. `blockOf(n, tag)` replaces the whole block object an
+ * eth_getBlockByNumber answers with (return null for "no such block"); `consts` patch the registry-level values
+ * (bondCount, feeSink, minDeposit, maxDeposit).
  */
-export function fakeNode({ decimals, symbol, assetReverts = false, vaultAsset = ASSET, codeFails = false, latestOnly = false, validate = 'true', bondOverrides = {}, latest = 5n, hashOf = defaultHash, chainIdHex = '0x7a69', url = 'https://rpc.example', timestamp = 100 + 86400 * 3, registryCode = '0x6001600101' }) {
-  const bondBlob = bytesToHex(encode(getBond.outputs, [{
+export function fakeNode({ decimals, symbol, assetReverts = false, vaultAsset = ASSET, codeFails = false, latestOnly = false, validate = 'true', bondOverrides = {}, bondOverridesById = {}, latest = 5n, hashOf = defaultHash, chainIdHex = '0x7a69', url = 'https://rpc.example', timestamp = 100 + 86400 * 3, registryCode = '0x6001600101', blockOf = null, consts = {} }) {
+  const K = { bondCount: 1, feeSink: 7, minDeposit: 10n ** 15n, maxDeposit: 10n ** 18n, ...consts };
+  const blobFor = (id) => bytesToHex(encode(getBond.outputs, [{
     claimant: '0x' + '01'.repeat(20), state: 1n, createdAt: 100n, unbondReadyAt: 0n, unbondingPeriod: 1209600n, holdUntil: 0n,
     challengeDeadline: 0n, scdCheckpoint: 100n, closedAt: 0n, lastSkimAt: 100n, trancheBps: 0n, vault: VAULT, verifier: VERIFIER,
     asset: ASSET, commitDepositWei: 10n ** 16n, verifierCodehash: '0x' + '11'.repeat(32),
     specHash: '0x' + '22'.repeat(32), shares: 5n, principalAssets: 1_000_000n, baselineAssets: 1_000_000n, scdAccum: 0n, claimParams: '0x' + 'ab'.repeat(32),
     ...bondOverrides,
+    ...(bondOverridesById[String(id)] || {}),
   }]));
   const sel = (name, abi = REGISTRY_ABI) => abi.find((f) => f.name === name);
   const fetch = async (url, init) => {
@@ -43,21 +47,24 @@ export function fakeNode({ decimals, symbol, assetReverts = false, vaultAsset = 
       if (r.method === 'eth_getBlockByNumber') {
         const n = r.params[0] === 'latest' ? latest : BigInt(r.params[0]);
         if (n > latest) return ok(null);
+        if (blockOf) return ok(blockOf(n, r.params[0]));
         return ok({ number: '0x' + n.toString(16), hash: hashOf(n), timestamp: '0x' + BigInt(timestamp).toString(16) });
       }
-      if (r.method === 'eth_getCode') return codeFails ? { jsonrpc: '2.0', id: r.id, error: { code: -32000, message: 'upstream timeout' } } : ok(r.params[0] === REG ? registryCode : r.params[0] === EMPTY ? '0x' : '0x60016000');
+      if (r.method === 'eth_getCode') return codeFails === true || (Array.isArray(codeFails) && codeFails.includes(r.params[0])) ? { jsonrpc: '2.0', id: r.id, error: { code: -32000, message: 'upstream timeout' } } : ok(r.params[0] === REG ? registryCode : r.params[0] === EMPTY ? '0x' : '0x60016000');
       if (latestOnly && r.params[1] !== 'latest') return { jsonrpc: '2.0', id: r.id, error: { code: -32000, message: 'header not found' } };
       const { to, data } = r.params[0];
       const s = data.slice(0, 10);
       if (to === REG) {
-        if (s === encodeSel(sel('bondCount'))) return ok(word(1));
-        if (s === encodeSel(sel('getBond'))) return ok(bondBlob);
+        if (s === encodeSel(sel('bondCount'))) return ok(word(K.bondCount));
+        if (s === encodeSel(sel('getBond'))) return ok(blobFor(BigInt('0x' + data.slice(10, 74))));
         if (s === encodeSel(sel('survivalCapitalSeconds'))) return ok(word(86400 * 3 * 1_000_000));
         if (s === encodeSel(sel('slashableAssets'))) return ok(word(1) + word(900_000).slice(2));
         if (s === encodeSel(sel('isChallenged'))) return ok(word(0));
         if (s === encodeSel(sel('COMMIT_MATURITY'))) return ok(word(600));
         if (s === encodeSel(sel('REVEAL_WINDOW'))) return ok(word(86400));
-        if (s === encodeSel(sel('FEE_SINK'))) return ok(word(7));
+        if (s === encodeSel(sel('FEE_SINK'))) return ok(word(K.feeSink));
+        if (s === encodeSel(sel('MIN_COMMIT_DEPOSIT'))) return ok(word(K.minDeposit));
+        if (s === encodeSel(sel('MAX_COMMIT_DEPOSIT'))) return ok(word(K.maxDeposit));
       }
       if (to === VAULT && s === '0x38d52e0f') return assetReverts ? err('execution reverted') : ok(word(BigInt(vaultAsset)));
       if (to === ASSET && s === '0x313ce567') return decimals === 'revert' ? err('execution reverted') : ok(decimals);

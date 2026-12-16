@@ -46,6 +46,19 @@ function bytes32ToText(hex) {
   return String.fromCharCode(...b.subarray(0, end));
 }
 
+/**
+ * An endpoint answered a request for block N with a different block. It is wrong (or lying) about which block it serves:
+ * nothing read "at block N" from it can be compared with anything else. kind 'shape' like every other malformed answer.
+ */
+export class BlockMismatchError extends RpcError {
+  constructor(requested, returned) {
+    super('shape', `the RPC returned block ${returned} for a request for block ${requested}`);
+    this.name = 'BlockMismatchError';
+    this.requested = requested;
+    this.returned = returned;
+  }
+}
+
 export class RegistryReader {
   /**
    * @param {RpcClient} rpc
@@ -94,6 +107,9 @@ export class RegistryReader {
     const chainId = await this.rpc.chainId();
     const explicit = opts.atBlock !== undefined && opts.atBlock !== null;
     this.block = explicit ? await this.rpc.blockAt('0x' + BigInt(opts.atBlock).toString(16)) : await this.rpc.latestBlock();
+    // An explicit pin must come back as exactly that block: reads are tagged with the number we asked for, so an endpoint
+    // that answers "number 3" to a request for block 5 would make its block hash and timestamp meaningless.
+    if (explicit && this.block.number !== BigInt(opts.atBlock)) throw new BlockMismatchError(BigInt(opts.atBlock), this.block.number);
     this.tag = this.block.numberHex;
     // Public RPC load balancers may not have the pinned block yet; fall back to "latest" rather than fail.
     try {
@@ -103,8 +119,8 @@ export class RegistryReader {
       else if (!(e instanceof RpcError && e.kind === 'revert')) throw e; // a revert just means "not a registry"
     }
     const registryCode = await this.codeInfo(this.registry);
-    const [count, maturity, window_, sink] = await this._many(
-      ['bondCount', 'COMMIT_MATURITY', 'REVEAL_WINDOW', 'FEE_SINK'].map((n) => ({ to: this.registry, fn: fnOf(REGISTRY_ABI, n) })),
+    const [count, maturity, window_, sink, minDep, maxDep] = await this._many(
+      ['bondCount', 'COMMIT_MATURITY', 'REVEAL_WINDOW', 'FEE_SINK', 'MIN_COMMIT_DEPOSIT', 'MAX_COMMIT_DEPOSIT'].map((n) => ({ to: this.registry, fn: fnOf(REGISTRY_ABI, n) })),
     );
     return {
       chainId,
@@ -117,6 +133,8 @@ export class RegistryReader {
       commitMaturity: maturity.ok ? maturity.value[0] : null,
       revealWindow: window_.ok ? window_.value[0] : null,
       feeSink: sink.ok ? sink.value[0] : null,
+      minCommitDeposit: minDep.ok ? minDep.value[0] : null,
+      maxCommitDeposit: maxDep.ok ? maxDep.value[0] : null,
     };
   }
 

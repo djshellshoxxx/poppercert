@@ -1,7 +1,7 @@
 // display.js - small pure helpers shared by the full client and the badge: RPC URL redaction, amount text that always
 // names the asset, and the verifier-tier descriptors. Nothing here touches the DOM. Licence: MIT.
 
-import { formatUnits, rawUnits, validDecimals, sanitizeText } from './format.js';
+import { formatUnits, formatCapitalDays, rawUnits, validDecimals, sanitizeText } from './format.js';
 import { shortAddress } from './address.js';
 
 /**
@@ -46,6 +46,22 @@ export function amountText(token, value, vaultKnown) {
   const tag = vaultKnown && t.symbol ? '' : t.symbol ? ` [asset ${where}]` : '';
   if (!validDecimals(t.decimals)) return `${rawUnits(value)} raw units of ${where} (decimals unavailable)`;
   return `${formatUnits(value, t.decimals)} ${label}${tag}`;
+}
+
+/**
+ * Survival capital-days, with the same asset discipline as `amountText`: the unit label is the allow-listed token symbol
+ * ("3 USDC-days"), but for a vault that is not in tiers.json the short asset ADDRESS is always appended, because a symbol is
+ * only a label chosen by whoever deployed the token and the address is the identity.
+ * @param {{asset: string|null, decimals: number|null, symbol: string|null}|undefined} token
+ * @param {bigint|null} scs survivalCapitalSeconds (asset-unit-seconds)
+ * @param {boolean} vaultKnown vault is listed in tiers.json
+ */
+export function capitalDaysText(token, scs, vaultKnown) {
+  if (typeof scs !== 'bigint') return '?';
+  const t = token || { asset: null, decimals: null, symbol: null };
+  const unit = t.symbol ? t.symbol + '-days' : 'capital-days';
+  const where = t.asset ? shortAddress(t.asset) : 'unknown asset';
+  return `${formatCapitalDays(scs, t.decimals)} ${unit}` + (vaultKnown ? '' : ` [asset ${where}]`);
 }
 
 /** Raw units and short asset address only: for contexts that must not rely on token metadata at all. */

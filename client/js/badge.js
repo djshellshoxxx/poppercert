@@ -2,10 +2,14 @@
 //
 // A badge is a claim made on someone else's page, so it is deliberately conservative:
 //  * "registry: 0 admin keys (verifier/vault not covered)" appears ONLY when the registry's locally hashed runtime code
-//    matches a pinned entry in tiers.json AND the bond's verifier AND vault are both listed there. It says nothing about
-//    what the verifier or the vault will do.
-//  * an unvetted or misbehaving vault, a vault whose value cannot be read, token metadata problems, an unaudited verifier,
-//    an invalid claim, and insider-provable / flip-contestable verifiers are written into the text;
+//    matches a pinned entry in tiers.json AND the bond's verifier AND vault are both listed there AND no warning or error
+//    flag of any kind is present AND the connection itself is green. It says nothing about what the verifier or the vault
+//    will do;
+//  * the badge never has a severity table of its own: every flag the full client can raise (assess.js FLAGS) is written into
+//    the text with the SAME severity the full client gives it (red -> bad, amber -> warn), so a flag can never be red in the
+//    client and invisible here. This includes CLAIM_TARGET_CHANGED, CLAIM_UNDECODED and CLAIM_UNVALIDATED;
+//  * RPCs that arrive in the badge URL are chosen by whoever wrote the link: unless they are saved by the viewer or
+//    allow-listed in tiers.json rpcs[] the badge is at most amber and says "RPC from link";
 //  * for an unvetted vault no token symbol and no formatted amount is printed, only raw units and the short asset address;
 //  * a second line always says where the data came from: short RPC host(s), chain id, registry, block number and age; a
 //    single RPC is "single source" (amber), two disagreeing RPCs are red, stale data is amber;
@@ -16,9 +20,9 @@ import { el, setChildren, localLink } from './dom.js';
 import { RpcClient } from './rpc.js';
 import { RegistryReader, describeFailure } from './registry.js';
 import { Sources, SourceDisagreement, assessConnection, hostKey } from './sources.js';
-import { loadTiers, classifyRpc } from './tiers.js';
-import { assessRegistry, assessBond } from './assess.js';
-import { validateSettings, paramsFromLocation } from './config.js';
+import { loadTiers, classifyRpcTrust } from './tiers.js';
+import { assessRegistry, assessBond, FLAGS } from './assess.js';
+import { validateSettings, paramsFromLocation, loadSaved } from './config.js';
 import { compactUnits, formatDays, parseBondId, sanitizeText } from './format.js';
 import { shortAddress, toChecksumAddress } from './address.js';
 import { rawAmountText, rpcHostLabel } from './display.js';
@@ -27,6 +31,17 @@ import { STATE, stateName } from './metrics.js';
 const SEP = ' · ';
 const RANK = { ok: 0, warn: 1, bad: 2 };
 const worse = (a, b) => (RANK[b] > RANK[a] ? b : a);
+const ZERO_ADMIN = 'registry: 0 admin keys (verifier/vault not covered)';
+
+/** Is this connection reason "the RPCs came from the link"? (reasons carry a code; the text is a fallback) */
+const isLinkReason = (r) => r.code === 'RPC_FROM_LINK' || /^RPCs come from the link/.test(r.text || '');
+
+/** Badge level of one assess flag: its own `level` if it has one, else the severity table's (assess.js FLAGS). */
+function flagLevel(f, view) {
+  const lvl = f.level || (FLAGS[f.code] && FLAGS[f.code].level) || 'amber'; // a code the table does not know is at least a warning
+  if (!f.level && f.code === 'DRAWDOWN' && view.metrics && view.metrics.drawdownBps >= 1000n) return 'bad';
+  return lvl === 'red' ? 'bad' : lvl === 'amber' ? 'warn' : 'ok';
+}
 
 /** Relative link to this client's bond view (never a hosted URL). */
 export function localBondLink(settings, bondId) {
@@ -45,6 +60,7 @@ export function localBondLink(settings, bondId) {
 export function sourceLine(s) {
   const bits = ['chain ' + s.chainId, 'registry ' + shortAddress(toChecksumAddress(s.registry)), 'rpc ' + s.hosts.map((h) => sanitizeText(h, 60)).join(' + '), 'block ' + s.block + ', ' + s.conn.age.text];
   if (s.conn.reasons.some((r) => r.text.startsWith('SINGLE SOURCE'))) bits.push('single source');
+  if (s.conn.reasons.some(isLinkReason)) bits.push('rpc from link, not verified by you');
   return bits.join(SEP);
 }
 
@@ -58,18 +74,23 @@ export function badgeFor({ regAssess, view, bondId, source }) {
   // Connection verdict: red -> bad, amber (single source, stale, unlisted RPC, ...) -> at least warn.
   const connLevel = !source ? 'warn' : source.conn.level === 'red' ? 'bad' : source.conn.level === 'amber' ? 'warn' : 'ok';
   const done = (text, level) => ({ text, level: worse(level, connLevel), detail });
+  // RPCs that came from the link are not verified by the viewer: at most amber, and it says so in every outcome.
+  const fromLink = !!source && source.conn.reasons.some(isLinkReason);
+  const linkTag = fromLink ? SEP + 'RPC from link' : '';
 
   const b = view.bond;
-  if (!b) return done('bond #' + bondId + ' unreadable: ' + sanitizeText((view.errors || []).join('; '), 80), 'bad');
-  if (b.state === STATE.NONE) return done('bond #' + bondId + ' not found', 'bad');
-  if (b.state === STATE.FALSIFIED) return done('bond #' + bondId + ' FALSIFIED', 'bad');
-  if (b.state === STATE.WITHDRAWN) return done('bond #' + bondId + ' withdrawn', 'warn');
+  if (!b) return done('bond #' + bondId + ' unreadable: ' + sanitizeText((view.errors || []).join('; '), 80) + linkTag, 'bad');
+  if (b.state === STATE.NONE) return done('bond #' + bondId + ' not found' + linkTag, 'bad');
+  if (b.state === STATE.FALSIFIED) return done('bond #' + bondId + ' FALSIFIED' + linkTag, 'bad');
+  if (b.state === STATE.WITHDRAWN) return done('bond #' + bondId + ' withdrawn' + linkTag, 'warn');
 
   const a = view.assess;
-  const flags = new Set(a.flags.map((f) => f.code));
+  // Registry flags and bond flags alike, keyed by code (the severity table in assess.js decides what each one means).
+  const all = [...(regAssess.flags || []), ...a.flags];
+  const byCode = new Map(all.map((f) => [f.code, f]));
   const vaultKnown = !!a.vault.known;
   const verifierKnown = !!a.verifier.known;
-  const vaultTrouble = ['UNVETTED_VAULT', 'VAULT_VIEW_FAILED', 'TOKEN_METADATA', 'NO_VAULT_CODE', 'VAULT_CODE_UNAVAILABLE'].some((c) => flags.has(c));
+  const vaultTrouble = ['UNVETTED_VAULT', 'VAULT_VIEW_FAILED', 'TOKEN_METADATA', 'NO_VAULT_CODE', 'VAULT_CODE_UNAVAILABLE'].some((c) => byCode.has(c));
 
   const parts = [];
   let level = 'ok';
@@ -91,56 +112,35 @@ export function badgeFor({ regAssess, view, bondId, source }) {
     bump('warn');
   }
 
-  if (!regAssess.known) {
-    parts.push('unverified registry');
+  if (fromLink) {
+    parts.push('RPC from link');
+    bump('warn');
+  }
+
+  // A registry that is not known but raised no flag of its own (a caller that only passes `known`) is still unverified.
+  if (!regAssess.known && !byCode.has('UNKNOWN_REGISTRY') && !byCode.has('NO_REGISTRY_CODE') && !byCode.has('CODE_UNAVAILABLE')) {
+    parts.push(FLAGS.UNKNOWN_REGISTRY.badge);
     bump('bad');
   }
-  if (flags.has('UNAUDITED_VERIFIER') || flags.has('NO_VERIFIER_CODE') || flags.has('VERIFIER_CHANGED')) {
-    parts.push('UNAUDITED VERIFIER');
-    bump('bad');
+  // Every flag, in the severity table's order, with the table's wording and the flag's own severity. info flags only ever
+  // add their words (never change the level); a flag whose wording is null is silent by declaration (info only).
+  for (const code of Object.keys(FLAGS)) {
+    const f = byCode.get(code);
+    if (!f) continue;
+    if (FLAGS[code].badge) parts.push(FLAGS[code].badge);
+    bump(flagLevel(f, view));
   }
-  if (flags.has('VERIFIER_CODE_UNAVAILABLE')) {
-    parts.push('VERIFIER CODE UNAVAILABLE');
-    bump('warn');
+  // A flag this build does not know about must never be invisible.
+  for (const f of all) {
+    if (Object.prototype.hasOwnProperty.call(FLAGS, f.code)) continue;
+    parts.push('UNRECOGNISED FLAG ' + sanitizeText(String(f.code), 30));
+    bump(worse('warn', flagLevel(f, view)));
   }
-  if (flags.has('CLAIM_INVALID')) {
-    parts.push('CLAIM PARAMS REJECTED');
-    bump('bad');
-  }
-  if (flags.has('NO_VAULT_CODE')) {
-    parts.push('NO VAULT CODE');
-    bump('bad');
-  }
-  if (flags.has('VAULT_CODE_UNAVAILABLE')) {
-    parts.push('VAULT CODE UNAVAILABLE');
-    bump('warn');
-  }
-  if (flags.has('UNVETTED_VAULT')) {
-    parts.push('UNVETTED VAULT');
-    bump('warn');
-  }
-  if (flags.has('VAULT_VIEW_FAILED')) {
-    parts.push('VAULT VALUE UNKNOWN');
-    bump('bad');
-  }
-  if (flags.has('TOKEN_METADATA')) {
-    parts.push('TOKEN METADATA PROBLEM');
-    bump('warn');
-  }
-  if (flags.has('DRAWDOWN')) {
-    parts.push('DRAWDOWN');
-    bump(view.metrics.drawdownBps >= 1000n ? 'bad' : 'warn');
-  }
-  if (flags.has('INSIDER_PROVABLE')) {
-    parts.push('INSIDER-PROVABLE');
-    bump('warn');
-  }
-  if (flags.has('FLIP_CONTESTABLE')) {
-    parts.push('FLIP-CONTESTABLE');
-    bump('warn');
-  }
-  // The only positive statement the badge makes, and only when the registry, the verifier AND the vault are all pinned.
-  if (regAssess.known && verifierKnown && vaultKnown) parts.push('registry: 0 admin keys (verifier/vault not covered)');
+
+  // The only positive statement the badge makes: the registry, the verifier AND the vault are all pinned, NO warning or
+  // error flag of any kind is present, and the connection itself is green.
+  const anyProblem = all.some((f) => flagLevel(f, view) !== 'ok');
+  if (regAssess.known && verifierKnown && vaultKnown && !anyProblem && connLevel === 'ok') parts.push(ZERO_ADMIN);
 
   return done(parts.join(SEP), level);
 }
@@ -166,7 +166,10 @@ async function run() {
     const info = await sources.connect();
     if (info.chainId !== value.chainId) return show('badge: chain mismatch (the RPC reports chain ' + info.chainId + ')', 'bad', 'rpc ' + hosts.join(' + '), link, bondId);
     const regAssess = assessRegistry(tiers, { chainId: info.chainId, address: value.registry, code: info.registryCode });
-    const rpcClass = [value.rpc, value.rpc2].filter(Boolean).map((u) => ({ url: rpcHostLabel(u), ...classifyRpc(tiers, u, info.chainId) }));
+    // URL RPCs are "from the link" unless the viewer saved them locally or tiers.json rpcs[] lists them. They are never saved here.
+    const saved = loadSaved();
+    const savedUrls = saved ? [saved.rpc, saved.rpc2].filter(Boolean) : [];
+    const rpcClass = [value.rpc, value.rpc2].filter(Boolean).map((u) => ({ url: rpcHostLabel(u), ...classifyRpcTrust(tiers, u, info.chainId, savedUrls) }));
     const conn = assessConnection({
       info, settings: value, regAssess, rpcClass, nowSeconds: BigInt(Math.floor(Date.now() / 1000)), tiersProblem: tiers.warnings.length > 0,
       sameHost: !!value.rpc2 && hostKey(value.rpc) === hostKey(value.rpc2),

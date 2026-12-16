@@ -18,6 +18,29 @@ export const EMPTY_TIERS = Object.freeze({ version: 1, registries: [], verifiers
 /** How the client decodes claimParams for a verifier (js/claims.js). tiers.json is NON-AUTHORITATIVE: this only picks a decoder. */
 export const CLAIM_KINDS = Object.freeze(['canary', 'keyCompromise', 'signedRelease', 'onChainInvariant']);
 
+/**
+ * Risk class of each Phase-1 claim kind, HARDCODED in the client. tiers.json can only ADD a risk flag to an entry, never
+ * take one away: the file is hosted next to the page, so whoever hosts it could otherwise hide the chip by omitting (or
+ * setting to false) the flag. Canary / key compromise / signed release can be falsified by whoever holds the secret or
+ * key (including the claimant through a burner address); the on-chain invariant is a current-block spot predicate.
+ */
+export const RISK_DEFAULTS = Object.freeze({
+  canary: Object.freeze({ insiderProvable: true, flipContestable: false }),
+  keyCompromise: Object.freeze({ insiderProvable: true, flipContestable: false }),
+  signedRelease: Object.freeze({ insiderProvable: true, flipContestable: false }),
+  onChainInvariant: Object.freeze({ insiderProvable: false, flipContestable: true }),
+});
+
+/**
+ * Effective risk flags of a verifier entry: the hardcoded per-claimKind defaults OR what the (non-authoritative)
+ * tiers.json entry says. Never fewer flags than the defaults. Safe on entries that did not go through parseTiers.
+ * @returns {{insiderProvable: boolean, flipContestable: boolean}}
+ */
+export function effectiveRisk(entry) {
+  const d = (entry && Object.prototype.hasOwnProperty.call(RISK_DEFAULTS, entry.claimKind) && RISK_DEFAULTS[entry.claimKind]) || { insiderProvable: false, flipContestable: false };
+  return { insiderProvable: !!(entry && entry.insiderProvable) || d.insiderProvable, flipContestable: !!(entry && entry.flipContestable) || d.flipContestable };
+}
+
 export const MSG = Object.freeze({
   UNKNOWN_REGISTRY: 'UNKNOWN REGISTRY BYTECODE - NOT THE CANONICAL IMMUTABLE DEPLOYMENT',
   UNAUDITED_VERIFIER: 'UNAUDITED VERIFIER - MAY BE UNFALSIFIABLE',
@@ -127,7 +150,7 @@ export function parseTiers(obj) {
   const verifiers = list(obj, 'verifiers').map((e) => {
     const claimKind = optString(e, 'claimKind', 40);
     if (claimKind !== null && !CLAIM_KINDS.includes(claimKind)) throw new TiersError(`field "claimKind" must be one of ${CLAIM_KINDS.join(', ')}`);
-    return {
+    const entry = {
       ...base(e),
       codehash: hash32(e, 'codehash'),
       tier: optString(e, 'tier', 120),
@@ -135,6 +158,7 @@ export function parseTiers(obj) {
       flipContestable: optFlag(e, 'flipContestable'),
       claimKind,
     };
+    return { ...entry, ...effectiveRisk(entry) }; // the file may add flags, never remove the hardcoded ones
   });
   const vaults = list(obj, 'vaults').map((e) => ({ ...base(e), chainId: chain(e, 'chainId', true), address: addr(e, 'address', true) }));
   const rpcs = obj.rpcs === undefined ? [] : list(obj, 'rpcs').map((e) => ({ name: str(e, 'name', 80), origin: origin(e, 'origin'), chainId: chain(e, 'chainId', false) }));
@@ -203,4 +227,29 @@ export function classifyRpc(tiers, url, chainId) {
   }
   const entry = list.find((e) => e.origin === o && (e.chainId === null || (chainId !== null && chainId !== undefined && e.chainId === big(chainId))));
   return { restricted: true, listed: !!entry, entry: entry || null };
+}
+
+/**
+ * Where does this RPC endpoint come from, and may a GREEN verdict rely on it? An endpoint is `trusted` when the user
+ * SAVED it locally (it is one of `savedUrls`, compared as a whole normalised URL) or when the tiers.json `rpcs[]`
+ * allow-list names its origin (`listed`). An RPC that merely arrived in a link is neither: two attacker-run endpoints that
+ * return identical fabricated data would otherwise look like "2 independent RPC endpoints agree".
+ * @param {object} tiers parsed tiers
+ * @param {string} url the RPC URL in use
+ * @param {bigint} chainId
+ * @param {string[]} savedUrls RPC URLs the user saved in this browser (never filled from a link)
+ * @returns {{restricted: boolean, listed: boolean, entry: object|null, saved: boolean, trusted: boolean}}
+ */
+export function classifyRpcTrust(tiers, url, chainId, savedUrls = []) {
+  const c = classifyRpc(tiers, url, chainId);
+  const norm = (u) => {
+    try {
+      return new URL(String(u)).toString();
+    } catch (_) {
+      return null;
+    }
+  };
+  const mine = norm(url);
+  const saved = mine !== null && (savedUrls || []).some((u) => typeof u === 'string' && norm(u) === mine);
+  return { ...c, saved, trusted: c.listed || saved };
 }

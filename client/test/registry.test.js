@@ -10,7 +10,7 @@ import { commitHashLocal, proofHashOf, COMMIT_DOMAIN_HASH } from '../js/commit.j
 import { utf8ToBytes, bytesToHex } from '../js/bytes.js';
 import { keccak256Hex } from '../js/keccak.js';
 import { computeMetrics, STATE, stateName } from '../js/metrics.js';
-import { RegistryReader, hashCode, describeFailure } from '../js/registry.js';
+import { RegistryReader, BlockMismatchError, hashCode, describeFailure } from '../js/registry.js';
 import { RpcError } from '../js/rpc.js';
 import { decodeClaim } from '../js/claims.js';
 import { RpcClient } from '../js/rpc.js';
@@ -154,6 +154,8 @@ test('RegistryReader: happy path loads bond, hashes code locally, normalises tok
   assert.equal(info.chainId, 31337n);
   assert.equal(info.bondCount, 1n);
   assert.equal(info.commitMaturity, 600n);
+  assert.equal(info.minCommitDeposit, 10n ** 15n, 'R6: MIN_COMMIT_DEPOSIT is read at connect');
+  assert.equal(info.maxCommitDeposit, 10n ** 18n, 'R6: MAX_COMMIT_DEPOSIT is read at connect');
   assert.equal(info.registryCode.hash, keccak256Hex(new Uint8Array([0x60, 0x01, 0x60, 0x01, 0x01])));
   const [v] = await rd.loadBonds([1n]);
   assert.equal(v.token.decimals, 6);
@@ -252,6 +254,15 @@ test('RegistryReader: pinned block vs "latest" fallback is reported (finding 10)
   info = await rd.connect({ atBlock: 5n });
   assert.equal(info.tag, '0x5');
   assert.equal(info.block.hash, '0x' + '5'.padStart(64, '0'));
+});
+
+test('R5: an explicit pin must come back as exactly that block number', async () => {
+  const wrong = (n) => ({ number: '0x3', hash: '0x' + '3'.padStart(64, '0'), timestamp: '0x64' });
+  const rd = new RegistryReader(fakeNode({ decimals: word(6), symbol: strWord('mUSD'), blockOf: (n, tag) => (tag === 'latest' ? { number: '0x5', timestamp: '0x64' } : wrong(n)) }), REG);
+  await assert.rejects(rd.connect({ atBlock: 5n }), (e) => e instanceof BlockMismatchError && e instanceof RpcError && e.requested === 5n && e.returned === 3n && /returned block 3 for a request for block 5/.test(describeFailure(e)));
+  // a request for "latest" is not an explicit pin: whatever the head is, is the head
+  const ok = new RegistryReader(fakeNode({ decimals: word(6), symbol: strWord('mUSD'), blockOf: () => ({ number: '0x7', timestamp: '0x64' }) }), REG);
+  assert.equal((await ok.connect()).block.number, 7n);
 });
 
 test('RegistryReader: validateClaim is asked of the verifier for claimKind verifiers and decoded for display', async () => {

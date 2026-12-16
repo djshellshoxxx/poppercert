@@ -5,7 +5,7 @@ import {
   formatUnits, formatAmount, formatRatio, compactUnits, formatCapitalDays, formatPercent, formatDays, formatDuration,
   formatTimestamp, sanitizeText, sanitizeLine, safeSymbol, shortHex, parseBondId, validDecimals, rawUnits, MAX_DECIMALS,
 } from '../js/format.js';
-import { amountText, rawAmountText, redactRpcUrl, rpcHostLabel } from '../js/display.js';
+import { amountText, rawAmountText, capitalDaysText, redactRpcUrl, rpcHostLabel } from '../js/display.js';
 
 test('formatUnits basic, grouping, trailing zeros', () => {
   assert.equal(formatUnits(1_000_000n, 6), '1');
@@ -162,6 +162,21 @@ test('safeSymbol: allow-list /^[A-Za-z0-9._-]{1,12}$/ on the NFKC form (finding 
   assert.equal(safeSymbol('x'.repeat(100000)), null, 'huge input is rejected before normalising');
   assert.equal(safeSymbol(undefined), null);
   assert.equal(safeSymbol(5), null);
+});
+
+test('R7: capitalDaysText prints the short asset address for every unvetted vault, even with an allow-listed symbol', () => {
+  const asset = '0x' + '12'.repeat(20);
+  const tok = { asset, decimals: 6, symbol: 'USDC' };
+  const scs = 3n * 86400n * 10n ** 6n; // 3 USDC-days
+  assert.equal(capitalDaysText(tok, scs, true), '3 USDC-days', 'a vetted vault: the symbol label alone');
+  assert.equal(capitalDaysText(tok, scs, false), '3 USDC-days [asset 0x1212...1212]', 'R7: an unvetted vault must not show "3 USDC-days" without the asset');
+  assert.equal(capitalDaysText({ asset, decimals: 6, symbol: null }, scs, false), '3 capital-days [asset 0x1212...1212]');
+  assert.equal(capitalDaysText({ asset, decimals: 6, symbol: null }, scs, true), '3 capital-days');
+  assert.equal(capitalDaysText({ asset: null, decimals: 6, symbol: 'USDC' }, scs, false), '3 USDC-days [asset unknown asset]');
+  assert.equal(capitalDaysText({ asset, decimals: null, symbol: 'USDC' }, scs, false), '? USDC-days [asset 0x1212...1212]', 'decimals unavailable');
+  assert.equal(capitalDaysText(undefined, scs, false), '? capital-days [asset unknown asset]');
+  assert.equal(capitalDaysText(tok, null, false), '?');
+  assert.ok(!capitalDaysText({ asset, decimals: 6, symbol: 'USDC' }, 5n, false).includes('\u202e'));
 });
 
 test('amountText: asset address next to every amount unless the vault is listed; raw units when decimals missing', () => {

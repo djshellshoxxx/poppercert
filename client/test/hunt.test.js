@@ -24,11 +24,12 @@ test('a lowercase hunter is accepted but flagged unchecksummed, and the checksum
   assert.equal(r.value.hunterChecksum, HUNTER);
 });
 
-test('a mixed-case hunter with a bad checksum is rejected, the error names the right form', () => {
+test('a mixed-case hunter with a bad checksum is rejected, and the error does NOT print a corrected address (R4)', () => {
   const r = parseHuntInput(base({ hunter: HUNTER.replace('C51812dc', 'c51812dc') }));
   assert.equal(r.ok, false);
   assert.match(r.error, /^Hunter address: bad EIP-55 checksum/);
-  assert.ok(r.error.includes(HUNTER));
+  assert.ok(!r.error.includes(HUNTER));
+  assert.ok(!/0x[0-9a-fA-F]{8,}/.test(r.error), r.error);
 });
 
 test('other fields are validated', () => {

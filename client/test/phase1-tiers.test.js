@@ -3,7 +3,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
-import { parseTiers, classifyVerifier, classifyRegistry, classifyVault, CLAIM_KINDS } from '../js/tiers.js';
+import { parseTiers, classifyVerifier, classifyRegistry, classifyVault, CLAIM_KINDS, RISK_DEFAULTS, effectiveRisk } from '../js/tiers.js';
+import { assessBond } from '../js/assess.js';
+import { STATE } from '../js/metrics.js';
 import { PHASE1_VERIFIERS, artifactPath, runtimeCodehash } from '../tools/phase1.mjs';
 import { phase1Entries, mergeVerifiers, diffVerifiers } from '../tools/verifier-codehashes.mjs';
 import { keccak256Hex } from '../js/keccak.js';
@@ -71,4 +73,52 @@ test('tools: mergeVerifiers keeps foreign entries and replaces by name; diffVeri
   const problems = diffVerifiers({ verifiers: [stale] }, entries);
   assert.ok(problems.some((p) => /codehash is/.test(p)));
   assert.ok(problems.some((p) => /KeyCompromiseFalsifier: missing/.test(p)));
+});
+
+/* ------------------------------------------------------------------ R8: risk flags are hardcoded per claimKind; tiers.json only ADDS */
+
+const entryOf = (claimKind, flags = {}) => ({ name: 'V', codehash: '0x' + '77'.repeat(32), source: 's', audited: false, ...(claimKind ? { claimKind } : {}), ...flags });
+const parsed = (e) => parseTiers({ version: 1, registries: [], vaults: [], verifiers: [e] }).verifiers[0];
+
+test('R8: a Phase-1 verifier entry with the flags MISSING still carries its hardcoded risk class', () => {
+  for (const k of ['canary', 'keyCompromise', 'signedRelease']) {
+    const e = parsed(entryOf(k));
+    assert.deepEqual([e.insiderProvable, e.flipContestable], [true, false], k);
+  }
+  const inv = parsed(entryOf('onChainInvariant'));
+  assert.deepEqual([inv.insiderProvable, inv.flipContestable], [false, true]);
+  // no claimKind, no flags: nothing is invented
+  const plain = parsed(entryOf(null));
+  assert.deepEqual([plain.insiderProvable, plain.flipContestable], [false, false]);
+  assert.deepEqual(Object.keys(RISK_DEFAULTS).sort(), [...CLAIM_KINDS].sort(), 'every claim kind has a hardcoded default');
+});
+
+test('R8: tiers.json can only ADD flags: an explicit false never removes a hardcoded one', () => {
+  const c = parsed(entryOf('canary', { insiderProvable: false, flipContestable: false }));
+  assert.deepEqual([c.insiderProvable, c.flipContestable], [true, false]);
+  const i = parsed(entryOf('onChainInvariant', { insiderProvable: false, flipContestable: false }));
+  assert.deepEqual([i.insiderProvable, i.flipContestable], [false, true]);
+  // adding works in both directions
+  const both = parsed(entryOf('canary', { flipContestable: true }));
+  assert.deepEqual([both.insiderProvable, both.flipContestable], [true, true]);
+  const added = parsed(entryOf(null, { insiderProvable: true }));
+  assert.deepEqual([added.insiderProvable, added.flipContestable], [true, false]);
+  // the defaults themselves cannot be edited at run time
+  assert.throws(() => {
+    'use strict';
+    RISK_DEFAULTS.canary.insiderProvable = false;
+  }, TypeError);
+});
+
+test('R8: effectiveRisk and assessBond do not depend on the entry having gone through parseTiers', () => {
+  assert.deepEqual(effectiveRisk({ claimKind: 'keyCompromise' }), { insiderProvable: true, flipContestable: false });
+  assert.deepEqual(effectiveRisk({ claimKind: 'onChainInvariant', insiderProvable: false }), { insiderProvable: false, flipContestable: true });
+  assert.deepEqual(effectiveRisk({ claimKind: 'bogus' }), { insiderProvable: false, flipContestable: false });
+  assert.deepEqual(effectiveRisk({ claimKind: 'constructor' }), { insiderProvable: false, flipContestable: false }, 'prototype names are not claim kinds');
+  assert.deepEqual(effectiveRisk(null), { insiderProvable: false, flipContestable: false });
+  const H = '0x' + '77'.repeat(32);
+  const raw = { version: 1, registries: [], vaults: [], rpcs: [], warnings: [], verifiers: [{ name: 'V', codehash: H, source: 's', audited: false, claimKind: 'canary', insiderProvable: false, flipContestable: false }] };
+  const bond = { state: STATE.ACTIVE, verifierCodehash: H, vault: '0x' + 'bb'.repeat(20) };
+  const a = assessBond(raw, 1n, { bond, verifierCode: { hash: H, size: 9 }, vaultCode: { hash: '0x' + '88'.repeat(32), size: 9 }, metrics: { liveKnown: true, drawdownBps: null } });
+  assert.ok(a.flags.some((f) => f.code === 'INSIDER_PROVABLE'), 'the flag is raised although the file said false');
 });

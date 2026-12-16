@@ -28,7 +28,7 @@ Fill in the form and press **Connect and save**:
 |---|---|
 | JSON-RPC URL | `https://...` (or `http://localhost:...` / `http://127.0.0.1:...` for a local node) |
 | Second JSON-RPC URL | optional, but **required for a green verdict**: an independent provider (see "Two RPC endpoints") |
-| Registry address | the `PopperRegistry` deployment. A mixed-case address must carry a valid EIP-55 checksum or it is rejected |
+| Registry address | the `PopperRegistry` deployment. A mixed-case address must carry a valid EIP-55 checksum or it is rejected (the error never prints a "corrected" address: the checksum of mistyped digits is a valid checksum for the wrong address) |
 | Expected chain ID | the RPC must report exactly this chain; a mismatch shows a red banner and loads nothing |
 
 Settings are kept in `localStorage` only. If the browser blocks storage (a `SecurityError` on merely touching
@@ -43,6 +43,14 @@ until you press **Connect and save**. The page always shows which RPC hosts, reg
 are displayed as origin only (`https://host/...`): provider URLs routinely carry the API key in the path or query, so
 those are never shown anywhere on the page or in the badge.
 
+**RPCs that arrive in a link cap the verdict at amber.** Whoever wrote a link chose its RPC endpoints; two attacker-run
+endpoints that return identical fabricated data would otherwise look like "2 independent RPC endpoints agree". An RPC
+is *trusted* only when you saved it (it is one of the URLs in your saved settings, compared as a whole URL) or when it
+is allow-listed in `tiers.json` `rpcs[]`. Anything else shows `RPCs come from the link: not verified by you; save them
+or add them to tiers.json rpcs[] to trust` and the verdict can be at most amber. Press **Connect and save** to make the
+endpoints yours (the same view is then green); they are never saved for you, and your saved settings do not vouch for
+other RPCs that arrive in a link.
+
 Views: bond list (`#/`, 10 per page, loaded lazily per page), bond detail (`#/bond/<id>`, every field of the 22-field
 `Bond` struct, `claimParams` as inert hex plus a decoded form for the four Phase-1 verifiers), How to hunt
 (`#/hunt`).
@@ -53,12 +61,20 @@ A hostile or buggy RPC can answer a perfectly clean-looking view of a known regi
 the browser can detect that, so the connection verdict is **amber "single source"** with one endpoint. With two:
 
 1. both heads are probed; if they differ by more than 12 blocks the verdict is red (one is stale or lying);
-2. both are pinned to the **same block** (the lower head) and compared on block hash, block timestamp, chain id,
-   registry runtime code, `bondCount`, `COMMIT_MATURITY`, `REVEAL_WINDOW` and `FEE_SINK`;
-3. every bond page is fetched from both and compared by a keccak "bond-state hash" over all decoded fields, vault
-   values, code hashes and token info; any difference is red `SOURCES DISAGREE` and **nothing from either endpoint is
-   shown**;
-4. if the second endpoint merely fails, the client degrades to amber single source and says why.
+2. both are pinned to the **same block** (the lower head). An endpoint must return exactly the block number that was
+   asked for (anything else, for example "number 0x3, no hash" for a request for block 5, is red); block **numbers**,
+   block **hashes** and timestamps are compared, and a block hash is required from **both** endpoints (a missing hash
+   is amber "not fully cross-checked" at best, never green);
+3. registry-level data is cross-checked **at connect time**, so it also covers `#/hunt`, where no bond page is ever
+   loaded: chain id, registry runtime code, `bondCount`, `COMMIT_MATURITY`, `REVEAL_WINDOW`, `FEE_SINK`,
+   `MIN_COMMIT_DEPOSIT`, `MAX_COMMIT_DEPOSIT` and the full bond-state hash of the **last bond** (if there is one).
+   Any difference is red. A registry code fetch that merely *failed* on one endpoint is not a disagreement: it is
+   amber "not fully cross-checked ... retry". The status line says what was compared: "headers, registry code and
+   registry constants agree, and so does the last bond (#N); bond data is checked per bond when opened";
+4. every other bond is fetched from both when it is opened and compared by a keccak "bond-state hash" over all
+   decoded fields, vault values, code hashes and token info; any difference is red `SOURCES DISAGREE` and **nothing
+   from either endpoint is shown**;
+5. if the second endpoint merely fails, the client degrades to amber single source and says why.
 
 Put the two endpoints on different providers (or your own node plus one provider). Two URLs on the same host are
 flagged: that is one source, not two.
@@ -66,8 +82,9 @@ flagged: that is one source, not two.
 ### Connection verdict
 
 The status box starts with `CONNECTION: GREEN | AMBER | RED`. Green only when **all** of: two agreeing endpoints on
-different hosts, a registry recognised by a **pinned** `tiers.json` entry, block-pinned reads, data fresher than five
-minutes, no `rpcs[]` allow-list violation and no `tiers.json` warning. Everything else is amber or red, with the
+different hosts with nothing missing from the cross-check, **both endpoints saved by you or allow-listed in
+`tiers.json` `rpcs[]`** (never merely taken from a link), a registry recognised by a **pinned** `tiers.json` entry,
+block-pinned reads, data fresher than five minutes, no `rpcs[]` allow-list violation and no `tiers.json` warning. Everything else is amber or red, with the
 reasons listed. The "Data as of" row shows block number, hash, timestamp and age; data older than five minutes is
 `STALE DATA` (amber), and a block time more than two minutes **ahead** of your clock is `AHEAD of your clock`
 (amber; either your clock is wrong or the chain's time is not real time, as on a local anvil that was time-warped).
@@ -80,10 +97,19 @@ reasons listed. The "Data as of" row shows block number, hash, timestamp and age
 
 * the only positive sentence is `registry: 0 admin keys (verifier/vault not covered)`. It appears only when the
   registry code matches a **pinned** entry **and** the bond's verifier **and** its vault are both listed in
-  `tiers.json`. It says nothing about what the verifier or the vault will do;
-* an unvetted vault (`UNVETTED VAULT`), a vault whose value cannot be read (`VAULT VALUE UNKNOWN`), token metadata
-  problems, missing or unreadable code, an unaudited verifier, a rejected claim, `INSIDER-PROVABLE` and
+  `tiers.json` **and** no warning or error flag of any kind is present **and** the connection verdict is green. It
+  never stands next to `TOKEN METADATA PROBLEM`, `VAULT VALUE UNKNOWN`, `DRAWDOWN`, `INSIDER-PROVABLE` and so on. It
+  says nothing about what the verifier or the vault will do;
+* the badge has **no severity table of its own**: `js/assess.js` exports `FLAGS`, the single table of every flag
+  (severity and badge wording), and both the full client and the badge read it. Every flag the client shows is written
+  into the badge text at the client's severity (red is `bad`, amber is `warn`), including `CLAIM TARGET CHANGED (bond
+  can no longer be falsified)`, `CLAIM NOT DECODED` and `CLAIM NOT VALIDATED`; only `info` flags (audit pending) are
+  silent. `test/badge.test.js` enumerates the table, and scans `assess.js` for flags that are not in it;
+* an unvetted vault (`UNVETTED VAULT`), a vault whose value cannot be read (`VAULT VALUE UNKNOWN`, red), token
+  metadata problems, missing or unreadable code, an unaudited verifier, a rejected claim, `INSIDER-PROVABLE` and
   `FLIP-CONTESTABLE` verifiers and drawdowns are written into the text and never read as clean;
+* RPCs in the badge URL are chosen by whoever wrote the link: unless you saved them (the badge page shares your saved
+  settings) or `tiers.json` `rpcs[]` lists them, the badge is at most amber and says `RPC from link`;
 * for an unvetted vault the badge prints **no token symbol and no formatted amount**, only raw units and the short
   asset address, because both come from the vault and the token;
 * one RPC endpoint is amber `single source`; stale data is amber; disagreeing endpoints are red and show nothing.
@@ -100,10 +126,15 @@ reasons listed. The "Data as of" row shows block number, hash, timestamp and age
   without `chainId` or `address` is ignored (otherwise any deployment of the same bytecode would match, and a
   registry's immutables, fee sink and deposit bounds, are part of that bytecode) with a visible warning on the page
   and in the console. Unknown registry: red `UNKNOWN REGISTRY BYTECODE - NOT THE CANONICAL IMMUTABLE DEPLOYMENT`.
-* If the RPC did not return the code at all, the page says amber `CODE UNAVAILABLE ... retry`; this is different from
-  an address that genuinely has no code (red `NO CODE AT REGISTRY ADDRESS`).
+* If the RPC did not return the code at all, the page says amber `CODE UNAVAILABLE ... retry` (the verdict headline
+  too, and no red banner); this is different from an address that genuinely has no code (red `NO CODE AT REGISTRY
+  ADDRESS`) and from code that no pinned entry matches (red `registry not recognised`).
 * Verifier code not in `tiers.json`: red `UNAUDITED VERIFIER - MAY BE UNFALSIFIABLE` (also red if there is no code at
   the verifier address, or if the code hash differs from the `verifierCodehash` recorded in the bond).
+* The risk class of the four Phase-1 verifiers is **hardcoded per `claimKind`** in the client (`RISK_DEFAULTS` in
+  `js/tiers.js`: canary, keyCompromise and signedRelease are INSIDER-PROVABLE, onChainInvariant is FLIP-CONTESTABLE).
+  `tiers.json` can only **add** flags: omitting `insiderProvable` / `flipContestable`, or setting them to `false`, never
+  hides a chip.
 * Vault not in `tiers.json`: amber `UNVETTED VAULT`. The registry books `principalAssets` at the vault's own
   `convertToAssets(shares received)`, so for a vault that lies the principal is **influenced by the claimant**; for an
   unvetted vault the page says so, prints the asset address beside every amount (a token symbol is just a label chosen
@@ -197,10 +228,12 @@ file makes everything show as UNKNOWN):
 
 * `registries[]`: `chainId` and `address` are **required** (entries without them are ignored with a warning).
 * `verifiers[]`: `tier`, `insiderProvable`, `flipContestable` and `claimKind` (`canary`, `keyCompromise`,
-  `signedRelease`, `onChainInvariant`) are optional.
+  `signedRelease`, `onChainInvariant`) are optional. The flags can only add to the hardcoded per-`claimKind` defaults.
 * `vaults[]` match by `(chainId, address)`.
-* `rpcs[]` is an optional allow-list of RPC **origins**. When it is non-empty, any RPC not on it is shown amber (and
-  the verdict cannot be green). Empty means "no restriction".
+* `rpcs[]` is an optional allow-list of RPC **origins**. An RPC on it counts as trusted for a green verdict even when it
+  arrives in a link (the file's host vouches for it, exactly as for the pinned registry). When it is non-empty, any RPC
+  not on it is shown amber (and the verdict cannot be green), saved or not. Empty means "no restriction", but RPCs that
+  you did not save are then still amber ("RPCs come from the link").
 * Addresses follow EIP-55: a mixed-case address with a wrong checksum is a `tiers.json` error.
 
 ### Pin your registry (what a deployer does)
@@ -257,8 +290,8 @@ js/abi.js                     generic ABI encoder/decoder driven by ABI JSON; ho
 js/registry-abi.js            GENERATED subset of the ABI (tools/gen-abi.mjs)
 js/rpc.js                     fetch JSON-RPC: timeout, size cap, shape and hex validation, batch with fallback
 js/registry.js                read-only registry access, local code hashing, token metadata, validateClaim
-js/sources.js                 two-endpoint cross-check, bond-state hash, data age, connection verdict
-js/tiers.js, assess.js        trust lists (pinning, flags, rpcs[]), matching, warning flags
+js/sources.js                 two-endpoint cross-check (headers, constants, last bond), bond-state hash, data age, connection verdict
+js/tiers.js, assess.js        trust lists (pinning, hardcoded risk defaults, rpcs[], RPC trust), matching; assess.js FLAGS = the one severity table
 js/claims.js                  claimParams decoders for the four Phase-1 verifiers
 js/metrics.js, format.js      days unbroken / countdown / drawdown; exact BigInt formatting; sanitiser
 js/display.js                 RPC URL redaction, amounts that always name their asset
@@ -306,10 +339,11 @@ forge build
 node client/e2e/e2e.mjs [screenshot.png]
 ```
 
-The run covers: two agreeing endpoints (green) vs one (amber) vs a lying endpoint (red), the Phase-1 bonds with their
+The run covers: two agreeing endpoints (green) vs one (amber) vs a lying endpoint (red), RPCs from a link (amber until
+saved, then green), a wrong block number and lying registry constants on `#/hunt`, the Phase-1 bonds with their
 decoded claims and `validateClaim` results, unvetted vaults, a hostile token symbol, unpinned and unknown registries,
-`CODE UNAVAILABLE`, blocked `localStorage`, link-prefilled settings, rapid navigation, stale and future block times and
-the hunt panel's address checks.
+`CODE UNAVAILABLE`, the badge's claim and token flags, a `tiers.json` without risk flags, blocked `localStorage`,
+link-prefilled settings, rapid navigation, stale and future block times and the hunt panel's address checks.
 
 `script/SeedLocal.s.sol` seeds the local anvil used by the e2e run: eleven bonds, including one of each Phase-1 verifier
 against a mock vault, the theater verifier and the hostile-vault bonds. It is for local testing only and refuses to run
