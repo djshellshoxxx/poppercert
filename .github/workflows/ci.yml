@@ -78,8 +78,8 @@ jobs:
           echo "PopperRegistry runtime bytes: ${size}"
           test -n "$size" && [ "$size" -lt "$MAX_RUNTIME_BYTES" ]
 
-      - name: Test (parallel; default profile)
-        if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
+      - name: Test (parallel; default profile; pull requests only, main runs the deep profile instead)
+        if: github.event_name == 'pull_request'
         run: forge test
 
       - name: Deep fuzz and invariant campaign (ci profile)
@@ -96,4 +96,5 @@ jobs:
         with:
           fetch-depth: 1
       - name: Client unit tests (Node built-in test runner, zero dependencies)
-        run: node --test client/test/
+        working-directory: client
+        run: node --test test/*.test.js
