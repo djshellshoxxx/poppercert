@@ -9,7 +9,12 @@
 //
 // Even two agreeing endpoints are only as independent as their origin: RPC URLs that merely arrived in a LINK are chosen by
 // whoever wrote the link, so the connection verdict is capped at AMBER unless every endpoint is saved by the user locally or
-// allow-listed in tiers.json rpcs[] (see assessConnection). Licence: MIT.
+// allow-listed in tiers.json rpcs[] (see assessConnection).
+//
+// Only an ANSWER can be a lie. A read that failed with a transport or RPC error on either endpoint (timeout, HTTP error, a
+// node-side error such as "rate limited" or "header not found"; everything except an EVM revert) says nothing about the
+// chain, so the value is "could not be cross-checked": amber, never red (see compareViews). Two answers that differ, a revert
+// against a value included, are red. Licence: MIT.
 
 import { describeFailure, BlockMismatchError } from './registry.js';
 import { MSG } from './tiers.js';
@@ -64,6 +69,51 @@ export function viewDigest(v) {
     claim: v.claim ? { kind: v.claim.kind, validated: v.claim.validated, targetCodeMatches: v.claim.targetCodeMatches } : null,
   };
   return bytesToHex(keccak256(utf8ToBytes(canon(o))));
+}
+
+/**
+ * The parts of a view that a cross-check compares, each as a canonical string, or `undefined` when that part could not be
+ * read from this endpoint because of a transport or RPC error (`v.transient`, set by RegistryReader). A part that depends
+ * on another is unavailable when what it depends on is: nothing about a bond can be said when getBond itself failed, a
+ * claim check needs the verifier code.
+ */
+function viewParts(v) {
+  const t = new Set(v.transient || []);
+  const out = (...names) => names.some((n) => t.has(n));
+  const c = (x) => (x ? { hash: x.hash, size: x.size } : null);
+  const part = (unavailable, value) => (unavailable ? undefined : canon(value));
+  return {
+    bond: part(out('getBond'), v.bond),
+    scs: part(out('survivalCapitalSeconds'), v.scs),
+    slashable: part(out('slashableAssets'), v.slashable),
+    challenged: part(out('isChallenged'), v.challenged),
+    verifierCode: part(out('getBond', 'verifierCode'), c(v.verifierCode)),
+    vaultCode: part(out('getBond', 'vaultCode'), c(v.vaultCode)),
+    token: part(out('getBond', 'token'), v.token ? { asset: v.token.asset, vaultAsset: v.token.vaultAsset, decimals: v.token.decimals, symbolRaw: v.token.symbolRaw, ok: v.token.problem === null } : null),
+    claim: part(out('getBond', 'verifierCode', 'claim'), v.claim ? { kind: v.claim.kind, validated: v.claim.validated, targetCodeMatches: v.claim.targetCodeMatches } : null),
+  };
+}
+
+/**
+ * Compare two endpoints' views of the same bond part by part. `differing` are parts both endpoints answered differently
+ * (red: one of them is wrong or lying); `unavailable` are parts that could not be read from at least one endpoint
+ * because of a transport or RPC error and so were NOT compared (amber: "could not cross-check", never a lie). A part that
+ * is unavailable never hides a difference in the parts that were compared.
+ * @returns {{differing: string[], unavailable: string[]}}
+ */
+export function compareViews(a, b) {
+  const pa = viewParts(a);
+  const pb = viewParts(b);
+  const differing = [];
+  const unavailable = [];
+  // `claim` exists only when the caller asked for claim checks; with no claim on either side there is nothing it could not read.
+  const noClaim = !a.claim && !b.claim && !(a.transient || []).includes('claim') && !(b.transient || []).includes('claim');
+  for (const k of Object.keys(pa)) {
+    if (k === 'claim' && noClaim) continue;
+    if (pa[k] === undefined || pb[k] === undefined) unavailable.push(k);
+    else if (pa[k] !== pb[k]) differing.push(k);
+  }
+  return { differing, unavailable };
 }
 
 /** keccak256 of the connection-level values two endpoints must agree on. */
@@ -170,7 +220,12 @@ export class Sources {
     // it is collected as a caveat that caps the agreement at amber.
     const caveats = [];
     const codeMissing = !ia.registryCode || !ib.registryCode; // a failed eth_getCode is "unavailable", not a lie
-    const bad = differing(ia, ib, codeMissing ? CONSTANT_KEYS : [...CONSTANT_KEYS, 'registryCode']);
+    // Likewise a registry constant whose read failed with a transport / RPC error on either endpoint: it cannot be compared,
+    // which is "not cross-checked" (amber), not a disagreement. A revert on one side against a value on the other is an answer
+    // and still compares as different (red).
+    const unreadable = CONSTANT_KEYS.filter((k) => (ia.unreadable || []).includes(k) || (ib.unreadable || []).includes(k));
+    const comparable = CONSTANT_KEYS.filter((k) => !unreadable.includes(k));
+    const bad = differing(ia, ib, codeMissing ? comparable : [...comparable, 'registryCode']);
     if (ia.block.number !== ib.block.number) bad.unshift('block number');
     if (ia.block.hash && ib.block.hash && ia.block.hash !== ib.block.hash) bad.unshift('block hash');
     if (ia.block.timestamp !== ib.block.timestamp) bad.unshift('block timestamp');
@@ -185,6 +240,10 @@ export class Sources {
       const which = !ia.registryCode && !ib.registryCode ? 'either endpoint' : !ia.registryCode ? 'the first endpoint' : 'the second endpoint';
       caveats.push({ code: 'CODE_UNAVAILABLE', text: `the registry code could not be fetched from ${which} (network or RPC error), so it was not cross-checked; retry` });
     }
+    if (unreadable.length) {
+      const which = whichSide((ia.unreadable || []).length > 0, (ib.unreadable || []).length > 0);
+      caveats.push({ code: 'CONSTANTS_UNAVAILABLE', text: `${unreadable.join(', ')} could not be read from ${which} (network or RPC error), so ${unreadable.length > 1 ? 'they were' : 'it was'} not cross-checked; retry` });
+    }
 
     // Registry-level cross-check beyond the header: the state hash of the LAST bond. Bond data in general is compared per
     // bond when it is opened, but on #/hunt no bond is ever opened, so one real bond is compared here at connect time.
@@ -194,11 +253,19 @@ export class Sources {
       const rs = await Promise.allSettled([p.loadBonds([count]), s.loadBonds([count])]);
       if (rs[0].status === 'rejected') throw rs[0].reason;
       if (rs[1].status === 'rejected') return this._degrade(`second RPC endpoint could not serve bond #${count} (${describeFailure(rs[1].reason)})`, ia);
-      const [da, db] = [viewDigest(rs[0].value[0]), viewDigest(rs[1].value[0])];
-      if (da !== db) {
-        return this._reject(ia, 'LAST_BOND_DISAGREE', `The two RPC endpoints return different data for the last bond (#${count}) at block ${common}: state hash ${shortHash(da)} vs ${shortHash(db)}. One of them is wrong or lying; nothing is shown.`);
+      const [va, vb] = [rs[0].value[0], rs[1].value[0]];
+      const cmp = compareViews(va, vb);
+      if (cmp.differing.length) {
+        const [da, db] = [viewDigest(va), viewDigest(vb)];
+        return this._reject(ia, 'LAST_BOND_DISAGREE', `The two RPC endpoints return different data for the last bond (#${count}) at block ${common}: ${cmp.differing.join(', ')} differ (state hash ${shortHash(da)} vs ${shortHash(db)}). One of them is wrong or lying; nothing is shown.`);
       }
-      lastBond = { id: count, stateHash: da };
+      if (cmp.unavailable.length) {
+        // What could be compared agrees; the rest could not be read from one endpoint. Not a lie: "could not cross-check".
+        const which = whichSide((va.transient || []).length > 0, (vb.transient || []).length > 0);
+        caveats.push({ code: 'LAST_BOND_UNAVAILABLE', text: `the last bond (#${count}) could not be fully cross-checked: ${cmp.unavailable.join(', ')} could not be read from ${which} (network or RPC error); retry` });
+      } else {
+        lastBond = { id: count, stateHash: viewDigest(va) };
+      }
     }
 
     const info = { ...ia, lastBond };
@@ -265,6 +332,11 @@ function shortHash(h) {
   return h.slice(0, 10) + '...' + h.slice(-4);
 }
 
+/** Which endpoint(s) a read failed on, for caveat text. */
+function whichSide(first, second) {
+  return first && second ? 'either endpoint' : first ? 'the first endpoint' : 'the second endpoint';
+}
+
 /* ------------------------------------------------------------------ data age */
 
 /**
@@ -286,6 +358,30 @@ export function describeAge(blockTimestamp, nowSeconds) {
 export const RPC_FROM_LINK_TEXT = 'RPCs come from the link: not verified by you; save them or add them to tiers.json rpcs[] to trust';
 
 /**
+ * The order in which assessConnection lists its reasons (a reason has one of these `code`s; at most one of the registry
+ * codes and one of the agreement codes appears, RPC_NOT_LISTED once per endpoint). The order is stable and documented here
+ * and in the README; it is the order of the banners. It is NOT the order of severity: an amber reason can come before a
+ * red one, which is why the headline is chosen by connectionHeadline and not by position.
+ */
+export const CONNECTION_REASON_ORDER = Object.freeze([
+  'CHAIN_MISMATCH',
+  'CODE_UNAVAILABLE', 'NO_REGISTRY_CODE', 'UNKNOWN_REGISTRY', // the registry (one of these three)
+  'SOURCES_DISAGREE', 'PARTIAL_CHECK', 'SINGLE_SOURCE', // the agreement of the endpoints (one of these three)
+  'RPC_FROM_LINK', 'SAME_HOST', 'RPC_NOT_LISTED', 'NOT_PINNED', 'DATA_AGE', 'TIERS_PROBLEM',
+]);
+
+/**
+ * Headline of a non-green verdict: when the verdict is red it is the first RED reason (an amber reason that happens to be
+ * listed earlier, say "code unavailable", must never sit above the red "sources disagree" that makes the verdict red);
+ * otherwise the first reason. null when there is nothing to say (green).
+ */
+export function connectionHeadline(level, reasons) {
+  if (!reasons.length) return null;
+  const first = level === 'red' ? reasons.find((r) => r.level === 'red') : reasons[0];
+  return (first || reasons[0]).text;
+}
+
+/**
  * Pure verdict for the status panel and the badge. GREEN needs all of: the right chain, a recognised registry, two
  * agreeing endpoints (nothing missing from the cross-check), BOTH endpoints trusted (saved locally by the user, or listed in
  * the tiers.json rpcs[] allow-list: an RPC that merely arrived in a link caps the verdict at amber), fresh data and a clean
@@ -294,7 +390,8 @@ export const RPC_FROM_LINK_TEXT = 'RPCs come from the link: not verified by you;
  *          rpcClass: Array<{url: string, restricted: boolean, listed: boolean, saved?: boolean}>, nowSeconds: bigint, tiersProblem?: boolean,
  *          sameHost?: boolean}} p `rpcClass` has ONE entry per endpoint in use; `saved` = the user saved this URL locally.
  *          A missing or short `rpcClass` counts as "provenance unknown": amber.
- * @returns {{level: 'green'|'amber'|'red', reasons: Array<{level: 'red'|'amber', text: string, code?: string}>}}
+ * @returns {{level: 'green'|'amber'|'red', reasons: Array<{level: 'red'|'amber', text: string, code?: string}>, headline: string|null, age: object}}
+ *          `reasons` follow CONNECTION_REASON_ORDER; `headline` is connectionHeadline(level, reasons).
  */
 export function assessConnection(p) {
   const reasons = [];
@@ -327,7 +424,7 @@ export function assessConnection(p) {
   if (age.level !== 'ok') add('amber', 'DATA AGE: ' + age.text, 'DATA_AGE');
   if (p.tiersProblem) add('amber', 'trust list (tiers.json) problem: see warnings', 'TIERS_PROBLEM');
   const level = reasons.some((r) => r.level === 'red') ? 'red' : reasons.length ? 'amber' : 'green';
-  return { level, reasons, age };
+  return { level, reasons, headline: connectionHeadline(level, reasons), age };
 }
 
 /** Host (and port) of an RPC URL, for "same host" and short display. */

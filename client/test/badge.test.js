@@ -9,7 +9,7 @@ import { FLAGS, assessBond } from '../js/assess.js';
 import { parseTiers } from '../js/tiers.js';
 import { Sources, assessConnection, RPC_FROM_LINK_TEXT } from '../js/sources.js';
 import { RegistryReader } from '../js/registry.js';
-import { fakeNode, REG as FAKE_REG } from './helpers/fake-node.js';
+import { fakeNode, strWord, REG as FAKE_REG } from './helpers/fake-node.js';
 
 const ASSET = '0x' + 'ab'.repeat(20);
 const ZERO_ADMIN = 'registry: 0 admin keys (verifier/vault not covered)';
@@ -320,7 +320,9 @@ test('R2/R3: registry flags: code unavailable is amber "retry", no code at the r
 
 /* ------------------------------------------------------------------ R1: RPCs from the link */
 
-const fakeReader = (url) => new RegistryReader(fakeNode({ decimals: '0x' + (6).toString(16).padStart(64, '0'), url }), FAKE_REG);
+// A COMPLETE fabricated node (symbol() included): a node that answers symbol() with a response that has no result is a
+// failed read, and a failed read on either endpoint is "could not cross-check" (amber), never an "agreement".
+const fakeReader = (url) => new RegistryReader(fakeNode({ decimals: '0x' + (6).toString(16).padStart(64, '0'), symbol: strWord('mUSD'), url }), FAKE_REG);
 
 test('R1: a badge driven by RPCs from the link is at most amber "RPC from link"; saved RPCs get the positive badge', async () => {
   // the attack link: two attacker hosts return identical fabricated data for a pinned registry

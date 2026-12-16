@@ -8,7 +8,9 @@
 // endpoints (green) vs one (amber) vs two that disagree (red), a hostile token symbol, a lying RPC, stale / future
 // block times, unvetted vaults, blocked localStorage, a stale-render race, link-prefilled settings that are not saved,
 // lowercase / bad-checksum hunter addresses, RPCs that arrive in a link (amber until the user saves them), a wrong block
-// number, lying registry constants on the hunt page, and the badge's flags. Time-sensitive "fresh data" checks run BEFORE the chain is warped
+// number, lying registry constants on the hunt page, the badge's flags, transient per-call RPC errors during the connect-time
+// cross-check (amber, not red), the red headline of a red verdict, flag chip levels, and a tiers.json that omits, falsifies or
+// drops the Phase-1 risk flags and claim kinds. Time-sensitive "fresh data" checks run BEFORE the chain is warped
 // forward (afterwards the chain is days ahead of the wall clock, which is itself checked to be amber). Licence: MIT.
 
 import { spawn, execFileSync } from 'node:child_process';
@@ -177,6 +179,14 @@ const lyingFeeSink = (r, resp) => {
 const changedCodeOf = (addr) => (r, resp) => {
   if (r.method === 'eth_getCode' && String(r.params[0]).toLowerCase() === addr.toLowerCase()) resp.result = '0x6001600101';
 };
+/** L2: FEE_SINK() fails with a transient node-side error (not a revert, not a different answer). */
+const feeSinkFails = (r, resp) => {
+  if (isCall(r, FEE_SINK_SEL)) rpcError(resp, 'upstream timeout');
+};
+/** L2: getBond(id) fails with a transient node-side error for ONE bond id (the last one, which the connect-time cross-check compares). */
+const getBondFails = (id) => (r, resp) => {
+  if (isCall(r, GETBOND_SEL + id.toString(16).padStart(64, '0'))) rpcError(resp, 'upstream timeout');
+};
 /** R2: validateClaim(bytes) fails with a transient (non-revert) error. */
 const validateFails = (r, resp) => {
   if (isCall(r, VALIDATE_SEL)) rpcError(resp, 'rate limited');
@@ -218,7 +228,7 @@ async function main() {
 
   // 3. second endpoints and adversarial stand-ins (all in front of the same anvil)
   const P = {};
-  for (const n of ['honest2', 'lying', 'evil', 'slow', 'noCode', 'latestOnly', 'shiftA', 'shiftB', 'wrongBlock', 'feeSink', 'targetChanged', 'validateFails', 'lying3']) P[n] = await freePort();
+  for (const n of ['honest2', 'lying', 'evil', 'slow', 'noCode', 'latestOnly', 'shiftA', 'shiftB', 'wrongBlock', 'feeSink', 'targetChanged', 'validateFails', 'lying3', 'feeSinkFails', 'lastBondFails']) P[n] = await freePort();
   const rpc2Secret = `http://127.0.0.1:${P.honest2}/secret-key-123?apikey=hunter2`;
   proxy(rpcUrl, P.honest2);
   const evilText = '<img src=x onerror=window.__pwned=1><script>window.__pwned=2</script>';
@@ -233,11 +243,13 @@ async function main() {
   const feeSinkUrl = proxy(rpcUrl, P.feeSink, { mutate: [lyingFeeSink] });
   const targetChangedUrl = proxy(rpcUrl, P.targetChanged, { mutate: [changedCodeOf(seed.vaultA)] });
   const validateFailsUrl = proxy(rpcUrl, P.validateFails, { mutate: [validateFails] });
+  const feeSinkFailsUrl = proxy(rpcUrl, P.feeSinkFails, { mutate: [feeSinkFails] });
+  const lastBondFailsUrl = proxy(rpcUrl, P.lastBondFails, { mutate: [getBondFails(11)] });
 
   // 4. client copies: trusted tiers for this deployment (shipped Phase-1 verifiers + the pins this deployment needs),
   //    the shipped tiers.json as is, and a tiers.json whose registry entry is NOT pinned.
   const tmp = mkdtempSync(join(tmpdir(), 'popper-e2e-'));
-  const dirs = { trusted: join(tmp, 'trusted'), shipped: join(tmp, 'shipped'), unpinned: join(tmp, 'unpinned'), norpcs: join(tmp, 'norpcs'), noflags: join(tmp, 'noflags') };
+  const dirs = { trusted: join(tmp, 'trusted'), shipped: join(tmp, 'shipped'), unpinned: join(tmp, 'unpinned'), norpcs: join(tmp, 'norpcs'), noflags: join(tmp, 'noflags'), nophase1: join(tmp, 'nophase1') };
   for (const d of Object.values(dirs)) cpSync(join(repo, 'client'), d, { recursive: true, filter: (s) => !/\/(test|e2e|tools)(\/|$)/.test(s) });
   const hashOf = (a) => cast('keccak', cast('code', a, '--rpc-url', rpcUrl));
   const shippedTiers = JSON.parse(readFileSync(join(repo, 'client', 'tiers.json'), 'utf8'));
@@ -252,14 +264,17 @@ async function main() {
   // R1: the registry is pinned but rpcs[] is empty: RPCs that arrive in a link are neither saved nor allow-listed.
   const trustedTiers = JSON.parse(readFileSync(join(dirs.trusted, 'tiers.json'), 'utf8'));
   writeFileSync(join(dirs.norpcs, 'tiers.json'), JSON.stringify({ ...trustedTiers, rpcs: [] }));
-  // R8: a tiers.json whose Phase-1 verifier entries say nothing about risk flags, or explicitly say false.
+  // R8 / L4: a tiers.json whose Phase-1 verifier entries say nothing about risk flags and claim kinds, or explicitly say false and
+  // LIE about the claim kind (the four codehashes are hardcoded in the client, so none of this can remove a chip or a decoder).
   writeFileSync(join(dirs.noflags, 'tiers.json'), JSON.stringify({
     ...trustedTiers,
     verifiers: trustedTiers.verifiers.map((v, i) => {
-      const { insiderProvable, flipContestable, ...rest } = v;
-      return i % 2 === 0 ? rest : { ...rest, insiderProvable: false, flipContestable: false };
+      const { insiderProvable, flipContestable, claimKind, ...rest } = v;
+      return i % 2 === 0 ? rest : { ...rest, insiderProvable: false, flipContestable: false, claimKind: claimKind === 'onChainInvariant' ? 'signedRelease' : 'canary' };
     }),
   }));
+  // L4: a tiers.json that does not list the four Phase-1 verifiers at all (only the mock verifier of this deployment).
+  writeFileSync(join(dirs.nophase1, 'tiers.json'), JSON.stringify({ ...trustedTiers, verifiers: trustedTiers.verifiers.filter((v) => !shippedTiers.verifiers.some((x) => x.codehash === v.codehash)) }));
   writeFileSync(join(dirs.unpinned, 'tiers.json'), JSON.stringify({
     ...shippedTiers,
     registries: [{ name: 'PopperRegistry (UNPINNED)', codehash: regCodehash, source: 'local e2e', audited: false }],
@@ -346,6 +361,12 @@ async function main() {
     }
     check(/KNOWN/.test(rows[6]) && !/AUDITED /.test(rows[6].replace('NOT audited', '')), 'Phase-1 verifiers are KNOWN (never AUDITED)', rows[6]);
     check(rows.slice(0, 10).every((r) => !/CLAIM INVALID/.test(r)), 'no claim is rejected by its verifier (validateClaim true for bonds 7-10)');
+    // L3: chip classes come from the shared severity table (assess.js FLAGS): red / amber / info exactly as the table says
+    const chipLevels = async (label) => page.locator('table.bonds .chip', { hasText: label }).evaluateAll((els) => els.map((e) => [...e.classList].find((c) => /^chip-/.test(c))));
+    check((await chipLevels('DRAWDOWN -20%')).every((c) => c === 'chip-red') && (await chipLevels('DRAWDOWN -20%')).length > 0, 'L3: DRAWDOWN -20% chip is red (table: amber, red from 10%)', JSON.stringify(await chipLevels('DRAWDOWN -20%')));
+    check((await chipLevels('UNVETTED')).length > 0 && (await chipLevels('UNVETTED')).every((c) => c === 'chip-amber'), 'L3: UNVETTED chip is amber', JSON.stringify(await chipLevels('UNVETTED')));
+    check((await chipLevels('UNAUDITED')).length > 0 && (await chipLevels('UNAUDITED')).every((c) => c === 'chip-red'), 'L3: UNAUDITED chip is red', JSON.stringify(await chipLevels('UNAUDITED')));
+    check((await chipLevels('INSIDER-PROVABLE')).length > 0 && (await chipLevels('INSIDER-PROVABLE')).every((c) => c === 'chip-amber'), 'L3: INSIDER-PROVABLE chip is amber', JSON.stringify(await chipLevels('INSIDER-PROVABLE')));
 
     await page.goto(`${base}/index.html${q(two)}#/?page=2`);
     await page.waitForFunction(() => document.querySelectorAll('table.bonds tbody tr').length === 1, null, { timeout: 25000 });
@@ -453,6 +474,18 @@ async function main() {
     check([6, 7, 8].every((i) => nfRows[i].includes('INSIDER-PROVABLE') && !nfRows[i].includes('FLIP-CONTESTABLE')) && nfRows[9].includes('FLIP-CONTESTABLE') && !nfRows[9].includes('INSIDER-PROVABLE'), 'R8: Phase-1 verifier entries without (or with false) risk flags still show INSIDER-PROVABLE / FLIP-CONTESTABLE', nfRows.slice(6, 10).join(' || ').slice(0, 300));
     b = await badge(ports.noflags, 7, two);
     check(/INSIDER-PROVABLE/.test(b.t) && !/badge-ok/.test(b.cls), 'R8: the badge too', b.t);
+    // L4: ... and the claim of each Phase-1 bond is still decoded and validated although tiers.json omits (or lies about) its claimKind
+    t = await loadDetail(`http://127.0.0.1:${ports.noflags}/index.html${q(two)}#/bond/7`);
+    check(/validateClaim\(claimParams\) on the verifier: VALID/.test(t) && t.includes('Canary hash') && t.includes(seed.canaryHash), 'L4: bond 7, tiers.json without claimKind: claim decoded as a canary and validated', t.match(/Decoded claim[^]{0,200}/)?.[0]);
+    t = await loadDetail(`http://127.0.0.1:${ports.noflags}/index.html${q(two)}#/bond/8`);
+    check(t.includes('Key ' + seed.keyAddress) && t.includes('Tag ' + seed.keyTag) && /INSIDER-PROVABLE/.test(t) && !/FLIP-CONTESTABLE/.test(t), 'L4: bond 8, tiers.json claims it is a canary with no flags: still decoded as a key-compromise claim, still INSIDER-PROVABLE only', t.match(/Decoded claim[^]{0,200}/)?.[0]);
+    t = await loadDetail(`http://127.0.0.1:${ports.noflags}/index.html${q(two)}#/bond/10`);
+    check(t.includes('Target code today') && /MATCHES the pinned codehash/.test(t) && /FLIP-CONTESTABLE/.test(t) && !/INSIDER-PROVABLE/.test(t), 'L4: bond 10, tiers.json says signedRelease with no flags: invariant claim still decoded and checked, still FLIP-CONTESTABLE only', t.match(/Decoded claim[^]{0,200}/)?.[0]);
+    // L4: a tiers.json that lists none of the Phase-1 verifiers: UNAUDITED (red), but the risk flag and the claim check stay
+    t = await loadDetail(`http://127.0.0.1:${ports.nophase1}/index.html${q(two)}#/bond/7`);
+    check(/UNAUDITED VERIFIER - MAY BE UNFALSIFIABLE/.test(t) && /INSIDER-PROVABLE: the holder of the key or secret/.test(t) && /validateClaim\(claimParams\) on the verifier: VALID/.test(t), 'L4: bond 7 with the Phase-1 entries removed from tiers.json: UNAUDITED VERIFIER, INSIDER-PROVABLE banner and the claim check remain', t.slice(0, 400));
+    b = await badge(ports.nophase1, 7, two);
+    check(/UNAUDITED VERIFIER/.test(b.t) && /INSIDER-PROVABLE/.test(b.t) && /badge-bad/.test(b.cls) && !/0 admin keys/.test(b.t), 'L4: the badge for it: UNAUDITED VERIFIER and INSIDER-PROVABLE, red', b.t + ' | ' + b.cls);
     b = await badge(ports.trusted, 1, { rpc: lyingUrl, rpc2: rpc2Secret });
     check(/DISAGREE/.test(b.t) && /badge-bad/.test(b.cls) && !b.t.includes('0 admin keys'), 'badge: a lying RPC against an honest one is RED and shows nothing', b.t);
 
@@ -504,6 +537,26 @@ async function main() {
     check((await page.locator('.banner-red').count()) === 0, 'R3: no red DANGER banner for a transient code fetch failure', await page.locator('.banner-red').allInnerTexts().then((x) => x.join(' | ')));
     b = await badge(ports.trusted, 1, { rpc: noCodeUrl });
     check(/REGISTRY CODE UNAVAILABLE, retry/.test(b.t) && /badge-warn/.test(b.cls) && !/unverified registry/.test(b.t), 'R3: the badge is amber "registry code unavailable, retry"', b.t + ' | ' + b.cls);
+
+    // L1: an amber "CODE UNAVAILABLE" is listed before the red "SOURCES DISAGREE" (first endpoint cannot fetch the registry code,
+    // second endpoint lies about FEE_SINK): the headline must be the RED reason, and the amber one stays in the banner list.
+    await page.goto(`${base}/index.html${q({ rpc: noCodeUrl, rpc2: feeSinkUrl })}`);
+    await page.waitForFunction(() => /different data for block/.test(document.body.innerText), null, { timeout: 25000 });
+    t = await text();
+    check(/^CONNECTION: RED RPC SOURCES DISAGREE: .*feeSink/.test(await verdictText()), 'L1: red verdict: the headline is the RED "RPC SOURCES DISAGREE", not the amber "CODE UNAVAILABLE" listed above it', await verdictText());
+    check(!/^CONNECTION: RED CODE UNAVAILABLE/.test(await verdictText()) && /CODE UNAVAILABLE/.test(t), 'L1: the amber reason is still listed as a banner', t.slice(0, 300));
+
+    // L2: a transient per-call RPC error on ONE endpoint during the connect-time cross-check is amber "not cross-checked", not red
+    await page.goto(`${base}/index.html${q({ rpc: rpcUrl, rpc2: feeSinkFailsUrl })}#/hunt`);
+    await page.waitForFunction(() => /could not be read from the second endpoint/.test(document.body.innerText), null, { timeout: 25000 });
+    t = await text();
+    check(/^CONNECTION: AMBER NOT FULLY CROSS-CHECKED: .*feeSink could not be read from the second endpoint \(network or RPC error\), so it was not cross-checked; retry/.test(await verdictText()), 'L2: FEE_SINK failing on one endpoint: AMBER "not fully cross-checked", not a red disagreement', await verdictText());
+    check((await page.locator('.banner-red').count()) === 0 && (await page.locator('#h-bond').count()) === 1, 'L2: no red banner, the hunt form is offered (nothing is withheld on an amber verdict)', t.slice(0, 260));
+    await page.goto(`${base}/index.html${q({ rpc: rpcUrl, rpc2: lastBondFailsUrl })}`);
+    await page.waitForFunction(() => /could not be fully cross-checked/.test(document.body.innerText), null, { timeout: 25000 });
+    await page.waitForFunction(() => document.querySelectorAll('table.bonds tbody tr').length === 10, null, { timeout: 25000 });
+    check(/^CONNECTION: AMBER NOT FULLY CROSS-CHECKED: .*the last bond \(#11\) could not be fully cross-checked: bond.* could not be read from the second endpoint/.test(await verdictText()) && (await page.locator('.banner-red').count()) === 0, 'L2: getBond(#11) failing on one endpoint: AMBER "could not be fully cross-checked", bonds are still listed', await verdictText());
+    check(!/different data for the last bond/.test(await text()), 'L2: and not reported as "different data for the last bond"');
 
     await page.goto(`${base}/index.html${q({ rpc: latestUrl })}`);
     await page.waitForFunction(() => /NOT PINNED TO A BLOCK/.test(document.body.innerText), null, { timeout: 25000 });

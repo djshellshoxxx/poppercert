@@ -1,8 +1,9 @@
 // claims.js - decode a bond's claimParams for display, for the four Phase-1 verifiers (design section 9). This is a
 // DISPLAY aid so a person can see what is actually claimed; it proves nothing. The verifier itself is the authority:
-// the client also asks it `validateClaim(claimParams)` (registry.js) and shows both. Which decoder to use comes from
-// the `claimKind` of the matching tiers.json entry; tiers.json is non-authoritative, so every view shows the on-chain
-// verifier address and codehash next to it. All output is plain strings that reach the page through text nodes only.
+// the client also asks it `validateClaim(claimParams)` (registry.js) and shows both. Which decoder to use is the hardcoded
+// kind of the four Phase-1 codehashes (phase1.js), else the `claimKind` of the matching tiers.json entry (tiers.js
+// claimKindForCodehash); tiers.json is non-authoritative, so every view shows the on-chain verifier address and codehash
+// next to it. All output is plain strings that reach the page through text nodes only.
 // Licence: MIT.
 
 import { decode, encode } from './abi.js';
