@@ -308,7 +308,7 @@ contract RegistryInvariantTest is StdInvariant, Test {
             assertEq(b.challengeDeadline, gb.maxDeadline, "challengeDeadline != latest commit deadline");
             bool live =
                 b.state == IPopperRegistry.BondState.ACTIVE || b.state == IPopperRegistry.BondState.UNBONDING;
-            assertEq(reg.isChallenged(id), live && block.timestamp < gb.maxDeadline, "isChallenged");
+            assertEq(reg.isChallenged(id), live && block.timestamp <= gb.maxDeadline, "isChallenged");
         }
     }
 

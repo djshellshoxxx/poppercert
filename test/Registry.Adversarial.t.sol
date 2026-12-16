@@ -10,7 +10,6 @@ import {Actor, RevertingReceiver, GasBurnReceiver} from "./mocks/adv/AdvReceiver
 import {PopperRegistry} from "../src/PopperRegistry.sol";
 import {IPopperRegistry} from "../src/interfaces/IPopperRegistry.sol";
 import {SafeCalls} from "../src/libraries/SafeCalls.sol";
-import {stdError} from "forge-std/StdError.sol";
 
 /// @dev Hostile-environment suite. Sections: (a) reentrancy, (b) spoof-then-revert vault, (c) dead / gas-burning /
 ///      bomb vault views, (d) rebasing and taxed share tokens, (e) donation / inflation, (f) values near 2^255,
@@ -24,12 +23,12 @@ contract RegistryAdversarialTest is AdvBase {
 
     // ================================================================== (a) reentrancy
 
-    /// @dev Every one of the 13 state-changing functions was attempted from inside the hook, `minRuns` or more
+    /// @dev Every one of the 12 state-changing functions was attempted from inside the hook, `minRuns` or more
     ///      times each, and every single attempt died with the reentrancy guard error.
     function _assertAllBlocked(ReentrancyProbe p, uint256 minRuns) internal view {
         uint256 runs = p.probeRuns();
         assertGe(runs, minRuns, "the hook must actually have fired");
-        for (uint256 i; i < 13; ++i) {
+        for (uint256 i; i < 12; ++i) {
             (uint256 attempts, uint256 blocked, bool lastOk, bytes4 sel) = p.probeStat(i);
             assertEq(attempts, runs, p.probeName(i));
             assertEq(blocked, attempts, string.concat(p.probeName(i), ": reentry must hit the guard"));
@@ -169,33 +168,6 @@ contract RegistryAdversarialTest is AdvBase {
         assertEq(address(a).balance, balBefore + 0.004 ether, "paid exactly once");
         assertEq(reg.ethCredits(address(a)), 0.006 ether);
         assertEq(reg.shareCredits(address(vault), address(a)), sharesBefore, "share credit untouched too");
-    }
-
-    function test_reentry_duringSweepEth_feeSinkContract() public {
-        Actor sinkA = new Actor();
-        vm.deal(address(sinkA), 1 ether);
-        PopperRegistry reg2 = newRegistry(address(sinkA));
-        IPopperRegistry.CreateParams memory cp = hpParams(address(vault), PRINCIPAL);
-        usd.mint(claimant, PRINCIPAL);
-        vm.prank(claimant);
-        usd.approve(address(reg2), PRINCIPAL);
-        vm.prank(claimant);
-        reg2.createBond(cp);
-        // the sink contract acts as a hunter so that it accrues an ETH credit on reg2
-        bytes32 h = reg2.commitHashOf(1, address(sinkA), keccak256(PROOF), SALT);
-        sinkA.exec(address(reg2), 0.01 ether, abi.encodeCall(reg2.commitChallenge, (1, h)));
-        skip(MAT);
-        sinkA.exec(address(reg2), 0, abi.encodeCall(reg2.revealAndFalsify, (1, PROOF, SALT)));
-        assertEq(reg2.ethCredits(address(sinkA)), 0.01 ether);
-
-        sinkA.configureProbe(address(reg2), 1, h, address(vault), address(verifier));
-        sinkA.setHookReceive(true);
-        sinkA.armProbe(true);
-        uint256 before_ = address(sinkA).balance;
-        reg2.sweepEth();
-        _assertAllBlocked(ReentrancyProbe(address(sinkA)), 1);
-        assertEq(address(sinkA).balance, before_ + 0.01 ether);
-        assertEq(reg2.ethCredits(address(sinkA)), 0);
     }
 
     // ================================================================== (b) spoof-then-revert vault
@@ -454,15 +426,14 @@ contract RegistryAdversarialTest is AdvBase {
         assertEq(adv.balanceOf(hunter), credit);
     }
 
-    function test_shareToken_rebasesUpOnTransfer_mismatch_orPanicWhenBalanceGrows_creditIntact() public {
+    function test_shareToken_rebasesUpOnTransfer_mismatch_andWhenBalanceGrows_creditIntact() public {
         (AdvVault adv,, uint256 credit,) = _falsifiedOnAdv();
         adv.setShareTokenQuirks(0, 0, 5, address(0)); // sender's balance grows by 5 after each transfer
         vm.expectRevert(IPopperRegistry.ShareAccountingMismatch.selector); // fell by amount - 5
         vm.prank(hunter);
         reg.withdrawShares(address(adv), hunter, credit / 2);
-        // LOW-SEVERITY OBSERVATION: if the balance ends HIGHER than before, `before_ - after` underflows and the
-        // revert is Panic(0x11) rather than ShareAccountingMismatch. Still a full revert with the credit intact.
-        vm.expectRevert(stdError.arithmeticError);
+        // a balance that ends HIGHER than before is the same typed failure, not an arithmetic panic
+        vm.expectRevert(IPopperRegistry.ShareAccountingMismatch.selector);
         vm.prank(hunter);
         reg.withdrawShares(address(adv), hunter, 1);
         assertEq(reg.shareCredits(address(adv), hunter), credit);
@@ -652,14 +623,13 @@ contract RegistryAdversarialTest is AdvBase {
         assertEq(reg.getBond(id).principalAssets, MAX_AMOUNT);
     }
 
-    function test_huge_createBond_vaultValueUint256Max_revertsWithPanic_notSilentlyAccepted() public {
-        // LOW-SEVERITY OBSERVATION: `value + assets / 100 + 1` overflows for value == type(uint256).max, so the
-        // revert is Panic(0x11) instead of AmountTooLarge. Safe (full revert), only the error type is imprecise.
+    function test_huge_createBond_vaultValueUint256Max_revertsAmountTooLarge_notSilentlyAccepted() public {
+        // the ceiling check runs before the loss-limit arithmetic, so value == type(uint256).max cannot overflow it
         AdvVault adv = newAdv(3);
         adv.setCtaFixed(true, type(uint256).max);
         IPopperRegistry.CreateParams memory cp = hpParams(address(adv), PRINCIPAL);
         prep(address(usd), address(reg), cp);
-        vm.expectRevert(stdError.arithmeticError);
+        vm.expectRevert(IPopperRegistry.AmountTooLarge.selector);
         vm.prank(claimant);
         reg.createBond(cp);
         assertEq(reg.bondCount(), 0);
@@ -690,9 +660,12 @@ contract RegistryAdversarialTest is AdvBase {
     }
 
     function test_huge_baseNearTheCap_skimReturnsFalse_explicitSkimReverts_settleTolerant() public {
+        // the 90-day clamp bounds a spiked mark to base * (1 + 0.9 * 90/365) ~= 1.22 * base, so the ceiling is only
+        // reachable for a base above ~0.82 * MAX_AMOUNT
+        uint256 big = MAX_AMOUNT - 1000;
         AdvVault v0 = newAdv(0);
-        uint256 id = createFor(address(usd), hpParams(address(v0), HALF));
-        assertEq(reg.getBond(id).baselineAssets, HALF);
+        uint256 id = createFor(address(usd), hpParams(address(v0), big));
+        assertEq(reg.getBond(id).baselineAssets, big);
         vm.prank(claimant);
         reg.initiateUnbond(id);
         skip(3 * 365 days);
@@ -700,11 +673,11 @@ contract RegistryAdversarialTest is AdvBase {
         // mark would become > 2^128-1: _skim refuses to write it
         vm.expectRevert(IPopperRegistry.VaultCallFailed.selector);
         reg.skimYield(id);
-        assertEq(reg.getBond(id).baselineAssets, HALF, "stored baseline unchanged");
+        assertEq(reg.getBond(id).baselineAssets, big, "stored baseline unchanged");
         skip(14 days + 1);
         reg.settle(id);
         assertEq(uint8(reg.getBond(id).state), uint8(IPopperRegistry.BondState.WITHDRAWN));
-        assertEq(reg.shareCredits(address(v0), claimant), HALF, "no fee, every share to the claimant");
+        assertEq(reg.shareCredits(address(v0), claimant), big, "no fee, every share to the claimant");
         assertEq(reg.shareCredits(address(v0), sink), 0);
         assertLe(reg.getBond(id).baselineAssets, MAX_AMOUNT);
     }
@@ -1016,37 +989,6 @@ contract RegistryAdversarialTest is AdvBase {
 
     // ================================================================== (i) hostile ETH / share recipients
 
-    function test_sweepEth_feeSinkRevertsOnReceive_EthTransferFailed_creditIntact_thenPulledElsewhere()
-        public
-    {
-        RevertingReceiver rr = new RevertingReceiver();
-        PopperRegistry reg2 = newRegistry(address(rr));
-        IPopperRegistry.CreateParams memory cp = hpParams(address(vault), PRINCIPAL);
-        usd.mint(claimant, PRINCIPAL);
-        vm.prank(claimant);
-        usd.approve(address(reg2), PRINCIPAL);
-        vm.prank(claimant);
-        reg2.createBond(cp);
-        // sink address acts as hunter to accrue an ETH credit
-        vm.deal(address(rr), 1 ether);
-        bytes32 h = reg2.commitHashOf(1, address(rr), keccak256(PROOF), SALT);
-        vm.prank(address(rr));
-        reg2.commitChallenge{value: 0.01 ether}(1, h);
-        skip(MAT);
-        vm.prank(address(rr));
-        reg2.revealAndFalsify(1, PROOF, SALT);
-        assertEq(reg2.ethCredits(address(rr)), 0.01 ether);
-
-        vm.expectRevert(IPopperRegistry.EthTransferFailed.selector);
-        reg2.sweepEth();
-        assertEq(reg2.ethCredits(address(rr)), 0.01 ether, "credit intact");
-        assertEq(address(reg2).balance, 0.01 ether, "ETH intact");
-        // the sink can still pull to another address
-        vm.prank(address(rr));
-        reg2.withdrawEth(other, 0.01 ether);
-        assertEq(reg2.ethCredits(address(rr)), 0);
-    }
-
     function test_sweepFees_shareTokenBlocksTheSink_reverts_creditIntact_sinkPullsElsewhere() public {
         AdvVault adv = newAdv(3);
         uint256 id = createAdvBond(adv, PRINCIPAL);
@@ -1126,8 +1068,6 @@ contract RegistryAdversarialTest is AdvBase {
         }
         vm.expectRevert(IPopperRegistry.ZeroAmount.selector);
         reg.sweepFees(address(adv));
-        vm.expectRevert(IPopperRegistry.ZeroAmount.selector);
-        reg.sweepEth();
 
         // conservation: the registry holds exactly the burned credit plus the still-live bond's shares
         assertGt(reg.shareCredits(address(adv), BURN), 0);

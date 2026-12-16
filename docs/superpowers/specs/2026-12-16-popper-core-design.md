@@ -99,7 +99,7 @@ This makes G2 structural: the falsification path is verifier staticcall plus int
 | D18 | No claimant transfer, no bond transfer, no cancel, no migration | Minimal surface. Wrappers hold the claimant role |
 | D19 | ReentrancyGuard (OZ storage variant) on every state-changing function that touches a token/vault/ETH | Portable; vault and asset are attacker-chosen |
 | D20 | Bond creation records `specHash` (hash of the human-readable claim text) and emits `uri` in the event; `claimParams` (<= 2048 B) is stored on-chain | G6 (callable without log scans) |
-| D21 | **Rate-capped skim** (V12). Recognised yield per call is `min(cur - base, base * 10000bps * (now - lastSkimAt) / (BPS*YEAR))`; the mark moves to `base + y - fee`, so excess carries over. `harvestYield` takes only *recognised* yield `baseline - principal` (post-fee), bounded by shares above `previewWithdraw(principal)`. All stored amounts are `<= uint128` | A vault with a manipulable `convertToAssets` (donation, flash loan, rebasing) must not let a permissionless caller take fees on a transient spike (ACC-2) or let the claimant harvest a spike and hollow out the bond (H7). Genuine yield above 100 %/yr is charged over subsequent time; any excess uncharged at `settle` is forgone. Goal G4 is thereby limited to vaults with a manipulation-resistant `convertToAssets` |
+| D21 | **Rate-capped skim** (V12). Recognised yield per call is `min(cur - base, base * 10000bps * min(now - lastSkimAt, MAX_SKIM_ELAPSED) / (BPS*YEAR))`; the mark moves to `base + y - fee`, so excess carries over. `harvestYield` takes only *recognised* yield `baseline - principal` (post-fee), bounded by shares above `previewWithdraw(principal)`. All stored amounts are `<= uint128` | A vault with a manipulable `convertToAssets` (donation, flash loan, rebasing) must not let a permissionless caller take fees on a transient spike (ACC-2) or let the claimant harvest a spike and hollow out the bond (H7). Genuine yield above 100 %/yr is charged over subsequent time; any excess uncharged at `settle` is forgone. `MAX_SKIM_ELAPSED = 90 days` clamps the idle time that can bank an allowance, so a vault that spoofs a spike after a long quiet period can cost the claimant at most `10% * 100%/yr * 90/365 ~= 2.47 %` of the mark in one call (no unbounded idle accrual) Goal G4 is thereby limited to vaults with a manipulation-resistant `convertToAssets` |
 | D22 | **Principal at realised value** (V13). A deposit must be worth at least `assets - 1% - 1 wei` per `convertToAssets(received)`; principal, baseline and SCD are booked at that value, not at the claimed `assets`. `vault.asset()` is pinned at creation and re-checked on every `topUp`; `deposit()`'s return value must equal the measured share delta; `withdrawShares` requires the registry's balance to fall by exactly `amount` | A deposit-fee vault could otherwise inflate principal/SCD; a lying vault could desynchronise ledger and balance (ACC-6, H8, ZA-3). Do NOT use `max(baseline, principal)`: that opens a fee dodge |
 
 ## 6. State machine and external-call classes
@@ -111,14 +111,15 @@ ACTIVE|UNBONDING --revealAndFalsify (valid)--> FALSIFIED (terminal)
 UNBONDING --settle (> unbondReadyAt, > holdUntil)--> WITHDRAWN (terminal)
 ```
 
-`isChallenged(id)` = `now < challengeDeadline(id)` (informational). After a terminal state nothing changes except
+`isChallenged(id)` = `now <= challengeDeadline(id)` (informational). A reveal is valid through the deadline inclusive, so the flag and `revealAndFalsify` agree on every second. After a terminal state nothing changes except
 ledger withdrawals and `resolveCommit`.
 
 External calls:
 1. Verifier `staticcall` (reveal only): cannot mutate state; strict decode; no state written before it returns.
 2. Vault/asset calls in `createBond`, `topUp`, `skimYield`, `harvestYield`, `settle` (views only in settle).
    All behind `nonReentrant`, effects before interactions where an interaction follows.
-3. Pull withdrawals: `withdrawShares`, `withdrawEth`, `sweepFees`.
+3. Pull withdrawals: `withdrawShares`, `withdrawEth`, `sweepFees`. (There is no `sweepEth`: `FEE_SINK` only accrues an
+   ETH credit when it acts as a hunter, and then pulls it with `withdrawEth` like anyone else.)
 4. **No external call at all** in `commitChallenge`, `revealAndFalsify` (beyond 1), `initiateUnbond`, `resolveCommit`
    (`extcodehash` reads only).
 5. Every state-changing function is `nonReentrant`. Views are not guarded (read-only reentrancy: integrators must not
@@ -136,11 +137,12 @@ stored amount is `<= MAX_AMOUNT = 2^128-1` (reverts `AmountTooLarge`), so no pro
   `v = convertToAssets(received)`; require `v + a/100 + 1 >= a`; `shares += received; principalAssets += v;
   baselineAssets += v`. Skim runs *before* any deposit and SCD accrues before it (so new principal neither earns nor
   owes anything for the past).
-- **Skim** (D21): `cur = convertToAssets(shares)`. If `cur > base`: `y = min(cur - base, base * 10000 * (now -
-  lastSkimAt) / (10000 * 365d))`; `feeAssets = y * 1000 / 10000`; `feeShares = convertToShares(feeAssets)`; if
+- **Skim** (D21): `cur = convertToAssets(shares)`. If `cur > base`: `y = min(cur - base, base * 10000 * min(now -
+  lastSkimAt, 90d) / (10000 * 365d))`; `feeAssets = y * 1000 / 10000`; `feeShares = convertToShares(feeAssets)`; if
   `0 < feeShares < shares`: `shares -= feeShares; shareCredits[vault][FEE_SINK] += feeShares; baselineAssets = base + y
-  - feeAssets; lastSkimAt = now`. A view failure returns false and changes nothing. `lastSkimAt` only moves when a fee
-  is actually charged, so allowance keeps accruing while there is no yield.
+  - feeAssets; lastSkimAt = now`. `now - lastSkimAt` is clamped to `MAX_SKIM_ELAPSED` (90 days) before the cap is
+  computed. A view failure returns false and changes nothing. `lastSkimAt` only moves when a fee is actually
+  charged, so allowance keeps accruing while there is no yield, up to the 90 day clamp.
 - **Harvest** (claimant, ACTIVE): skim; `recognised = baseline - principal` (must be > 0); `reserved =
   previewWithdraw(principal)` (must be < shares); `h = min(convertToShares(recognised), shares - reserved)`;
   `shares -= h; baseline -= min(baseline, convertToAssets(h))`; credit `h` to claimant. Unrecognised excess stays in

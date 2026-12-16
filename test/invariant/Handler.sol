@@ -188,8 +188,8 @@ contract PopperHandler is Ghost {
         IVaultLike v = _vault(b.vault);
         uint256 cur = v.convertToAssets(b.shares);
         if (cur <= b.baseline) return s;
-        uint256 cap =
-            Math.mulDiv(b.baseline, MAX_YIELD_BPS_PER_YEAR * (block.timestamp - b.lastSkimAt), BPS * YEAR);
+        uint256 dt = Math.min(block.timestamp - b.lastSkimAt, MAX_SKIM_ELAPSED);
+        uint256 cap = Math.mulDiv(b.baseline, MAX_YIELD_BPS_PER_YEAR * dt, BPS * YEAR);
         uint256 y = Math.min(cur - b.baseline, cap);
         uint256 feeAssets = Math.mulDiv(y, YIELD_FEE_BPS, BPS);
         if (feeAssets == 0) return s;
@@ -959,34 +959,12 @@ contract PopperHandler is Ghost {
         }
     }
 
-    function _sweepEth(uint256 s1) internal {
-        uint256 credit = gEth[sink];
-        bytes4 must = credit == 0 ? IPopperRegistry.ZeroAmount.selector : bytes4(0);
-        uint256 before_ = sink.balance;
-        bool ok;
-        bytes memory err;
-        vm.prank(_h(s1, 17) % 2 == 0 ? other : sink);
-        try reg.sweepEth() {
-            ok = true;
-        } catch (bytes memory e) {
-            err = e;
-        }
-        _expect("sweepEth", ok, err, must == bytes4(0), must, 0, 0, 0);
-        if (ok) {
-            _check(sink.balance - before_ == credit, "sweepEth did not deliver the whole credit");
-            gEth[sink] = 0;
-            ethOut += credit;
-            _hit("sweepEth");
-        }
-    }
-
-    /// @dev Pull payments: withdrawShares / withdrawEth / sweepFees / sweepEth (one selector, four actions).
+    /// @dev Pull payments: withdrawShares / withdrawEth / sweepFees (one selector, three actions).
     function payout(uint256 s1, uint256 s2) external {
         uint256 k = s1 % 8;
         if (k < 3) _withdrawShares(s1 >> 3, s2);
         else if (k < 5) _withdrawEth(s1 >> 3, s2);
-        else if (k < 7) _sweepFees(s2);
-        else _sweepEth(s2);
+        else _sweepFees(s2);
         _after();
     }
 

@@ -159,7 +159,6 @@ interface IPopperRegistry {
     function withdrawShares(address vault, address to, uint256 amount) external;
     function withdrawEth(address to, uint256 amount) external;
     function sweepFees(address vault) external;
-    function sweepEth() external;
 
     /*//////////////////////////////////////////////////////////////
                                    VIEWS

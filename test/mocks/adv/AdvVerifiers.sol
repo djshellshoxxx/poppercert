@@ -88,11 +88,10 @@ contract ReentrantVerifier is IFalsifier {
 
     function isFalsified(bytes calldata, bytes calldata) external view returns (bool) {
         address r = address(registry);
-        bytes[6] memory cd = [
+        bytes[5] memory cd = [
             abi.encodeCall(IPopperRegistry.skimYield, (1)),
             abi.encodeCall(IPopperRegistry.initiateUnbond, (1)),
             abi.encodeCall(IPopperRegistry.commitChallenge, (1, bytes32(uint256(1)))),
-            abi.encodeCall(IPopperRegistry.sweepEth, ()),
             abi.encodeCall(IPopperRegistry.withdrawEth, (address(this), 0)),
             abi.encodeCall(IPopperRegistry.resolveCommit, (1, address(this), bytes32(uint256(1))))
         ];

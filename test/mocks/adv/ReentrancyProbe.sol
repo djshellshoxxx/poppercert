@@ -10,7 +10,7 @@ import {IFalsifier} from "../../../src/interfaces/IFalsifier.sol";
 ///      guard error. A hook (vault deposit, asset transferFrom, share transfer, ETH receive) calls `_probe()` and
 ///      then returns normally, so the outer registry call still completes and the test can compare end states.
 abstract contract ReentrancyProbe {
-    uint256 internal constant PROBE_N = 13;
+    uint256 internal constant PROBE_N = 12;
     bytes4 internal constant GUARD = bytes4(keccak256("ReentrancyGuardReentrantCall()"));
 
     IPopperRegistry public probeReg;
@@ -54,7 +54,7 @@ abstract contract ReentrancyProbe {
     }
 
     function probeName(uint256 i) public pure returns (string memory) {
-        string[13] memory n = [
+        string[12] memory n = [
             "createBond",
             "topUp",
             "skimYield",
@@ -66,13 +66,12 @@ abstract contract ReentrancyProbe {
             "resolveCommit",
             "withdrawShares",
             "withdrawEth",
-            "sweepFees",
-            "sweepEth"
+            "sweepFees"
         ];
         return n[i];
     }
 
-    function _probeCalls() private view returns (bytes[13] memory cd) {
+    function _probeCalls() private view returns (bytes[12] memory cd) {
         IPopperRegistry.CreateParams memory p = IPopperRegistry.CreateParams({
             vault: IERC4626(probeVault),
             verifier: IFalsifier(probeVerifier),
@@ -99,14 +98,13 @@ abstract contract ReentrancyProbe {
         cd[9] = abi.encodeCall(IPopperRegistry.withdrawShares, (probeVault, address(this), 1));
         cd[10] = abi.encodeCall(IPopperRegistry.withdrawEth, (address(this), 1));
         cd[11] = abi.encodeCall(IPopperRegistry.sweepFees, (probeVault));
-        cd[12] = abi.encodeCall(IPopperRegistry.sweepEth, ());
     }
 
     function _probe() internal {
         if (!probeArmed) return;
         probeArmed = false; // never recurse, even if a reentry unexpectedly succeeds
         probeRuns++;
-        bytes[13] memory cd = _probeCalls();
+        bytes[12] memory cd = _probeCalls();
         for (uint256 i; i < PROBE_N; ++i) {
             (bool ok, bytes memory ret) = address(probeReg).call(cd[i]);
             _attempts[i]++;

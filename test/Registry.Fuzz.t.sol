@@ -78,7 +78,8 @@ contract RegistryFuzzTest is Base {
     {
         uint256 base = b.baselineAssets;
         if (cur <= base) return (false, 0, 0, 0);
-        uint256 cap = Math.mulDiv(base, 10_000 * (block.timestamp - b.lastSkimAt), 10_000 * YEAR);
+        uint256 dt = Math.min(block.timestamp - b.lastSkimAt, 90 days); // MAX_SKIM_ELAPSED
+        uint256 cap = Math.mulDiv(base, 10_000 * dt, 10_000 * YEAR);
         y = Math.min(cur - base, cap);
         feeAssets = Math.mulDiv(y, 1000, 10_000);
         if (feeAssets == 0) return (false, y, 0, 0);

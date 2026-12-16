@@ -412,20 +412,39 @@ contract RegistryBoundaryTest is AdvBase {
         assertEq(digest(id, address(vault)), d, "cap == 0 when no time has passed");
     }
 
-    function test_rateCap_allowanceAccruesWhileNoYield_thenSpikeIsCappedAtIdleTime() public {
+    function test_rateCap_idleAllowanceIsClampedAtMaxSkimElapsed() public {
         uint256 id = createBond(PRINCIPAL);
         skip(180 days);
         reg.skimYield(id); // nothing to charge: lastSkimAt must NOT move
         assertEq(reg.getBond(id).lastSkimAt, T0);
         vault.simulateYield(PRINCIPAL); // +100% spike after 180 idle days
-        // allowance = 180/365 of base (floor): 493_150_684_931
-        uint256 cap = PRINCIPAL * 180 days / 365 days;
-        assertEq(cap, 493_150_684_931);
+        // 180 idle days are clamped to MAX_SKIM_ELAPSED: allowance = 90/365 of base (floor)
+        assertEq(reg.MAX_SKIM_ELAPSED(), 90 days);
+        uint256 cap = PRINCIPAL * 90 days / 365 days;
+        assertEq(cap, 246_575_342_465);
         reg.skimYield(id);
         IPopperRegistry.Bond memory b = reg.getBond(id);
         uint256 fee = cap * 1000 / 10_000;
         assertEq(b.baselineAssets, PRINCIPAL + cap - fee);
         assertEq(b.lastSkimAt, block.timestamp);
+    }
+
+    function test_rateCap_clampBoundary_belowGrows_atAndBeyondAreEqual() public {
+        uint256 id = createBond(PRINCIPAL);
+        vault.simulateYield(PRINCIPAL);
+        uint256 t = block.timestamp;
+        uint256 snap = vm.snapshotState();
+        uint256[4] memory idle = [uint256(89 days), 90 days, 90 days + 1, 11 * 365 days];
+        uint256[4] memory mark;
+        for (uint256 i; i < 4; ++i) {
+            vm.warp(t + idle[i]);
+            reg.skimYield(id);
+            mark[i] = reg.getBond(id).baselineAssets;
+            vm.revertToState(snap);
+        }
+        assertLt(mark[0], mark[1], "below the clamp the allowance still grows with idle time");
+        assertEq(mark[1], mark[2], "at the clamp");
+        assertEq(mark[1], mark[3], "11 idle years bank no more than 90 days");
     }
 
     function test_rateCap_excessCarriesOver_acrossSuccessiveDays() public {

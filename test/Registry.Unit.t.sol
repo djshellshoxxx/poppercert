@@ -790,20 +790,21 @@ contract RegistryUnitTest is AdvBase {
     }
 
     function test_skimYield_feeSharesNotBelowHoldings_neverTakesTheWholeBond() public {
-        // after 11 idle years a lying vault's allowance is 11x the mark, so the 10% fee (1.1x the mark) would
-        // need >= 100% of the bond's shares: the skim must refuse to charge at all rather than drain the bond
+        // a vault whose backing has collapsed while it still reports a spiked value converts the 10% fee into more
+        // shares than the bond holds: the skim must refuse to charge at all rather than drain the bond
         AdvVault adv = newAdv(3);
         uint256 id = createAdvBond(adv, PRINCIPAL);
-        skip(11 * 365 days);
+        skip(reg.MAX_SKIM_ELAPSED());
+        adv.simulateLoss(PRINCIPAL * 99 / 100); // honest backing is now 1% of the mark
         adv.setCtaFixed(true, 2 ** 200);
         bytes32 d = digest(id, address(adv));
         reg.skimYield(id);
         assertEq(digest(id, address(adv)), d, "feeShares >= shares: nothing charged");
         assertEq(reg.getBond(id).shares, SHARES);
-        // a shorter idle period under the same lie does charge (fee strictly below the holdings)
+        // the same lie over intact backing does charge (fee strictly below the holdings)
         AdvVault adv2 = newAdv(3);
         uint256 id2 = createAdvBond(adv2, PRINCIPAL);
-        skip(5 * 365 days);
+        skip(reg.MAX_SKIM_ELAPSED());
         adv2.setCtaFixed(true, 2 ** 200);
         reg.skimYield(id2);
         assertGt(reg.shareCredits(address(adv2), sink), 0);
@@ -933,20 +934,28 @@ contract RegistryUnitTest is AdvBase {
         assertEq(adv.balanceOf(claimant), h1 + h2);
     }
 
-    function test_skimYield_feeSharesExactlyEqualHoldings_chargesNothing() public {
-        // offset-3 vault, 1e15 shares backing 1e12 assets: convertToShares(1e12) == 1e15 exactly. After 10 years the
-        // allowance is exactly 10x the mark, so a spoofed 11x value gives y == 1e13, fee == 1e12 assets == ALL the
-        // bond's shares. Taking them would zero the bond; the skim must refuse (feeShares >= shares).
+    function test_skimYield_feeSharesAtTheHoldingsBoundary_equalChargesNothing_oneBelowCharges() public {
+        // the vault reports a spiked value and converts the fee to exactly the bond's whole position: taking it would
+        // zero the bond, so the skim must refuse (feeShares >= shares). One share fewer is charged, leaving 1 share.
         AdvVault adv = newAdv(3);
         uint256 id = createAdvBond(adv, PRINCIPAL);
-        assertEq(adv.convertToShares(PRINCIPAL), SHARES, "setup: fee in shares equals the whole position");
-        skip(10 * 365 days);
-        adv.setCtaFixed(true, PRINCIPAL + 10 * PRINCIPAL);
+        skip(reg.MAX_SKIM_ELAPSED());
+        adv.setCtaFixed(true, 2 * PRINCIPAL);
+        adv.setCtsFixed(true, SHARES);
+        uint256 snap = vm.snapshotState();
+        uint256 t = block.timestamp;
         bytes32 d = digest(id, address(adv));
         reg.skimYield(id);
         assertEq(digest(id, address(adv)), d, "nothing charged, bond intact");
         assertEq(reg.getBond(id).shares, SHARES);
         assertEq(reg.shareCredits(address(adv), sink), 0);
+
+        vm.revertToState(snap);
+        vm.warp(t);
+        adv.setCtsFixed(true, SHARES - 1);
+        reg.skimYield(id);
+        assertEq(reg.getBond(id).shares, 1, "charged: exactly one share left");
+        assertEq(reg.shareCredits(address(adv), sink), SHARES - 1);
     }
 
     function test_skimYield_newBaseExactlyAtMaxAmount_isCharged_oneMoreIsRefused() public {
@@ -1004,6 +1013,8 @@ contract RegistryUnitTest is AdvBase {
         assertTrue(reg.isChallenged(id), "UNBONDING bonds are challengeable too");
         skip(10 minutes + 24 hours - 1);
         assertTrue(reg.isChallenged(id));
+        skip(1);
+        assertTrue(reg.isChallenged(id), "a reveal is still valid at the deadline itself");
         skip(1);
         assertFalse(reg.isChallenged(id));
     }
@@ -1459,24 +1470,17 @@ contract RegistryUnitTest is AdvBase {
         reg.sweepFees(address(usd)); // unknown vault: nothing to sweep
     }
 
-    function test_sweepEth_sinkAsHunter_emits_zeroAmountOtherwise() public {
-        vm.expectRevert(IPopperRegistry.ZeroAmount.selector);
-        reg.sweepEth();
-
-        // the only way FEE_SINK accrues an ETH credit is acting as a hunter itself
+    function test_feeSinkAsHunter_pullsItsOwnEthCredit_noSweepFunctionExists() public {
+        // FEE_SINK only ever accrues an ETH credit by acting as a hunter itself; it pulls like anyone else.
         vm.deal(sink, 1 ether);
         uint256 id = createBond(PRINCIPAL);
         falsify(id, sink, PROOF, SALT);
         assertEq(reg.ethCredits(sink), 0.01 ether);
         uint256 before = sink.balance;
-        vm.expectEmit(true, false, false, true, address(reg));
-        emit IPopperRegistry.EthWithdrawn(sink, sink, 0.01 ether);
-        vm.prank(other);
-        reg.sweepEth();
+        vm.prank(sink);
+        reg.withdrawEth(sink, 0.01 ether);
         assertEq(sink.balance, before + 0.01 ether);
         assertEq(reg.ethCredits(sink), 0);
-        vm.expectRevert(IPopperRegistry.ZeroAmount.selector);
-        reg.sweepEth();
     }
 
     // ================================================================== views
@@ -1552,7 +1556,9 @@ contract RegistryUnitTest is AdvBase {
         skip(10 minutes + 24 hours - 1);
         assertTrue(reg.isChallenged(id));
         skip(1);
-        // informational flag: `now < deadline`. At now == deadline a reveal is still VALID but the flag is false.
+        // `now <= deadline`: at now == deadline a reveal is still VALID, so the flag is still true
+        assertTrue(reg.isChallenged(id));
+        skip(1);
         assertFalse(reg.isChallenged(id));
     }
 

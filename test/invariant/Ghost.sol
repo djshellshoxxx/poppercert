@@ -34,6 +34,7 @@ abstract contract Ghost is Test {
     uint256 internal constant SLASH_FEE_BPS = 300;
     uint256 internal constant YIELD_FEE_BPS = 1000;
     uint256 internal constant MAX_YIELD_BPS_PER_YEAR = 10_000;
+    uint256 internal constant MAX_SKIM_ELAPSED = 90 days;
     uint256 internal constant BPS = 10_000;
     address internal constant BURN = 0x000000000000000000000000000000000000dEaD;
 

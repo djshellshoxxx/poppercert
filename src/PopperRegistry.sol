@@ -33,6 +33,10 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
     /// @notice Fee/harvest recognise at most this much yield per year of elapsed time (D21). Anything above is
     ///         deferred (carried over), never lost: it bounds what a manipulated `convertToAssets` can extract.
     uint16 public constant MAX_YIELD_BPS_PER_YEAR = 10_000;
+    /// @notice The rate cap's elapsed time is clamped to this, so a long idle period cannot bank an allowance that a
+    ///         transient price spike could then spend in one skim (D21). Bounds a spoofed-spike fee to about
+    ///         `10% * MAX_YIELD_BPS_PER_YEAR * MAX_SKIM_ELAPSED / year` of the mark (2.5% at 100%/yr and 90 days).
+    uint40 public constant MAX_SKIM_ELAPSED = 90 days;
     /// @notice A deposit must be worth at least `assets` minus this much (plus 1 wei rounding) in the vault's own
     ///         terms; principal and SCD are booked at that realised value, not the claimed `assets` (D22).
     uint16 public constant MAX_DEPOSIT_LOSS_BPS = 100;
@@ -383,16 +387,6 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
         emit SharesWithdrawn(vault, FEE_SINK, FEE_SINK, amount);
     }
 
-    /// @inheritdoc IPopperRegistry
-    function sweepEth() external nonReentrant {
-        uint256 amount = ethCredits[FEE_SINK];
-        if (amount == 0) revert ZeroAmount();
-        ethCredits[FEE_SINK] = 0;
-        (bool sent,) = FEE_SINK.call{value: amount}("");
-        if (!sent) revert EthTransferFailed();
-        emit EthWithdrawn(FEE_SINK, FEE_SINK, amount);
-    }
-
     /*//////////////////////////////////////////////////////////////
                                   VIEWS
     //////////////////////////////////////////////////////////////*/
@@ -437,7 +431,7 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
     function isChallenged(uint256 bondId) external view returns (bool) {
         Bond storage b = _bonds[bondId];
         BondState st = b.state;
-        return (st == BondState.ACTIVE || st == BondState.UNBONDING) && block.timestamp < b.challengeDeadline;
+        return (st == BondState.ACTIVE || st == BondState.UNBONDING) && block.timestamp <= b.challengeDeadline;
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -495,7 +489,8 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
     function _sendShares(address vault, address to, uint256 amount) private {
         uint256 before_ = IERC20(vault).balanceOf(address(this));
         IERC20(vault).safeTransfer(to, amount);
-        if (before_ - IERC20(vault).balanceOf(address(this)) != amount) revert ShareAccountingMismatch();
+        uint256 after_ = IERC20(vault).balanceOf(address(this));
+        if (after_ > before_ || before_ - after_ != amount) revert ShareAccountingMismatch();
     }
 
     /// @dev Pull `assets` from msg.sender, deposit into the bond's vault, credit *measured* shares (never trusted
@@ -523,8 +518,8 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
         (bool ok, uint256 value) =
             _vaultUint(address(vault), abi.encodeCall(IERC4626.convertToAssets, (received)));
         if (!ok) revert VaultCallFailed();
+        if (value > MAX_AMOUNT || received > MAX_AMOUNT) revert AmountTooLarge(); // before any arithmetic on `value`
         if (value + assets / 100 + 1 < assets) revert DepositLossTooHigh(); // MAX_DEPOSIT_LOSS_BPS == 100 (1%)
-        if (value > MAX_AMOUNT || received > MAX_AMOUNT) revert AmountTooLarge();
 
         uint256 newShares = b.shares + received;
         uint256 newPrincipal = b.principalAssets + value;
@@ -553,8 +548,9 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
         if (cur <= base) return true; // no yield, or drawdown: no fee
 
         uint256 y = cur - base;
-        uint256 cap =
-            Math.mulDiv(base, uint256(MAX_YIELD_BPS_PER_YEAR) * (block.timestamp - b.lastSkimAt), BPS * YEAR);
+        uint256 dt = block.timestamp - b.lastSkimAt;
+        if (dt > MAX_SKIM_ELAPSED) dt = MAX_SKIM_ELAPSED; // idle time cannot bank an unbounded allowance (D21)
+        uint256 cap = Math.mulDiv(base, uint256(MAX_YIELD_BPS_PER_YEAR) * dt, BPS * YEAR);
         if (y > cap) y = cap;
         uint256 feeAssets = Math.mulDiv(y, YIELD_FEE_BPS, BPS);
         if (feeAssets == 0) return true;

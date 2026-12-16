@@ -183,8 +183,8 @@ A6 (which may change A7), then the docs and client items.
 - **Target:** constructor immutable `FEE_SINK` (contract lines 61, 78 to 89); SPEC 4.1; SPEC 5.8 "fee and treasury flows".
 - **Proposed change:** make the decision explicit before deployment. If the owner ever wants a share of the 10 percent
   yield skim and 3 percent slash fee to fund a canary or hunt treasury (A18), `FEE_SINK` must be a splitter contract
-  from day one, because it cannot be changed. No core code changes: `sweepFees` pushes shares and `sweepEth` pushes ETH
-  to the address with a plain call, so a splitter must accept both. Include in the deploy dry run a test against the
+  from day one, because it cannot be changed. No core code changes: `sweepFees` pushes shares to the address with a plain
+  transfer, so a splitter must accept the vault share tokens; forfeited commit deposits are burned, so no ETH flows to it. Include in the deploy dry run a test against the
   chosen sink.
 - **Layer / urgency:** core-immutable (deployment parameter, no code) / before-any-deploy.
 - **Rationale:** 08 section 5.5 rank 7 (at SPEC 4.2's 550 thousand USD per year at 100 million USD bonded, a 20 percent

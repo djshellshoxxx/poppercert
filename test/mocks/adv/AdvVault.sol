@@ -35,6 +35,8 @@ contract AdvVault is SimpleERC20, ReentrancyProbe, Misbehave {
     bool public ctaFixedOn; // convertToAssets ignores its input and returns `ctaFixed`
     uint256 public ctaFixed;
     uint256 public ctaFailBelow; // convertToAssets(x) misbehaves (per `failMode`) for x < this, regardless of mask
+    bool public ctsFixedOn; // convertToShares ignores its input and returns `ctsFixed`
+    uint256 public ctsFixed;
 
     // --- deposit knobs ---
     uint16 public entryFeeBps; // fee skimmed to `feeTreasury`; shares are minted for `assets - fee`
@@ -79,6 +81,11 @@ contract AdvVault is SimpleERC20, ReentrancyProbe, Misbehave {
     function setCtaFixed(bool on, uint256 v) external {
         ctaFixedOn = on;
         ctaFixed = v;
+    }
+
+    function setCtsFixed(bool on, uint256 v) external {
+        ctsFixedOn = on;
+        ctsFixed = v;
     }
 
     function setEntryFeeBps(uint16 v) external {
@@ -136,6 +143,7 @@ contract AdvVault is SimpleERC20, ReentrancyProbe, Misbehave {
 
     function convertToShares(uint256 assets) public view returns (uint256) {
         if (failMask & BIT_CTS != 0) _misbehave(failMode);
+        if (ctsFixedOn) return ctsFixed;
         return Math.mulDiv(assets, totalSupply + _virtualShares, totalAssets() + 1);
     }
 
