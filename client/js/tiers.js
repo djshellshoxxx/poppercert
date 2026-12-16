@@ -3,7 +3,7 @@
 // Licence: MIT.
 
 import { isHexN } from './bytes.js';
-import { isAddress } from './address.js';
+import { parseAddress } from './address.js';
 
 /** Thrown when tiers.json is malformed. Callers fail closed (treat everything as unknown). */
 export class TiersError extends Error {
@@ -13,7 +13,10 @@ export class TiersError extends Error {
   }
 }
 
-export const EMPTY_TIERS = Object.freeze({ version: 1, registries: [], verifiers: [], vaults: [] });
+export const EMPTY_TIERS = Object.freeze({ version: 1, registries: [], verifiers: [], vaults: [], rpcs: [], warnings: [] });
+
+/** How the client decodes claimParams for a verifier (js/claims.js). tiers.json is NON-AUTHORITATIVE: this only picks a decoder. */
+export const CLAIM_KINDS = Object.freeze(['canary', 'keyCompromise', 'signedRelease', 'onChainInvariant']);
 
 export const MSG = Object.freeze({
   UNKNOWN_REGISTRY: 'UNKNOWN REGISTRY BYTECODE - NOT THE CANONICAL IMMUTABLE DEPLOYMENT',
@@ -23,6 +26,9 @@ export const MSG = Object.freeze({
   NO_VAULT_CODE: 'NO CODE AT VAULT ADDRESS - COLLATERAL IS NOT HELD BY A CONTRACT',
   NO_REGISTRY_CODE: 'NO CODE AT REGISTRY ADDRESS - WRONG ADDRESS OR WRONG CHAIN',
   VERIFIER_CHANGED: 'VERIFIER CODE CHANGED SINCE BOND CREATION',
+  CODE_UNAVAILABLE: 'CODE UNAVAILABLE - the RPC did not return the code (network or RPC error); retry. Nothing is trusted until it loads.',
+  VERIFIER_CODE_UNAVAILABLE: 'VERIFIER CODE UNAVAILABLE - the RPC did not return the verifier code (network or RPC error); retry',
+  VAULT_CODE_UNAVAILABLE: 'VAULT CODE UNAVAILABLE - the RPC did not return the vault code (network or RPC error); retry',
 });
 
 function str(o, k, max = 200) {
@@ -56,8 +62,9 @@ function addr(o, k, required) {
     if (required) throw new TiersError(`field "${k}" is required`);
     return null;
   }
-  if (!isAddress(o[k])) throw new TiersError(`field "${k}" must be an address`);
-  return o[k].toLowerCase();
+  const pa = parseAddress(o[k]);
+  if (!pa.ok) throw new TiersError(`field "${k}": ${pa.error}`);
+  return pa.address;
 }
 
 function list(obj, key) {
@@ -69,22 +76,69 @@ function list(obj, key) {
   });
 }
 
-/** Validate and normalise a parsed tiers.json. Throws TiersError. */
+function optString(o, k, max) {
+  if (o[k] === undefined) return null;
+  if (typeof o[k] !== 'string' || o[k].length === 0 || o[k].length > max) throw new TiersError(`field "${k}" must be a non-empty string of at most ${max} characters`);
+  return o[k];
+}
+
+function optFlag(o, k) {
+  if (o[k] === undefined) return false;
+  if (typeof o[k] !== 'boolean') throw new TiersError(`field "${k}" must be a boolean`);
+  return o[k];
+}
+
+function origin(o, k) {
+  let u;
+  try {
+    u = new URL(str(o, k, 200));
+  } catch (_) {
+    throw new TiersError(`field "${k}" must be a URL origin`);
+  }
+  const loop = u.hostname === 'localhost' || u.hostname === '127.0.0.1';
+  if (u.protocol !== 'https:' && !(u.protocol === 'http:' && loop)) throw new TiersError(`field "${k}" must be https (http only for localhost)`);
+  if (u.username || u.password || (u.pathname !== '/' && u.pathname !== '') || u.search || u.hash) throw new TiersError(`field "${k}" must be an origin only (scheme, host, port; no path, query or credentials)`);
+  return u.origin;
+}
+
+/**
+ * Validate and normalise a parsed tiers.json. Throws TiersError on malformed entries (fail closed).
+ * Registry entries MUST pin both `chainId` and `address` (a codehash alone also matches an attacker's copy of the same
+ * bytecode deployed elsewhere, because the runtime code embeds only constructor immutables). An entry missing either
+ * pin is IGNORED and reported in `warnings`, which the UI shows (and logs to the console).
+ * Verifier entries may carry `insiderProvable`, `flipContestable`, `claimKind` and a `tier` label; `rpcs[]` is an
+ * optional allow-list of RPC origins.
+ */
 export function parseTiers(obj) {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new TiersError('tiers must be an object');
   if (obj.version !== 1) throw new TiersError('unsupported tiers version');
+  const warnings = [];
   const base = (e) => ({ name: str(e, 'name', 80), source: str(e, 'source'), audited: optBool(e, 'audited') });
-  return {
-    version: 1,
-    registries: list(obj, 'registries').map((e) => ({
+  const registries = [];
+  for (const e of list(obj, 'registries')) {
+    const entry = { ...base(e), codehash: hash32(e, 'codehash'), chainId: chain(e, 'chainId', false), address: addr(e, 'address', false) };
+    if (entry.chainId === null || entry.address === null) {
+      const missing = [entry.chainId === null ? 'chainId' : null, entry.address === null ? 'address' : null].filter(Boolean).join(' and ');
+      warnings.push(`tiers.json: registry entry "${e.name}" ignored: ${missing} not pinned. Registry entries must pin chainId and address, otherwise any deployment of the same bytecode would match.`);
+      continue;
+    }
+    registries.push(entry);
+  }
+  const verifiers = list(obj, 'verifiers').map((e) => {
+    const claimKind = optString(e, 'claimKind', 40);
+    if (claimKind !== null && !CLAIM_KINDS.includes(claimKind)) throw new TiersError(`field "claimKind" must be one of ${CLAIM_KINDS.join(', ')}`);
+    return {
       ...base(e),
       codehash: hash32(e, 'codehash'),
-      chainId: chain(e, 'chainId', false),
-      address: addr(e, 'address', false),
-    })),
-    verifiers: list(obj, 'verifiers').map((e) => ({ ...base(e), codehash: hash32(e, 'codehash') })),
-    vaults: list(obj, 'vaults').map((e) => ({ ...base(e), chainId: chain(e, 'chainId', true), address: addr(e, 'address', true) })),
-  };
+      tier: optString(e, 'tier', 120),
+      insiderProvable: optFlag(e, 'insiderProvable'),
+      flipContestable: optFlag(e, 'flipContestable'),
+      claimKind,
+    };
+  });
+  const vaults = list(obj, 'vaults').map((e) => ({ ...base(e), chainId: chain(e, 'chainId', true), address: addr(e, 'address', true) }));
+  const rpcs = obj.rpcs === undefined ? [] : list(obj, 'rpcs').map((e) => ({ name: str(e, 'name', 80), origin: origin(e, 'origin'), chainId: chain(e, 'chainId', false) }));
+  return { version: 1, registries, verifiers, vaults, rpcs, warnings };
 }
 
 /** Fetch + validate tiers.json from the same origin. Never throws: returns {tiers, error}. */
@@ -94,7 +148,9 @@ export async function loadTiers(url = 'tiers.json', fetchImpl = globalThis.fetch
     if (!res.ok) throw new TiersError('HTTP ' + res.status);
     const text = await res.text();
     if (text.length > 1_000_000) throw new TiersError('tiers.json too large');
-    return { tiers: parseTiers(JSON.parse(text)), error: null };
+    const tiers = parseTiers(JSON.parse(text));
+    for (const w of tiers.warnings) if (typeof console !== 'undefined' && console.warn) console.warn(w);
+    return { tiers, error: null };
   } catch (e) {
     return { tiers: EMPTY_TIERS, error: 'Could not load tiers.json (' + (e && e.message ? e.message : e) + '); everything will be shown as UNKNOWN.' };
   }
@@ -102,14 +158,18 @@ export async function loadTiers(url = 'tiers.json', fetchImpl = globalThis.fetch
 
 const big = (v) => (typeof v === 'bigint' ? v : BigInt(v));
 
-/** Registry match: codehash must equal; chainId / address must also equal when the entry pins them. */
+/** Registry match: codehash, chainId AND address must all equal (entries are always pinned; see parseTiers). */
 export function classifyRegistry(tiers, { chainId, address, codehash }) {
   const h = String(codehash).toLowerCase();
   const entry = tiers.registries.find(
     (e) =>
       e.codehash === h &&
-      (e.chainId === null || (chainId !== null && chainId !== undefined && e.chainId === big(chainId))) &&
-      (e.address === null || e.address === String(address).toLowerCase()),
+      e.chainId !== null &&
+      e.address !== null &&
+      chainId !== null &&
+      chainId !== undefined &&
+      e.chainId === big(chainId) &&
+      e.address === String(address).toLowerCase(),
   );
   return { known: !!entry, entry: entry || null };
 }
@@ -126,4 +186,21 @@ export function classifyVault(tiers, chainId, address) {
   const a = String(address).toLowerCase();
   const entry = tiers.vaults.find((e) => e.address === a && chainId !== null && chainId !== undefined && e.chainId === big(chainId));
   return { known: !!entry, entry: entry || null };
+}
+
+/**
+ * RPC allow-list match. `restricted` is false when tiers.json lists no RPCs (the feature is opt-in): nothing is flagged.
+ * With a non-empty list, any other RPC origin is "not listed" and the UI marks it amber.
+ */
+export function classifyRpc(tiers, url, chainId) {
+  const list = tiers.rpcs || [];
+  if (list.length === 0) return { restricted: false, listed: false, entry: null };
+  let o;
+  try {
+    o = new URL(url).origin;
+  } catch (_) {
+    return { restricted: true, listed: false, entry: null };
+  }
+  const entry = list.find((e) => e.origin === o && (e.chainId === null || (chainId !== null && chainId !== undefined && e.chainId === big(chainId))));
+  return { restricted: true, listed: !!entry, entry: entry || null };
 }

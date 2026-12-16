@@ -65,6 +65,10 @@ export const REGISTRY_ABI = [
             "type": "uint40"
           },
           {
+            "name": "lastSkimAt",
+            "type": "uint40"
+          },
+          {
             "name": "trancheBps",
             "type": "uint16"
           },
@@ -77,7 +81,7 @@ export const REGISTRY_ABI = [
             "type": "address"
           },
           {
-            "name": "trancheRecipient",
+            "name": "asset",
             "type": "address"
           },
           {
@@ -278,7 +282,17 @@ export const REGISTRY_ABI = [
 export const REGISTRY_ERRORS = [
   {
     "type": "error",
+    "name": "AmountTooLarge",
+    "inputs": []
+  },
+  {
+    "type": "error",
     "name": "AssetIsVault",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "AssetMismatch",
     "inputs": []
   },
   {
@@ -313,12 +327,27 @@ export const REGISTRY_ERRORS = [
   },
   {
     "type": "error",
+    "name": "DelegatedVerifier",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "DepositLossTooHigh",
+    "inputs": []
+  },
+  {
+    "type": "error",
     "name": "EthTransferFailed",
     "inputs": []
   },
   {
     "type": "error",
     "name": "InsufficientCredit",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "InsufficientGas",
     "inputs": []
   },
   {
@@ -380,6 +409,11 @@ export const REGISTRY_ERRORS = [
         "type": "address"
       }
     ]
+  },
+  {
+    "type": "error",
+    "name": "ShareAccountingMismatch",
+    "inputs": []
   },
   {
     "type": "error",
@@ -472,5 +506,26 @@ export const TOKEN_ABI = [
       }
     ],
     "stateMutability": "view"
+  },
+];
+
+// validateClaim(bytes) is identical in all four Phase-1 verifiers (checked by the generator).
+export const VERIFIER_ABI = [
+  {
+    "type": "function",
+    "name": "validateClaim",
+    "inputs": [
+      {
+        "name": "claimParams",
+        "type": "bytes"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "bool"
+      }
+    ],
+    "stateMutability": "pure"
   },
 ];

@@ -3,8 +3,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   formatUnits, formatAmount, formatRatio, compactUnits, formatCapitalDays, formatPercent, formatDays, formatDuration,
-  formatTimestamp, sanitizeText, shortHex, parseBondId, validDecimals, rawUnits, MAX_DECIMALS,
+  formatTimestamp, sanitizeText, sanitizeLine, safeSymbol, shortHex, parseBondId, validDecimals, rawUnits, MAX_DECIMALS,
 } from '../js/format.js';
+import { amountText, rawAmountText, redactRpcUrl, rpcHostLabel } from '../js/display.js';
 
 test('formatUnits basic, grouping, trailing zeros', () => {
   assert.equal(formatUnits(1_000_000n, 6), '1');
@@ -49,12 +50,14 @@ test('absurd decimals are rejected, not computed', () => {
   assert.equal(formatUnits(5, 6), '?'); // Number amounts are refused
 });
 
-test('formatAmount: symbol sanitised, raw fallback when decimals missing', () => {
+test('formatAmount: only an allow-listed symbol is shown; raw fallback when decimals missing', () => {
   assert.equal(formatAmount(2_500_000n, 6, 'USDC'), '2.5 USDC');
   assert.equal(formatAmount(2_500_000n, 6, null), '2.5');
   assert.match(formatAmount(2_500_000n, null, 'X'), /^2500000 raw units \(decimals unavailable\) of X$/);
   assert.match(formatAmount(1n, 200, 'X'), /raw units/);
-  assert.equal(formatAmount(1_000_000n, 6, 'A‮B\nC'), '1 A�B�C');
+  // a hostile symbol is dropped entirely (the caller shows the asset address instead), never "cleaned up" into a lookalike
+  assert.equal(formatAmount(1_000_000n, 6, 'A\u202eB\nC'), '1');
+  assert.equal(formatAmount(1_000_000n, 6, 'US\u3164DC'), '1');
 });
 
 test('formatRatio edge cases', () => {
@@ -110,6 +113,79 @@ test('sanitizeText strips controls, bidi, zero-width; caps length', () => {
   assert.equal(sanitizeText('x'.repeat(100), 10), 'x'.repeat(10) + '…');
   assert.equal(sanitizeText(undefined), '');
   assert.equal(sanitizeText('<img src=x onerror=alert(1)>'), '<img src=x onerror=alert(1)>'); // text, not markup
+});
+
+test('sanitizeText: invisible and confusable characters are neutralised (finding 2)', () => {
+  const R = '\ufffd';
+  // Hangul fillers, halfwidth filler, Braille blank, CGJ, variation selectors, Mongolian FVS, Khmer inherent vowels
+  for (const ch of ['\u3164', '\u115f', '\u1160', '\uffa0', '\u2800', '\u034f', '\ufe00', '\ufe0f', '\u180b', '\u180c', '\u180d', '\u17b4', '\u17b5']) {
+    assert.equal(sanitizeText('a' + ch + 'b'), 'a' + R + 'b', 'U+' + ch.codePointAt(0).toString(16));
+  }
+  // tag characters and supplementary variation selectors (astral)
+  assert.equal(sanitizeText('a\u{e0041}\u{e007f}b\u{e0100}c'), 'a' + R + R + 'b' + R + 'c');
+  // exotic spaces: NBSP, en/em space, ideographic space, narrow NBSP, Ogham space; a plain space stays
+  for (const ch of ['\u00a0', '\u2002', '\u2003', '\u3000', '\u202f', '\u1680', '\u2028', '\u2029']) assert.equal(sanitizeText('a' + ch + 'b'), 'a' + R + 'b', 'U+' + ch.codePointAt(0).toString(16));
+  assert.equal(sanitizeText('a b'), 'a b');
+  // combining marks (zalgo)
+  assert.equal(sanitizeText('e\u0301\u0302\u0303'), 'e' + R + R + R);
+  // length is counted in CODE POINTS: an emoji is one unit and a surrogate pair is never split
+  assert.equal(sanitizeText('\u{1F600}'.repeat(5), 3), '\u{1F600}\u{1F600}\u{1F600}\u2026');
+  const cut = sanitizeText('a\u{1F600}b', 2);
+  assert.equal(cut, 'a\u{1F600}\u2026');
+  assert.ok(!/[\ud800-\udbff](?![\udc00-\udfff])/.test(cut));
+  // lone surrogates (invalid UTF-16) are replaced, not passed through
+  assert.equal(sanitizeText('a\ud800b'), 'a' + R + 'b');
+  // ascii mode: look-alike letters become visible escapes and still count against the cap
+  assert.equal(sanitizeText('USD\u0421', 32, { ascii: true }), 'USD\\u{421}');
+  assert.equal(sanitizeText('\u0421'.repeat(10), 20, { ascii: true }).endsWith('\u2026'), true);
+  assert.ok(sanitizeText('\u0421'.repeat(10), 20, { ascii: true }).length <= 21);
+  assert.equal(sanitizeLine('x\r\nError: forged\u202e\tok'), 'x Error: forged' + R + ' ok');
+});
+
+test('safeSymbol: allow-list /^[A-Za-z0-9._-]{1,12}$/ on the NFKC form (finding 2 repro strings)', () => {
+  assert.equal(safeSymbol('USDC'), 'USDC');
+  assert.equal(safeSymbol('mUSD'), 'mUSD');
+  assert.equal(safeSymbol('stETH-2.0_x'), 'stETH-2.0_x');
+  assert.equal(safeSymbol('\uff35\uff33\uff24\uff23'), 'USDC', 'fullwidth letters normalise to plain ASCII, and the ASCII form is what is shown');
+  assert.equal(safeSymbol('US\u3164DC'), null, 'Hangul filler');
+  assert.equal(safeSymbol('USD\u0421'), null, 'Cyrillic capital Es looks like Latin C');
+  assert.equal(safeSymbol('\u0423SDC'), null, 'Cyrillic U');
+  assert.equal(safeSymbol('U\u0336S\u0337D\u0338C\u0334\u0301\u0302\u0303'), null, 'zalgo / combining marks');
+  assert.equal(safeSymbol('US DC'), null, 'space');
+  assert.equal(safeSymbol('USDC\n'), null, 'newline');
+  assert.equal(safeSymbol('US\u200bDC'), null, 'zero width space');
+  assert.equal(safeSymbol('A\u202eB'), null, 'bidi override');
+  assert.equal(safeSymbol('<img src=x>'), null);
+  assert.equal(safeSymbol('ABCDEFGHIJKLM'), null, '13 characters');
+  assert.equal(safeSymbol('ABCDEFGHIJKL'), 'ABCDEFGHIJKL', '12 characters');
+  assert.equal(safeSymbol(''), null);
+  assert.equal(safeSymbol('x'.repeat(100000)), null, 'huge input is rejected before normalising');
+  assert.equal(safeSymbol(undefined), null);
+  assert.equal(safeSymbol(5), null);
+});
+
+test('amountText: asset address next to every amount unless the vault is listed; raw units when decimals missing', () => {
+  const asset = '0x' + '12'.repeat(20);
+  const tok = { asset, decimals: 6, symbol: 'USDC' };
+  assert.equal(amountText(tok, 2_500_000n, true), '2.5 USDC');
+  assert.equal(amountText(tok, 2_500_000n, false), '2.5 USDC [asset 0x1212...1212]');
+  assert.equal(amountText({ asset, decimals: 6, symbol: null }, 2_500_000n, true), '2.5 0x1212...1212');
+  assert.equal(amountText({ asset, decimals: null, symbol: 'USDC' }, 5n, false), '5 raw units of 0x1212...1212 (decimals unavailable)');
+  assert.equal(amountText(undefined, 5n, false), '5 raw units of unknown asset (decimals unavailable)');
+  assert.equal(rawAmountText(tok, 2_500_000n), '2500000 raw units of 0x1212...1212');
+  assert.ok(!amountText(tok, 1n, false).includes('\u202e'));
+});
+
+test('redactRpcUrl hides path, query and fragment (API keys live there)', () => {
+  assert.equal(redactRpcUrl('https://mainnet.example/v3/SECRETKEY'), 'https://mainnet.example/...');
+  assert.equal(redactRpcUrl('https://rpc.example/?apikey=SECRET'), 'https://rpc.example/...');
+  assert.equal(redactRpcUrl('https://rpc.example:8443'), 'https://rpc.example:8443');
+  assert.equal(redactRpcUrl('http://127.0.0.1:8545/'), 'http://127.0.0.1:8545');
+  assert.equal(redactRpcUrl('not a url'), '(invalid RPC URL)');
+  for (const u of ['https://mainnet.example/v3/SECRETKEY', 'https://rpc.example/?apikey=SECRET#SECRET']) {
+    assert.ok(!/SECRET/.test(redactRpcUrl(u)) && !/SECRET/.test(rpcHostLabel(u)));
+  }
+  assert.equal(rpcHostLabel('https://rpc.example:8443/x'), 'rpc.example:8443');
 });
 
 test('misc helpers', () => {

@@ -51,10 +51,14 @@ export function formatUnits(value, decimals, maxFrac = 6, mode = 'round') {
   return formatRatio(value, 10n ** BigInt(decimals), Math.min(maxFrac, 18), mode);
 }
 
-/** Amount with symbol, e.g. "1,234.5 mUSD"; falls back to raw units when decimals are unusable. */
+/**
+ * Amount with symbol, e.g. "1,234.5 mUSD"; falls back to raw units when decimals are unusable. The symbol is shown
+ * only if it passes {@link safeSymbol}; the caller adds the asset address (see display.js).
+ */
 export function formatAmount(value, decimals, symbol, maxFrac = 6) {
   if (typeof value !== 'bigint') return '?';
-  const sym = symbol ? ' ' + sanitizeText(symbol, 24) : '';
+  const ss = safeSymbol(symbol);
+  const sym = ss ? ' ' + ss : '';
   if (!validDecimals(decimals)) return rawUnits(value) + ' raw units (decimals unavailable)' + (sym ? ' of' + sym : '');
   return formatUnits(value, decimals, maxFrac) + sym;
 }
@@ -131,27 +135,69 @@ export function formatNative(wei) {
   return formatUnits(wei, 18, 6) + ' (native token)';
 }
 
-// Ranges (inclusive code points) of characters that are never legitimate in a token symbol: C0/C1 controls, soft
-// hyphen, Arabic letter mark, Mongolian vowel separator, zero-width and bidi format characters, line/paragraph
-// separators, word joiner and invisible operators, BOM, interlinear annotation.
-const UNSAFE_RANGES = [
-  [0x0000, 0x001f], [0x007f, 0x009f], [0x00ad, 0x00ad], [0x061c, 0x061c], [0x180e, 0x180e],
-  [0x200b, 0x200f], [0x2028, 0x202e], [0x2060, 0x206f], [0xfeff, 0xfeff], [0xfff9, 0xfffb],
-];
-const UNSAFE_TEXT = new RegExp(
-  '[' + UNSAFE_RANGES.map(([a, b]) => String.fromCharCode(a) + '-' + String.fromCharCode(b)).join('') + ']',
-  'g',
-);
+// Characters that are never legitimate in text taken from the chain or an RPC. Everything here is rendered as U+FFFD:
+//   \p{Cc} controls (incl. newlines, tabs, C1)        \p{Cf} format characters (zero-width, bidi marks and overrides,
+//   \p{Cs} lone surrogates, \p{Co} private use,        invisible operators, BOM, soft hyphen, tag characters)
+//   \p{Cn} unassigned, \p{Zl}/\p{Zp} line/paragraph separators, every space except U+0020 (\p{Zs}),
+//   \p{Mn}/\p{Me} combining marks (zalgo, variation selectors U+FE00-FE0F / U+E0100-E01EF, U+034F, U+180B-180D, U+17B4/5),
+// plus the "blank" letters that render as nothing: Hangul fillers U+115F, U+1160, U+3164, U+FFA0 and Braille blank
+// U+2800. Property escapes follow the engine's Unicode version; the explicit list pins the ones that matter most.
+const UNSAFE_CHAR =
+  /^(?:[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Zl}\p{Zp}\p{Mn}\p{Me}ᅟᅠㅤﾠ⠀͏឴឵᠋-᠏]|(?! )\p{Zs})$/u;
 
 /**
- * Neutralise attacker-controlled text for display: control characters, bidi overrides and zero-width characters
- * become U+FFFD, and the length is capped. (textContent already prevents markup injection; this prevents
- * visual spoofing.)
+ * Neutralise attacker-controlled text for display. Invisible, control, bidi, combining and exotic-space characters
+ * become U+FFFD. The length cap counts CODE POINTS (never splits a surrogate pair); an ellipsis marks truncation.
+ * With `{ ascii: true }` every remaining non-ASCII character is shown as a visible \u{hex} escape (counted at its escaped
+ * length, so the output stays within `maxLen`), which also defeats look-alike letters (use it for revert reasons and RPC
+ * error text, which have no business being non-ASCII).
+ * textContent already prevents markup injection; this prevents visual spoofing.
  */
-export function sanitizeText(s, maxLen = 32) {
+export function sanitizeText(s, maxLen = 32, opts = {}) {
   const str = typeof s === 'string' ? s : '';
-  const clean = str.replace(UNSAFE_TEXT, '�');
-  return clean.length > maxLen ? clean.slice(0, maxLen) + '…' : clean;
+  const ascii = !!(opts && opts.ascii);
+  let out = '';
+  let n = 0; // OUTPUT code points so far (an escape such as \u{421} counts as its own length)
+  for (const ch of str) {
+    let piece = ch;
+    let width = 1;
+    if (UNSAFE_CHAR.test(ch)) piece = '�';
+    else if (ascii && ch.codePointAt(0) > 0x7e) {
+      piece = '\\u{' + ch.codePointAt(0).toString(16) + '}';
+      width = piece.length;
+    }
+    if (n + width > maxLen) return out + '…';
+    out += piece;
+    n += width;
+  }
+  return out;
+}
+
+/**
+ * One-line variant for revert reasons and RPC messages: every run of line breaks / tabs / vertical whitespace becomes a
+ * single space BEFORE sanitising, so attacker text can never start a new line (no forged "Error:" prefixes), and the
+ * result is ASCII-only unless `opts.ascii === false`.
+ */
+export function sanitizeLine(s, maxLen = 120, opts = { ascii: true }) {
+  let str = typeof s === 'string' ? s : '';
+  if (str.length > maxLen * 8) str = str.slice(0, maxLen * 8);
+  return sanitizeText(str.replace(/[\r\n\t\v\f\u0085\u2028\u2029]+/g, ' '), maxLen, opts);
+}
+
+/** Longest token symbol accepted for display. */
+export const MAX_SYMBOL = 12;
+const SYMBOL_RE = /^[A-Za-z0-9._-]{1,12}$/;
+
+/**
+ * Token symbol allow-list. The NFKC form of the symbol must match /^[A-Za-z0-9._-]{1,12}$/; the NFKC (plain ASCII)
+ * form is returned. Anything else (Hangul filler, zalgo, Cyrillic or other look-alike letters, markup, whitespace,
+ * over-long text) returns null and the caller shows the asset address instead. A symbol is never trusted for
+ * identity, only used as a label next to the asset address.
+ */
+export function safeSymbol(raw) {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 64) return null;
+  const n = raw.normalize('NFKC');
+  return SYMBOL_RE.test(n) ? n : null;
 }
 
 /** Shorten a hex string to 0xabcd...1234. */

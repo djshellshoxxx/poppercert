@@ -2,7 +2,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { parseTiers, loadTiers, classifyRegistry, classifyVerifier, classifyVault, TiersError, EMPTY_TIERS, MSG } from '../js/tiers.js';
+import { parseTiers, loadTiers, classifyRegistry, classifyVerifier, classifyVault, classifyRpc, TiersError, EMPTY_TIERS, MSG } from '../js/tiers.js';
+import { toChecksumAddress } from '../js/address.js';
 import { assessRegistry, assessBond } from '../js/assess.js';
 import { STATE } from '../js/metrics.js';
 
@@ -75,6 +76,81 @@ const code = (hash, size = 100) => ({ hash, size });
 const bond = (o = {}) => ({ state: STATE.ACTIVE, vault: A2, verifier: A1, verifierCodehash: H2, ...o });
 const metrics = (o = {}) => ({ liveKnown: true, drawdownBps: null, ...o });
 
+test('registry tier entries MUST pin chainId and address: unpinned entries are ignored with a visible warning (finding 6)', () => {
+  const mk = (extra) => ({ version: 1, registries: [{ name: 'Loose registry', codehash: H1, source: 'https://example.invalid/r', audited: false, ...extra }], verifiers: [], vaults: [] });
+  for (const extra of [{}, { chainId: 8453 }, { address: A1 }]) {
+    const t = parseTiers(mk(extra));
+    assert.equal(t.registries.length, 0, 'ignored: ' + JSON.stringify(extra));
+    assert.equal(t.warnings.length, 1);
+    assert.match(t.warnings[0], /registry entry "Loose registry" ignored: .* not pinned/);
+  }
+  assert.match(parseTiers(mk({})).warnings[0], /chainId and address not pinned/);
+  assert.match(parseTiers(mk({ chainId: 8453 })).warnings[0], /address not pinned/);
+  assert.match(parseTiers(mk({ address: A1 })).warnings[0], /chainId not pinned/);
+  // an unpinned entry never classifies as known, even when the codehash is exactly right
+  const t = parseTiers(mk({}));
+  assert.equal(classifyRegistry(t, { chainId: 8453n, address: A1, codehash: H1 }).known, false);
+  const ra = assessRegistry(t, { chainId: 8453n, address: A1, code: code(H1) });
+  assert.equal(ra.known, false);
+  assert.equal(ra.flags[0].code, 'UNKNOWN_REGISTRY');
+  // a pinned entry is fine and produces no warning
+  assert.equal(parseTiers(mk({ chainId: 8453, address: A1 })).warnings.length, 0);
+  assert.equal(tiers.warnings.length, 0);
+  // present-but-malformed pins are still a hard error (fail closed), not a silent skip
+  assert.throws(() => parseTiers(mk({ chainId: 8453, address: '0x12' })), TiersError);
+  assert.throws(() => parseTiers(mk({ chainId: -1, address: A1 })), TiersError);
+});
+
+test('loadTiers surfaces the unpinned-registry warning to the UI and to the console', async () => {
+  const body = JSON.stringify({ version: 1, registries: [{ name: 'Loose', codehash: H1, source: 's', audited: false }], verifiers: [], vaults: [] });
+  const seen = [];
+  const orig = console.warn;
+  console.warn = (m) => seen.push(m);
+  try {
+    const r = await loadTiers('tiers.json', async () => new Response(body));
+    assert.equal(r.error, null);
+    assert.equal(r.tiers.warnings.length, 1);
+    assert.equal(seen.length, 1);
+    assert.match(seen[0], /Loose/);
+  } finally {
+    console.warn = orig;
+  }
+});
+
+test('tiers: address entries enforce EIP-55 (mixed-case with a bad checksum is a typo or a forgery)', () => {
+  const good = toChecksumAddress(A2.replace('bb', 'ab'));
+  const base = (a) => ({ version: 1, registries: [], verifiers: [], vaults: [{ name: 'V', chainId: 1, address: a, source: 's', audited: false }] });
+  assert.equal(parseTiers(base(good)).vaults[0].address, good.toLowerCase());
+  assert.equal(parseTiers(base(good.toLowerCase())).vaults[0].address, good.toLowerCase());
+  const flipped = good.slice(0, 5) + (good[5] === good[5].toUpperCase() ? good[5].toLowerCase() : good[5].toUpperCase()) + good.slice(6);
+  assert.notEqual(flipped, good);
+  if (/[a-f]/i.test(good[5])) assert.throws(() => parseTiers(base(flipped)), TiersError);
+});
+
+test('verifier entries: insiderProvable / flipContestable / claimKind / tier are validated; rpcs[] allow-list', () => {
+  const v = (extra) => ({ version: 1, registries: [], vaults: [], verifiers: [{ name: 'C', codehash: H2, source: 's', audited: false, ...extra }] });
+  const e = parseTiers(v({ insiderProvable: true, flipContestable: false, claimKind: 'canary', tier: 'Phase 1' })).verifiers[0];
+  assert.deepEqual([e.insiderProvable, e.flipContestable, e.claimKind, e.tier], [true, false, 'canary', 'Phase 1']);
+  const d = parseTiers(v({})).verifiers[0];
+  assert.deepEqual([d.insiderProvable, d.flipContestable, d.claimKind, d.tier], [false, false, null, null]);
+  for (const bad of [{ insiderProvable: 'yes' }, { flipContestable: 1 }, { claimKind: 'rm -rf' }, { tier: '' }, { tier: 5 }]) assert.throws(() => parseTiers(v(bad)), TiersError, JSON.stringify(bad));
+  const rp = (rpcs) => parseTiers({ version: 1, registries: [], verifiers: [], vaults: [], rpcs });
+  const t = rp([{ name: 'Base public', origin: 'https://mainnet.base.org', chainId: 8453 }, { name: 'local', origin: 'http://127.0.0.1:8545' }]);
+  assert.equal(t.rpcs.length, 2);
+  assert.equal(t.rpcs[1].chainId, null);
+  for (const bad of [[{ name: 'x', origin: 'https://rpc.example/key' }], [{ name: 'x', origin: 'http://rpc.example' }], [{ name: 'x', origin: 'https://u:p@rpc.example' }], [{ name: 'x', origin: 'nope' }], [{ origin: 'https://rpc.example' }], 'x']) {
+    assert.throws(() => rp(bad), TiersError, JSON.stringify(bad));
+  }
+  // allow-list semantics: empty list restricts nothing; otherwise any other origin is "not listed"
+  assert.deepEqual({ ...classifyRpc(parseTiers({ version: 1, registries: [], verifiers: [], vaults: [] }), 'https://anything.example/x', 1n) }, { restricted: false, listed: false, entry: null });
+  assert.equal(classifyRpc(t, 'https://mainnet.base.org/some/key?k=1', 8453n).listed, true);
+  assert.equal(classifyRpc(t, 'https://mainnet.base.org', 1n).listed, false, 'chain pin on the entry');
+  assert.equal(classifyRpc(t, 'https://evil.example', 8453n).listed, false);
+  assert.equal(classifyRpc(t, 'https://evil.example', 8453n).restricted, true);
+  assert.equal(classifyRpc(t, 'http://127.0.0.1:8545', 31337n).listed, true);
+  assert.equal(classifyRpc(t, 'not a url', 1n).listed, false);
+});
+
 test('registry assessment: exact banner texts', () => {
   const unknown = assessRegistry(tiers, { chainId: 8453n, address: A1, code: code(H2) });
   assert.equal(unknown.known, false);
@@ -86,7 +162,43 @@ test('registry assessment: exact banner texts', () => {
   const none = assessRegistry(tiers, { chainId: 8453n, address: A1, code: code(H1, 0) });
   assert.equal(none.known, false);
   assert.equal(none.flags[0].code, 'NO_REGISTRY_CODE');
-  assert.equal(assessRegistry(tiers, { chainId: 8453n, address: A1, code: null }).known, false);
+  assert.equal(none.flags[0].level, 'red');
+});
+
+test('registry assessment: a failed code FETCH (null) says "code unavailable, retry", not "no code" (finding 10)', () => {
+  for (const code of [null, undefined]) {
+    const r = assessRegistry(tiers, { chainId: 8453n, address: A1, code });
+    assert.equal(r.known, false, 'fails closed');
+    assert.equal(r.flags.length, 1);
+    assert.equal(r.flags[0].code, 'CODE_UNAVAILABLE');
+    assert.equal(r.flags[0].level, 'amber');
+    assert.match(r.flags[0].text, /^CODE UNAVAILABLE.*retry/);
+    assert.ok(!/NO CODE AT/.test(r.flags[0].text));
+  }
+  const empty = assessRegistry(tiers, { chainId: 8453n, address: A1, code: code(H1, 0) });
+  assert.match(empty.flags[0].text, /^NO CODE AT REGISTRY ADDRESS/);
+  // same for bond-level code
+  const b = assessBond(tiers, 8453n, { bond: bond(), verifierCode: null, vaultCode: undefined, metrics: metrics() });
+  assert.deepEqual(b.flags.map((f) => f.code).filter((c) => /CODE/.test(c)), ['VERIFIER_CODE_UNAVAILABLE', 'VAULT_CODE_UNAVAILABLE']);
+  assert.ok(b.flags.filter((f) => /CODE/.test(f.code)).every((f) => f.level === 'amber' && /retry/.test(f.text)));
+  const e = assessBond(tiers, 8453n, { bond: bond(), verifierCode: code(H2, 0), vaultCode: code(H1, 0), metrics: metrics() });
+  assert.ok(['NO_VERIFIER_CODE', 'NO_VAULT_CODE'].every((c) => e.flags.some((f) => f.code === c && f.level === 'red')));
+});
+
+test('bond assessment: insider-provable / flip-contestable flags come from the verifier entry; claim validation flags', () => {
+  const t = parseTiers({ version: 1, registries: [], vaults: [], verifiers: [
+    { name: 'Canary', codehash: H2, source: 's', audited: false, insiderProvable: true, claimKind: 'canary' },
+    { name: 'Inv', codehash: H1, source: 's', audited: false, flipContestable: true, claimKind: 'onChainInvariant' },
+  ] });
+  const a = assessBond(t, 8453n, { bond: bond(), verifierCode: code(H2), vaultCode: code(H1), metrics: metrics() });
+  assert.ok(a.flags.some((f) => f.code === 'INSIDER_PROVABLE' && f.level === 'amber'));
+  assert.ok(!a.flags.some((f) => f.code === 'FLIP_CONTESTABLE'));
+  const f = assessBond(t, 8453n, { bond: bond({ verifierCodehash: H1 }), verifierCode: code(H1), vaultCode: code(H2), metrics: metrics() });
+  assert.ok(f.flags.some((x) => x.code === 'FLIP_CONTESTABLE' && /CURRENT block/.test(x.text)));
+  const bad = assessBond(t, 8453n, { bond: bond(), verifierCode: code(H2), vaultCode: code(H1), metrics: metrics(), claim: { kind: 'canary', validated: false, decoded: { ok: false, error: 'x' }, targetCodeMatches: false } });
+  for (const c of ['CLAIM_INVALID', 'CLAIM_UNDECODED', 'CLAIM_TARGET_CHANGED']) assert.ok(bad.flags.some((x) => x.code === c), c);
+  const unk = assessBond(t, 8453n, { bond: bond(), verifierCode: code(H2), vaultCode: code(H1), metrics: metrics(), claim: { kind: 'canary', validated: null, validateError: 'rate limited', decoded: { ok: true, rows: [] } } });
+  assert.ok(unk.flags.some((x) => x.code === 'CLAIM_UNVALIDATED' && x.level === 'amber'));
 });
 
 test('bond assessment: verifier / vault tiers and exact texts', () => {
@@ -111,7 +223,7 @@ test('bond assessment: stored verifier codehash differs from current code', () =
 });
 
 test('bond assessment: missing code, vault view failure, drawdown, challenge', () => {
-  const r = assessBond(tiers, 8453n, { bond: bond(), verifierCode: code(H2, 0), vaultCode: null, metrics: metrics({ liveKnown: false }), challenged: true });
+  const r = assessBond(tiers, 8453n, { bond: bond(), verifierCode: code(H2, 0), vaultCode: code(H1, 0), metrics: metrics({ liveKnown: false }), challenged: true });
   const codes = r.flags.map((f) => f.code);
   for (const c of ['NO_VERIFIER_CODE', 'NO_VAULT_CODE', 'VAULT_VIEW_FAILED', 'CHALLENGED']) assert.ok(codes.includes(c), c);
   const d = assessBond(tiers, 8453n, { bond: bond(), verifierCode: code(H2), vaultCode: code(H1), metrics: metrics({ drawdownBps: 2000n }) });

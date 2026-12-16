@@ -2,7 +2,7 @@
 // size-limited, shape-checked and hex-validated before anything else sees it. Read-only: only eth_chainId,
 // eth_call, eth_getBlockByNumber and eth_getCode are ever issued. Licence: MIT.
 
-import { isHex } from './bytes.js';
+import { isHex, isHexN } from './bytes.js';
 import { sanitizeText } from './format.js';
 
 /** kind: url | network | timeout | http | size | shape | rpc | revert */
@@ -212,13 +212,19 @@ export class RpcClient {
     return parseQuantity(await this.request('eth_chainId', []), 'chain id');
   }
 
-  /** Latest block header summary. Timestamp is chain time, used for every time-based figure. */
-  async latestBlock() {
-    const b = await this.request('eth_getBlockByNumber', ['latest', false]);
-    if (!b || typeof b !== 'object') throw new RpcError('shape', 'RPC returned no latest block');
+  /** Block header summary for `tag` ('latest' or a block-number quantity). Timestamp is chain time, used for every time figure. */
+  async blockAt(tag = 'latest') {
+    const b = await this.request('eth_getBlockByNumber', [tag, false]);
+    if (!b || typeof b !== 'object') throw new RpcError('shape', tag === 'latest' ? 'RPC returned no latest block' : 'RPC does not have the requested block');
     const number = parseQuantity(b.number, 'block number');
     const timestamp = parseQuantity(b.timestamp, 'block timestamp');
-    return { number, numberHex: '0x' + number.toString(16), timestamp };
+    const hash = typeof b.hash === 'string' && isHexN(b.hash, 32) ? b.hash.toLowerCase() : null;
+    return { number, numberHex: '0x' + number.toString(16), timestamp, hash };
+  }
+
+  /** Latest block header summary (see blockAt). */
+  latestBlock() {
+    return this.blockAt('latest');
   }
 
   _hexResult(v, what) {

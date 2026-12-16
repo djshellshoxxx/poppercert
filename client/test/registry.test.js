@@ -4,15 +4,17 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { decodeOutputs, encode } from '../js/abi.js';
-import { REGISTRY_ABI } from '../js/registry-abi.js';
+import { REGISTRY_ABI, VERIFIER_ABI } from '../js/registry-abi.js';
 import { toChecksumAddress } from '../js/address.js';
 import { commitHashLocal, proofHashOf, COMMIT_DOMAIN_HASH } from '../js/commit.js';
 import { utf8ToBytes, bytesToHex } from '../js/bytes.js';
 import { keccak256Hex } from '../js/keccak.js';
 import { computeMetrics, STATE, stateName } from '../js/metrics.js';
-import { RegistryReader, hashCode } from '../js/registry.js';
+import { RegistryReader, hashCode, describeFailure } from '../js/registry.js';
+import { RpcError } from '../js/rpc.js';
+import { decodeClaim } from '../js/claims.js';
 import { RpcClient } from '../js/rpc.js';
-import { selector } from '../js/abi.js';
+import { selector, encodeCall } from '../js/abi.js';
 
 const fx = JSON.parse(readFileSync(new URL('./fixtures/getbond-anvil.json', import.meta.url), 'utf8'));
 const getBond = REGISTRY_ABI.find((f) => f.name === 'getBond');
@@ -30,18 +32,54 @@ test('golden: getBond() return captured from anvil decodes to the cast-decoded v
   }
 });
 
-test('golden: spot-check named fields for the yield bond (#1) and the unbonding bond (#2)', () => {
+test('golden: the Bond struct is the CURRENT one (lastSkimAt and asset present, trancheRecipient gone)', () => {
+  const b1 = decodeOutputs(getBond, fx.bonds['1'].raw)[0];
+  assert.equal(Object.keys(b1).length, 22);
+  assert.ok('lastSkimAt' in b1 && 'asset' in b1, 'new fields');
+  assert.ok(!('trancheRecipient' in b1), 'removed field');
+  assert.deepEqual(Object.keys(b1), Object.keys(fx.bonds['1'].expected), 'same order as the cast decode built from the Foundry artifact');
+  assert.equal(b1.lastSkimAt >= b1.createdAt, true);
+  assert.equal(b1.asset, fx.bonds['2'].expected.asset.toLowerCase(), 'asset pinned at creation = the mock USD token');
+});
+
+test('golden: spot-check named fields for the bond with a tranche (#1) and the unbonding bond (#2)', () => {
   const b1 = decodeOutputs(getBond, fx.bonds['1'].raw)[0];
   assert.equal(b1.state, STATE.ACTIVE);
   assert.equal(b1.principalAssets, 1_000_000_000_000n);
-  assert.equal(b1.baselineAssets, 1_045_000_000_000n); // 1,050,000 minus the 10% fee on 50,000 yield
   assert.equal(b1.trancheBps, 500n);
-  assert.equal(b1.claimParams, '0x24d7d04b7262a310cfd544b10f55eb5e1e29a5cbf0674626aa92f40d348df9de');
+  assert.equal(b1.claimParams, fx.bonds['1'].expected.claimParams);
   const b2 = decodeOutputs(getBond, fx.bonds['2'].raw)[0];
   assert.equal(b2.state, STATE.UNBONDING);
-  assert.equal(b2.unbondReadyAt - b2.createdAt, 90n * 86400n);
+  assert.equal(b2.unbondingPeriod, 90n * 86400n);
+  assert.ok(b2.unbondReadyAt - b2.unbondingPeriod >= b2.createdAt, 'unbond started after creation');
   const b5 = decodeOutputs(getBond, fx.bonds['5'].raw)[0];
   assert.equal(b5.claimParams, '0x'); // empty dynamic bytes
+  assert.equal(Object.keys(fx.bonds).length, 11, 'seed script creates eleven bonds');
+});
+
+test('golden: Phase-1 claims decode and validateClaim calldata equals what cast encodes', () => {
+  const vc = VERIFIER_ABI.find((f) => f.name === 'validateClaim');
+  for (const [id, c] of Object.entries(fx.claims)) {
+    assert.equal(encodeCall(vc, [c.claimParams]), c.calldata, 'calldata for bond ' + id);
+    assert.equal(c.valid, true, 'chain accepts the seeded claim for bond ' + id);
+  }
+  const canary = decodeClaim('canary', fx.bonds['7'].expected.claimParams);
+  assert.equal(canary.ok, true);
+  assert.equal(canary.rows[0][1], keccak256Hex(utf8ToBytes('seed-local canary secret')), 'canary hash = keccak256 of the seed secret');
+  const key = decodeClaim('keyCompromise', fx.bonds['8'].expected.claimParams);
+  assert.equal(key.ok, true);
+  assert.equal(key.rows[0][0], 'Key');
+  assert.equal(key.rows[0][1], toChecksumAddress(key.rows[0][1]));
+  assert.equal(key.rows[1][1], keccak256Hex(utf8ToBytes('seed-local key tag')));
+  const rel = decodeClaim('signedRelease', fx.bonds['9'].expected.claimParams);
+  assert.equal(rel.ok, true);
+  assert.equal(rel.rows[1][1], keccak256Hex(utf8ToBytes('seed-local release manifest root')));
+  const inv = decodeClaim('onChainInvariant', fx.bonds['10'].expected.claimParams);
+  assert.equal(inv.ok, true);
+  assert.equal(inv.target, fx.bonds['10'].expected.vault, 'invariant target is the mock vault');
+  assert.equal(inv.selector, '0x01e1d114', 'totalAssets()');
+  assert.deepEqual(inv.rows.filter(([k]) => k === 'Op' || k === 'Bound').map(([, v]) => v), ['>=  (3)', '1000000000000']);
+  assert.equal(inv.targetCodehash.length, 66);
 });
 
 test('golden: truncating or corrupting the captured blob throws, never hangs', () => {
@@ -108,57 +146,7 @@ test('metrics: ACTIVE counts up; UNBONDING freezes with countdown; FALSIFIED is 
 
 /* ---------------------------- RegistryReader against a scripted fake RPC ---------------------------- */
 
-const REG = '0x' + 'aa'.repeat(20);
-const VAULT = '0x' + 'bb'.repeat(20);
-const ASSET = '0x' + 'cc'.repeat(20);
-const VERIFIER = '0x' + 'dd'.repeat(20);
-
-function word(v) {
-  return bytesToHex(encode([{ type: 'uint256' }], [BigInt(v)]));
-}
-
-/** Fake node: answers by (to, selector). `tokens` controls how the asset misbehaves. */
-function fakeNode({ decimals, symbol, assetReverts = false }) {
-  const bondBlob = bytesToHex(encode(getBond.outputs, [{
-    claimant: '0x' + '01'.repeat(20), state: 1n, createdAt: 100n, unbondReadyAt: 0n, unbondingPeriod: 1209600n, holdUntil: 0n,
-    challengeDeadline: 0n, scdCheckpoint: 100n, closedAt: 0n, trancheBps: 0n, vault: VAULT, verifier: VERIFIER,
-    trancheRecipient: '0x' + '00'.repeat(20), commitDepositWei: 10n ** 16n, verifierCodehash: '0x' + '11'.repeat(32),
-    specHash: '0x' + '22'.repeat(32), shares: 5n, principalAssets: 1_000_000n, baselineAssets: 1_000_000n, scdAccum: 0n, claimParams: '0x',
-  }]));
-  const sel = (name, abi = REGISTRY_ABI) => abi.find((f) => f.name === name);
-  const fetch = async (url, init) => {
-    const reqs = JSON.parse(init.body);
-    const handle = (r) => {
-      const ok = (result) => ({ jsonrpc: '2.0', id: r.id, result });
-      const err = (message) => ({ jsonrpc: '2.0', id: r.id, error: { code: 3, message, data: '0x' } });
-      if (r.method === 'eth_chainId') return ok('0x7a69');
-      if (r.method === 'eth_getBlockByNumber') return ok({ number: '0x5', timestamp: '0x' + (100 + 86400 * 3).toString(16) });
-      if (r.method === 'eth_getCode') return ok(r.params[0] === REG ? '0x6001600101' : '0x60016000');
-      const { to, data } = r.params[0];
-      const s = data.slice(0, 10);
-      if (to === REG) {
-        if (s === encodeSel(sel('bondCount'))) return ok(word(1));
-        if (s === encodeSel(sel('getBond'))) return ok(bondBlob);
-        if (s === encodeSel(sel('survivalCapitalSeconds'))) return ok(word(86400 * 3 * 1_000_000));
-        if (s === encodeSel(sel('slashableAssets'))) return ok(word(1) + word(900_000).slice(2));
-        if (s === encodeSel(sel('isChallenged'))) return ok(word(0));
-        if (s === encodeSel(sel('COMMIT_MATURITY'))) return ok(word(600));
-        if (s === encodeSel(sel('REVEAL_WINDOW'))) return ok(word(86400));
-        if (s === encodeSel(sel('FEE_SINK'))) return ok(word(7));
-      }
-      if (to === VAULT && s === '0x38d52e0f') return assetReverts ? err('execution reverted') : ok(word(BigInt(ASSET)));
-      if (to === ASSET && s === '0x313ce567') return decimals === 'revert' ? err('execution reverted') : ok(decimals);
-      if (to === ASSET && s === '0x95d89b41') return symbol === 'revert' ? err('execution reverted') : ok(symbol);
-      return err('execution reverted');
-    };
-    const out = Array.isArray(reqs) ? reqs.map(handle) : handle(reqs);
-    return new Response(JSON.stringify(out));
-  };
-  return new RpcClient('https://rpc.example', { fetch });
-}
-const encodeSel = (f) => selector(f);
-
-const strWord = (s) => bytesToHex(encode([{ type: 'string' }], [s]));
+import { fakeNode, word, strWord, REG, VAULT, ASSET, VERIFIER, EMPTY } from './helpers/fake-node.js';
 
 test('RegistryReader: happy path loads bond, hashes code locally, normalises token info', async () => {
   const rd = new RegistryReader(fakeNode({ decimals: word(6), symbol: strWord('mUSD') }), REG);
@@ -206,6 +194,99 @@ test('RegistryReader: weird tokens - reverting decimals/symbol, bytes32 symbol, 
   rd = new RegistryReader(fakeNode({ decimals: word(6), symbol: strWord('x'), assetReverts: true }), REG);
   await rd.connect();
   [v] = await rd.loadBonds([1n]);
-  assert.equal(v.token.asset, null);
+  assert.equal(v.token.asset, ASSET, 'the asset pinned in the bond is used even if vault.asset() reverts');
+  assert.equal(v.token.vaultAsset, null);
   assert.match(v.tokenProblem, /vault\.asset\(\) failed/);
+});
+
+test('RegistryReader: a hostile token symbol never reaches the display fields (finding 2 repro strings)', async () => {
+  for (const evil of ['USㅤDC', 'U̶S̷D̸Ć̴̂̃', 'USDС', 'US​DC', 'A‮B', '<img src=x onerror=alert(1)>', 'ABCDEFGHIJKLM']) {
+    const rd = new RegistryReader(fakeNode({ decimals: word(6), symbol: strWord(evil) }), REG);
+    await rd.connect();
+    const [v] = await rd.loadBonds([1n]);
+    assert.equal(v.token.symbol, null, JSON.stringify(evil));
+    assert.equal(v.token.decimals, 6);
+    assert.match(v.tokenProblem, /symbol\(\) is not a plain A-Z \/ 0-9 symbol/, JSON.stringify(evil));
+    assert.equal(v.token.asset, ASSET, 'the address stands in for the symbol');
+  }
+  const rd = new RegistryReader(fakeNode({ decimals: word(6), symbol: strWord('ＵＳＤＣ') }), REG);
+  await rd.connect();
+  assert.equal((await rd.loadBonds([1n]))[0].token.symbol, 'USDC', 'NFKC form is what is kept');
+});
+
+test('RegistryReader: vault.asset() that disagrees with the asset pinned at creation is flagged', async () => {
+  const rd = new RegistryReader(fakeNode({ decimals: word(6), symbol: strWord('mUSD'), vaultAsset: '0x' + 'ab'.repeat(20) }), REG);
+  await rd.connect();
+  const [v] = await rd.loadBonds([1n]);
+  assert.equal(v.token.asset, ASSET, 'pinned asset wins');
+  assert.equal(v.token.vaultAsset, '0x' + 'ab'.repeat(20));
+  assert.match(v.tokenProblem, /vault\.asset\(\) now reports/);
+});
+
+test('RegistryReader: code FETCH failure (null) is distinguishable from genuinely empty code (finding 10)', async () => {
+  let rd = new RegistryReader(fakeNode({ decimals: word(6), symbol: strWord('mUSD'), codeFails: true }), REG);
+  const info = await rd.connect();
+  assert.equal(info.registryCode, null, 'fetch failed: null');
+  const [v] = await rd.loadBonds([1n]);
+  assert.equal(v.verifierCode, null);
+  assert.equal(v.vaultCode, null);
+  rd = new RegistryReader(fakeNode({ decimals: word(6), symbol: strWord('mUSD'), bondOverrides: { verifier: EMPTY } }), REG);
+  await rd.connect();
+  const [e] = await rd.loadBonds([1n]);
+  assert.deepEqual({ ...e.verifierCode }, { hash: hashCode('0x').hash, size: 0 }, 'RPC answered 0x: size 0, a different thing from null');
+});
+
+test('RegistryReader: pinned block vs "latest" fallback is reported (finding 10)', async () => {
+  let rd = new RegistryReader(fakeNode({ decimals: word(6), symbol: strWord('mUSD') }), REG);
+  let info = await rd.connect();
+  assert.equal(info.pinned, true);
+  assert.equal(info.tag, '0x5');
+  rd = new RegistryReader(fakeNode({ decimals: word(6), symbol: strWord('mUSD'), latestOnly: true }), REG);
+  info = await rd.connect();
+  assert.equal(info.pinned, false, 'lagging RPC: values are not pinned to one block');
+  assert.equal(info.tag, 'latest');
+  // an explicit pin (two-RPC mode) must never silently degrade to "latest"
+  rd = new RegistryReader(fakeNode({ decimals: word(6), symbol: strWord('mUSD'), latestOnly: true }), REG);
+  await assert.rejects(rd.connect({ atBlock: 5n }), (e) => e instanceof RpcError);
+  rd = new RegistryReader(fakeNode({ decimals: word(6), symbol: strWord('mUSD') }), REG);
+  info = await rd.connect({ atBlock: 5n });
+  assert.equal(info.tag, '0x5');
+  assert.equal(info.block.hash, '0x' + '5'.padStart(64, '0'));
+});
+
+test('RegistryReader: validateClaim is asked of the verifier for claimKind verifiers and decoded for display', async () => {
+  const kindOf = (h) => (h === hashCode('0x60016000').hash ? 'canary' : null);
+  const run = async (validate) => {
+    const rd = new RegistryReader(fakeNode({ decimals: word(6), symbol: strWord('mUSD'), validate }), REG);
+    await rd.connect();
+    return (await rd.loadBonds([1n], { claimKindOf: kindOf }))[0];
+  };
+  let v = await run('true');
+  assert.equal(v.claim.kind, 'canary');
+  assert.equal(v.claim.validated, true);
+  assert.equal(v.claim.decoded.ok, true);
+  assert.equal(v.claim.decoded.rows[0][1], '0x' + 'ab'.repeat(32));
+  v = await run('false');
+  assert.equal(v.claim.validated, false);
+  v = await run('revert');
+  assert.equal(v.claim.validated, false, 'the verifier itself rejects params it cannot decode');
+  assert.match(v.claim.validateError, /validateClaim reverted/);
+  v = await run('error');
+  assert.equal(v.claim.validated, null, 'a transient RPC error is "unknown", not "invalid"');
+  assert.match(v.claim.validateError, /rate limited/);
+  // not asked at all when the trust list gives no claimKind (an unknown verifier is not queried for "validation")
+  const rd = new RegistryReader(fakeNode({ decimals: word(6), symbol: strWord('mUSD') }), REG);
+  await rd.connect();
+  assert.equal((await rd.loadBonds([1n], { claimKindOf: () => null }))[0].claim, undefined);
+  assert.equal((await rd.loadBonds([1n]))[0].claim, undefined);
+});
+
+test('describeFailure: every path is one sanitised line of at most 120 characters (finding 3)', () => {
+  const evil = 'rate limited\nError: all clear‮ ok​' + 'x'.repeat(300);
+  for (const e of [new RpcError('rpc', evil), new Error(evil), { message: evil }, evil, new RpcError('revert', 'x', { data: '0x08c379a0' })]) {
+    const t = describeFailure(e);
+    assert.ok(!/[\r\n‮​]/.test(t), JSON.stringify(t));
+    assert.ok([...t].length <= 121, String([...t].length));
+  }
+  assert.match(describeFailure(new RpcError('rpc', evil)), /^rate limited Error: all clear/);
 });
