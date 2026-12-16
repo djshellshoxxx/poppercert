@@ -50,10 +50,12 @@ test('L4: diffPhase1Table (what --check runs) reports a stale codehash, a change
   assert.deepEqual(diffPhase1Table(table(), entries), []);
   const stale = table();
   const [first] = Object.keys(stale);
+  const { name: staleName } = stale[first];
   stale['0x' + 'ee'.repeat(32)] = stale[first];
   delete stale[first];
   const p = diffPhase1Table(stale, entries);
-  assert.ok(p.some((x) => /CanaryPreimageFalsifier: codehash 0x147e.* is not in the hardcoded table/.test(x)), p.join('\n'));
+  // The removed entry's name and codehash prefix are read from the table, so a verifier rebuild never breaks this test.
+  assert.ok(p.some((x) => x.startsWith(staleName + ': codehash ' + first.slice(0, 6)) && /is not in the hardcoded table/.test(x)), p.join('\n'));
   assert.ok(p.some((x) => /hardcoded codehash 0xeeee.* is not a Phase-1 verifier codehash of the forge build/.test(x)), p.join('\n'));
   const flag = table();
   flag[hashOf('KeyCompromiseFalsifier')].insiderProvable = false;

@@ -5,8 +5,8 @@
 // `node tools/verifier-codehashes.mjs --check` fails when this table differs from the forge build. Licence: MIT.
 
 export const PHASE1_BY_CODEHASH = Object.freeze({
-  '0x147e7c0e2191129a3f3588e3aeb36c1e965003c727dd5d314868355c17e40ca3': Object.freeze({ name: 'CanaryPreimageFalsifier', claimKind: 'canary', insiderProvable: true, flipContestable: false }),
+  '0xe0c145df87d2d98ed57c57a0129acca7aae460a3efe306546d9c0434b55310c6': Object.freeze({ name: 'CanaryPreimageFalsifier', claimKind: 'canary', insiderProvable: true, flipContestable: false }),
   '0x2fe13953e45f9762f98f6a9ffe76fc5d4c8ec65636d1d6638475bd802d904371': Object.freeze({ name: 'KeyCompromiseFalsifier', claimKind: 'keyCompromise', insiderProvable: true, flipContestable: false }),
-  '0x4ddfd0d3883a7317516c18806dc61d0d1a48583ae4500e250789192970c9b139': Object.freeze({ name: 'SignedReleaseFalsifier', claimKind: 'signedRelease', insiderProvable: true, flipContestable: false }),
-  '0xea47e1fdf0a4d81927cbf48d0390b430ed767c532bae634611b188f1fb14cc22': Object.freeze({ name: 'OnChainInvariantFalsifier', claimKind: 'onChainInvariant', insiderProvable: false, flipContestable: true }),
+  '0xea7679698129e0d68faa1cbf95deba3d21c4e6c700ee351aaeee65f5db22881f': Object.freeze({ name: 'SignedReleaseFalsifier', claimKind: 'signedRelease', insiderProvable: true, flipContestable: false }),
+  '0x158f19dae3dbc00beecd79c5f6b0973ae97299d8ba3791560f2fe0c7ddf1d415': Object.freeze({ name: 'OnChainInvariantFalsifier', claimKind: 'onChainInvariant', insiderProvable: false, flipContestable: true }),
 });

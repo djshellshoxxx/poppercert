@@ -5,7 +5,7 @@
   "verifiers": [
     {
       "name": "CanaryPreimageFalsifier",
-      "codehash": "0x147e7c0e2191129a3f3588e3aeb36c1e965003c727dd5d314868355c17e40ca3",
+      "codehash": "0xe0c145df87d2d98ed57c57a0129acca7aae460a3efe306546d9c0434b55310c6",
       "source": "src/falsifiers/CanaryPreimageFalsifier.sol (forge build: solc 0.8.28, shanghai, optimizer 20000 runs, bytecode_hash none; runtime code = deployedBytecode, no immutables)",
       "audited": false,
       "tier": "Phase 1: warrant canary (secret preimage)",
@@ -25,7 +25,7 @@
     },
     {
       "name": "SignedReleaseFalsifier",
-      "codehash": "0x4ddfd0d3883a7317516c18806dc61d0d1a48583ae4500e250789192970c9b139",
+      "codehash": "0xea7679698129e0d68faa1cbf95deba3d21c4e6c700ee351aaeee65f5db22881f",
       "source": "src/falsifiers/SignedReleaseFalsifier.sol (forge build: solc 0.8.28, shanghai, optimizer 20000 runs, bytecode_hash none; runtime code = deployedBytecode, no immutables)",
       "audited": false,
       "tier": "Phase 1: signed releases match the manifest",
@@ -35,7 +35,7 @@
     },
     {
       "name": "OnChainInvariantFalsifier",
-      "codehash": "0xea47e1fdf0a4d81927cbf48d0390b430ed767c532bae634611b188f1fb14cc22",
+      "codehash": "0x158f19dae3dbc00beecd79c5f6b0973ae97299d8ba3791560f2fe0c7ddf1d415",
       "source": "src/falsifiers/OnChainInvariantFalsifier.sol (forge build: solc 0.8.28, shanghai, optimizer 20000 runs, bytecode_hash none; runtime code = deployedBytecode, no immutables)",
       "audited": false,
       "tier": "Phase 1: current-block spot predicate (flash-loan / donation manipulable)",
