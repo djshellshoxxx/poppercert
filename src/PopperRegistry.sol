@@ -29,17 +29,28 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
 
     uint16 public constant YIELD_FEE_BPS = 1000; // 10.00% of yield only, never principal
     uint16 public constant SLASH_FEE_BPS = 300; // 3.00% of slashed shares
-    uint16 public constant MAX_TRANCHE_BPS = 1500; // burn / victim tranche cap
-    uint16 public constant FORFEIT_CLAIMANT_BPS = 5000; // claimant share of a forfeited commit deposit
+    uint16 public constant MAX_TRANCHE_BPS = 1500; // permanently-burned tranche cap (D12)
+    /// @notice Fee/harvest recognise at most this much yield per year of elapsed time (D18). Anything above is
+    ///         deferred (carried over), never lost: it bounds what a manipulated `convertToAssets` can extract.
+    uint16 public constant MAX_YIELD_BPS_PER_YEAR = 10_000;
+    /// @notice A deposit must be worth at least `assets` minus this much (plus 1 wei rounding) in the vault's own
+    ///         terms; principal and SCD are booked at that realised value, not the claimed `assets` (D19).
+    uint16 public constant MAX_DEPOSIT_LOSS_BPS = 100;
     uint40 public constant MIN_UNBONDING = 14 days;
     uint40 public constant MAX_UNBONDING = 365 days;
     uint40 public constant COMMIT_MATURITY = 10 minutes;
     uint40 public constant REVEAL_WINDOW = 24 hours;
     uint256 public constant MAX_CLAIM_PARAMS = 2048;
     uint256 public constant VAULT_VIEW_GAS = 500_000;
+    /// @notice Gas forwarded to a verifier. A call must supply >= this * 64/63 + margin or it reverts (never a
+    ///         starved false negative). Verifiers must be designed to fit; heavier claims are out of scope (D13).
+    uint256 public constant VERIFIER_GAS = 300_000;
+    /// @notice Hard ceiling on every stored amount (shares, principal, baseline): keeps all products in range.
+    uint256 public constant MAX_AMOUNT = type(uint128).max;
     address public constant BURN_ADDRESS = 0x000000000000000000000000000000000000dEaD;
 
     uint256 private constant BPS = 10_000;
+    uint256 private constant YEAR = 365 days;
     bytes32 private constant COMMIT_DOMAIN = keccak256("POPPER/Commit/v1");
 
     /*//////////////////////////////////////////////////////////////
@@ -81,14 +92,14 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
     /// @inheritdoc IPopperRegistry
     function createBond(CreateParams calldata p) external nonReentrant returns (uint256 bondId) {
         if (p.assets == 0) revert ZeroAmount();
+        if (p.assets > MAX_AMOUNT) revert AmountTooLarge();
         if (address(p.vault).code.length == 0 || address(p.verifier).code.length == 0) revert NotAContract();
         if (p.claimParams.length > MAX_CLAIM_PARAMS) revert ClaimParamsTooLarge();
         if (p.unbondingPeriod < MIN_UNBONDING || p.unbondingPeriod > MAX_UNBONDING) {
             revert UnbondingPeriodOutOfRange();
         }
-        if (p.trancheBps > MAX_TRANCHE_BPS || (p.trancheBps == 0 && p.trancheRecipient != address(0))) {
-            revert TrancheOutOfRange();
-        }
+        if (p.trancheBps > MAX_TRANCHE_BPS) revert TrancheOutOfRange();
+        if (_isDelegated(address(p.verifier))) revert DelegatedVerifier();
         if (p.commitDepositWei < MIN_COMMIT_DEPOSIT || p.commitDepositWei > MAX_COMMIT_DEPOSIT) {
             revert CommitDepositOutOfRange();
         }
@@ -99,32 +110,19 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
         b.state = BondState.ACTIVE;
         b.createdAt = uint40(block.timestamp);
         b.scdCheckpoint = uint40(block.timestamp);
+        b.lastSkimAt = uint40(block.timestamp);
+        b.asset = _vaultAsset(p.vault);
         b.unbondingPeriod = p.unbondingPeriod;
         b.trancheBps = p.trancheBps;
         b.vault = p.vault;
         b.verifier = p.verifier;
-        b.trancheRecipient = p.trancheRecipient;
         b.commitDepositWei = p.commitDepositWei;
         b.verifierCodehash = address(p.verifier).codehash;
         b.specHash = p.specHash;
         b.claimParams = p.claimParams;
 
         uint256 received = _deposit(b, p.assets, p.minShares);
-
-        emit BondCreated(
-            bondId,
-            msg.sender,
-            address(p.vault),
-            address(p.verifier),
-            b.verifierCodehash,
-            p.specHash,
-            p.unbondingPeriod,
-            p.trancheBps,
-            p.trancheRecipient,
-            p.commitDepositWei,
-            p.assets,
-            received
-        );
+        _emitCreated(bondId, b, p.assets, received);
         emit BondMetadata(bondId, p.claimParams, p.uri);
     }
 
@@ -139,8 +137,9 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
         Bond storage b = _bonds[bondId];
         if (b.state != BondState.ACTIVE) revert WrongState();
         if (assets == 0) revert ZeroAmount();
+        if (assets > MAX_AMOUNT) revert AmountTooLarge();
         if (!_skim(bondId, b)) revert VaultCallFailed();
-        _accrueScd(b);
+        _accrueScd(b); // SCD rule (D17): every principal/state change accrues first
         received = _deposit(b, assets, minShares);
         emit ToppedUp(bondId, msg.sender, assets, received);
     }
@@ -158,31 +157,39 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
     }
 
     /// @inheritdoc IPopperRegistry
-    /// @dev Moves value above principal out of the bond into the claimant's share credit. Principal stays reserved
-    ///      using `previewWithdraw` (rounds up), so remaining shares always cover `principalAssets`.
+    /// @dev Moves only *recognised* yield (`baselineAssets - principalAssets`, i.e. already fee-charged and
+    ///      rate-capped by {_skim}) out of the bond into the claimant's share credit. Unrecognised excess stays put
+    ///      and still owes its fee, so harvest can neither dodge the fee nor hollow the bond on a price spike (D18).
+    ///      Remaining shares always cover `principalAssets` (reserve uses `previewWithdraw`, rounded up).
     function harvestYield(uint256 bondId) external nonReentrant returns (uint256 harvested) {
         Bond storage b = _bonds[bondId];
         if (b.state != BondState.ACTIVE) revert WrongState();
         if (msg.sender != b.claimant) revert NotClaimant();
         if (!_skim(bondId, b)) revert VaultCallFailed();
 
-        IERC4626 vault = b.vault;
-        (bool ok, uint256 reserved) = _vaultUint(
-            address(vault), abi.encodeCall(IERC4626.previewWithdraw, (b.principalAssets))
-        );
+        uint256 base = b.baselineAssets;
+        uint256 principal = b.principalAssets;
+        if (base <= principal) revert NothingToHarvest();
+
+        address vault = address(b.vault);
+        (bool ok, uint256 reserved) = _vaultUint(vault, abi.encodeCall(IERC4626.previewWithdraw, (principal)));
         if (!ok) revert VaultCallFailed();
         uint256 s = b.shares;
         if (s <= reserved) revert NothingToHarvest();
-        harvested = s - reserved;
+
+        uint256 want;
+        (ok, want) = _vaultUint(vault, abi.encodeCall(IERC4626.convertToShares, (base - principal)));
+        if (!ok) revert VaultCallFailed();
+        harvested = Math.min(want, s - reserved);
+        if (harvested == 0) revert NothingToHarvest();
 
         uint256 hv;
-        (ok, hv) = _vaultUint(address(vault), abi.encodeCall(IERC4626.convertToAssets, (harvested)));
+        (ok, hv) = _vaultUint(vault, abi.encodeCall(IERC4626.convertToAssets, (harvested)));
         if (!ok) revert VaultCallFailed();
 
-        b.shares = reserved;
-        uint256 base = b.baselineAssets;
-        b.baselineAssets = hv >= base ? 0 : base - hv; // keep the high-water-mark semantics
-        shareCredits[address(vault)][b.claimant] += harvested;
+        b.shares = s - harvested;
+        b.baselineAssets = hv >= base ? 0 : base - hv;
+        shareCredits[vault][b.claimant] += harvested;
         emit YieldHarvested(bondId, harvested);
     }
 
@@ -192,7 +199,7 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
 
     /// @inheritdoc IPopperRegistry
     /// @dev Irreversible (D15). Freezes Survival accrual. Bond stays fully slashable.
-    function initiateUnbond(uint256 bondId) external {
+    function initiateUnbond(uint256 bondId) external nonReentrant {
         Bond storage b = _bonds[bondId];
         if (b.state != BondState.ACTIVE) revert WrongState();
         if (msg.sender != b.claimant) revert NotClaimant();
@@ -209,7 +216,8 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
     function settle(uint256 bondId) external nonReentrant {
         Bond storage b = _bonds[bondId];
         if (b.state != BondState.UNBONDING) revert WrongState();
-        if (block.timestamp < b.unbondReadyAt || block.timestamp < b.holdUntil) revert NotYetWithdrawable();
+        // Strict `>`: a reveal at exactly `holdUntil` / `unbondReadyAt` is still valid, so settle must wait one second.
+        if (block.timestamp <= b.unbondReadyAt || block.timestamp <= b.holdUntil) revert NotYetWithdrawable();
 
         _skim(bondId, b); // result intentionally ignored (D14)
 
@@ -228,11 +236,13 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
     /// @inheritdoc IPopperRegistry
     /// @dev Step 1 of 2. `commitHash` must equal {commitHashOf}(bondId, msg.sender, keccak256(proof), salt). The hash
     ///      binds the hunter, so a copied commitment or a copied proof is worthless to a thief (D8).
-    function commitChallenge(uint256 bondId, bytes32 commitHash) external payable {
+    function commitChallenge(uint256 bondId, bytes32 commitHash) external payable nonReentrant {
         Bond storage b = _bonds[bondId];
         BondState st = b.state;
         if (st != BondState.ACTIVE && st != BondState.UNBONDING) revert NotSlashable();
         if (msg.value != b.commitDepositWei) revert WrongDeposit();
+        // Do not take a deposit for a bond whose verifier is already unusable (hunter would only be refunded later).
+        if (address(b.verifier).codehash != b.verifierCodehash) revert VerifierCodeChanged();
 
         bytes32 key = _commitKey(msg.sender, commitHash);
         if (_commits[key].committedAt != 0) revert CommitExists();
@@ -273,7 +283,7 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
         address verifier = address(b.verifier);
         if (verifier.codehash != b.verifierCodehash) revert VerifierCodeChanged();
         (bool ok, bool falsified) = SafeCalls.staticBool(
-            verifier, abi.encodeCall(IFalsifier.isFalsified, (b.claimParams, proof)), 0
+            verifier, abi.encodeCall(IFalsifier.isFalsified, (b.claimParams, proof)), VERIFIER_GAS
         );
         if (!ok) revert VerifierCallFailed();
         if (!falsified) revert NotFalsified();
@@ -293,10 +303,7 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
 
         address vault = address(b.vault);
         shareCredits[vault][FEE_SINK] += feeShares;
-        if (trancheShares != 0) {
-            address r = b.trancheRecipient == address(0) ? BURN_ADDRESS : b.trancheRecipient;
-            shareCredits[vault][r] += trancheShares;
-        }
+        if (trancheShares != 0) shareCredits[vault][BURN_ADDRESS] += trancheShares; // burn-only (D12)
         shareCredits[vault][msg.sender] += hunterShares;
         ethCredits[msg.sender] += deposit;
 
@@ -304,9 +311,10 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
     }
 
     /// @inheritdoc IPopperRegistry
-    /// @dev Anyone may resolve. Refund if the bond closed inside the hunter's window (not their fault); forfeit if the
-    ///      bond was alive for the entire window and no reveal came (D10); otherwise the commit is still live.
-    function resolveCommit(uint256 bondId, address hunter, bytes32 commitHash) external {
+    /// @dev Anyone may resolve. Refund if the bond closed inside the hunter's window, or its verifier code changed
+    ///      (neither is the hunter's fault); burn the deposit if the bond stayed provable for the whole window and no
+    ///      reveal came (D10: nobody profits from a forfeit, so nobody farms hunters); otherwise still live.
+    function resolveCommit(uint256 bondId, address hunter, bytes32 commitHash) external nonReentrant {
         bytes32 key = _commitKey(hunter, commitHash);
         Commit memory c = _commits[key];
         if (c.committedAt == 0 || c.bondId != bondId) revert NoSuchCommit();
@@ -314,18 +322,17 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
         Bond storage b = _bonds[bondId];
         uint256 deadline = uint256(c.committedAt) + COMMIT_MATURITY + REVEAL_WINDOW;
         uint40 closedAt = b.closedAt;
+        bool closedInWindow = closedAt != 0 && closedAt <= deadline;
+        bool verifierBroken = address(b.verifier).codehash != b.verifierCodehash;
 
-        if (closedAt != 0 && closedAt <= deadline) {
+        if (closedInWindow || verifierBroken) {
             delete _commits[key];
             ethCredits[hunter] += c.deposit;
             emit CommitRefunded(bondId, hunter, commitHash, c.deposit);
         } else if (block.timestamp > deadline) {
             delete _commits[key];
-            uint96 toClaimant = uint96((uint256(c.deposit) * FORFEIT_CLAIMANT_BPS) / BPS);
-            uint96 toSink = c.deposit - toClaimant;
-            ethCredits[b.claimant] += toClaimant;
-            ethCredits[FEE_SINK] += toSink;
-            emit CommitForfeited(bondId, hunter, commitHash, toClaimant, toSink);
+            ethCredits[BURN_ADDRESS] += c.deposit;
+            emit CommitForfeited(bondId, hunter, commitHash, c.deposit);
         } else {
             revert CommitStillLive();
         }
@@ -343,7 +350,7 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
         unchecked {
             shareCredits[vault][msg.sender] = bal - amount;
         }
-        IERC20(vault).safeTransfer(to, amount);
+        _sendShares(vault, to, amount);
         emit SharesWithdrawn(vault, msg.sender, to, amount);
     }
 
@@ -366,7 +373,7 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
         uint256 amount = shareCredits[vault][FEE_SINK];
         if (amount == 0) revert ZeroAmount();
         shareCredits[vault][FEE_SINK] = 0;
-        IERC20(vault).safeTransfer(FEE_SINK, amount);
+        _sendShares(vault, FEE_SINK, amount);
         emit SharesWithdrawn(vault, FEE_SINK, FEE_SINK, amount);
     }
 
@@ -455,11 +462,41 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
         return SafeCalls.staticWord(vault, data, VAULT_VIEW_GAS);
     }
 
-    /// @dev Pull `assets` from msg.sender, deposit into the bond's vault, credit measured shares (never the vault's
-    ///      return value). Balance-diff on both legs rejects fee-on-transfer assets and lying vaults' return values.
+    /// @dev Vault `asset()` through the bounded caller; must be a non-zero, canonically encoded address.
+    function _vaultAsset(IERC4626 vault) private view returns (address a) {
+        (bool ok, uint256 w) = _vaultUint(address(vault), abi.encodeCall(IERC4626.asset, ()));
+        if (!ok || w == 0 || w > type(uint160).max) revert VaultCallFailed();
+        a = address(uint160(w));
+    }
+
+    /// @dev EIP-7702 delegation designator (0xef0100 ++ address, 23 bytes): the effective code is mutable by its
+    ///      EOA owner, so it can never be a trustworthy verifier (D13/H3).
+    function _isDelegated(address a) private view returns (bool d) {
+        if (a.code.length != 23) return false;
+        bytes32 w;
+        assembly ("memory-safe") {
+            let m := mload(0x40)
+            extcodecopy(a, m, 0, 3)
+            w := and(mload(m), 0xffffff0000000000000000000000000000000000000000000000000000000000)
+        }
+        d = w == 0xef01000000000000000000000000000000000000000000000000000000000000;
+    }
+
+    /// @dev Push shares out and require the registry's own balance fell by exactly `amount`, so a rebasing or taxed
+    ///      share token can never desynchronise the credit ledger from real balances (H8).
+    function _sendShares(address vault, address to, uint256 amount) private {
+        uint256 before_ = IERC20(vault).balanceOf(address(this));
+        IERC20(vault).safeTransfer(to, amount);
+        if (before_ - IERC20(vault).balanceOf(address(this)) != amount) revert ShareAccountingMismatch();
+    }
+
+    /// @dev Pull `assets` from msg.sender, deposit into the bond's vault, credit *measured* shares (never trusted
+    ///      return values) and book principal at the realised value (D19). Reverts on fee-on-transfer assets, lying
+    ///      vaults, wrong asset, oversized amounts, or entry losses above MAX_DEPOSIT_LOSS_BPS.
     function _deposit(Bond storage b, uint256 assets, uint256 minShares) private returns (uint256 received) {
         IERC4626 vault = b.vault;
-        IERC20 asset = IERC20(vault.asset());
+        IERC20 asset = IERC20(_vaultAsset(vault));
+        if (address(asset) != b.asset) revert AssetMismatch();
         if (address(asset) == address(vault)) revert AssetIsVault();
 
         uint256 assetsBefore = asset.balanceOf(address(this));
@@ -468,24 +505,33 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
 
         asset.forceApprove(address(vault), assets);
         uint256 sharesBefore = vault.balanceOf(address(this));
-        vault.deposit(assets, address(this));
+        uint256 minted = vault.deposit(assets, address(this));
         received = vault.balanceOf(address(this)) - sharesBefore;
         asset.forceApprove(address(vault), 0); // never leave an allowance behind
 
+        if (minted != received) revert ShareAccountingMismatch();
         if (received == 0 || received < minShares) revert SlippageExceeded();
 
-        (bool ok, uint256 valueAdded) =
-            _vaultUint(address(vault), abi.encodeCall(IERC4626.convertToAssets, (received)));
+        (bool ok, uint256 value) = _vaultUint(address(vault), abi.encodeCall(IERC4626.convertToAssets, (received)));
         if (!ok) revert VaultCallFailed();
+        if (value + assets / 100 + 1 < assets) revert DepositLossTooHigh(); // MAX_DEPOSIT_LOSS_BPS == 100 (1%)
+        if (value > MAX_AMOUNT || received > MAX_AMOUNT) revert AmountTooLarge();
 
-        b.shares += received;
-        b.principalAssets += assets;
-        b.baselineAssets += valueAdded;
+        uint256 newShares = b.shares + received;
+        uint256 newPrincipal = b.principalAssets + value;
+        uint256 newBase = b.baselineAssets + value;
+        if (newShares > MAX_AMOUNT || newPrincipal > MAX_AMOUNT || newBase > MAX_AMOUNT) revert AmountTooLarge();
+        b.shares = newShares;
+        b.principalAssets = newPrincipal;
+        b.baselineAssets = newBase;
     }
 
-    /// @dev High-water-mark yield skim (D4). Charges 10% of value above `baselineAssets`, then moves the mark to the
-    ///      post-fee value, so a given unit of yield is charged exactly once no matter how often this is called.
-    ///      Returns false (and changes nothing) if any vault view fails.
+    /// @dev Rate-capped high-water-mark yield skim (D4, D18). Recognised yield `y = min(cur - base, cap)` where
+    ///      `cap = base * MAX_YIELD_BPS_PER_YEAR * (now - lastSkimAt) / (BPS * YEAR)`. Charges 10% of `y` in shares
+    ///      (floor) and sets the mark to `base + y - fee`, so each unit of yield is charged once however often this
+    ///      runs and any excess above the cap carries over to later calls. Returns false (changing nothing) when a
+    ///      vault view fails. Every stored amount is <= MAX_AMOUNT, so nothing here can overflow or revert except
+    ///      the gas-floor check in {SafeCalls}.
     function _skim(uint256 bondId, Bond storage b) private returns (bool) {
         address vault = address(b.vault);
         uint256 s = b.shares;
@@ -495,7 +541,10 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
         uint256 base = b.baselineAssets;
         if (cur <= base) return true; // no yield, or drawdown: no fee
 
-        uint256 feeAssets = Math.mulDiv(cur - base, YIELD_FEE_BPS, BPS);
+        uint256 y = cur - base;
+        uint256 cap = Math.mulDiv(base, uint256(MAX_YIELD_BPS_PER_YEAR) * (block.timestamp - b.lastSkimAt), BPS * YEAR);
+        if (y > cap) y = cap;
+        uint256 feeAssets = Math.mulDiv(y, YIELD_FEE_BPS, BPS);
         if (feeAssets == 0) return true;
 
         uint256 feeShares;
@@ -503,15 +552,31 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
         if (!ok) return false;
         if (feeShares == 0 || feeShares >= s) return true; // floor rounding: never take more than due
 
-        uint256 newShares = s - feeShares;
-        uint256 newBase;
-        (ok, newBase) = _vaultUint(vault, abi.encodeCall(IERC4626.convertToAssets, (newShares)));
-        if (!ok) return false;
+        uint256 newBase = base + y - feeAssets;
+        if (newBase > MAX_AMOUNT) return false;
 
-        b.shares = newShares;
+        b.shares = s - feeShares;
         b.baselineAssets = newBase;
+        b.lastSkimAt = uint40(block.timestamp);
         shareCredits[vault][FEE_SINK] += feeShares;
         emit YieldSkimmed(bondId, feeShares, newBase);
         return true;
+    }
+
+    function _emitCreated(uint256 bondId, Bond storage b, uint256 assets, uint256 received) private {
+        emit BondCreated(
+            bondId,
+            b.claimant,
+            address(b.vault),
+            address(b.verifier),
+            b.verifierCodehash,
+            b.specHash,
+            b.unbondingPeriod,
+            b.trancheBps,
+            b.commitDepositWei,
+            b.asset,
+            assets,
+            received
+        );
     }
 }

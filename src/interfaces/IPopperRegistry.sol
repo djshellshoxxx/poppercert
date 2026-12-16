@@ -28,8 +28,7 @@ interface IPopperRegistry {
         bytes32 specHash; // hash of the human-readable claim text (anchor for clients)
         string uri; // emitted only, never stored
         uint40 unbondingPeriod; // seconds, in [MIN_UNBONDING, MAX_UNBONDING]
-        uint16 trancheBps; // share of a slash sent to trancheRecipient, <= MAX_TRANCHE_BPS
-        address trancheRecipient; // address(0) with trancheBps > 0 means burn
+        uint16 trancheBps; // share of a slash that is permanently burned, <= MAX_TRANCHE_BPS
         uint96 commitDepositWei; // native-token deposit hunters must post per commit
         uint256 assets; // initial principal in vault.asset() units
         uint256 minShares; // slippage floor for the initial deposit
@@ -45,10 +44,11 @@ interface IPopperRegistry {
         uint40 challengeDeadline; // latest commit reveal deadline (informational CHALLENGED flag)
         uint40 scdCheckpoint;
         uint40 closedAt; // 0 while open
+        uint40 lastSkimAt;
         uint16 trancheBps;
         IERC4626 vault;
         IFalsifier verifier;
-        address trancheRecipient;
+        address asset; // vault.asset() pinned at creation; SCD/principal are denominated in it
         uint96 commitDepositWei;
         bytes32 verifierCodehash;
         bytes32 specHash;
@@ -78,8 +78,8 @@ interface IPopperRegistry {
         bytes32 specHash,
         uint40 unbondingPeriod,
         uint16 trancheBps,
-        address trancheRecipient,
         uint96 commitDepositWei,
+        address asset,
         uint256 assets,
         uint256 shares
     );
@@ -101,9 +101,8 @@ interface IPopperRegistry {
     );
     event BondWithdrawn(uint256 indexed bondId, uint256 claimantShares);
     event CommitRefunded(uint256 indexed bondId, address indexed hunter, bytes32 commitHash, uint96 deposit);
-    event CommitForfeited(
-        uint256 indexed bondId, address indexed hunter, bytes32 commitHash, uint96 toClaimant, uint96 toSink
-    );
+    /// @dev Forfeited deposits are burned (credited to the dead address): nobody profits from griefing.
+    event CommitForfeited(uint256 indexed bondId, address indexed hunter, bytes32 commitHash, uint96 burned);
     event SharesWithdrawn(address indexed vault, address indexed account, address to, uint256 amount);
     event EthWithdrawn(address indexed account, address to, uint256 amount);
 
@@ -119,7 +118,12 @@ interface IPopperRegistry {
     error TrancheOutOfRange();
     error CommitDepositOutOfRange();
     error AssetIsVault();
+    error AssetMismatch();
     error AssetTransferMismatch();
+    error ShareAccountingMismatch();
+    error AmountTooLarge();
+    error DepositLossTooHigh();
+    error DelegatedVerifier();
     error SlippageExceeded();
     error VaultCallFailed();
     error NoSuchBond();

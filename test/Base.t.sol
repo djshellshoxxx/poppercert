@@ -50,7 +50,6 @@ abstract contract Base is Test {
             uri: "ipfs://spec",
             unbondingPeriod: 14 days,
             trancheBps: 0,
-            trancheRecipient: address(0),
             commitDepositWei: uint96(0.01 ether),
             assets: assets,
             minShares: 0
