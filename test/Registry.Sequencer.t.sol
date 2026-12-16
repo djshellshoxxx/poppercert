@@ -142,20 +142,55 @@ contract RegistrySequencerTest is AdvBase {
         ready = reg.getBond(id).unbondReadyAt;
     }
 
+    /// @dev Independent oracle for a slash of `s` shares with a `trBps` burned tranche. Plain floor arithmetic spelled
+    ///      out here (no `Math.mulDiv`, no registry getter): fee = floor(s * 300 / 10_000), tranche =
+    ///      floor(s * trBps / 10_000), hunter = what is left (rounding dust favours the hunter).
+    function _oracleSplit(uint256 s, uint256 trBps)
+        internal
+        pure
+        returns (uint256 fee, uint256 tr, uint256 win)
+    {
+        fee = s * 300 / 10_000;
+        tr = s * trBps / 10_000;
+        win = s - fee - tr;
+    }
+
+    /// @dev Falsified standard bond (1e15 shares, no tranche): the split is checked against literals, in shares
+    ///      and in assets, and the registry still custodies every share (credits are pulled later).
     function _assertSplit(address winner) internal view {
-        assertEq(_sc(winner), SHARES - FEE, "winner gets everything but the 3% slash fee");
-        assertEq(_sc(sink), FEE, "sink gets the slash fee");
-        assertEq(_sc(claimant), 0, "claimant keeps nothing of a falsified bond");
-        assertEq(_sc(winner) + _sc(sink) + _sc(BURN), SHARES, "every share of the bond is accounted for once");
+        assertEq(SHARES, 1_000_000_000_000_000, "oracle sanity: the standard bond is 1e15 shares");
+        assertEq(_sc(winner), 970_000_000_000_000, "winner gets exactly 97% of the shares");
+        assertEq(_sc(sink), 30_000_000_000_000, "sink gets exactly the 3% slash fee");
+        _assertSplitT(winner, 0);
+    }
+
+    /// @dev Same with a burned tranche of `trBps`: every account is compared with {_oracleSplit}, then the split is
+    ///      re-checked in asset terms (honest vault, 1000 shares per asset unit) and against the custody balance.
+    ///      `winner` may be the claimant (self-slash).
+    function _assertSplitT(address winner, uint256 trBps) internal view {
+        (uint256 fee, uint256 tr, uint256 win) = _oracleSplit(SHARES, trBps);
+        assertEq(_sc(winner), win, "winner shares != oracle");
+        assertEq(_sc(sink), fee, "sink fee != oracle");
+        assertEq(_sc(BURN), tr, "burned tranche != oracle");
+        if (winner != claimant) assertEq(_sc(claimant), 0, "claimant keeps nothing of a falsified bond");
+        assertEq(
+            vault.convertToAssets(_sc(winner)), PRINCIPAL * (10_000 - 300 - trBps) / 10_000, "winner assets"
+        );
+        assertEq(vault.convertToAssets(_sc(sink)), PRINCIPAL * 300 / 10_000, "fee assets");
+        assertEq(vault.convertToAssets(_sc(BURN)), PRINCIPAL * trBps / 10_000, "burned assets");
+        assertEq(vault.balanceOf(address(reg)), SHARES, "custody: the registry still holds every share");
     }
 
     // ================================================================== (a) copy-cat proof theft
 
     /// @dev The reveal transaction is public: (PROOF, SALT) is visible. Every thief variant that does not control
     ///      a matured commit made for ITS OWN address AND blinded with the proof fails, in any order inside the block,
-    ///      and the hunter is paid in full afterwards. No thief account is ever credited anything. Variant 4 (C1/V1) is
-    ///      the one the lemma used to omit: a standing PRE-commit built before the hunter commits, from public data
-    ///      only (the `claimParams` word is keccak256(PROOF) for this verifier).
+    ///      and the hunter is paid in full afterwards. No thief account is ever credited anything. Variants here:
+    ///      1 = replay the calldata with no commit, 3 = an honest own commit revealed in the same second,
+    ///      4 (C1/V1) = a standing PRE-commit built before the hunter commits, from public data only (the
+    ///      `claimParams` word is keccak256(PROOF) for this verifier). Variant 2, copying the hunter's COMMITMENT
+    ///      bytes, needs the thief's copy to be mature when the reveal appears, so it has its own test,
+    ///      {test_a_copyTheCommitment_sameHashFromTheThiefsAddress_unrevealable_hunterUnaffected}.
     function test_a_copycat_everyThiefVariantFails_hunterPaidInFull() public {
         uint256 id = createBond(PRINCIPAL);
 
@@ -175,10 +210,9 @@ contract RegistrySequencerTest is AdvBase {
         }
         skip(1 hours); // the standing commits are mature long before the hunter's
 
-        bytes32 hH = commit(id, hunter, PROOF, SALT);
+        commit(id, hunter, PROOF, SALT);
         skip(MAT); // the hunter's reveal is now broadcast; its calldata is public
 
-        bytes32[3] memory copied;
         bytes32[3] memory own;
         for (uint256 i; i < 3; ++i) {
             address t = thieves[i];
@@ -193,16 +227,6 @@ contract RegistrySequencerTest is AdvBase {
             (bool ok, bytes4 sel) = _revealTx(id, t, PROOF, SALT);
             assertFalse(ok);
             assertEq(sel, IPopperRegistry.NoSuchCommit.selector, "stolen calldata, no commit");
-
-            // variant 2: commit the hunter's hash verbatim (a separate key), then reveal the stolen tuple
-            copied[i] = hH;
-            (ok, sel) = _tx(t, DEP, abi.encodeCall(IPopperRegistry.commitChallenge, (id, hH)));
-            assertTrue(ok, "a copied hash is just another commit: it cannot squat the hunter's key");
-            (ok, sel) = _revealTx(id, t, PROOF, SALT);
-            assertFalse(ok);
-            assertEq(
-                sel, IPopperRegistry.NoSuchCommit.selector, "hash binds the hunter's address, not the thief's"
-            );
 
             // variant 3: honest commit of the thief's own tuple with the stolen proof, revealed in the same second
             bytes32 s3 = bytes32(uint256(0x7000 + i));
@@ -229,12 +253,106 @@ contract RegistrySequencerTest is AdvBase {
             assertEq(sel, IPopperRegistry.NotSlashable.selector);
             // both thief commits are refundable (the bond closed inside their windows): the attack cost nothing
             // but also bought nothing
-            reg.resolveCommit(id, thieves[i], copied[i]);
             reg.resolveCommit(id, thieves[i], own[i]);
             reg.resolveCommit(id, thieves[i], pre[i]);
-            assertEq(_ec(thieves[i]), 3 * DEP);
+            assertEq(_ec(thieves[i]), 2 * DEP);
         }
         assertEq(_ec(hunter), DEP, "the hunter's deposit is refunded on reveal");
+    }
+
+    /// @dev Known-answer test for the commitment: `commitHashOf` equals the documented formula recomputed HERE from the
+    ///      spec (domain tag, chain id, registry, bond id, hunter, blinded digest, salt, ABI-encoded), the blinded digest
+    ///      is `keccak256(abi.encodePacked(salt, proof))`, and changing any one input changes the hash. This is what
+    ///      keeps a copied or pre-built commitment from ever matching a thief's own tuple.
+    function test_a_commitHash_equalsTheSpecFormula_andEveryFieldBinds() public {
+        uint256 id = createBond(PRINCIPAL);
+        uint256 id2 = createBond(PRINCIPAL);
+        bytes32 d = digestOf(PROOF, SALT);
+        assertEq(d, keccak256(abi.encodePacked(SALT, PROOF)), "digest = keccak256(salt ++ proof)");
+        bytes32 want = keccak256(
+            abi.encode(keccak256("POPPER/Commit/v1"), block.chainid, address(reg), id, hunter, d, SALT)
+        );
+        assertEq(reg.commitHashOf(id, hunter, d, SALT), want, "hash != the documented formula");
+
+        assertTrue(reg.commitHashOf(id2, hunter, d, SALT) != want, "bond id must bind");
+        assertTrue(reg.commitHashOf(id, thief, d, SALT) != want, "hunter must bind");
+        assertTrue(reg.commitHashOf(id, hunter, digestOf(PROOF, SALT2), SALT) != want, "digest must bind");
+        assertTrue(reg.commitHashOf(id, hunter, d, SALT2) != want, "salt must bind as its own field");
+        assertTrue(
+            reg.commitHashOf(id, hunter, digestOf("another proof", SALT), SALT) != want, "proof must bind"
+        );
+        PopperRegistry twin = new PopperRegistry(sink, MIN_DEP, MAX_DEP);
+        assertTrue(twin.commitHashOf(id, hunter, d, SALT) != want, "registry address must bind");
+        vm.chainId(block.chainid + 1);
+        assertTrue(reg.commitHashOf(id, hunter, d, SALT) != want, "chain id must bind");
+    }
+
+    /// @dev The real copy-the-commitment attack (variant 2). The hunter's `commitChallenge(id, H)` is pending in the
+    ///      mempool; the ordering authority submits the SAME `H` bytes from its own addresses, one ordered BEFORE the
+    ///      hunter's transaction (a squat attempt on the key) and two after it, all in the same second. The registry
+    ///      cannot tell a copy from an original, so all four commits are accepted, each under its own key
+    ///      `(committer, H)`. The copies are as mature as the hunter's when its reveal is broadcast, and the thief
+    ///      replays the hunter's exact calldata from a mature copy, ordered first. That must fail with exactly
+    ///      `NoSuchCommit` (the reveal recomputes `H` for `msg.sender`, and `H` was made for the hunter), consume
+    ///      nothing, and leave the hunter's commit, reveal, payout and deposit untouched.
+    function test_a_copyTheCommitment_sameHashFromTheThiefsAddress_unrevealable_hunterUnaffected() public {
+        uint256 id = createBond(PRINCIPAL);
+        address[3] memory copiers = [thief, sequencer, other];
+        bytes32 h = reg.commitHashOf(id, hunter, digestOf(PROOF, SALT), SALT); // visible in the mempool
+        uint256 t0 = block.timestamp;
+
+        // ordered BEFORE the hunter: the copy must not squat the hunter's key
+        (bool ok, bytes4 sel) = _tx(copiers[0], DEP, abi.encodeCall(IPopperRegistry.commitChallenge, (id, h)));
+        assertTrue(ok, "a copied hash is accepted: the registry cannot tell it from an original");
+        commit(id, hunter, PROOF, SALT);
+        // ordered AFTER the hunter: the copy must not collide with the hunter's key either
+        for (uint256 i = 1; i < 3; ++i) {
+            (ok, sel) = _tx(copiers[i], DEP, abi.encodeCall(IPopperRegistry.commitChallenge, (id, h)));
+            assertTrue(ok, "a copy ordered after the hunter's commit is accepted too");
+        }
+        (ok, sel) = _tx(copiers[0], DEP, abi.encodeCall(IPopperRegistry.commitChallenge, (id, h)));
+        assertFalse(ok, "the same account cannot post the same hash twice");
+        assertEq(sel, IPopperRegistry.CommitExists.selector);
+
+        // four independent records, one per committer, all made now
+        assertEq(reg.getCommit(hunter, h).committedAt, t0, "the hunter's record is its own");
+        assertEq(reg.getCommit(hunter, h).bondId, id);
+        assertEq(reg.getCommit(hunter, h).deposit, DEP);
+        for (uint256 i; i < 3; ++i) {
+            assertEq(reg.getCommit(copiers[i], h).committedAt, t0, "each copy lives under its own key");
+            assertEq(reg.getCommit(copiers[i], h).bondId, id);
+            assertEq(reg.getCommit(copiers[i], h).deposit, DEP);
+        }
+
+        skip(MAT); // every copy is exactly as mature as the hunter's commit; the hunter's reveal is broadcast
+        bytes32 before_ = digest(id, address(vault));
+        for (uint256 i; i < 3; ++i) {
+            // the stolen tuple (PROOF, SALT), replayed from a MATURE copy of the hunter's hash
+            (ok, sel) = _revealTx(id, copiers[i], PROOF, SALT);
+            assertFalse(ok, "a copied commitment must not be revealable by the copier");
+            assertEq(
+                sel, IPopperRegistry.NoSuchCommit.selector, "H binds the hunter's address, not the copier's"
+            );
+            assertEq(reg.getCommit(copiers[i], h).committedAt, t0, "the failed reveal consumed nothing");
+        }
+        assertEq(digest(id, address(vault)), before_, "three refused reveals changed nothing");
+        assertEq(reg.getCommit(hunter, h).committedAt, t0, "the hunter's commit is untouched");
+        assertState(id, IPopperRegistry.BondState.ACTIVE);
+
+        // the hunter is unaffected: its reveal lands and it is paid in full
+        reveal(id, hunter, PROOF, SALT);
+        _assertSplit(hunter);
+        assertEq(reg.getCommit(hunter, h).committedAt, 0, "the hunter's record is consumed by its own reveal");
+        assertEq(_ec(hunter), DEP, "the hunter's deposit is refunded on reveal");
+        for (uint256 i; i < 3; ++i) {
+            assertEq(_sc(copiers[i]), 0, "a copier never holds a share credit");
+            // the copies are refundable (the bond closed inside their windows): the attack cost only gas
+            vm.expectEmit(true, true, false, true, address(reg));
+            emit IPopperRegistry.CommitRefunded(id, copiers[i], h, uint96(DEP));
+            reg.resolveCommit(id, copiers[i], h);
+            assertEq(_ec(copiers[i]), DEP);
+        }
+        assertEq(address(reg).balance, 4 * DEP, "ETH: four deposits in, four credits out, none lost");
     }
 
     /// @dev A relaying contract is just another `msg.sender`: the hash binds the exact caller, so a relayer cannot
@@ -607,13 +725,17 @@ contract RegistrySequencerTest is AdvBase {
         return address(uint160(0xA11CE000 + i));
     }
 
+    function _junkHash(uint256 i) internal pure returns (bytes32) {
+        return keccak256(abi.encode("junk", i));
+    }
+
     function _spam(uint256 id, uint256 i) internal returns (bool ok) {
         address s = _spammer(i);
         vm.deal(s, 1 ether);
         (ok,) = _tx(
             s,
             reg.getBond(id).commitDepositWei,
-            abi.encodeCall(IPopperRegistry.commitChallenge, (id, keccak256(abi.encode("junk", i))))
+            abi.encodeCall(IPopperRegistry.commitChallenge, (id, _junkHash(i)))
         );
     }
 
@@ -646,21 +768,75 @@ contract RegistrySequencerTest is AdvBase {
         _assertSplit(hunter);
         assertEq(_ec(hunter), DEP);
 
-        // every spam deposit is refundable: the spam bought nothing and (here) cost nothing but gas
+        // every spam deposit is refunded, EXACTLY once and never burned (D10): the bond closed at the reveal second
+        // `T`, and every spam commit was made at most ~360 seconds before it, so `T <= its deadline`. Check the
+        // event, the credit of the spammer and the burn credit commit by commit.
+        uint256 copies;
         for (uint256 i; i < n; ++i) {
-            reg.resolveCommit(id, _spammer(i), keccak256(abi.encode("junk", i)));
-            assertEq(_ec(_spammer(i)) % DEP, 0);
+            bytes32 junk = keccak256(abi.encode("junk", i));
+            vm.expectEmit(true, true, false, true, address(reg));
+            emit IPopperRegistry.CommitRefunded(id, _spammer(i), junk, uint96(DEP));
+            reg.resolveCommit(id, _spammer(i), junk);
+            assertEq(_ec(_spammer(i)), DEP, "junk commit: refunded exactly its deposit");
+            assertEq(reg.getCommit(_spammer(i), junk).committedAt, 0, "the record is deleted");
+            if (i % 12 == 0) {
+                vm.expectEmit(true, true, false, true, address(reg));
+                emit IPopperRegistry.CommitRefunded(id, _spammer(i), hH, uint96(DEP));
+                reg.resolveCommit(id, _spammer(i), hH);
+                assertEq(_ec(_spammer(i)), 2 * DEP, "copied hash: its own deposit refunded as well");
+                ++copies;
+            }
+            assertEq(_ec(BURN), 0, "nothing was forfeited");
         }
-        // conservation: the registry holds exactly the credited ETH
+        assertEq(copies, 10, "oracle: i = 0, 12, ..., 108");
+        // conservation, counted from the inputs: n junk deposits + the copies + the hunter's, all credited back
         uint256 credits = _ec(hunter) + _ec(BURN);
         for (uint256 i; i < n; ++i) {
             credits += _ec(_spammer(i));
-            if (i % 12 == 0) {
-                reg.resolveCommit(id, _spammer(i), hH);
-                credits += DEP;
-            }
         }
-        assertEq(address(reg).balance, credits);
+        assertEq(credits, (n + copies + 1) * DEP, "every deposit is credited exactly once");
+        assertEq(address(reg).balance, (n + copies + 1) * DEP, "and the registry holds exactly that");
+    }
+
+    /// @dev Mixed outcomes on ONE bond (resolveCommit semantics, D10 / D16): the bond is falsified at `T`; a commit made
+    ///      at `c` has deadline `c + 87_000`, so its deposit is refunded iff `T <= c + 87_000` (the bond closed inside
+    ///      its window) and burned otherwise, with the boundary pair `c = T - 87_001` (burned) and `c = T - 87_000`
+    ///      (refunded) exactly one second apart. Expectations come from that rule on literals, per commit, and are
+    ///      checked as the event, the spammer's credit and the burn credit.
+    function test_d_spam_mixedOutcomes_refundedIffTheBondClosedInsideItsWindow() public {
+        uint256 id = createBond(PRINCIPAL);
+        uint256 t = block.timestamp + 4 days; // the bond is falsified at this second
+        // seconds before `t` at which junk commits are posted, oldest first; the 600 slot also holds the hunter's commit
+        uint256[7] memory ago = [uint256(172_800), 87_001, 87_000, 50_000, 36_000, 600, 1];
+        for (uint256 j; j < ago.length; ++j) {
+            vm.warp(t - ago[j]);
+            assertTrue(_spam(id, j));
+            if (ago[j] == 600) commit(id, hunter, PROOF, SALT);
+        }
+        vm.warp(t);
+        reveal(id, hunter, PROOF, SALT);
+        _assertSplit(hunter);
+        assertEq(reg.getBond(id).closedAt, t);
+
+        uint256 burned;
+        for (uint256 j; j < ago.length; ++j) {
+            bool refunded = ago[j] <= 87_000; // c + 87_000 >= t
+            bytes32 junk = keccak256(abi.encode("junk", j));
+            vm.expectEmit(true, true, false, true, address(reg));
+            if (refunded) emit IPopperRegistry.CommitRefunded(id, _spammer(j), junk, uint96(DEP));
+            else emit IPopperRegistry.CommitForfeited(id, _spammer(j), junk, uint96(DEP));
+            reg.resolveCommit(id, _spammer(j), junk);
+            assertEq(_ec(_spammer(j)), refunded ? DEP : 0, "refund iff the bond closed inside the window");
+            if (!refunded) ++burned;
+            assertEq(_ec(BURN), burned * DEP, "burn credit grows exactly by the forfeited deposits");
+        }
+        assertEq(
+            burned, 2, "oracle: only the commits 172_800 and 87_001 seconds before the close are forfeited"
+        );
+        assertEq(_ec(hunter), DEP);
+        assertEq(
+            address(reg).balance, (ago.length + 1) * DEP, "all eight deposits are still custodied as credits"
+        );
     }
 
     /// @dev The reveal does a constant amount of work whatever the pile of other commits: gas with 200 spam commits on
@@ -718,27 +894,81 @@ contract RegistrySequencerTest is AdvBase {
         assertEq(uint8(stateOf(id)), uint8(IPopperRegistry.BondState.ACTIVE), "the bond never noticed");
     }
 
-    /// @dev Pinning cost (D16): delaying the claimant's exit by (almost) one extra window costs exactly ONE deposit,
-    ///      burned; a hundred more commits cost a hundred more deposits and buy zero extra seconds.
+    /// @dev Pinning cost (D16), against an oracle that shares nothing with the registry. One deposit made at the last
+    ///      second before the timelock, `ready - 1`, pins settle through `H = ready - 1 + 87_000` inclusive (a
+    ///      literal; `87_000 = 600 + 86_400`). Twenty-one more commits with distinct hashes, posted at the same second,
+    ///      at `ready`, right after it, mid-hold, and at the last two seconds of the hold, extend NOTHING: the stored
+    ///      hold stays `H`, settle is denied at every probed second up to and including `H` (checked after each
+    ///      batch, so the clock only ever moves forward) and allowed at `H + 1`, so the exit is delayed by exactly
+    ///      86_999 seconds past the first free second `ready + 1`, however much is spent. The deposits are then
+    ///      resolved one by one with the exact rule: the bond closed at `H + 1`, so a commit made at `c` is refunded
+    ///      iff `c + 87_000 >= H + 1`, i.e. iff `c >= ready`; only the four commits made at `ready - 1` are burned.
     function test_d_pinCost_oneDepositBuysOneWindow_moreSpamBuysNothing() public {
         (uint256 id, uint256 ready) = _unbonding();
+        uint256 hold = ready - 1 + 87_000;
+
+        // control: with no commit at all the exit opens at `ready + 1`
+        uint256 snap = vm.snapshotState();
+        vm.warp(ready);
+        (bool ok, bytes4 sel) = _settleTx(sequencer, id);
+        assertFalse(ok);
+        assertEq(sel, IPopperRegistry.NotYetWithdrawable.selector);
+        vm.warp(ready + 1);
+        (ok,) = _settleTx(sequencer, id);
+        assertTrue(ok, "control: unpinned, the claimant exits one second after the timelock");
+        vm.revertToState(snap);
+
+        // the single pinning commit
+        uint256[22] memory madeAt;
         vm.warp(ready - 1);
-        assertTrue(_spam(id, 0)); // the single pinning commit
-        uint256 pinned = reg.getBond(id).holdUntil;
-        assertEq(pinned, ready - 1 + MAT + WIN);
+        assertTrue(_spam(id, 0));
+        madeAt[0] = ready - 1;
+        assertEq(reg.getBond(id).holdUntil, hold, "one deposit at ready - 1 holds through ready - 1 + 87_000");
 
-        for (uint256 i = 1; i <= 100; ++i) {
-            vm.warp(ready - 1 + (i % 2)); // same second and the next second (no longer before the timelock)
-            assertTrue(_spam(id, i));
+        // more spam, 3 distinct commits per probed second; none moves the hold, settle stays denied
+        uint256[7] memory at = [ready - 1, ready, ready + 1, ready + 3_600, ready + 43_200, hold - 1, hold];
+        uint256 n = 1;
+        for (uint256 j; j < at.length; ++j) {
+            vm.warp(at[j]);
+            for (uint256 k; k < 3; ++k) {
+                assertTrue(_spam(id, n));
+                madeAt[n++] = at[j];
+            }
+            assertEq(reg.getBond(id).holdUntil, hold, "more deposits extend nothing");
+            (ok, sel) = _settleTx(sequencer, id);
+            assertFalse(ok, "settle is denied through the hold, inclusive");
+            assertEq(sel, IPopperRegistry.NotYetWithdrawable.selector);
         }
-        assertEq(reg.getBond(id).holdUntil, pinned, "a hundred more deposits extend nothing");
+        assertEq(n, 22);
 
-        vm.warp(pinned + 1);
-        reg.settle(id);
+        vm.warp(hold + 1);
+        (ok,) = _settleTx(sequencer, id);
+        assertTrue(ok, "one second after the hold the exit opens");
         assertEq(uint8(stateOf(id)), uint8(IPopperRegistry.BondState.WITHDRAWN));
-        assertEq(pinned + 1 - (ready + 1), MAT + WIN - 1, "extra delay is at most one window less a second");
-        reg.resolveCommit(id, _spammer(0), keccak256(abi.encode("junk", uint256(0))));
-        assertEq(_ec(BURN), DEP, "the pinning deposit is burned: the closing second is past its deadline");
+        assertEq(
+            reg.getBond(id).closedAt - (ready + 1),
+            86_999,
+            "delay past the unpinned exit: one window less a second"
+        );
+        assertEq(_sc(claimant), SHARES, "the claimant exits with the whole bond");
+
+        // exact refund / burn per commit: refunded iff its window reaches the closing second `hold + 1`
+        uint256 burned;
+        for (uint256 i; i < 22; ++i) {
+            // its window (made + 87_000) reaches the closing second hold + 1 = ready + 87_000 iff made >= ready
+            bool refunded = madeAt[i] >= ready;
+            vm.expectEmit(true, true, false, true, address(reg));
+            if (refunded) emit IPopperRegistry.CommitRefunded(id, _spammer(i), _junkHash(i), uint96(DEP));
+            else emit IPopperRegistry.CommitForfeited(id, _spammer(i), _junkHash(i), uint96(DEP));
+            reg.resolveCommit(id, _spammer(i), _junkHash(i));
+            assertEq(_ec(_spammer(i)), refunded ? DEP : 0, "refund iff the bond closed inside the window");
+            if (!refunded) ++burned;
+        }
+        assertEq(
+            burned, 4, "oracle: the four commits at ready - 1 are forfeited, the other eighteen refunded"
+        );
+        assertEq(_ec(BURN), 4 * DEP);
+        assertEq(address(reg).balance, 22 * DEP);
     }
 
     /// @dev Fuzz: whatever random spam (count, timing, duplicates) precedes the reveal, a valid mature commit wins.
@@ -813,19 +1043,29 @@ contract RegistrySequencerTest is AdvBase {
 
         (uint256 gotShares, uint256 gotEth) = bundler.run(s, id, proof, SALT, address(vault), false);
 
-        uint256 tranche = SHARES * 1500 / 10_000;
-        assertEq(gotShares, SHARES - FEE - tranche, "hunter payout = bond - 3% fee - burned tranche");
+        // independent expectations: 3% fee, 15% tranche, 82% hunter, as literals and in assets
+        (uint256 fee, uint256 tranche, uint256 win) = _oracleSplit(SHARES, 1500);
+        assertEq(fee, 30_000_000_000_000, "oracle sanity: 3% of 1e15");
+        assertEq(tranche, 150_000_000_000_000, "oracle sanity: 15% of 1e15");
+        assertEq(gotShares, 820_000_000_000_000, "hunter payout = 82% of the bond");
+        assertEq(gotShares, win);
+        assertEq(vault.convertToAssets(gotShares), PRINCIPAL * 8_200 / 10_000, "hunter payout in assets");
         assertEq(gotEth, DEP, "the commit deposit is refunded in the same tx");
         assertEq(
             vault.balanceOf(address(bundler)), gotShares, "payout really left the registry in the same tx"
         );
         assertEq(address(bundler).balance, ethBefore, "ETH round-trips exactly");
         assertEq(_sc(address(bundler)), 0);
-        assertEq(_sc(sink), FEE);
+        assertEq(_sc(sink), fee);
         assertEq(_sc(BURN), tranche);
         assertEq(_sc(claimant), 0);
-        assertEq(vault.balanceOf(address(reg)), FEE + tranche, "registry keeps only the unpulled credits");
-        assertEq(gotShares + FEE + tranche, SHARES, "nothing created, nothing lost");
+        assertEq(vault.balanceOf(address(reg)), fee + tranche, "registry keeps only the unpulled credits");
+        // conservation against the vault's own supply, which no registry credit enters into
+        assertEq(
+            vault.balanceOf(address(bundler)) + vault.balanceOf(address(reg)),
+            vault.totalSupply(),
+            "nothing created, nothing lost"
+        );
         assertEq(address(reg).balance, 0, "no ETH left behind");
         assertEq(s.reserves(), 0, "and the subject was in fact drained");
         assertEq(uint8(stateOf(id)), uint8(IPopperRegistry.BondState.FALSIFIED));
@@ -873,11 +1113,10 @@ contract RegistrySequencerTest is AdvBase {
         reveal(id, claimant, PROOF, SALT);
         assertEq(reg.getCommit(claimant, h).committedAt, 0);
 
-        uint256 tranche = SHARES * 1000 / 10_000;
-        assertEq(_sc(claimant), SHARES - FEE - tranche);
-        assertEq(_sc(sink), FEE);
-        assertEq(_sc(BURN), tranche);
-        assertEq(_sc(claimant) + _sc(sink) + _sc(BURN), SHARES, "exact: all shares, once");
+        assertEq(_sc(claimant), 870_000_000_000_000, "claimant-hunter gets 87% (100% - 3% fee - 10% tranche)");
+        assertEq(_sc(sink), 30_000_000_000_000);
+        assertEq(_sc(BURN), 100_000_000_000_000);
+        _assertSplitT(claimant, 1000); // the same split against the oracle, in assets and in custody
 
         vm.startPrank(claimant);
         reg.withdrawShares(address(vault), claimant, _sc(claimant));
@@ -887,6 +1126,50 @@ contract RegistrySequencerTest is AdvBase {
         uint256 backInAssets = vault.convertToAssets(vault.balanceOf(claimant));
         assertLt(backInAssets, PRINCIPAL, "self-slashing always loses money");
         assertEq(PRINCIPAL - backInAssets, PRINCIPAL * 1300 / 10_000, "loss = 3% fee + 10% burned tranche");
+    }
+
+    /// @dev Rounding dust, deterministic. Shares of an honest offset-3 vault are always a multiple of 1000, so fee and
+    ///      tranche on the standard bond divide exactly and cannot show rounding. This bond is made inexact on purpose:
+    ///      a 7 bps tranche on 1_000_003_000 shares (700_002.1) and a yield skim that leaves a share count that is not a
+    ///      multiple of 100 (so 3% is fractional too). The oracle is plain floor arithmetic; the hunter takes the
+    ///      remainder, so no share is lost, none is created, and neither fee nor tranche may round up.
+    function test_e_slashSplit_roundingDust_floorsFeeAndTranche_hunterTakesTheRemainder() public {
+        uint256 principal = 1_000_003 * ONE; // 1_000_003e6 asset units -> 1_000_003_000e6 shares
+        IPopperRegistry.CreateParams memory p = hpParams(address(vault), principal);
+        p.trancheBps = 7;
+        uint256 id = createFor(address(usd), p);
+        skip(30 days);
+        vault.simulateYield(7_777_777); // 0.78% of principal, far below the rate cap
+        reg.skimYield(id);
+        uint256 s = reg.getBond(id).shares;
+        uint256 sinkBefore = _sc(sink);
+        assertGt(sinkBefore, 0, "the skim charged a yield fee in shares");
+        assertTrue(s * 300 % 10_000 != 0, "test setup: 3% of the shares must be fractional");
+        assertTrue(s * 7 % 10_000 != 0, "test setup: 7 bps of the shares must be fractional");
+
+        commit(id, hunter, PROOF, SALT);
+        skip(MAT);
+        reveal(id, hunter, PROOF, SALT);
+
+        uint256 fee = s * 300 / 10_000;
+        uint256 tr = s * 7 / 10_000;
+        assertEq(_sc(sink) - sinkBefore, fee, "fee = floor(3%)");
+        assertEq(_sc(BURN), tr, "tranche = floor(7 bps)");
+        assertEq(_sc(hunter), s - fee - tr, "hunter = everything else, dust included");
+        assertEq(reg.getBond(id).shares, 0);
+        assertEq(vault.balanceOf(address(reg)), _sc(hunter) + _sc(sink) + _sc(BURN), "custody == credits");
+    }
+
+    /// @dev Exact split of the `slashed` shares left in the bond, component by component, against {_oracleSplit}:
+    ///      `payout` is what the hunter was credited by the slash, `sinkBefore` the sink's credit before it.
+    function _assertSlashAgainstOracle(uint256 slashed, uint256 trBps, uint256 sinkBefore, uint256 payout)
+        internal
+        view
+    {
+        (uint256 fee, uint256 tr, uint256 win) = _oracleSplit(slashed, trBps);
+        assertEq(_sc(sink) - sinkBefore, fee, "slash fee != floor(shares * 3%)");
+        assertEq(_sc(BURN), tr, "burned tranche != floor(shares * trancheBps)");
+        assertEq(payout, win, "hunter payout != shares - fee - tranche (dust to the hunter)");
     }
 
     /// @dev Fuzz of the same path with yield, harvests and any tranche: shares in the system are conserved exactly
@@ -913,7 +1196,9 @@ contract RegistrySequencerTest is AdvBase {
             vm.prank(claimant);
             try reg.harvestYield(id) {} catch {} // NothingToHarvest is a legitimate outcome
         }
+        uint256 slashed = reg.getBond(id).shares; // what the slash will split (deposit less skimmed/harvested)
         uint256 harvested = _sc(claimant);
+        uint256 sinkBefore = _sc(sink); // yield fees already credited by skims/harvests, not part of the slash
 
         commit(id, claimant, PROOF, SALT);
         skip(MAT);
@@ -921,6 +1206,7 @@ contract RegistrySequencerTest is AdvBase {
 
         uint256 total = _sc(claimant); // harvested + hunter payout, both credited to the claimant
         assertGe(total, harvested);
+        _assertSlashAgainstOracle(slashed, p.trancheBps, sinkBefore, total - harvested);
         assertEq(total + _sc(sink) + _sc(BURN), deposited, "conservation: nothing created, nothing lost");
         assertLe(total, deposited, "the claimant cannot end with more shares than it deposited");
         if (yield_ == 0) {
