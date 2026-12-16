@@ -46,14 +46,20 @@ contract SignedReleaseFalsifier is IFalsifier {
         if (merkleProof.length > MerkleLib.MAX_DEPTH) revert BadProof();
 
         if (signedHash == expectedHash) return false; // release matches the manifest: nothing to falsify
-        if (!MerkleLib.verify(merkleProof, root, MerkleLib.leafHash(abi.encode(nameHash, versionHash, expectedHash)))) {
+        if (!MerkleLib.verify(
+                merkleProof, root, MerkleLib.leafHash(abi.encode(nameHash, versionHash, expectedHash))
+            )) {
             return false;
         }
         return StrictSig.recover(digestOf(nameHash, versionHash, signedHash), sig) == releaseKey;
     }
 
     /// @notice The digest `releaseKey` signs when it attests `(name, version) -> signedHash`.
-    function digestOf(bytes32 nameHash, bytes32 versionHash, bytes32 signedHash) public pure returns (bytes32) {
+    function digestOf(bytes32 nameHash, bytes32 versionHash, bytes32 signedHash)
+        public
+        pure
+        returns (bytes32)
+    {
         return keccak256(abi.encode(DOMAIN, nameHash, versionHash, signedHash));
     }
 

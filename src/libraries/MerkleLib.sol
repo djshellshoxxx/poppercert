@@ -20,7 +20,9 @@ library MerkleLib {
         bytes32 h = leaf;
         for (uint256 i; i < proof.length; ++i) {
             bytes32 p = proof[i];
-            h = h < p ? keccak256(bytes.concat(bytes1(0x01), h, p)) : keccak256(bytes.concat(bytes1(0x01), p, h));
+            h = h < p
+                ? keccak256(bytes.concat(bytes1(0x01), h, p))
+                : keccak256(bytes.concat(bytes1(0x01), p, h));
         }
         return h == root;
     }

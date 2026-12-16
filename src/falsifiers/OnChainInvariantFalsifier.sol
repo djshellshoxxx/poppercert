@@ -31,7 +31,8 @@ contract OnChainInvariantFalsifier is IFalsifier {
 
     /// @inheritdoc IFalsifier
     function isFalsified(bytes calldata claimParams, bytes calldata) external view returns (bool) {
-        (address target, bytes32 codehash, bytes memory callData, uint8 op, uint256 bound) = _decode(claimParams);
+        (address target, bytes32 codehash, bytes memory callData, uint8 op, uint256 bound) =
+            _decode(claimParams);
         if (target.codehash != codehash) return false;
 
         (bool ok, uint256 v) = SafeCalls.staticWord(target, callData, TARGET_GAS);
@@ -54,7 +55,8 @@ contract OnChainInvariantFalsifier is IFalsifier {
         returns (address target, bytes32 codehash, bytes memory callData, uint8 op, uint256 bound)
     {
         if (claimParams.length < 160) revert BadClaimParams();
-        (target, codehash, callData, op, bound) = abi.decode(claimParams, (address, bytes32, bytes, uint8, uint256));
+        (target, codehash, callData, op, bound) =
+            abi.decode(claimParams, (address, bytes32, bytes, uint8, uint256));
         if (target == address(0) || codehash == bytes32(0)) revert BadClaimParams();
         if (callData.length < 4 || callData.length > MAX_CALLDATA || op > OP_NEQ) revert BadClaimParams();
         // Canonical encoding only: one byte string per claim, so clients and auditors read exactly what runs.
