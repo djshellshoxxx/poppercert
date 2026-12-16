@@ -18,10 +18,11 @@ import {SafeCalls} from "../libraries/SafeCalls.sol";
 ///      A reverting target, a non-32-byte return, a codehash mismatch or a call that runs out of its gas cap is "not
 ///      falsified" (never falsified by failure). The lint is stateless (`pure`): it cannot see chain state, so a claim
 ///      whose target has no code / a different codehash, or whose `callData` never returns exactly one word, lints true
-///      yet can never be falsified; clients check those against the chain. CAVEATS (read before using): this is a *current-block spot predicate*.
-///      It proves nothing about history, and it is flash-loan / donation / same-block manipulable unless the target's
-///      value cannot be moved inside one transaction; the claim is therefore contestable by anyone who can move it for a
-///      block. Clients flag it `flipContestable`. No state, no admin.
+///      yet can never be falsified; clients check those against the chain.
+///      CAVEATS (read before using): this is a *current-block spot predicate*. It proves nothing about history, and it
+///      is flash-loan / donation / same-block manipulable unless the target's value cannot be moved inside one
+///      transaction; the claim is therefore contestable by anyone who can move it for a block. Clients flag it
+///      `flipContestable`. No state, no admin.
 ///      Author: Popper protocol contributors. Licence: MIT.
 contract OnChainInvariantFalsifier is IFalsifier {
     uint8 public constant OP_LT = 0;
@@ -58,9 +59,9 @@ contract OnChainInvariantFalsifier is IFalsifier {
 
     /// @dev The single acceptance gate behind both {isFalsified} and {validateClaim}. Hand-parses the one byte string
     ///      `abi.encode(target, codehash, callData, op, bound)` can produce for an accepted tuple and never reverts:
-    ///        [0x00) target (clean address, non-zero)   [0x20) codehash (non-zero)   [0x40) offset == 0xa0
-    ///        [0x60) op (<= 5, so no dirty high bits)   [0x80) bound (any word)      [0xa0) len(callData) in 4..512
-    ///        [0xc0) callData, zero-padded to a whole word, and then the end of the input.
+    ///        0x00 target (clean address, non-zero)   0x20 codehash (non-zero)   0x40 offset == 0xa0
+    ///        0x60 op (<= 5, so no dirty high bits)   0x80 bound (any word)      0xa0 len(callData) in 4..512
+    ///        0xc0 callData, zero-padded to a whole word, then the end of the input.
     function _isCanonical(bytes calldata p) private pure returns (bool) {
         uint256 n = p.length;
         if (n < 192) return false; // five head words plus the length word of `callData`
