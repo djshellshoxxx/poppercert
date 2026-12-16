@@ -4,8 +4,9 @@ A static, read-only browser client for the Popper registry (Standing Falsificati
 HTML page, one CSS file. **No build step, no bundler, no npm or CDN dependency, no backend.** The only network
 traffic is JSON-RPC reads to the URLs you type in, plus one same-origin fetch of `tiers.json`.
 
-The client **never sends a transaction** and has no wallet code. The "How to hunt" panel computes the commitment
-hash and prints `cast send` commands; you sign with your own tools. It never reads event logs and never follows or
+The client **never sends a transaction** and has no wallet code. The "How to hunt" panel computes the blinded proof
+digest and the commitment hash **locally** (your proof and salt are never sent to an RPC) and prints `cast send`
+commands; you sign with your own tools. It never reads event logs and never follows or
 renders a bond's `uri` (that field exists only in the `BondCreated` event, not in storage); `specHash` is displayed
 as one more field and bonds are never grouped by it.
 
@@ -80,8 +81,17 @@ the browser can detect that, so the connection verdict is **amber "single source
    could not be read). Per bond, when you open it, the two bond-state hashes must still be identical (point 4);
 4. every other bond is fetched from both when it is opened and compared by a keccak "bond-state hash" over all
    decoded fields, vault values, code hashes and token info; any difference is red `SOURCES DISAGREE` and **nothing
-   from either endpoint is shown**;
-5. if the second endpoint merely fails, the client degrades to amber single source and says why.
+   from either endpoint is shown**. The comparison is per part (bond struct, survival capital, slashable assets,
+   challenged flag, verifier code, vault code, token info, claim check). A part that **differs** is red; a part one
+   endpoint merely **failed to read** (timeout, HTTP error, node-side error, anything except an EVM revert) is amber
+   `NOT CROSS-CHECKED` with the parts named, is **not cached**, and is read again the next time the bond (or the list
+   page) is loaded. A transient failure can never turn a real disagreement green: parts that were read on both
+   endpoints are still compared and a difference in them is red regardless of what failed elsewhere;
+5. if the second endpoint merely fails, the client degrades to amber single source and says why;
+6. `bondCount()` that could not be read because of a transport or RPC error is amber `BOND COUNT UNAVAILABLE ... retry`
+   (beside the amber verdict, never a red banner). Red `NOT A REGISTRY` is reserved for a definitive answer: the
+   address has code but `bondCount()` reverted, so it is not (this) registry. The code fetch and the count are separate
+   reads and a failure of the first is `CODE UNAVAILABLE`, not `NO CODE`.
 
 Put the two endpoints on different providers (or your own node plus one provider). Two URLs on the same host are
 flagged: that is one source, not two.
@@ -101,6 +111,16 @@ can never sit above the red one ("sources disagree") that makes the verdict red;
 "Data as of" row shows block number, hash, timestamp and age; data older than five minutes is
 `STALE DATA` (amber), and a block time more than two minutes **ahead** of your clock is `AHEAD of your clock`
 (amber; either your clock is wrong or the chain's time is not real time, as on a local anvil that was time-warped).
+
+**The verdict ages while the page is open.** The page shows chain data pinned to one block and never updates by itself,
+so the verdict is **re-evaluated against your clock** (`js/status.js`) on a 15 second timer, whenever the tab becomes
+visible again (`visibilitychange`), and at the start of every route render (so navigating always re-checks). The status
+box is redrawn only when what it says changes (level, age level or reasons), otherwise only the age text is patched, so
+a screen reader is not read the same box every 15 seconds. When the data crosses five minutes the status turns amber
+`STALE DATA` and every list and bond page gets an amber banner "This view shows chain data as of block N (age). It
+does not update by itself: press Refresh from chain". The bond detail you are looking at stays consistent with the
+pinned block (nothing is refetched silently); **Refresh from chain** reconnects, re-pins and restores the verdict.
+Rendering the status stays a pure function of the connection state and `Date.now()`.
 
 ### Embeddable badge
 
@@ -166,6 +186,14 @@ can never sit above the red one ("sources disagree") that makes the verdict red;
 * **A verifier chip certifies code, never the claim.** Beside every chip the page prints "verifier code audited |
   known (not audited); claim semantics NOT verified". A correct verifier can still be given a claim nobody can
   falsify, or one that is false for reasons the verifier cannot see.
+* **What `tiers.json` can and cannot do.** The file is host-controlled. By design it can *reduce four warnings* by
+  listing what you vetted: listing a registry (pinned to chain, address and codehash) clears
+  `UNKNOWN_REGISTRY`; listing a verifier clears `UNAUDITED_VERIFIER`; `audited: true` clears
+  `VERIFIER_AUDIT_PENDING`; listing a vault clears `UNVETTED_VAULT`. That is what pinning is for, and it is why a tier
+  label is never shown without the on-chain address and the locally computed codehash. It can **never** remove the
+  hardcoded risk flags of the four Phase-1 verifiers (INSIDER-PROVABLE for canary, keyCompromise and signedRelease;
+  FLIP-CONTESTABLE for onChainInvariant) or their claim checks (`js/phase1.js`, keyed by the codehash the client computed
+  itself).
 * A `KNOWN` entry with `audited: false` is shown as KNOWN with "independent audit: pending", never as AUDITED.
   Nothing in this repository is audited yet.
 * Other flags: live slashable value below principal (`DRAWDOWN`, amber, red from 10%), vault view reverting, token
@@ -187,11 +215,55 @@ amounts are `BigInt` with exact decimal string math; `Number` is never used for 
 * Forfeited hunter deposits and the tranche (a share of a slash) are **burned** (credited to `0xdEaD`); there is no
   tranche recipient and no admin who can redirect anything. The Bond struct has 22 fields, including `lastSkimAt` and
   `asset`; `trancheRecipient` no longer exists.
-* A hunter commit must send exactly `commitDepositWei`; a reveal needs at least 400,000 gas (the printed `cast`
-  commands set `--gas-limit 500000`). `settle` needs `now > unbondReadyAt` **and** `now > holdUntil`.
+* A hunter commit must send exactly `commitDepositWei`. A reveal needs about 315,000 gas left at the verifier call
+  and a verifier that burns its whole 300,000 gas cap about 465,000 in total, so the panel says to set the gas limit
+  explicitly to **500,000** and the printed `cast` command carries `--gas-limit 500000` (one constant, `REVEAL_GAS` in
+  `js/views.js`, builds both the text and the command; an automatic estimate can fall short and the reveal then fails
+  with no state change).
+* `settle` needs `now > unbondReadyAt` **and** `now > holdUntil`, both strict: at exactly `unbondReadyAt` or at exactly
+  `holdUntil` it is **not** ready yet (`metrics.js` `settleReady`; `test/registry.test.js` pins the boundary at `==` and
+  at `+1`). A bond is slashable until its unbonding time T **and until `settle()` is actually called**: once T has
+  passed the bond is still falsifiable until someone settles it, and the page says "slashable until T and until
+  settle() is called", never "safe after T".
+* The commit hash is `keccak256(abi.encode(keccak256("POPPER/Commit/v1"), chainid, registry, bondId, hunter,
+  proofDigest, salt))` with `proofDigest = keccak256(salt ++ proof)` (the 32 salt bytes, then the raw proof bytes).
+  See "What the commit scheme stops, and what it does not" below.
 * Hunter addresses are bound into the commit hash. The hunt panel echoes the **checksummed** hunter address first and
   warns in amber when the address you typed is all one case (no checksum, so a typo cannot be detected); a mixed-case
   address with a bad EIP-55 checksum is rejected before any command is printed.
+
+## The hunt panel: what the commit scheme stops, and what it does not
+
+The panel computes `proofDigest = keccak256(salt ++ proof)` (the 32 salt bytes first, then the raw proof bytes) and
+`commitHash = keccak256(abi.encode(keccak256("POPPER/Commit/v1"), chainid, registry, bondId, hunter, proofDigest, salt))`
+in the page (`js/commit.js`, `proofDigestOf` and `commitHashLocal`), with the same formula as `commitHashOf` in the
+contract (known-answer vectors in `test/registry.test.js` were computed with `cast`). Everything up to the printed
+commands is local: **the proof and the salt are never sent to an RPC**, and the panel says so on the page.
+
+* **Stops**: *copied commitments* (the hunter address is inside the hash, so a commit made for another address can
+  never be revealed by you or for you) and *pre-commits by anyone who lacks the proof* (the digest cannot be computed
+  without the proof; this matters because for a canary claim `keccak256(proof)` is the public `claimParams` word, which
+  is why the digest is salted: `keccak256(salt ++ proof)`).
+* **Does not stop**: an **ordering authority** (block builder, sequencer, any node that sees your reveal before it is
+  included) can withhold your reveal for at least `COMMIT_MATURITY`, commit its own digest and reveal first. Reveal
+  through a private relay or private mempool where one is available, and promptly once maturity has passed. A verifier
+  that only reads state (`OnChainInvariantFalsifier`) can also be raced by any mature commit. The old sentence that the
+  salt means "a mempool observer cannot steal the proof" was not accurate and is gone.
+* **Cross-check button**: it asks the registry's `commitHashOf` about a **throwaway test vector** (a random salt and a
+  random proof, same chain, registry, bond and hunter), never about your real digest and salt: sending the real pair to
+  an RPC would let whoever reads its logs pre-commit under their own address and race your reveal. `commitHashOf` takes
+  a digest, so this checks exactly the same formula, registry address and chain id (`MATCH` or `MISMATCH`, and on a
+  mismatch the page says not to commit).
+
+### Recommended, not implemented
+
+The client does **not** lint a verifier with an `eth_call` whose `from` is a chosen address (for example to see whether
+the verifier behaves differently for the registry as caller), and it does **not** warn about unbonding proximity (the
+threat-model T13 / A11 rule: a commit delayed past `unbondReadyAt` gets no holdback, so commit at least the
+forced-inclusion delay plus a margin before it). Both are *recommended, not implemented*: hunters apply them by hand.
+If you run the verifier probe yourself, use `from = registry` (the address the verifier is actually called from), not
+`from = verifier`. The client's only verifier checks are the ones listed above (code hash against `js/phase1.js` and
+`tiers.json`, `validateClaim`, and the pinned-codehash comparison for the invariant target).
 
 ## The four Phase-1 verifiers
 
@@ -213,6 +285,15 @@ public cost, not a market-priced guarantee. **FLIP-CONTESTABLE** (the on-chain i
 predicate: anyone who can move the target value for one block (flash loan, donation) can flip it, and it proves
 nothing about history. `validateClaim` reverting or returning false is shown as `REJECTED` (red): the bond may be
 impossible to falsify. For the invariant the client also compares the target's code today with the pinned codehash.
+
+Claim caveats the page prints beside the decoded claim (`claimCaveat` in `js/claims.js`): a **canary** preimage must be
+1..1024 bytes, so a longer secret can never be proven (hash a large file first and bond a hash-of-secret within 1024
+bytes); a **signedRelease** manifest has one leaf per `(nameHash, versionHash)`, so use a distinct `nameHash` per
+artifact and platform, and publish the manifest at the bond's `uri` (which only the creation event carries); an
+**onChainInvariant** target can be moved by whoever controls it (an owner-set gauge, an upgradeable proxy, a multisig
+oracle), which includes the claimant, and then the bond is insider-provable in practice (about a 10 minute
+self-slash). The client cannot know who controls the target, so it does **not** set `INSIDER-PROVABLE` for that
+verifier by itself; it prints the sentence under `FLIP-CONTESTABLE` and tells you to read who can move the value.
 
 The same four codehashes (with their claim kind and risk class) are also **hardcoded in the client**, in the generated
 `js/phase1.js`, so that nothing in the host-controlled `tiers.json` can take their flags or claim checks away (see the
@@ -293,13 +374,21 @@ CID.
 
 * **GitHub Pages**: publish the contents of `client/` (or set the Pages source folder). No build.
 * **IPFS**: `ipfs add -r client` (or any pinning service) and open it through a gateway or your own node. Pin the
-  CID you audited; `tiers.json` is part of the content, so changing a trust list changes the CID.
+  CID you audited; `tiers.json` is part of the content, so changing a trust list changes the CID. **Use a subdomain
+  gateway (`<cid>.ipfs.<gateway>`) or your own origin, not a path gateway (`<gateway>/ipfs/<cid>`):** all CIDs on a
+  path gateway share one origin and therefore one `localStorage`, so another page on the same gateway could read or
+  overwrite your saved settings (RPC URLs, registry, chain). Per-CID subdomain origins keep them separate.
 * **Tor / onion service**: serve the folder with any static server behind an onion service. The CSP allows
   `https:` and `http://localhost`/`127.0.0.1` for RPC; point it at an RPC reachable from your Tor browser.
 * The page sets a strict Content-Security-Policy via `<meta>`: `default-src 'none'; script-src 'self';
   style-src 'self'; connect-src 'self' https: http://localhost:* http://127.0.0.1:*; img-src 'self' data:;
   base-uri 'none'; form-action 'none'`. `'self'` in `connect-src` is only for `tiers.json`. If you can set real
-  HTTP headers, add `frame-ancestors` and `X-Content-Type-Options: nosniff` as well (a meta tag cannot).
+  HTTP headers, add `frame-ancestors` and `X-Content-Type-Options: nosniff` as well (a meta tag cannot carry
+  `frame-ancestors`, so the page cannot forbid framing itself).
+* **If the page is framed** (`window.top !== window.self`; the check fails closed), the client treats the frame as
+  hostile: it does not save settings (the button says "Connect (not saved: this page is framed)"), does not read saved
+  settings, never shows the "saved by you" trust styling, shows a red `FRAMED` banner and an amber `FRAMED` flag. A
+  framing page cannot make its chosen RPCs look like yours. Open the client in its own tab.
 * Badges link to the local client by a relative URL. Do not host a copy at a "convenient" public URL and point badges
   at it: the badge is only as trustworthy as the `tiers.json` of the client it links to.
 
@@ -320,9 +409,10 @@ js/phase1.js                  GENERATED: the four Phase-1 verifier codehashes, h
 js/claims.js                  claimParams decoders for the four Phase-1 verifiers
 js/metrics.js, format.js      days unbroken / countdown / drawdown; exact BigInt formatting; sanitiser
 js/display.js                 RPC URL redaction, amounts that always name their asset
-js/commit.js                  local commitHashOf (mirrors the contract), hunt input parsing
+js/commit.js                  local proofDigestOf / commitHashLocal (mirror the contract), throwaway cross-check vector, hunt input parsing
 js/dom.js, views.js, app.js   DOM builder (text nodes only), views, controller
-js/config.js, address.js, bytes.js   settings (blocked-storage safe), EIP-55 addresses, hex helpers
+js/status.js                  re-evaluation of the connection verdict (15 s timer, visibilitychange, every route render); registry-read flags
+js/config.js, address.js, bytes.js   settings (blocked-storage safe, anti-framing), EIP-55 addresses, hex helpers
 js/badge.js                   badge page logic
 tools/gen-abi.mjs             regenerate js/registry-abi.js from out/ (forge build first)
 tools/phase1.mjs              the four Phase-1 verifiers and their runtime codehash from forge output
@@ -354,6 +444,11 @@ cd client && npm test                      # = node --test test/*.test.js ; zero
 node --test client/test/*.test.js          # the same, from the repository root
 ```
 
+Four tests compare the committed generated files and `tiers.json` with the forge build (`gen-abi`, `phase1-table`,
+`phase1-tiers`): they **skip** with "run forge build first" when `out/` is missing, so a fresh checkout still passes.
+Set `CI_REQUIRE_BUILD=1` in any job that runs after `forge build` and a missing `out/` makes them **fail** instead of
+skipping, so the drift checks cannot be silently skipped where they must run.
+
 **Node 22: pass a glob (or `npm test`), not a directory.** `node --test test/` makes Node 22 try to load `test` as a
 module and fail; the shell (or a quoted glob) must expand to the files. Node 20+ is required.
 
@@ -371,7 +466,11 @@ decoded claims and `validateClaim` results, unvetted vaults, a hostile token sym
 `CODE UNAVAILABLE`, the badge's claim and token flags, a `tiers.json` without risk flags, blocked `localStorage`,
 link-prefilled settings, rapid navigation, stale and future block times and the hunt panel's address checks, a red
 headline above an amber reason, transient per-call RPC errors during the connect-time cross-check (amber, never red), flag
-chip levels, and a `tiers.json` that omits, falsifies or drops the Phase-1 flags and claim kinds.
+chip levels, and a `tiers.json` that omits, falsifies or drops the Phase-1 flags and claim kinds. It also checks that
+the hunt panel's commit hash equals `cast call commitHashOf` for the digest `cast keccak` computes from the salt and
+proof, that the real salt, digest and proof never reach an RPC, that the verdict turns amber `STALE DATA` by itself
+when the clock moves two hours (timer, `visibilitychange` and route change, each on its own) and that **Refresh from
+chain** restores it, and that a framed page saves nothing and shows no "saved by you".
 
 `script/SeedLocal.s.sol` seeds the local anvil used by the e2e run: eleven bonds, including one of each Phase-1 verifier
 against a mock vault, the theater verifier and the hostile-vault bonds. It is for local testing only and refuses to run

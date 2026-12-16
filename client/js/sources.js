@@ -16,7 +16,7 @@
 // chain, so the value is "could not be cross-checked": amber, never red (see compareViews). Two answers that differ, a revert
 // against a value included, are red. Licence: MIT.
 
-import { describeFailure, BlockMismatchError } from './registry.js';
+import { describeFailure, BlockMismatchError, isTransientError } from './registry.js';
 import { MSG } from './tiers.js';
 import { keccak256 } from './keccak.js';
 import { bytesToHex, utf8ToBytes } from './bytes.js';
@@ -92,6 +92,12 @@ function viewParts(v) {
     token: part(out('getBond', 'token'), v.token ? { asset: v.token.asset, vaultAsset: v.token.vaultAsset, decimals: v.token.decimals, symbolRaw: v.token.symbolRaw, ok: v.token.problem === null } : null),
     claim: part(out('getBond', 'verifierCode', 'claim'), v.claim ? { kind: v.claim.kind, validated: v.claim.validated, targetCodeMatches: v.claim.targetCodeMatches } : null),
   };
+}
+
+/** The parts compareViews would compare for this view (`claim` only exists when the caller asked for claim checks). */
+function comparableParts(v) {
+  const noClaim = !v.claim && !(v.transient || []).includes('claim');
+  return Object.keys(viewParts(v)).filter((k) => !(k === 'claim' && noClaim));
 }
 
 /**
@@ -293,25 +299,46 @@ export class Sources {
   }
 
   /**
-   * Load bonds from every active endpoint and require identical state. Throws SourceDisagreement on any difference.
-   * Returns the primary's views, each tagged with `stateHash` (the agreed bond-state hash) and `sources`.
+   * Load bonds from every active endpoint and compare them part by part (compareViews). Returns the primary's views, each
+   * tagged with `stateHash` (the primary's bond-state hash), `sources` (endpoints consulted) and `unchecked` (names of the
+   * parts that could NOT be compared because a read failed with a transport or RPC error on at least one endpoint).
+   *
+   *  * two ANSWERS that differ (a revert against a value included) are a real disagreement: the session turns RED
+   *    (BOND_DISAGREE) and a SourceDisagreement is thrown; nothing is shown. It stays red until the next connect;
+   *  * a part that could not be read is "could not cross-check": amber, listed in `unchecked`, never a disagreement and never
+   *    green (assessBond raises PARTIAL_CROSS_CHECK), and it is retried the next time the bond is loaded (nothing that
+   *    failed is cached, see RegistryReader).
+   * A second endpoint whose whole batch fails with a transport error is the same thing for every part (the primary alone is
+   * shown, amber); a failure of the primary is thrown.
    */
   async loadBonds(ids, opts = {}) {
     if (this.agreement.level === 'red') throw new SourceDisagreement(this.agreement.text, this.agreement);
-    const results = await Promise.all(this.active.map((r) => r.loadBonds(ids, opts)));
-    const primary = results[0];
+    const settled = await Promise.allSettled(this.active.map((r) => r.loadBonds(ids, opts)));
+    if (settled[0].status === 'rejected') throw settled[0].reason;
+    for (let k = 1; k < settled.length; k++) {
+      if (settled[k].status === 'rejected' && !isTransientError(settled[k].reason)) throw settled[k].reason;
+    }
+    const primary = settled[0].value;
     const n = this.active.length;
     for (let i = 0; i < primary.length; i++) {
       primary[i].stateHash = viewDigest(primary[i]);
       primary[i].sources = n;
+      const unchecked = new Set();
       for (let k = 1; k < n; k++) {
-        const other = viewDigest(results[k][i]);
-        if (other !== primary[i].stateHash) {
-          const text = `The two RPC endpoints return different data for bond #${primary[i].id} at block ${this.block.number}: state hash ${shortHash(primary[i].stateHash)} vs ${shortHash(other)}. One of them is wrong or lying; nothing is shown.`;
+        if (settled[k].status === 'rejected') {
+          for (const part of comparableParts(primary[i])) unchecked.add(part);
+          continue;
+        }
+        const other = settled[k].value[i];
+        const cmp = compareViews(primary[i], other);
+        if (cmp.differing.length) {
+          const text = `The two RPC endpoints return different data for bond #${primary[i].id} at block ${this.block.number}: ${cmp.differing.join(', ')} differ (state hash ${shortHash(primary[i].stateHash)} vs ${shortHash(viewDigest(other))}). One of them is wrong or lying; nothing is shown.`;
           this._red('BOND_DISAGREE', text, { bondId: primary[i].id });
           throw new SourceDisagreement(text, this.agreement);
         }
+        for (const part of cmp.unavailable) unchecked.add(part);
       }
+      primary[i].unchecked = [...unchecked];
     }
     return primary;
   }

@@ -208,3 +208,225 @@ test('L2: a registry whose reads fail on BOTH endpoints is not reported as "agre
   assert.equal(info.agreement.level, 'amber');
   assert.match(info.agreement.text, /feeSink could not be read from either endpoint/);
 });
+
+/* ------------------------------------------------------------------ leftover a: BOTH endpoints fail the same read of the last bond */
+
+test('leftover a: BOTH endpoints failing the SAME read of the last bond stays amber PARTIAL_CHECK (nothing was compared, nothing is claimed)', async () => {
+  const cases = [
+    ['getBond', { failCalls: ['getBond'] }, /bond.*could not be read from either endpoint/],
+    ['survivalCapitalSeconds', { failCalls: ['survivalCapitalSeconds'] }, /scs could not be read from either endpoint/],
+    ['slashableAssets', { failCalls: ['slashableAssets'] }, /slashable could not be read from either endpoint/],
+    ['isChallenged', { failCalls: ['isChallenged'] }, /challenged could not be read from either endpoint/],
+    ['verifier code fetch', { codeFails: [VERIFIER] }, /verifierCode could not be read from either endpoint/],
+    ['vault code fetch', { codeFails: [VAULT] }, /vaultCode could not be read from either endpoint/],
+    ['token decimals()', { failCalls: ['decimals'] }, /token could not be read from either endpoint/],
+  ];
+  for (const [label, bad, re] of cases) {
+    const mk = (url) => reader({ url, consts: { bondCount: 2 }, ...bad });
+    const s = new Sources([mk('https://rpc-a.example'), mk('https://rpc-b.example')]);
+    const info = await s.connect();
+    assert.equal(info.agreement.level, 'amber', label + ': ' + info.agreement.text);
+    assert.equal(info.agreement.code, 'PARTIAL_CHECK', label);
+    assert.deepEqual(info.agreement.caveats, ['LAST_BOND_UNAVAILABLE'], label);
+    assert.match(info.agreement.text, re, label);
+    assert.equal(info.lastBond, null, label + ': the last bond is not claimed as compared');
+    assert.doesNotMatch(info.agreement.text, /and so does the last bond/, label);
+    assert.notEqual(info.stateHash, null, label + ': not red');
+    const v = assessConnection({ info, settings: { chainId: 31337n, rpc2: 'https://rpc-b.example' }, regAssess: { known: true }, rpcClass: SAVED2, nowSeconds: NOW + 1n });
+    assert.equal(v.level, 'amber', label);
+    assert.ok(!v.reasons.some((r) => r.level === 'red'), label);
+    assert.match(v.headline, /^NOT FULLY CROSS-CHECKED: /, label);
+  }
+});
+
+/* ------------------------------------------------------------------ leftover c: per-bond transient errors are amber and retried */
+
+/**
+ * Two readers over a 3-bond registry. The endpoint selected by `flaky` ('a' | 'b') gets live `failCalls` / `codeFails` arrays that the
+ * test fills AFTER connect(): a hiccup while the user browses, not at connect time.
+ */
+function pair(flaky, extra = {}) {
+  const knobs = { failCalls: [], codeFails: [], revertCalls: [] };
+  const plain = (url) => reader({ url, consts: { bondCount: 3 }, ...extra });
+  const bad = (url) => reader({ url, consts: { bondCount: 3 }, ...extra, ...knobs });
+  return { knobs, readers: flaky === 'a' ? [bad('https://rpc-a.example'), plain('https://rpc-b.example')] : [plain('https://rpc-a.example'), bad('https://rpc-b.example')] };
+}
+
+/** Make an endpoint's reader forget what it cached at connect (as if this bond used a verifier, vault and token it had not read yet). */
+function forget(rd) {
+  rd._codes.clear();
+  rd._tokens.clear();
+}
+
+test('leftover c: a transient error on one read of a bond (NOT the last one) on ONE endpoint is amber "not cross-checked", never a red BOND_DISAGREE', async () => {
+  const cases = [
+    ['getBond', { failCalls: ['getBond'] }, ['bond', 'verifierCode', 'vaultCode', 'token']],
+    ['survivalCapitalSeconds', { failCalls: ['survivalCapitalSeconds'] }, ['scs']],
+    ['slashableAssets', { failCalls: ['slashableAssets'] }, ['slashable']],
+    ['isChallenged', { failCalls: ['isChallenged'] }, ['challenged']],
+    ['verifier code', { codeFails: [VERIFIER] }, ['verifierCode']],
+    ['vault code', { codeFails: [VAULT] }, ['vaultCode']],
+    ['token symbol()', { failCalls: ['symbol'] }, ['token']],
+  ];
+  for (const [label, bad, parts] of cases) {
+    for (const flaky of ['a', 'b']) {
+      const { knobs, readers } = pair(flaky);
+      const s = new Sources(readers);
+      const info = await s.connect();
+      assert.equal(info.agreement.level, 'ok', label);
+      forget(readers[flaky === 'a' ? 0 : 1]);
+      for (const [k, v] of Object.entries(bad)) knobs[k].push(...v);
+      const views = await s.loadBonds([1n]);
+      const l = `${label} on endpoint ${flaky}`;
+      assert.equal(s.agreement.level, 'ok', l + ': the session is NOT turned red');
+      assert.notEqual(s.agreement.code, 'BOND_DISAGREE', l);
+      for (const p of parts) assert.ok(views[0].unchecked.includes(p), `${l}: ${p} is listed as not compared: ${views[0].unchecked}`);
+      assert.equal(views[0].sources, 2, l);
+      assert.match(views[0].stateHash, /^0x[0-9a-f]{64}$/, l);
+    }
+  }
+});
+
+test('leftover c: ... the failure is RETRIED, not cached: the next load of the same bond is fully compared again', async () => {
+  for (const [label, bad] of [
+    ['verifier code', { codeFails: [VERIFIER] }],
+    ['vault code', { codeFails: [VAULT] }],
+    ['token symbol()', { failCalls: ['symbol'] }],
+    ['vault.asset()', { failCalls: ['asset'] }],
+    ['getBond', { failCalls: ['getBond'] }],
+  ]) {
+    const { knobs, readers } = pair('b');
+    const s = new Sources(readers);
+    await s.connect();
+    forget(readers[1]);
+    for (const [k, v] of Object.entries(bad)) knobs[k].push(...v);
+    const [first] = await s.loadBonds([1n]);
+    assert.ok(first.unchecked.length > 0, label + ': partial while the node is failing');
+    // the node recovers: the very next load is complete and fully compared, with no reconnect
+    for (const k of Object.keys(knobs)) knobs[k].length = 0;
+    const [second] = await s.loadBonds([1n]);
+    assert.deepEqual(second.unchecked, [], label + ': retried and compared');
+    assert.equal(second.sources, 2);
+    assert.equal(s.agreement.level, 'ok', label);
+  }
+});
+
+test('leftover c: a connect-time transient failure of a code or token read is not cached by the reader (every later load retries it)', async () => {
+  const knobs = { failCalls: ['symbol'], codeFails: [VERIFIER, VAULT] };
+  const rd = reader({ url: 'https://rpc-a.example', consts: { bondCount: 3 }, ...knobs });
+  await rd.connect();
+  const [v1] = await rd.loadBonds([1n]);
+  assert.equal(v1.verifierCode, null, 'code unavailable while failing');
+  assert.equal(v1.vaultCode, null);
+  assert.equal(v1.token.transient, true);
+  assert.ok(v1.transient.includes('verifierCode') && v1.transient.includes('vaultCode') && v1.transient.includes('token'));
+  knobs.failCalls.length = 0;
+  knobs.codeFails.length = 0;
+  const [v2] = await rd.loadBonds([1n]);
+  assert.ok(v2.verifierCode && v2.verifierCode.size > 0, 'the verifier code is read again');
+  assert.ok(v2.vaultCode && v2.vaultCode.size > 0);
+  assert.equal(v2.token.symbol, 'mUSD');
+  assert.equal(v2.token.transient, false);
+  assert.deepEqual(v2.transient, []);
+  // and ANSWERS are still cached: a successful read is not repeated (code at a pinned block can not change)
+  const calls = [];
+  const rd2 = new RegistryReader({ batch: async (reqs) => { calls.push(reqs.length); return reqs.map(() => ({ ok: true, result: '0x6001' })); } }, REG);
+  await rd2.codesFor(['0x' + '01'.repeat(20), '0x' + '02'.repeat(20)]);
+  await rd2.codesFor(['0x' + '01'.repeat(20)]);
+  assert.deepEqual(calls, [2], 'the second call is served from the cache');
+});
+
+test('leftover c: a REAL disagreement stays red and is never softened by the same logic (an answer that differs; a revert against a value)', async () => {
+  const mk = (b) => new Sources([reader({ url: 'https://rpc-a.example', consts: { bondCount: 3 } }), reader({ url: 'https://rpc-b.example', consts: { bondCount: 3 }, ...b })]);
+  // a different ANSWER for bond #1 (not the last bond): fine at connect, RED the moment the bond is opened, for the rest of the session
+  const s = mk({ bondOverridesById: { 1: { principalAssets: 9_999_999n } } });
+  assert.equal((await s.connect()).agreement.level, 'ok');
+  await assert.rejects(s.loadBonds([1n]), S.SourceDisagreement);
+  assert.equal(s.agreement.level, 'red');
+  assert.equal(s.agreement.code, 'BOND_DISAGREE');
+  assert.match(s.agreement.text, /different data for bond #1/);
+  assert.match(s.agreement.text, /\bbond\b.* differ/);
+  await assert.rejects(s.loadBonds([2n]), S.SourceDisagreement, 'stays red for the whole session: not even an honest bond is shown');
+  // a REVERT on one side against a value on the other is an answer too: red as soon as the bond is compared (here: the last bond, at connect)
+  for (const calls of [['getBond'], ['isChallenged'], ['slashableAssets']]) {
+    const r = mk({ revertCalls: calls });
+    const info = await r.connect();
+    assert.equal(info.agreement.level, 'red', calls.join());
+    assert.equal(info.agreement.code, 'LAST_BOND_DISAGREE', calls.join());
+    await assert.rejects(r.loadBonds([1n]), S.SourceDisagreement, calls.join());
+  }
+  // and a revert on one side for a bond opened later is red per bond, not "unavailable"
+  const knobs = { revertCalls: [] };
+  const late = new Sources([reader({ url: 'https://rpc-a.example', consts: { bondCount: 3 } }), reader({ url: 'https://rpc-b.example', consts: { bondCount: 3 }, ...knobs })]);
+  await late.connect();
+  knobs.revertCalls.push('isChallenged');
+  await assert.rejects(late.loadBonds([1n]), S.SourceDisagreement);
+  assert.equal(late.agreement.code, 'BOND_DISAGREE');
+});
+
+test('leftover c: a part that could not be read never hides a real difference in a part that was compared (per bond)', async () => {
+  const knobs = { failCalls: [] };
+  const a = reader({ url: 'https://rpc-a.example', consts: { bondCount: 3 } });
+  const b = reader({ url: 'https://rpc-b.example', consts: { bondCount: 3 }, ...knobs, bondOverridesById: { 1: { principalAssets: 9_999_999n } } });
+  const s = new Sources([a, b]);
+  await s.connect();
+  knobs.failCalls.push('isChallenged'); // unreadable on b, while the bond struct differs
+  await assert.rejects(s.loadBonds([1n]), S.SourceDisagreement);
+  assert.equal(s.agreement.code, 'BOND_DISAGREE');
+  assert.match(s.agreement.text, /\bbond\b.* differ/);
+});
+
+test('leftover c: a second endpoint whose whole batch fails (transport error) leaves the primary served, amber and unchecked; a primary failure still throws', async () => {
+  const { RpcError } = await import('../js/rpc.js');
+  const a = reader({ url: 'https://rpc-a.example', consts: { bondCount: 3 } });
+  const b = reader({ url: 'https://rpc-b.example', consts: { bondCount: 3 } });
+  const s = new Sources([a, b]);
+  await s.connect();
+  const realB = b.loadBonds.bind(b);
+  b.loadBonds = async () => { throw new RpcError('network', 'offline'); };
+  const [v] = await s.loadBonds([1n]);
+  assert.equal(s.agreement.level, 'ok', 'a transport failure on one endpoint is not a lie');
+  for (const p of ['bond', 'scs', 'slashable', 'challenged', 'verifierCode', 'vaultCode', 'token']) assert.ok(v.unchecked.includes(p), p);
+  b.loadBonds = realB;
+  const [again] = await s.loadBonds([1n]);
+  assert.deepEqual(again.unchecked, [], 'retried on the next load');
+  a.loadBonds = async () => { throw new RpcError('network', 'offline'); };
+  await assert.rejects(s.loadBonds([1n]), /offline/);
+  // a programming error on the second endpoint is not swallowed as "transient"
+  a.loadBonds = Object.getPrototypeOf(a).loadBonds.bind(a);
+  b.loadBonds = async () => { throw new TypeError('bug'); };
+  await assert.rejects(s.loadBonds([1n]), TypeError);
+});
+
+test('leftover c: a view with unchecked parts raises PARTIAL_CROSS_CHECK (amber): detail banner, list chip and badge, never green', async () => {
+  const { assessBond, FLAGS } = await import('../js/assess.js');
+  const { badgeFor } = await import('../js/badge.js');
+  assert.equal(FLAGS.PARTIAL_CROSS_CHECK.level, 'amber');
+  const { hashCode } = await import('../js/registry.js');
+  const tiers = parseTiers({
+    version: 1, registries: [], vaults: [{ name: 'V', chainId: 31337, address: VAULT, source: 's', audited: false }],
+    verifiers: [{ name: 'Fake', codehash: hashCode('0x60016000').hash, source: 's', audited: false }],
+  });
+  // a bond with nothing else wrong: the verifier is the one it pinned and the vault is worth its principal
+  const { knobs, readers } = pair('b', { bondOverrides: { verifierCodehash: hashCode('0x60016000').hash, principalAssets: 900_000n } });
+  const s = new Sources(readers);
+  await s.connect();
+  knobs.failCalls.push('survivalCapitalSeconds');
+  const [view] = await s.loadBonds([1n]);
+  view.assess = assessBond(tiers, 31337n, view);
+  const f = view.assess.flags.find((x) => x.code === 'PARTIAL_CROSS_CHECK');
+  assert.ok(f, JSON.stringify(view.assess.flags.map((x) => x.code)));
+  assert.equal(f.level, 'amber');
+  assert.match(f.text, /scs of this bond could not be read from one of the two RPC endpoints/);
+  assert.match(f.text, /open the bond again to retry/);
+  const conn = { level: 'green', reasons: [], age: { level: 'ok', text: '1s old' } };
+  const b = badgeFor({ regAssess: { known: true }, view, bondId: 1n, source: { conn, hosts: ['a', 'b'], chainId: 31337n, registry: REG, block: 5n } });
+  assert.equal(b.level, 'warn');
+  assert.match(b.text, /NOT FULLY CROSS-CHECKED/);
+  assert.ok(!b.text.includes('0 admin keys'), b.text);
+  // fully compared: no flag
+  knobs.failCalls.length = 0;
+  const [ok] = await s.loadBonds([1n]);
+  ok.assess = assessBond(tiers, 31337n, ok);
+  assert.ok(!ok.assess.flags.some((x) => x.code === 'PARTIAL_CROSS_CHECK'));
+});

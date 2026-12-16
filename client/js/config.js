@@ -66,6 +66,20 @@ export function paramsFromLocation(loc) {
   return out;
 }
 
+/**
+ * True when this page is embedded in another page (a frame), or when that cannot be told. `window.top` is readable from a
+ * cross-origin frame for exactly this comparison; anything that throws, and a null top (a detached or sandboxed frame), counts
+ * as framed: fail closed. Outside a browser (no window: unit tests) it is false.
+ */
+export function isFramed(win = globalThis.window) {
+  if (!win) return false;
+  try {
+    return win.top !== win.self;
+  } catch (_) {
+    return true;
+  }
+}
+
 /* ------------------------------------------------------------------ storage */
 
 /** Minimal in-memory stand-in with the three Storage methods this module uses. */
@@ -115,8 +129,12 @@ export function loadSaved(storage = resolveStorage()) {
   }
 }
 
-/** Save settings. Returns {persisted}: false when only the in-memory fallback took them (storage blocked or full). */
-export function save(value, storage = resolveStorage()) {
+/**
+ * Save settings. Returns {persisted}: false when only the in-memory fallback took them (storage blocked or full). Inside a
+ * frame nothing is written anywhere (`{persisted: false, framed: true}`): see isFramed and app.js.
+ */
+export function save(value, storage = resolveStorage(), framed = isFramed()) {
+  if (framed) return { persisted: false, framed: true };
   const text = JSON.stringify({ rpc: value.rpc, rpc2: value.rpc2 || '', registry: value.registry, chain: value.chainId.toString() });
   try {
     storage.setItem(KEY, text);

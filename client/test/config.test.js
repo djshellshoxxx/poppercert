@@ -1,5 +1,6 @@
 // config.test.js - settings validation, link params, and storage that may throw (findings 8, 9, 11).
 import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { validateSettings, paramsFromLocation, parseChainId, loadSaved, save, clearSaved, resolveStorage, storagePersistent, memoryStorage } from '../js/config.js';
 
@@ -115,4 +116,39 @@ test('working storage: round trip, bad saved data is ignored, nothing is saved b
   clearSaved(fake);
   assert.equal(store.size, 0);
   assert.equal(memoryStorage().getItem('x'), null);
+});
+
+/* ------------------------------------------------------------------ DCO-7: anti-framing */
+
+import { isFramed } from '../js/config.js';
+
+test('DCO-7: isFramed is true when window.top is not window.self, when top is null, and when reading it throws (fail closed)', () => {
+  const self = {};
+  assert.equal(isFramed({ top: self, self }), false, 'a top-level page');
+  assert.equal(isFramed({ top: {}, self }), true, 'embedded in another page');
+  assert.equal(isFramed({ top: null, self }), true, 'a detached or sandboxed frame');
+  assert.equal(isFramed({ get top() { throw new DOMException('blocked', 'SecurityError'); }, self }), true, 'unreadable: assume framed');
+  assert.equal(isFramed(undefined), false, 'no window at all (unit tests): not a frame');
+});
+
+test('DCO-7: save() writes NOTHING when framed, and returns {persisted: false, framed: true}', () => {
+  const store = memoryStorage();
+  const v = validateSettings(ok()).value;
+  assert.deepEqual(save(v, store, true), { persisted: false, framed: true });
+  assert.equal(loadSaved(store), null, 'nothing was written');
+  assert.deepEqual(save(v, store, false), { persisted: false }, 'memory storage is not persistent, but it was written');
+  assert.ok(loadSaved(store), 'a top-level page saves as before');
+});
+
+test('DCO-7: app.js refuses to save, to read saved settings, and to style anything "saved by you" in a frame', () => {
+  const app = readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
+  assert.match(app, /const FRAMED = isFramed\(\);/);
+  // the submit handler never reaches save() when framed
+  const submit = app.slice(app.indexOf('function submitForm('), app.indexOf('/** Put settings into the form.'));
+  assert.ok(submit.indexOf('if (FRAMED)') >= 0 && submit.indexOf('if (FRAMED)') < submit.indexOf('save(value)'), 'framed branch comes before save()');
+  assert.match(submit, /startConnect\(value, 'framed'\)/);
+  assert.match(app, /if \(FRAMED\) return \[\]; \/\/ nothing is "saved by you" inside a frame/);
+  assert.match(app, /const saved = FRAMED \? null : loadSaved\(\)/);
+  assert.match(app, /Connect \(not saved: this page is framed\)/);
+  assert.match(app, /code: 'FRAMED'/);
 });

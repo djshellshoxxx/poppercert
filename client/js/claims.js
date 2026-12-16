@@ -85,17 +85,20 @@ function decodeInvariant(b) {
 const ok = (kind, rows) => ({ ok: true, kind, rows });
 const fail = (kind, error) => ({ ok: false, kind, error });
 
-/** Human note per kind, shown with the decoded claim. */
+/**
+ * Human note per kind, shown with the decoded claim. These are the claim-design caveats a bond reader needs: what the
+ * verifier can and can not prove, which claims are insider-provable, and how to word a claim so it can be falsified.
+ */
 export function claimCaveat(kind) {
   switch (kind) {
     case 'canary':
-      return 'Anyone who learns the secret can take the bond, including the claimant through a burner address (cost: protocol fee and burned tranche). The secret must be high-entropy or the bond is brute-forceable.';
+      return 'Anyone who learns the secret can take the bond, including the claimant through a burner address (cost: protocol fee and burned tranche). The secret must be high-entropy or the bond is brute-forceable. The preimage must be 1..1024 bytes; a longer secret can never be proven (hash a large file first and bond a hash-of-secret within 1024 bytes). The commit digest keeps a thief without the secret from pre-committing.';
     case 'keyCompromise':
       return 'The key holder can falsify this claim (including the claimant, through a burner address). The signature is chain-independent: one signature falsifies the claim on every chain.';
     case 'signedRelease':
-      return 'Whoever holds the release key can sign a deviating release and take the bond (including the claimant, through a burner address).';
+      return 'Whoever holds the release key can sign a deviating release and take the bond (including the claimant, through a burner address). The manifest holds one leaf per (nameHash, versionHash): use a distinct nameHash per artifact and platform, because if two leaves share a pair the key\'s own legitimate signature over one of them falsifies the other. Publish the manifest at the bond\'s uri (set in its creation event), because a hunter needs its sibling hashes to build a Merkle path.';
     case 'onChainInvariant':
-      return 'A current-block spot predicate: it says nothing about history and can be flipped for one block by anyone who can move the target value (flash loan, donation). Treat the bond as contestable.';
+      return 'A current-block spot predicate: it says nothing about history and can be flipped for one block by anyone who can move the target value (flash loan, donation). Treat the bond as contestable. "Anyone who can move the target value" includes the claimant if it controls the target (owner-set gauge, upgradeable proxy, multisig oracle): then it is insider-provable in practice (~10 min self-slash).';
     default:
       return '';
   }

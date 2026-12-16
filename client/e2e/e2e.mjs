@@ -10,7 +10,11 @@
 // lowercase / bad-checksum hunter addresses, RPCs that arrive in a link (amber until the user saves them), a wrong block
 // number, lying registry constants on the hunt page, the badge's flags, transient per-call RPC errors during the connect-time
 // cross-check (amber, not red), the red headline of a red verdict, flag chip levels, and a tiers.json that omits, falsifies or
-// drops the Phase-1 risk flags and claim kinds. Time-sensitive "fresh data" checks run BEFORE the chain is warped
+// drops the Phase-1 risk flags and claim kinds; the hunt panel (the local commit hash equals `cast call commitHashOf` for the
+// digest `cast keccak` computes from salt ++ proof, and recording RPC stand-ins prove that the real salt, digest and proof are
+// never sent to an RPC); a verdict that ages while the page stays open (clock +2h: STALE DATA from the 15 s timer, from a route
+// change and from visibilitychange, each on its own, and "Refresh from chain" restores it); and a framed page (no save, no
+// "saved by you"). Time-sensitive "fresh data" checks run BEFORE the chain is warped
 // forward (afterwards the chain is days ahead of the wall clock, which is itself checked to be amber). Licence: MIT.
 
 import { spawn, execFileSync } from 'node:child_process';
@@ -31,6 +35,7 @@ const repo = resolve(here, '..', '..');
 const SHOT = process.argv[2] || '/tmp/claude-0/s/088334262647/scratchpad/client-e2e.png';
 
 const FEE_SINK_SEL = selector(REGISTRY_ABI.find((f) => f.name === 'FEE_SINK'));
+const COMMIT_HASH_OF_SEL = selector(REGISTRY_ABI.find((f) => f.name === 'commitHashOf'));
 const VALIDATE_SEL = '0x278af8ba'; // validateClaim(bytes)
 const GETBOND = REGISTRY_ABI.find((f) => f.name === 'getBond');
 const GETBOND_SEL = selector(GETBOND);
@@ -228,7 +233,7 @@ async function main() {
 
   // 3. second endpoints and adversarial stand-ins (all in front of the same anvil)
   const P = {};
-  for (const n of ['honest2', 'lying', 'evil', 'slow', 'noCode', 'latestOnly', 'shiftA', 'shiftB', 'wrongBlock', 'feeSink', 'targetChanged', 'validateFails', 'lying3', 'feeSinkFails', 'lastBondFails']) P[n] = await freePort();
+  for (const n of ['honest2', 'lying', 'evil', 'slow', 'noCode', 'latestOnly', 'shiftA', 'shiftB', 'wrongBlock', 'feeSink', 'targetChanged', 'validateFails', 'lying3', 'feeSinkFails', 'lastBondFails', 'spyA', 'spyB']) P[n] = await freePort();
   const rpc2Secret = `http://127.0.0.1:${P.honest2}/secret-key-123?apikey=hunter2`;
   proxy(rpcUrl, P.honest2);
   const evilText = '<img src=x onerror=window.__pwned=1><script>window.__pwned=2</script>';
@@ -583,7 +588,16 @@ async function main() {
     check(/file:\/\//.test(t), 'file://: clear message shown', t.slice(0, 160));
 
     // ---- 5f. hunt panel -----------------------------------------------------------------------------------------
-    await page.goto(`${base}/index.html${q(two)}#/hunt`);
+    // Both endpoints are recording stand-ins in front of anvil: every request body they receive is kept (lower-cased), to prove
+    // below that the real proof, salt and digest never reach an RPC, not even through the registry cross-check.
+    const sentToRpc = [];
+    const spy = (r) => sentToRpc.push(JSON.stringify(r).toLowerCase());
+    const spyA = proxy(rpcUrl, P.spyA, { mutate: [spy] });
+    const spyB = proxy(rpcUrl, P.spyB, { mutate: [spy] });
+    const proofHex = '0x' + Buffer.from(seed.falsifyProof).toString('hex');
+    const saltBare = seed.falsifySalt.replace(/^0x/, '');
+    const digest = cast('keccak', '0x' + saltBare + proofHex.slice(2)); // proofDigest = keccak256(salt ++ proof), by cast
+    await page.goto(`${base}/index.html${q({ rpc: spyA, rpc2: spyB })}#/hunt`);
     await page.waitForSelector('#h-bond', { timeout: 25000 });
     await page.fill('#h-bond', String(seed.falsifyBond));
     await page.fill('#h-proof', seed.falsifyProof);
@@ -604,9 +618,17 @@ async function main() {
     await page.waitForSelector('#h-out .chip', { timeout: 25000 });
     await page.waitForFunction(() => /MATCH|MISMATCH|CHECK FAILED/.test(document.querySelector('#h-out').innerText), null, { timeout: 25000 });
     t = await text('#h-out');
-    const want = cast('call', seed.registry, 'commitHashOf(uint256,address,bytes32,bytes32)(bytes32)', String(seed.falsifyBond), seed.hunter, cast('keccak', seed.falsifyProof), seed.falsifySalt, '--rpc-url', rpcUrl);
-    check(t.includes(want) && t.includes('MATCH') && !t.includes('MISMATCH') && /CHECKSUM OK/.test(t), 'hunt: local commit hash == registry.commitHashOf on both RPCs, checksum OK', t.slice(0, 220));
+    const want = cast('call', seed.registry, 'commitHashOf(uint256,address,bytes32,bytes32)(bytes32)', String(seed.falsifyBond), seed.hunter, digest, seed.falsifySalt, '--rpc-url', rpcUrl);
+    check(t.includes(want) && t.includes(digest) && /CHECKSUM OK/.test(t), 'hunt: the commit hash and proofDigest shown by the page equal `cast call commitHashOf` for the digest `cast keccak` computes from salt ++ proof', t.slice(0, 220));
+    check(t.includes('MATCH') && !t.includes('MISMATCH') && /throwaway test vector/.test(t), 'hunt: the registry cross-check says MATCH, for a throwaway vector', t.slice(0, 400));
+    check(/proofDigest = keccak256\(salt \+\+ proof\)/.test(t) && /Computed locally in this page\. The proof and the salt were not sent to any RPC/.test(t), 'C1: the hunt panel labels the digest and says it was computed locally', t.slice(0, 300));
     check(t.includes(`cast send ${seed.registry} "commitChallenge(uint256,bytes32)"`) && /--gas-limit 500000/.test(t), 'hunt: cast commands use the checksummed registry and an explicit reveal gas limit');
+    check(/Set the gas limit explicitly to 500,000/.test(t) && /315,000/.test(t) && /465,000/.test(t) && !/400,000/.test(t), 'C2: the reveal gas text says 500,000 (about 315,000 left at the verifier, about 465,000 in total)', t.slice(-500));
+    t = await text('#main');
+    check(!/mempool observer cannot steal/i.test(t) && /ordering authority/.test(t) && /private relay or private mempool/.test(t), 'C1: the old "mempool observer cannot steal the proof" claim is gone; the ordering-authority limit is stated', t.slice(0, 300));
+    const everySent = sentToRpc.join('\n');
+    check(sentToRpc.length > 10 && sentToRpc.some((x) => x.includes(COMMIT_HASH_OF_SEL.slice(2))), 'C1: the recording endpoints did see the cross-check (a commitHashOf call), so the spy works', `${sentToRpc.length} requests`);
+    check([saltBare, digest.slice(2), proofHex.slice(2), want.slice(2)].every((n) => !everySent.includes(n.toLowerCase())), 'C1: the real salt, proofDigest, proof and commit hash were never sent to either RPC');
 
     // ---- 5g. link values are only saved when the user submits -------------------------------------------------
     await page.goto(`${base}/index.html${q(two)}`);
@@ -650,7 +672,6 @@ async function main() {
     // ---- 6. time travel: let the hunter commit mature, falsify bond 3, then pass the 14-day unbond and settle bond 4
     await rpc(rpcUrl, 'anvil_increaseTime', [11 * 60]);
     await mine();
-    const proofHex = '0x' + Buffer.from(seed.falsifyProof).toString('hex');
     cast('send', seed.registry, 'revealAndFalsify(uint256,bytes,bytes32)', String(seed.falsifyBond), proofHex, seed.falsifySalt, '--gas-limit', '500000', '--private-key', seed.hunterKey, '--rpc-url', rpcUrl);
     await rpc(rpcUrl, 'anvil_increaseTime', [15 * 86400]);
     await mine();
@@ -665,7 +686,7 @@ async function main() {
     check(['ACTIVE', 'UNBONDING', 'FALSIFIED', 'WITHDRAWN'].every((s) => t.includes(s)), 'all four lifecycle states present');
     check(/DRAWDOWN -20%/.test(t), 'drawdown flag on bond 6');
     check(/unbond ready in 7[45]d/.test(t), 'UNBONDING countdown (bond 2)', t.match(/unbond ready in [^ ]+ ?[^ ]*/g)?.join('|'));
-    check(/slashable until/.test(t) && /BROKEN/.test(t), 'slashable-until shown; falsified bond shows BROKEN');
+    check(/slashable until .{1,40}? and until settle\(\) is called/.test(t) && /BROKEN/.test(t), 'slashable-until shown with "and until settle() is called"; falsified bond shows BROKEN', t.match(/slashable until.{0,80}/)?.[0]);
     const rows2 = await page.locator('table.bonds tbody tr').allInnerTexts();
     check(/15(\.\d)? d/.test(rows2[0]), 'bond 1 days unbroken ~15', rows2[0]);
     check(!/DRAWDOWN/.test(rows2[1]) && !/DRAWDOWN/.test(rows2[4]), 'rounding dust (1 unit) is not flagged as drawdown', rows2[1] + ' || ' + rows2[4]);
@@ -685,6 +706,140 @@ async function main() {
     check(/STALE DATA/.test(t) && /CHECK AGE/.test(t) && /CONNECTION: AMBER/.test(await verdictText()), 'data older than 5 minutes: "STALE DATA", amber', t.match(/Data as of[^]{0,200}/)?.[0]);
     b = await badge(ports.trusted, 1, { rpc: staleA, rpc2: staleB });
     check(/STALE DATA/.test(b.t) && /badge-warn/.test(b.cls), 'badge with stale data: amber with the age in the text', b.t);
+
+    // ---- 7b. DCO-2: the verdict ages while the page stays open ---------------------------------------------------
+    // The page's clock is moved with an init script (Date.now() + a skew that the test can change) so that the chain head is 5 s
+    // old at load: GREEN and FRESH. Then the clock jumps +2 h WITHOUT any reload. Each trigger is tested on its own: the 15 s timer
+    // (timers running), a route change (timers frozen) and `visibilitychange` (timers frozen). Chain time is moved +2 h as well
+    // before each "Refresh from chain", so the refreshed head is fresh again.
+    await mine();
+    const headTs = Number(BigInt((await rpc(rpcUrl, 'eth_getBlockByNumber', ['latest', false])).timestamp));
+    const skew0 = headTs * 1000 + 5000 - Date.now();
+    const ctx3 = await browser.newContext({ viewport: { width: 1300, height: 900 } });
+    await ctx3.addInitScript((s0) => {
+      const realNow = Date.now.bind(Date);
+      window.__skew = s0;
+      Date.now = () => realNow() + window.__skew;
+      window.__frozen = false;
+      window.__intervals = [];
+      const realSetInterval = window.setInterval.bind(window);
+      window.setInterval = (fn, ms, ...rest) => {
+        window.__intervals.push(ms);
+        return realSetInterval((...a) => {
+          if (!window.__frozen && typeof fn === 'function') fn(...a);
+        }, ms, ...rest);
+      };
+    }, skew0);
+    const p3 = await ctx3.newPage();
+    const errors3 = [];
+    p3.on('pageerror', (e) => errors3.push(e.message));
+    const norm = (x) => x.replace(/\s+/g, ' ');
+    const verdict3 = async () => norm(await p3.locator('.verdict').innerText());
+    const body3 = async () => norm(await p3.locator('body').innerText());
+    const blockOf = async () => /Data as of block (\d+)/.exec(await body3())?.[1];
+    const greenNow = () => p3.waitForFunction(() => /CONNECTION: GREEN/.test(document.querySelector('.verdict')?.innerText || ''), null, { timeout: 25000 });
+    const staleNow = (ms = 25000) => p3.waitForFunction(() => /CONNECTION: AMBER/.test(document.querySelector('.verdict')?.innerText || '') && /STALE DATA/.test(document.body.innerText), null, { timeout: ms });
+    const refreshFromChain = async (prevBlock) => {
+      await rpc(rpcUrl, 'anvil_increaseTime', [7200]);
+      await mine();
+      await p3.click('#refresh');
+      await p3.waitForFunction((b) => {
+        const m = /Data as of block (\d+)/.exec(document.body.innerText.replace(/\s+/g, ' '));
+        return m && m[1] !== b && /CONNECTION: GREEN/.test(document.querySelector('.verdict')?.innerText || '');
+      }, prevBlock, { timeout: 25000 });
+    };
+
+    await p3.goto(`${base}/index.html${q(two)}`);
+    await greenNow();
+    let blk = await blockOf();
+    check(/CONNECTION: GREEN/.test(await verdict3()) && /FRESH/.test(await body3()), 'DCO-2: with the clock at the chain head, the connection is GREEN and the data FRESH', await verdict3());
+    check((await p3.evaluate(() => window.__intervals)).includes(15000), 'DCO-2: the page installed a 15 s re-evaluation interval', String(await p3.evaluate(() => window.__intervals)));
+    await p3.evaluate(() => {
+      window.__samePage = 'same-page';
+    });
+    // (i) the 15 s timer
+    await p3.evaluate(() => {
+      window.__skew += 7200000;
+    });
+    await staleNow();
+    check(/CONNECTION: AMBER/.test(await verdict3()) && /STALE DATA/.test(await body3()), 'DCO-2 (timer): +2 h on the clock turns the banner amber STALE DATA by itself', await verdict3());
+    check((await p3.evaluate(() => window.__samePage)) === 'same-page' && (await blockOf()) === blk, 'DCO-2 (timer): without a reload and still pinned to the same block', `${await blockOf()} vs ${blk}`);
+    await refreshFromChain(blk);
+    blk = await blockOf();
+    check(/CONNECTION: GREEN/.test(await verdict3()) && /FRESH/.test(await body3()), 'DCO-2 (timer): "Refresh from chain" restores GREEN and FRESH', await verdict3());
+
+    // (ii) a route change, timers frozen
+    await p3.evaluate(() => {
+      window.__frozen = true;
+      window.__skew += 7200000;
+    });
+    await p3.waitForTimeout(400);
+    check(/CONNECTION: GREEN/.test(await verdict3()), 'DCO-2 (control): with the timers frozen and no trigger, nothing is re-evaluated (still GREEN on a stale clock)', await verdict3());
+    await p3.evaluate(() => {
+      location.hash = '#/bond/1';
+    });
+    await staleNow(10000);
+    await p3.waitForSelector('section.verifier', { timeout: 25000 });
+    t = norm(await p3.locator('#main').innerText());
+    check(/CONNECTION: AMBER/.test(await verdict3()) && /STALE DATA/.test(await body3()), 'DCO-2 (route change): navigating re-evaluates, the banner turns amber STALE DATA', await verdict3());
+    check(new RegExp(`WARNING: This view shows chain data as of block ${blk} .{1,160}?It does not update by itself`).test(t) && (await blockOf()) === blk, 'DCO-2: the bond detail carries a warning naming the pinned block and says it does not update by itself, and the data stays pinned to that block', t.slice(0, 260));
+    await refreshFromChain(blk);
+    blk = await blockOf();
+    await p3.waitForFunction(() => !/does not update by itself/.test(document.querySelector('#main')?.innerText || '') && /Bond #1/.test(document.querySelector('#main')?.innerText || ''), null, { timeout: 25000 });
+    t = norm(await p3.locator('#main').innerText());
+    check(/CONNECTION: GREEN/.test(await verdict3()) && !/does not update by itself/.test(t) && /Bond #1/.test(t), 'DCO-2 (route change): "Refresh from chain" restores GREEN, the warning is gone and the same bond page is shown', await verdict3());
+
+    // (iii) visibilitychange, timers still frozen
+    await p3.evaluate(() => {
+      window.__skew += 7200000;
+    });
+    await p3.waitForTimeout(400);
+    check(/CONNECTION: GREEN/.test(await verdict3()) && (await p3.evaluate(() => document.hidden)) === false, 'DCO-2 (control): frozen timers, a stale clock and the tab visible: still GREEN until something triggers a check', await verdict3());
+    await p3.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await staleNow(10000);
+    check(/CONNECTION: AMBER/.test(await verdict3()) && /STALE DATA/.test(await body3()), 'DCO-2 (visibilitychange): the tab becoming visible re-evaluates, the banner turns amber STALE DATA', await verdict3());
+    await refreshFromChain(blk);
+    check(/CONNECTION: GREEN/.test(await verdict3()), 'DCO-2 (visibilitychange): "Refresh from chain" restores GREEN', await verdict3());
+    check(errors3.length === 0, 'DCO-2: no page errors while the verdict ages and is refreshed', errors3.join('|'));
+    await ctx3.close();
+
+    // ---- 7c. DCO-7: a framed page saves nothing and marks nothing as "saved by you" -------------------------------
+    const ctx4 = await browser.newContext({ viewport: { width: 1300, height: 1000 } });
+    const p4 = await ctx4.newPage();
+    const errors4 = [];
+    p4.on('pageerror', (e) => errors4.push(e.message));
+    // The embedding page is served from a second loopback origin (a different port is a different origin): Chromium refuses to let
+    // a page on a non-loopback host (even a faked one) embed a loopback page ("local network access checks").
+    const framerPort = await freePort();
+    const framer = createServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<!doctype html><title>framer</title><iframe id="f" src="${base}/index.html${q(two)}" width="1250" height="950"></iframe>`);
+    });
+    framer.listen(framerPort, '127.0.0.1');
+    servers.push(framer);
+    await p4.goto(`http://127.0.0.1:${framerPort}/`);
+    const frameEl = await p4.waitForSelector('#f');
+    const fr = await frameEl.contentFrame();
+    await fr.waitForSelector('#frame-warning', { timeout: 25000 });
+    const frameText = async () => norm(await fr.locator('body').innerText());
+    t = await frameText();
+    check(/running inside a frame/.test(t) && /Saving settings is disabled/.test(t), 'DCO-7: a framed page shows the FRAMED warning and says saving is disabled', t.slice(0, 200));
+    check(/Connect \(not saved: this page is framed\)/.test(norm(await fr.locator('#settings button[type=submit]').innerText())), 'DCO-7: the submit button says "not saved: this page is framed"');
+    await fr.locator('#settings button[type=submit]').click();
+    await fr.waitForSelector('table.bonds tbody tr', { timeout: 25000 });
+    t = await frameText();
+    check((await fr.evaluate(() => localStorage.getItem('popper-client/v1/settings'))) === null, 'DCO-7: submitting inside a frame saves nothing to localStorage');
+    check(!/SAVED by you/.test(t) && /from the form of a framed page: used for this visit, NOT saved/.test(t) && /running inside a frame/.test(t), 'DCO-7: no "SAVED by you" styling inside a frame; the settings source says "framed page ... NOT saved"', t.match(/Settings source.{0,100}/)?.[0]);
+    // saved settings that exist in the (framed) storage are not read or trusted either
+    await fr.evaluate((x) => localStorage.setItem('popper-client/v1/settings', JSON.stringify(x)), { rpc: rpcUrl, rpc2: rpc2Secret, registry: seed.registry, chain: '31337' });
+    await fr.goto(`${base}/index.html`);
+    await fr.waitForSelector('#frame-warning', { timeout: 25000 });
+    await p4.waitForTimeout(800);
+    t = await frameText();
+    check((await fr.evaluate(() => localStorage.getItem('popper-client/v1/settings'))) !== null, 'DCO-7 (control): the saved settings really are in the frame storage');
+    check(!/SAVED by you/.test(t) && !/from this browser's saved settings/.test(t) && (await fr.locator('table.bonds').count()) === 0 && (await fr.inputValue('#in-rpc')) === '', 'DCO-7: a framed page does not read saved settings (no auto-connect, empty form, nothing marked saved)', t.slice(0, 200));
+    check(errors4.length === 0, 'DCO-7: no page errors in the framed run', errors4.join('|'));
+    await ctx4.close();
 
     const relevant = problems.filter((p) => !/Failed to load resource/.test(p) && !/file:\/\//.test(p) && !/CORS|origin 'null'/i.test(p));
     check(relevant.length === 0, 'no page errors / CSP violations on http pages', relevant.join(' | '));

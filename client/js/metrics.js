@@ -30,7 +30,9 @@ export function computeMetrics(bond, now, ok, live) {
       m.unbrokenLabel = 'frozen at unbond start';
       m.unbondCountdown = clamp0(bond.unbondReadyAt - now);
       m.slashableUntil = bond.holdUntil > bond.unbondReadyAt ? bond.holdUntil : bond.unbondReadyAt;
-      m.settleReady = now >= bond.unbondReadyAt && now >= bond.holdUntil;
+      // settle() is STRICT on both: it reverts NotYetWithdrawable unless block.timestamp > unbondReadyAt and > holdUntil, and a
+      // reveal at exactly either second is still valid, so at `now == T` the bond is not yet settleable.
+      m.settleReady = now > bond.unbondReadyAt && now > bond.holdUntil;
       break;
     case STATE.FALSIFIED:
       m.daysUnbrokenSeconds = clamp0(bond.closedAt - bond.createdAt);

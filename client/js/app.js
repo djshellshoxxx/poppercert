@@ -6,15 +6,25 @@ import { el, setChildren, chip, banners } from './dom.js';
 import { RpcClient } from './rpc.js';
 import { RegistryReader, describeFailure } from './registry.js';
 import { Sources, SourceDisagreement, assessConnection, hostKey } from './sources.js';
-import { loadTiers, EMPTY_TIERS, classifyRpcTrust, claimKindForCodehash } from './tiers.js';
+import { loadTiers, EMPTY_TIERS, classifyRpcTrust, claimLoadOpts } from './tiers.js';
 import { assessRegistry } from './assess.js';
-import { validateSettings, paramsFromLocation, loadSaved, save, clearSaved } from './config.js';
+import { validateSettings, paramsFromLocation, loadSaved, save, clearSaved, isFramed } from './config.js';
+import { installReevaluation, nowSecondsOf, verdictSignature, registryReadFlags } from './status.js';
 import { toChecksumAddress } from './address.js';
 import { formatTimestamp, parseBondId, shortHex } from './format.js';
 import { redactRpcUrl } from './display.js';
 import { renderList, renderListSkeleton, renderDetail, renderHunt, decorate, PAGE_SIZE } from './views.js';
 
 const $ = (id) => document.getElementById(id);
+
+/**
+ * Anti-framing (review 2 DCO-7). A meta CSP can not carry frame-ancestors, so a page that frames this client could line up
+ * an invisible "Connect and save" under the user's click and store ITS rpc URLs as "saved by you" (the only thing that lets
+ * two RPCs reach GREEN without tiers.json). In a frame the client therefore never saves, never reads saved settings and
+ * never styles anything as "saved by you"; it still connects and says why. Open it in its own tab to save.
+ */
+const FRAMED = isFramed();
+const FRAMED_TEXT = 'This page is running inside a frame (another page embeds it). Saving settings is disabled and nothing is marked "saved by you", because an embedding page could make you click "Connect and save" for RPC endpoints of its choosing. Open this client in its own tab to save settings.';
 
 const state = {
   settings: null, // {rpc, rpc2, registry, chainId}
@@ -50,11 +60,12 @@ function buildForm() {
   const form = el('form', { id: 'settings', on: { submit: (e) => { e.preventDefault(); submitForm(inputs, notes, errors); } } },
     ...fields,
     el('div', { class: 'actions' },
-      el('button', { type: 'submit', text: 'Connect and save' }),
+      el('button', { type: 'submit', text: FRAMED ? 'Connect (not saved: this page is framed)' : 'Connect and save' }),
       el('button', { type: 'button', text: 'Forget saved settings', on: { click: () => { clearSaved(); setChildren(errors, el('p', { class: 'muted', text: 'Saved settings removed.' })); } } }),
     ),
     errors,
   );
+  if (FRAMED) form.prepend(el('div', { id: 'frame-warning', class: 'banner banner-red', role: 'alert', text: FRAMED_TEXT }));
   return { form, inputs, notes };
 }
 
@@ -66,6 +77,11 @@ function submitForm(inputs, notes, errors) {
   }
   setChildren(errors);
   for (const n of Object.values(notes)) setChildren(n);
+  if (FRAMED) {
+    setChildren(errors, el('p', { class: 'muted', text: 'This page is framed: the settings are used for this visit only and are NOT saved. Connecting anyway.' }));
+    startConnect(value, 'framed'); // used, never saved, never "saved by you" (same treatment as settings that arrive in a link)
+    return;
+  }
   let persisted = false;
   try {
     persisted = save(value).persisted;
@@ -131,6 +147,7 @@ function blocked() {
  * a link count only for URLs that equal what is already saved (a link can never make its own RPCs "saved").
  */
 function savedRpcUrls() {
+  if (FRAMED) return []; // nothing is "saved by you" inside a frame
   const { settings, source } = state;
   if (source === 'form' || source === 'saved') return [settings.rpc, settings.rpc2].filter(Boolean);
   const saved = loadSaved();
@@ -149,19 +166,29 @@ function connectionVerdict() {
     settings,
     regAssess,
     rpcClass: rpcs.map(rpcClassOf),
-    nowSeconds: BigInt(Math.floor(Date.now() / 1000)),
+    nowSeconds: nowSecondsOf(Date.now()),
     tiersProblem: !!state.tiersError || tiers.warnings.length > 0,
     sameHost: !!settings.rpc2 && hostKey(settings.rpc) === hostKey(settings.rpc2),
   });
 }
 
+/** Signature of the verdict last drawn (status.js verdictSignature); a periodic re-check re-renders only when it changes. */
+let drawnSignature = null;
+
+/**
+ * Draw the status panel. PURE over `state` and `Date.now()`: it can be called any time and always shows the verdict and the
+ * age of the pinned block as of NOW (review 2 DCO-2: it used to run once at connect, so GREEN / FRESH stayed on screen over
+ * data of any age).
+ */
 function renderStatus() {
   const { settings, info, regAssess, sources, tiers } = state;
   const verdict = connectionVerdict();
+  drawnSignature = verdictSignature(verdict);
   const srcNote = {
     url: 'from the page URL (a link): used for this visit, NOT saved. Check the RPC and registry below before trusting anything.',
     saved: 'from this browser\'s saved settings',
     form: 'from the form',
+    framed: 'from the form of a framed page: used for this visit, NOT saved',
   }[state.source];
   const mismatch = chainMismatch();
   const ag = sources.agreement;
@@ -176,7 +203,7 @@ function renderStatus() {
     ...rpcRows,
     kv('Registry in use', toChecksumAddress(settings.registry)),
     kv('Chain', 'expected ' + settings.chainId + ', RPC reports ' + info.chainId + ' ', mismatch ? chip('MISMATCH', 'red') : chip('OK', 'ok')),
-    kv('Data as of', 'block ' + info.block.number + (info.block.hash ? ' (' + shortHex(info.block.hash, 10, 6) + ')' : '') + ', ' + formatTimestamp(info.block.timestamp) + ', age: ' + age.text + ' ', age.level === 'ok' ? chip('FRESH', 'ok') : chip('CHECK AGE', 'amber'), info.pinned ? '' : ' ', info.pinned ? '' : chip('NOT PINNED TO A BLOCK', 'amber')),
+    kv('Data as of', 'block ' + info.block.number + (info.block.hash ? ' (' + shortHex(info.block.hash, 10, 6) + ')' : '') + ', ' + formatTimestamp(info.block.timestamp) + ', age: ', el('span', { id: 'age-text', text: age.text }), ' ', age.level === 'ok' ? chip('FRESH', 'ok') : chip('CHECK AGE', 'amber'), info.pinned ? '' : ' ', info.pinned ? '' : chip('NOT PINNED TO A BLOCK', 'amber')),
     kv('Sources', ag.level === 'ok' ? chip('2 RPC ENDPOINTS AGREE', 'ok') : ag.level === 'red' ? chip('DISAGREE', 'red') : ag.code === 'PARTIAL_CHECK' ? chip('NOT FULLY CROSS-CHECKED', 'amber') : chip('SINGLE SOURCE', 'amber'), ' ' + (ag.text || ''), info.stateHash ? ' registry state hash ' + shortHex(info.stateHash, 10, 6) : ''),
     kv('Registry code', info.registryCode ? info.registryCode.size + ' bytes, keccak256 ' + info.registryCode.hash : 'unavailable (the RPC did not return the code; retry)'),
     kv('Bonds', info.bondCount === null ? 'unavailable (' + info.bondCountError + ')' : String(info.bondCount)),
@@ -184,7 +211,8 @@ function renderStatus() {
   );
   const flags = [...regAssess.flags];
   if (mismatch) flags.unshift({ level: 'red', code: 'CHAIN_MISMATCH', text: 'CHAIN MISMATCH - the RPC reports chain ' + info.chainId + ' but you expected ' + settings.chainId + '. Nothing is loaded; fix the settings.' });
-  if (info.bondCount === null && !regAssess.flags.some((f) => f.code === 'NO_REGISTRY_CODE' || f.code === 'CODE_UNAVAILABLE')) flags.push({ level: 'red', code: 'NOT_A_REGISTRY', text: 'bondCount() failed: this address does not behave like a PopperRegistry.' });
+  flags.push(...registryReadFlags(info, regAssess)); // 'not a registry' (red) only for an ANSWER; a network / RPC error is amber "retry"
+  if (FRAMED) flags.push({ level: 'amber', code: 'FRAMED', text: FRAMED_TEXT });
   if (state.tiersError) flags.push({ level: 'amber', code: 'TIERS', text: state.tiersError });
   for (const w of tiers.warnings) flags.push({ level: 'amber', code: 'TIERS_WARNING', text: w });
   for (const r of verdict.reasons) if (!flags.some((f) => f.text === r.text)) flags.push({ level: r.level, code: 'CONN', text: r.text });
@@ -196,6 +224,21 @@ function renderStatus() {
     inUse,
     ...banners(flags),
   );
+}
+
+/**
+ * Re-evaluate the panel as of now (timer, tab visible again). Redraws only when what the verdict SHOWS changed; otherwise only
+ * the running age figure is patched, so the live region is not re-announced every few seconds.
+ */
+function reevaluateStatus() {
+  if (!state.sources || !state.info) return;
+  const verdict = connectionVerdict();
+  if (verdictSignature(verdict) !== drawnSignature) {
+    renderStatus();
+    return;
+  }
+  const t = $('age-text');
+  if (t) t.textContent = verdict.age.text;
 }
 
 function kv(k, ...v) {
@@ -217,7 +260,7 @@ function parseRoute() {
 }
 
 function loadOpts() {
-  return { claimKindOf: (hash) => claimKindForCodehash(state.tiers, hash) };
+  return claimLoadOpts(state.tiers);
 }
 
 /**
@@ -230,6 +273,7 @@ async function renderRoute() {
   const token = ++state.renderSeq;
   const conn = state.connSeq;
   const stale = () => token !== state.renderSeq || conn !== state.connSeq;
+  if (state.sources && state.info) renderStatus(); // the verdict and the age are as of NOW, not as of the connect (DCO-2)
   if (!state.sources || blocked()) {
     setChildren(main);
     return;
@@ -259,6 +303,9 @@ async function renderRoute() {
     page.replaceChildren(el('div', { class: 'banner banner-red', role: 'alert' }, el('strong', { text: 'Load failed: ' }), describeFailure(e)));
   }
   if (stale()) return;
+  // This view reads the block pinned at connect (never "latest"): say so, and say it loudly once that block is no longer fresh.
+  const age = connectionVerdict().age;
+  if (age.level !== 'ok') page.prepend(el('div', { class: 'banner banner-amber', role: 'note' }, el('strong', { text: 'WARNING: ' }), `This view shows chain data as of block ${state.info.block.number} (${age.text}). It does not update by itself: press "Refresh from chain" before relying on it.`));
   setChildren(main, nav, page);
   const t = $('view-title');
   if (t) t.focus();
@@ -267,7 +314,8 @@ async function renderRoute() {
 async function renderListInto(page, ctx, pageNo) {
   const count = state.info.bondCount;
   if (count === null) {
-    page.append(el('p', { class: 'banner banner-red', text: 'Cannot list bonds: bondCount() is unavailable.' }));
+    const transient = (state.info.unreadable || []).includes('bondCount');
+    page.append(el('p', { class: 'banner ' + (transient ? 'banner-amber' : 'banner-red'), text: transient ? 'Cannot list bonds yet: bondCount() could not be read (network or RPC error). Press "Refresh from chain" to retry.' : 'Cannot list bonds: bondCount() is unavailable.' }));
     return;
   }
   page.append(el('h2', { id: 'view-title', tabindex: -1, text: 'Bonds' }));
@@ -306,8 +354,9 @@ async function main() {
 
   const urlParams = paramsFromLocation(location);
   const fromUrl = urlParams.rpc || urlParams.rpc2 || urlParams.registry || urlParams.chain ? validateSettings(urlParams) : null;
-  const saved = loadSaved();
+  const saved = FRAMED ? null : loadSaved(); // never trust (or auto-connect from) stored settings inside a frame
   document.documentElement.setAttribute('data-ready', '1');
+  installReevaluation({ reevaluate: reevaluateStatus });
   const boot = $('boot-msg');
   if (boot) boot.remove();
   if (fromUrl && fromUrl.value) {

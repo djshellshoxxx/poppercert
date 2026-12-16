@@ -77,6 +77,16 @@ export function claimKindForCodehash(tiers, codehash) {
   return e ? e.claimKind : null;
 }
 
+/**
+ * The `loadBonds` options every caller (the full client and the badge) must pass so that a bond whose verifier has a claim kind
+ * gets its claimParams decoded and sent to the verifier's own validateClaim: the kind comes from claimKindForCodehash, i.e. the
+ * hardcoded Phase-1 table first, tiers.json second. A caller that omits these gets no claim flags at all (no CLAIM_INVALID,
+ * CLAIM_TARGET_CHANGED, ...), so there is exactly one place that builds them.
+ */
+export function claimLoadOpts(tiers) {
+  return { claimKindOf: (codehash) => claimKindForCodehash(tiers, codehash) };
+}
+
 export const MSG = Object.freeze({
   UNKNOWN_REGISTRY: 'UNKNOWN REGISTRY BYTECODE - NOT THE CANONICAL IMMUTABLE DEPLOYMENT',
   UNAUDITED_VERIFIER: 'UNAUDITED VERIFIER - MAY BE UNFALSIFIABLE',

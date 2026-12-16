@@ -27,7 +27,8 @@ export function word(v) {
  * eth_getBlockByNumber answers with (return null for "no such block"); `consts` patch the registry-level values
  * (bondCount, feeSink, minDeposit, maxDeposit). `failCalls` / `revertCalls` are lists of function names (registry, vault, token or verifier):
  * every eth_call to that function answers with a node-side RPC error ("upstream timeout", a transient failure that says nothing about the
- * chain) or with a revert (the EVM's own deterministic answer), respectively.
+ * chain) or with a revert (the EVM's own deterministic answer), respectively. The three arrays are read at call time, so a test can
+ * mutate them to make a node fail once and then recover.
  */
 export function fakeNode({ decimals, symbol, assetReverts = false, vaultAsset = ASSET, codeFails = false, latestOnly = false, validate = 'true', bondOverrides = {}, bondOverridesById = {}, latest = 5n, hashOf = defaultHash, chainIdHex = '0x7a69', url = 'https://rpc.example', timestamp = 100 + 86400 * 3, registryCode = '0x6001600101', blockOf = null, consts = {}, failCalls = [], revertCalls = [] }) {
   const K = { bondCount: 1, feeSink: 7, minDeposit: 10n ** 15n, maxDeposit: 10n ** 18n, ...consts };
@@ -45,8 +46,10 @@ export function fakeNode({ decimals, symbol, assetReverts = false, vaultAsset = 
     if (!f) throw new Error('fake node: unknown function ' + n);
     return selector(f);
   }));
-  const failSel = selectorsOf(failCalls);
-  const revertSel = selectorsOf(revertCalls);
+  // Resolved at call time: a test may push to / clear `failCalls`, `revertCalls` and `codeFails` (arrays) between calls to model a
+  // node that fails once and then recovers.
+  const failSel = { has: (s) => selectorsOf(failCalls).has(s) };
+  const revertSel = { has: (s) => selectorsOf(revertCalls).has(s) };
   const fetch = async (url, init) => {
     const reqs = JSON.parse(init.body);
     const handle = (r) => {
