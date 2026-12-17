@@ -9,6 +9,7 @@ import {PopperRegistry} from "../src/PopperRegistry.sol";
 import {IPopperRegistry} from "../src/interfaces/IPopperRegistry.sol";
 import {IFalsifier} from "../src/interfaces/IFalsifier.sol";
 import {HuntPool} from "../extensions/HuntPool.sol";
+import {HuntCommitEscrow} from "../extensions/HuntCommitEscrow.sol";
 
 import {MockERC20} from "../test/mocks/MockERC20.sol";
 import {SimpleERC20} from "../test/mocks/SimpleERC20.sol";
@@ -52,12 +53,12 @@ contract ReentrantBountyToken is SimpleERC20 {
         armed = false;
         bytes[8] memory calls = [
             abi.encodeCall(HuntPool.pledge, (1)),
-            abi.encodeCall(HuntPool.commitChallenge, (bytes32(uint256(1)))),
-            abi.encodeCall(HuntPool.revealAndFalsify, (bytes("x"), bytes32(uint256(1)))),
-            abi.encodeCall(HuntPool.resolveCommit, (bytes32(uint256(1)))),
+            abi.encodeCall(HuntPool.commitChallenge, (bytes32(uint256(1)), bytes32(uint256(1)))),
+            abi.encodeCall(HuntPool.revealAndFalsify, (bytes32(uint256(1)), bytes("x"), bytes32(uint256(1)))),
+            abi.encodeCall(HuntPool.resolveCommit, (address(this), bytes32(uint256(1)))),
             abi.encodeCall(HuntPool.claimBounty, (address(this))),
             abi.encodeCall(HuntPool.claimRegistryShares, (address(this), 1)),
-            abi.encodeCall(HuntPool.withdrawEth, (address(this), 1)),
+            abi.encodeCall(HuntPool.withdrawEth, (bytes32(uint256(1)), address(this), 1)),
             abi.encodeCall(HuntPool.refundPledge, (address(this)))
         ];
         for (uint256 i; i < calls.length; ++i) {
@@ -93,7 +94,7 @@ contract ReentrantEthReceiver {
         if (!armed) return;
         armed = false;
         bytes[4] memory calls = [
-            abi.encodeCall(HuntPool.withdrawEth, (address(this), 1)),
+            abi.encodeCall(HuntPool.withdrawEth, (bytes32(uint256(1)), address(this), 1)),
             abi.encodeCall(HuntPool.claimBounty, (address(this))),
             abi.encodeCall(HuntPool.claimRegistryShares, (address(this), 1)),
             abi.encodeCall(HuntPool.refundPledge, (address(this)))
@@ -188,6 +189,10 @@ contract HuntPoolTest is Test {
     uint40 internal constant DURATION = 7 days;
     bytes internal constant PROOF = "syndicate-black-swan";
 
+    bytes32 internal constant NONCE_1 = bytes32(uint256(1));
+    bytes32 internal constant NONCE_2 = bytes32(uint256(2));
+    bytes32 internal constant NONCE_3 = bytes32(uint256(3));
+
     function setUp() public {
         reg = new PopperRegistry(sink, 0.001 ether, 1 ether);
         usd = new MockERC20("Mock USD", "mUSD", 6);
@@ -243,13 +248,15 @@ contract HuntPoolTest is Test {
         return keccak256(abi.encodePacked(salt, proof));
     }
 
-    function _poolCommit(HuntPool pool, address who, bytes memory proof, bytes32 salt)
+    function _poolCommit(HuntPool pool, address who, bytes32 nonce, bytes memory proof, bytes32 salt)
         internal
-        returns (bytes32 h)
+        returns (address escrow, bytes32 h)
     {
-        h = pool.commitHashFor(_digest(proof, salt), salt);
+        address predicted = pool.predictCommitter(who, nonce);
+        h = pool.commitHashFor(who, nonce, _digest(proof, salt), salt);
         vm.prank(who);
-        pool.commitChallenge{value: DEPOSIT}(h);
+        escrow = pool.commitChallenge{value: DEPOSIT}(nonce, h);
+        assertEq(escrow, predicted);
     }
 
     function _externalFalsify(uint256 bondId, address who, bytes32 salt) internal {
@@ -335,25 +342,33 @@ contract HuntPoolTest is Test {
         assertEq(pool.pledges(pledger2), 12_500 * ONE);
         assertEq(pool.totalPledged(), 20_000 * ONE);
         assertFalse(pool.canRefund());
+        assertEq(pool.ethCreditOf(hunter1, NONCE_1), 0);
+
+        // Pre-funding counterfactual escrow address with ETH must not block CREATE2 or affect accounting.
+        address preEscrow = pool.predictCommitter(hunter1, NONCE_1);
+        vm.deal(preEscrow, 1 wei);
 
         bytes32 salt = bytes32(uint256(12345));
-        bytes32 h = _poolCommit(pool, hunter1, PROOF, salt);
-        assertEq(pool.commitOwner(h), hunter1);
-        assertEq(pool.getPoolCommit(h).deposit, DEPOSIT);
+        (address escrow, bytes32 h) = _poolCommit(pool, hunter1, NONCE_1, PROOF, salt);
+        assertEq(escrow, preEscrow);
+        assertEq(pool.escrowOf(hunter1, NONCE_1), escrow);
+        assertEq(pool.getPoolCommit(hunter1, NONCE_1).owner, hunter1);
+        assertEq(pool.getPoolCommit(hunter1, NONCE_1).deposit, DEPOSIT);
+        assertEq(pool.getPoolCommit(hunter1, NONCE_1).commitHash, h);
 
         skip(reg.COMMIT_MATURITY());
         vm.prank(hunter1);
-        pool.revealAndFalsify(PROOF, salt);
+        pool.revealAndFalsify(NONCE_1, PROOF, salt);
 
         uint256 feeShares = (bondShares * 300) / 10_000;
         uint256 trancheShares = (bondShares * 500) / 10_000;
         uint256 expectedHunterShares = bondShares - feeShares - trancheShares;
 
         assertEq(pool.winner(), hunter1);
-        assertEq(pool.commitOwner(h), address(0));
+        assertEq(pool.winningEscrow(), escrow);
         assertEq(pool.poolRegistryShares(), expectedHunterShares);
-        assertEq(pool.ethCredits(hunter1), DEPOSIT);
-        assertEq(pool.totalEthAccounted(), DEPOSIT);
+        assertEq(pool.ethCreditOf(hunter1, NONCE_1), DEPOSIT);
+        assertEq(reg.ethCredits(escrow), DEPOSIT);
         assertFalse(pool.canRefund());
 
         // Post-win guards: no more pledges, commits, reveals, or refunds.
@@ -366,11 +381,11 @@ contract HuntPoolTest is Test {
 
         vm.prank(hunter2);
         vm.expectRevert(HuntPool.AlreadyWon.selector);
-        pool.commitChallenge{value: DEPOSIT}(bytes32(uint256(999)));
+        pool.commitChallenge{value: DEPOSIT}(NONCE_1, bytes32(uint256(999)));
 
         vm.prank(hunter1);
         vm.expectRevert(HuntPool.AlreadyWon.selector);
-        pool.revealAndFalsify(PROOF, salt);
+        pool.revealAndFalsify(NONCE_1, PROOF, salt);
 
         vm.prank(pledger1);
         vm.expectRevert(HuntPool.RefundNotAvailable.selector);
@@ -385,12 +400,11 @@ contract HuntPoolTest is Test {
         vm.expectRevert(HuntPool.NotWinner.selector);
         pool.claimRegistryShares(attacker, 1);
 
-        // Winner pulls side-bounty once (L-2: totalPledged zeroes to reflect live unclaimed liability).
+        // Winner pulls side-bounty once (totalPledged zeroes to reflect live unclaimed liability).
         vm.prank(hunter1);
         pool.claimBounty(payoutDest);
         assertTrue(pool.bountyClaimed());
         assertEq(pool.totalPledged(), 0);
-        assertEq(pool.pendingCommitDeposits(), 0);
         assertEq(bounty.balanceOf(payoutDest), 20_000 * ONE);
         assertEq(bounty.balanceOf(address(pool)), 777 * ONE); // donation untouched
 
@@ -414,75 +428,87 @@ contract HuntPoolTest is Test {
         assertEq(pool.poolRegistryShares(), 0);
         vm.stopPrank();
 
-        // Winner pulls ETH deposit refund in two chunks.
+        // Winner pulls ETH deposit refund in two chunks: half through pool, half directly from HuntCommitEscrow.
         uint256 destEthBefore = payoutDest.balance;
         vm.startPrank(hunter1);
-        pool.withdrawEth(payoutDest, DEPOSIT / 2);
+        pool.withdrawEth(NONCE_1, payoutDest, DEPOSIT / 2);
         vm.expectRevert(HuntPool.InsufficientCredit.selector);
-        pool.withdrawEth(payoutDest, DEPOSIT / 2 + 1);
-        pool.withdrawEth(payoutDest, DEPOSIT - DEPOSIT / 2);
+        pool.withdrawEth(NONCE_1, payoutDest, DEPOSIT / 2 + 1);
+        HuntCommitEscrow(escrow).withdrawEth(payoutDest, DEPOSIT - DEPOSIT / 2);
         vm.stopPrank();
         assertEq(payoutDest.balance - destEthBefore, DEPOSIT);
-        assertEq(pool.ethCredits(hunter1), 0);
-        assertEq(pool.totalEthAccounted(), 0);
-        assertEq(reg.ethCredits(address(pool)), 0);
+        assertEq(pool.ethCreditOf(hunter1, NONCE_1), 0);
+        assertEq(reg.ethCredits(escrow), 0);
     }
 
     /*//////////////////////////////////////////////////////////////
                   ANTI-FRONT-RUNNING & COMMIT OWNERSHIP
     //////////////////////////////////////////////////////////////*/
 
-    function test_antiFrontRun_andCommitGuards() public {
+    function test_antiFrontRun_copycatSquattingResistance_andCommitGuards() public {
         uint256 id = _createBond(IERC4626(address(vault)), 0);
         HuntPool pool = _defaultPool(id);
         _pledge(pool, bounty, pledger1, 10_000 * ONE);
 
         bytes32 salt = bytes32(uint256(55));
-        bytes32 h = _poolCommit(pool, hunter1, PROOF, salt);
+        bytes32 victimHash = pool.commitHashFor(hunter1, NONCE_1, _digest(PROOF, salt), salt);
 
-        // Duplicate commitHash through pool reverts.
+        // Copycat squatting DoS resistance: attacker copies victim's exact commitHash with attacker's nonce.
+        // Because each (committer, nonce) deploys its own HuntCommitEscrow, victim is completely unaffected!
         vm.prank(attacker);
+        address attackerEscrow = pool.commitChallenge{value: DEPOSIT}(NONCE_1, victimHash);
+
+        (address victimEscrow, bytes32 h) = _poolCommit(pool, hunter1, NONCE_1, PROOF, salt);
+        assertEq(h, victimHash);
+        assertTrue(attackerEscrow != victimEscrow);
+
+        // Duplicate (committer, nonce) reverts CommitExists.
+        vm.prank(hunter1);
         vm.expectRevert(HuntPool.CommitExists.selector);
-        pool.commitChallenge{value: DEPOSIT}(h);
+        pool.commitChallenge{value: DEPOSIT}(NONCE_1, h);
 
         // Premature reveal reverts in registry and preserves commit state.
         vm.prank(hunter1);
         vm.expectRevert(IPopperRegistry.CommitNotMature.selector);
-        pool.revealAndFalsify(PROOF, salt);
-        assertEq(pool.commitOwner(h), hunter1);
+        pool.revealAndFalsify(NONCE_1, PROOF, salt);
         assertEq(pool.winner(), address(0));
 
         skip(reg.COMMIT_MATURITY());
 
-        // Mempool thief trying to call pool.revealAndFalsify with hunter1's (proof, salt) reverts.
+        // Mempool thief trying to call pool.revealAndFalsify with hunter1's (proof, salt) under attacker's nonce reverts:
+        // victimHash was bound to victimEscrow, not attackerEscrow!
         vm.prank(attacker);
-        vm.expectRevert(HuntPool.NotCommitOwner.selector);
-        pool.revealAndFalsify(PROOF, salt);
+        vm.expectRevert(HuntPool.NoSuchCommit.selector);
+        pool.revealAndFalsify(NONCE_1, PROOF, salt);
+
+        // Mempool thief calling pool.revealAndFalsify with an uncommitted nonce reverts NoSuchCommit.
+        vm.prank(attacker);
+        vm.expectRevert(HuntPool.NoSuchCommit.selector);
+        pool.revealAndFalsify(NONCE_2, PROOF, salt);
 
         // Mempool thief trying to call reg.revealAndFalsify directly reverts.
         vm.prank(attacker);
         vm.expectRevert(IPopperRegistry.NoSuchCommit.selector);
         reg.revealAndFalsify(id, PROOF, salt);
 
-        // Unknown proof/salt reverts NoSuchCommit.
+        // Unknown proof/salt for hunter1 reverts NoSuchCommit.
         vm.prank(hunter1);
         vm.expectRevert(HuntPool.NoSuchCommit.selector);
-        pool.revealAndFalsify("wrong-proof", salt);
+        pool.revealAndFalsify(NONCE_1, "wrong-proof", salt);
 
         // Invalid proof committed by attacker fails in verifier and leaves winner unset.
         bytes memory badProof = "white-swan";
         bytes32 badSalt = bytes32(uint256(66));
-        bytes32 badH = _poolCommit(pool, attacker, badProof, badSalt);
+        _poolCommit(pool, attacker, NONCE_2, badProof, badSalt);
         skip(reg.COMMIT_MATURITY());
         vm.prank(attacker);
         vm.expectRevert(IPopperRegistry.NotFalsified.selector);
-        pool.revealAndFalsify(badProof, badSalt);
-        assertEq(pool.commitOwner(badH), attacker);
+        pool.revealAndFalsify(NONCE_2, badProof, badSalt);
         assertEq(pool.winner(), address(0));
 
         // Legitimate hunter still succeeds cleanly.
         vm.prank(hunter1);
-        pool.revealAndFalsify(PROOF, salt);
+        pool.revealAndFalsify(NONCE_1, PROOF, salt);
         assertEq(pool.winner(), hunter1);
     }
 
@@ -498,7 +524,7 @@ contract HuntPoolTest is Test {
         // Warp to 1 second before DEADLINE and commit.
         vm.warp(pool.DEADLINE() - 1);
         bytes32 salt = bytes32(uint256(88));
-        _poolCommit(pool, hunter1, PROOF, salt);
+        _poolCommit(pool, hunter1, NONCE_1, PROOF, salt);
         uint40 expectedHold = uint40(block.timestamp) + reg.COMMIT_MATURITY() + reg.REVEAL_WINDOW();
         assertEq(pool.holdUntil(), expectedHold);
 
@@ -513,7 +539,7 @@ contract HuntPoolTest is Test {
 
         vm.prank(hunter2);
         vm.expectRevert(HuntPool.DeadlinePassed.selector);
-        pool.commitChallenge{value: DEPOSIT}(bytes32(uint256(1)));
+        pool.commitChallenge{value: DEPOSIT}(NONCE_1, bytes32(uint256(1)));
 
         assertFalse(pool.canRefund());
         vm.prank(pledger1);
@@ -528,7 +554,7 @@ contract HuntPoolTest is Test {
         pool.refundPledge(pledger1);
 
         vm.prank(hunter1);
-        pool.revealAndFalsify(PROOF, salt);
+        pool.revealAndFalsify(NONCE_1, PROOF, salt);
         assertEq(pool.winner(), hunter1);
 
         vm.prank(hunter1);
@@ -544,7 +570,7 @@ contract HuntPoolTest is Test {
 
         // Commit at exact DEADLINE.
         vm.warp(pool.DEADLINE());
-        bytes32 h = _poolCommit(pool, hunter1, PROOF, bytes32(uint256(91)));
+        _poolCommit(pool, hunter1, NONCE_1, PROOF, bytes32(uint256(91)));
         uint40 hold = pool.holdUntil();
         assertEq(hold, pool.DEADLINE() + reg.COMMIT_MATURITY() + reg.REVEAL_WINDOW());
 
@@ -573,9 +599,8 @@ contract HuntPoolTest is Test {
         pool.refundPledge(pledger1);
 
         // Permissionless commit resolution forfeits expired commit deposit.
-        pool.resolveCommit(h);
-        assertEq(pool.commitOwner(h), address(0));
-        assertEq(pool.ethCredits(hunter1), 0);
+        pool.resolveCommit(hunter1, NONCE_1);
+        assertEq(pool.ethCreditOf(hunter1, NONCE_1), 0);
         assertEq(reg.ethCredits(reg.BURN_ADDRESS()), DEPOSIT);
     }
 
@@ -596,7 +621,7 @@ contract HuntPoolTest is Test {
     }
 
     /*//////////////////////////////////////////////////////////////
-              EXTERNAL CLOSE, CONCURRENT COMMITS, BYPASS
+              EXTERNAL CLOSE, CONCURRENT COMMITS, ISOLATION
     //////////////////////////////////////////////////////////////*/
 
     function test_externalSlash_refundsPledgersAndPoolCommittersImmediately() public {
@@ -605,8 +630,8 @@ contract HuntPoolTest is Test {
         _pledge(pool, bounty, pledger1, 10_000 * ONE);
         _pledge(pool, bounty, pledger2, 20_000 * ONE);
 
-        bytes32 h1 = _poolCommit(pool, hunter1, PROOF, bytes32(uint256(11)));
-        bytes32 h2 = _poolCommit(pool, hunter2, PROOF, bytes32(uint256(22)));
+        (address e1,) = _poolCommit(pool, hunter1, NONCE_1, PROOF, bytes32(uint256(11)));
+        (address e2,) = _poolCommit(pool, hunter2, NONCE_1, PROOF, bytes32(uint256(22)));
 
         // External hunter falsifies the bond directly on PopperRegistry BEFORE DEADLINE.
         _externalFalsify(id, hunter3, bytes32(uint256(33)));
@@ -631,21 +656,21 @@ contract HuntPoolTest is Test {
         assertEq(bounty.balanceOf(pledger2), 20_000 * ONE);
 
         // Both pool committers recover 100% of their ETH deposits via resolveCommit + withdrawEth.
-        pool.resolveCommit(h1);
-        pool.resolveCommit(h2);
-        assertEq(pool.ethCredits(hunter1), DEPOSIT);
-        assertEq(pool.ethCredits(hunter2), DEPOSIT);
+        pool.resolveCommit(hunter1, NONCE_1);
+        pool.resolveCommit(hunter2, NONCE_1);
+        assertEq(pool.ethCreditOf(hunter1, NONCE_1), DEPOSIT);
+        assertEq(pool.ethCreditOf(hunter2, NONCE_1), DEPOSIT);
 
         uint256 b1 = hunter1.balance;
         uint256 b2 = hunter2.balance;
         vm.prank(hunter1);
-        pool.withdrawEth(hunter1, DEPOSIT);
+        pool.withdrawEth(NONCE_1, hunter1, DEPOSIT);
         vm.prank(hunter2);
-        pool.withdrawEth(hunter2, DEPOSIT);
+        pool.withdrawEth(NONCE_1, hunter2, DEPOSIT);
         assertEq(hunter1.balance - b1, DEPOSIT);
         assertEq(hunter2.balance - b2, DEPOSIT);
-        assertEq(pool.totalEthAccounted(), 0);
-        assertEq(reg.ethCredits(address(pool)), 0);
+        assertEq(reg.ethCredits(e1), 0);
+        assertEq(reg.ethCredits(e2), 0);
     }
 
     function test_bondWithdrawn_refundsPledgersAndCommitters() public {
@@ -659,7 +684,7 @@ contract HuntPoolTest is Test {
 
         // Hunter commits inside unbond window -> PopperRegistry sets bond.holdUntil.
         vm.warp(block.timestamp + 13 days + 12 hours);
-        bytes32 h1 = _poolCommit(pool, hunter1, PROOF, bytes32(uint256(1)));
+        _poolCommit(pool, hunter1, NONCE_1, PROOF, bytes32(uint256(1)));
 
         // Commit expires without reveal; bond settles to WITHDRAWN.
         skip(reg.COMMIT_MATURITY() + reg.REVEAL_WINDOW() + 1);
@@ -673,8 +698,8 @@ contract HuntPoolTest is Test {
         assertEq(bounty.balanceOf(pledger1), 15_000 * ONE);
 
         // Expired commit before bond closed -> forfeited cleanly.
-        pool.resolveCommit(h1);
-        assertEq(pool.ethCredits(hunter1), 0);
+        pool.resolveCommit(hunter1, NONCE_1);
+        assertEq(pool.ethCreditOf(hunter1, NONCE_1), 0);
     }
 
     function test_concurrentCommits_threeHuntersMiddleWinsOthersRefunded() public {
@@ -683,50 +708,53 @@ contract HuntPoolTest is Test {
         HuntPool pool = _defaultPool(id);
         _pledge(pool, bounty, pledger1, 30_000 * ONE);
 
-        bytes32 h1 = _poolCommit(pool, hunter1, PROOF, bytes32(uint256(101)));
-        bytes32 h2 = _poolCommit(pool, hunter2, PROOF, bytes32(uint256(202)));
-        bytes32 h3 = _poolCommit(pool, hunter3, PROOF, bytes32(uint256(303)));
-
-        // Also test hunter2 posting a second commit and recovering BOTH deposits.
-        bytes32 h2b = _poolCommit(pool, hunter2, PROOF, bytes32(uint256(203)));
+        (address e1,) = _poolCommit(pool, hunter1, NONCE_1, PROOF, bytes32(uint256(101)));
+        (address e2,) = _poolCommit(pool, hunter2, NONCE_1, PROOF, bytes32(uint256(202)));
+        (address e3,) = _poolCommit(pool, hunter3, NONCE_1, PROOF, bytes32(uint256(303)));
+        // Also test hunter2 posting a second commit (NONCE_2) and recovering BOTH deposits.
+        (address e2b,) = _poolCommit(pool, hunter2, NONCE_2, PROOF, bytes32(uint256(203)));
 
         skip(reg.COMMIT_MATURITY());
 
-        // Hunter 2 wins!
+        // Hunter 2 wins with NONCE_1!
         vm.prank(hunter2);
-        pool.revealAndFalsify(PROOF, bytes32(uint256(202)));
+        pool.revealAndFalsify(NONCE_1, PROOF, bytes32(uint256(202)));
         assertEq(pool.winner(), hunter2);
-        assertEq(pool.commitOwner(h2), address(0));
+        assertEq(pool.winningEscrow(), e2);
 
-        // Permissionless resolution of h1, h3, and h2b.
+        // Permissionless resolution of e1, e3, and e2b.
         vm.prank(attacker);
-        pool.resolveCommit(h1);
+        pool.resolveCommit(hunter1, NONCE_1);
         vm.prank(attacker);
-        pool.resolveCommit(h3);
+        pool.resolveCommit(hunter3, NONCE_1);
         vm.prank(attacker);
-        pool.resolveCommit(h2b);
+        pool.resolveCommit(hunter2, NONCE_2);
 
-        assertEq(pool.ethCredits(hunter1), DEPOSIT);
-        assertEq(pool.ethCredits(hunter2), 2 * DEPOSIT);
-        assertEq(pool.ethCredits(hunter3), DEPOSIT);
-        assertEq(pool.totalEthAccounted(), 4 * DEPOSIT);
+        assertEq(pool.ethCreditOf(hunter1, NONCE_1), DEPOSIT);
+        assertEq(pool.ethCreditOf(hunter2, NONCE_1), DEPOSIT);
+        assertEq(pool.ethCreditOf(hunter2, NONCE_2), DEPOSIT);
+        assertEq(pool.ethCreditOf(hunter3, NONCE_1), DEPOSIT);
 
         uint256 bal1 = hunter1.balance;
         uint256 bal2 = hunter2.balance;
         uint256 bal3 = hunter3.balance;
 
         vm.prank(hunter1);
-        pool.withdrawEth(hunter1, DEPOSIT);
-        vm.prank(hunter2);
-        pool.withdrawEth(hunter2, 2 * DEPOSIT);
+        pool.withdrawEth(NONCE_1, hunter1, DEPOSIT);
+        vm.startPrank(hunter2);
+        pool.withdrawEth(NONCE_1, hunter2, DEPOSIT);
+        pool.withdrawEth(NONCE_2, hunter2, DEPOSIT);
+        vm.stopPrank();
         vm.prank(hunter3);
-        pool.withdrawEth(hunter3, DEPOSIT);
+        pool.withdrawEth(NONCE_1, hunter3, DEPOSIT);
 
         assertEq(hunter1.balance - bal1, DEPOSIT);
         assertEq(hunter2.balance - bal2, 2 * DEPOSIT);
         assertEq(hunter3.balance - bal3, DEPOSIT);
-        assertEq(pool.totalEthAccounted(), 0);
-        assertEq(reg.ethCredits(address(pool)), 0);
+        assertEq(reg.ethCredits(e1), 0);
+        assertEq(reg.ethCredits(e2), 0);
+        assertEq(reg.ethCredits(e2b), 0);
+        assertEq(reg.ethCredits(e3), 0);
 
         // Hunter 2 pulls bounty and registry shares.
         uint256 expectedShares = bondShares - (bondShares * 300) / 10_000;
@@ -738,165 +766,224 @@ contract HuntPoolTest is Test {
         assertEq(vault.balanceOf(hunter2), expectedShares);
     }
 
-    /// @dev Regression: a third party calling `REGISTRY.resolveCommit` directly on `PopperRegistry` must NEVER
-    ///      trap ETH or corrupt accounting inside `HuntPool.resolveCommit`.
-    function test_externalRegistryResolveCommit_reconcilesRefundAndForfeitSafely() public {
+    /// @dev External `REGISTRY.resolveCommit` directly on an escrow credits that escrow exclusively; the committer
+    ///      can withdraw immediately without calling `pool.resolveCommit`.
+    function test_externalRegistryResolveCommit_isolatedPerEscrow() public {
         uint256 id = _createBond(IERC4626(address(vault)), 0);
         HuntPool pool = _defaultPool(id);
 
-        // Commit 1 expires and will be forfeited directly on PopperRegistry.
-        bytes32 hExpired = _poolCommit(pool, hunter1, PROOF, bytes32(uint256(1)));
+        // Commit 1 expires and is forfeited directly on PopperRegistry.
+        (address eExp, bytes32 hExp) = _poolCommit(pool, hunter1, NONCE_1, PROOF, bytes32(uint256(1)));
         skip(reg.COMMIT_MATURITY() + reg.REVEAL_WINDOW() + 1);
-        reg.resolveCommit(id, address(pool), hExpired);
+        reg.resolveCommit(id, eExp, hExp);
+        assertEq(pool.ethCreditOf(hunter1, NONCE_1), 0);
 
         // Commit 2 and Commit 3 are posted; bond then closes externally inside their window.
-        bytes32 hRefundExternal = _poolCommit(pool, hunter2, PROOF, bytes32(uint256(2)));
-        bytes32 hRefundPool = _poolCommit(pool, hunter3, PROOF, bytes32(uint256(3)));
+        (address eRefExt, bytes32 hRefExt) = _poolCommit(pool, hunter2, NONCE_1, PROOF, bytes32(uint256(2)));
+        (address eRefPool,) = _poolCommit(pool, hunter3, NONCE_1, PROOF, bytes32(uint256(3)));
         _externalFalsify(id, attacker, bytes32(uint256(9)));
 
-        // Third party resolves hRefundExternal directly on PopperRegistry BEFORE HuntPool sees it!
-        reg.resolveCommit(id, address(pool), hRefundExternal);
-        assertEq(reg.ethCredits(address(pool)), DEPOSIT);
+        // Third party resolves eRefExt directly on PopperRegistry; hunter3 resolves normally through pool.
+        reg.resolveCommit(id, eRefExt, hRefExt);
+        pool.resolveCommit(hunter3, NONCE_1);
 
-        // Resolve hRefundPool normally through HuntPool FIRST (tests delta isolation!).
-        pool.resolveCommit(hRefundPool);
-        assertEq(pool.ethCredits(hunter3), DEPOSIT);
-        assertEq(pool.totalEthAccounted(), DEPOSIT);
-        assertEq(reg.ethCredits(address(pool)), 2 * DEPOSIT);
+        assertEq(pool.ethCreditOf(hunter2, NONCE_1), DEPOSIT);
+        assertEq(pool.ethCreditOf(hunter3, NONCE_1), DEPOSIT);
 
-        // Now reconcile hExpired (forfeited externally -> 0 credit) and hRefundExternal (refunded externally -> DEPOSIT).
-        pool.resolveCommit(hExpired);
-        assertEq(pool.ethCredits(hunter1), 0);
+        // Calling pool.resolveCommit on an already-resolved commit cleanly reverts in registry (zero state loss).
+        vm.expectRevert(IPopperRegistry.NoSuchCommit.selector);
+        pool.resolveCommit(hunter2, NONCE_1);
+        assertEq(pool.ethCreditOf(hunter2, NONCE_1), DEPOSIT);
 
-        pool.resolveCommit(hRefundExternal);
-        assertEq(pool.ethCredits(hunter2), DEPOSIT);
-        assertEq(pool.totalEthAccounted(), 2 * DEPOSIT);
-
-        // Both hunter2 and hunter3 withdraw 100% cleanly.
         uint256 b2 = hunter2.balance;
         uint256 b3 = hunter3.balance;
         vm.prank(hunter2);
-        pool.withdrawEth(hunter2, DEPOSIT);
+        pool.withdrawEth(NONCE_1, hunter2, DEPOSIT);
         vm.prank(hunter3);
-        pool.withdrawEth(hunter3, DEPOSIT);
+        pool.withdrawEth(NONCE_1, hunter3, DEPOSIT);
         assertEq(hunter2.balance - b2, DEPOSIT);
         assertEq(hunter3.balance - b3, DEPOSIT);
-        assertEq(pool.totalEthAccounted(), 0);
-        assertEq(reg.ethCredits(address(pool)), 0);
+        assertEq(reg.ethCredits(eRefExt), 0);
+        assertEq(reg.ethCredits(eRefPool), 0);
     }
 
     function test_verifierCodeChanged_refundsCommitBothPaths() public {
         uint256 id = _createBond(IERC4626(address(vault)), 0);
         HuntPool pool = _defaultPool(id);
 
-        bytes32 h1 = _poolCommit(pool, hunter1, PROOF, bytes32(uint256(1)));
-        bytes32 h2 = _poolCommit(pool, hunter2, PROOF, bytes32(uint256(2)));
+        (address e1, bytes32 h1) = _poolCommit(pool, hunter1, NONCE_1, PROOF, bytes32(uint256(1)));
+        (address e2,) = _poolCommit(pool, hunter2, NONCE_1, PROOF, bytes32(uint256(2)));
 
         // Break verifier bytecode.
         vm.etch(address(verifier), hex"6000");
 
-        // Resolve h1 directly on registry, then reconcile through pool; resolve h2 directly through pool.
-        reg.resolveCommit(id, address(pool), h1);
-        pool.resolveCommit(h1);
-        pool.resolveCommit(h2);
+        // Resolve e1 directly on registry, resolve e2 via pool.
+        reg.resolveCommit(id, e1, h1);
+        pool.resolveCommit(hunter2, NONCE_1);
 
-        assertEq(pool.ethCredits(hunter1), DEPOSIT);
-        assertEq(pool.ethCredits(hunter2), DEPOSIT);
+        assertEq(pool.ethCreditOf(hunter1, NONCE_1), DEPOSIT);
+        assertEq(pool.ethCreditOf(hunter2, NONCE_1), DEPOSIT);
 
         uint256 b1 = hunter1.balance;
         uint256 b2 = hunter2.balance;
         vm.prank(hunter1);
-        pool.withdrawEth(hunter1, DEPOSIT);
+        pool.withdrawEth(NONCE_1, hunter1, DEPOSIT);
         vm.prank(hunter2);
-        pool.withdrawEth(hunter2, DEPOSIT);
+        pool.withdrawEth(NONCE_1, hunter2, DEPOSIT);
         assertEq(hunter1.balance - b1, DEPOSIT);
         assertEq(hunter2.balance - b2, DEPOSIT);
-        assertEq(pool.pendingCommitDeposits(), 0);
+        assertEq(reg.ethCredits(e1), 0);
+        assertEq(reg.ethCredits(e2), 0);
     }
 
-    /// @dev Regression (H-1): an attacker whose earlier commit expired and was forfeited externally on PopperRegistry
-    ///      MUST NOT be able to steal a later committer's externally-refunded ETH deposit if the verifier subsequently
-    ///      breaks (`vm.etch` / Shanghai `SELFDESTRUCT`).
-    function test_h1_expiredExternalForfeitCannotStealVictimDepositOnVerifierBreak() public {
+    /// @dev Regression (H-1 / NEW-H1): attacker with an earlier externally-forfeited commit CANNOT steal a victim's
+    ///      deposit under `verifierBroken` in ANY resolution ordering (neither resolving h1 first nor resolving h2
+    ///      post-deadline first).
+    function test_newH1_resolutionOrderingCannotStealVictimDepositOnVerifierBreak() public {
         uint256 id = _createBond(IERC4626(address(vault)), 0);
         HuntPool pool = _defaultPool(id);
 
-        // 1. Attacker posts h1 and lets it expire; third party forfeits h1 directly on PopperRegistry.
-        bytes32 h1 = _poolCommit(pool, attacker, PROOF, bytes32(uint256(1)));
+        // 1. Attacker posts h1, lets it expire, and forfeits h1 externally on PopperRegistry.
+        (address eAttacker, bytes32 h1) = _poolCommit(pool, attacker, NONCE_1, PROOF, bytes32(uint256(1)));
         skip(reg.COMMIT_MATURITY() + reg.REVEAL_WINDOW() + 1);
-        reg.resolveCommit(id, address(pool), h1);
-        assertEq(reg.ethCredits(address(pool)), 0);
+        reg.resolveCommit(id, eAttacker, h1);
+        assertEq(reg.ethCredits(eAttacker), 0);
         assertEq(reg.ethCredits(reg.BURN_ADDRESS()), DEPOSIT);
 
         // 2. Victim (hunter2) posts live commit h2.
-        bytes32 h2 = _poolCommit(pool, hunter2, PROOF, bytes32(uint256(2)));
-        assertEq(pool.pendingCommitDeposits(), 2 * DEPOSIT);
+        (address eVictim, bytes32 h2) = _poolCommit(pool, hunter2, NONCE_1, PROOF, bytes32(uint256(2)));
 
-        // 3. Verifier breaks while h2 is live; attacker resolves h2 directly on PopperRegistry.
+        // 3. Verifier breaks, and time advances strictly past h2's deadline!
         vm.etch(address(verifier), hex"6000");
-        reg.resolveCommit(id, address(pool), h2);
-        assertEq(reg.ethCredits(address(pool)), DEPOSIT);
-
-        // 4. Attacker calls pool.resolveCommit(h1) trying to steal h2's unallocated ETH -> MUST receive 0!
-        vm.prank(attacker);
-        pool.resolveCommit(h1);
-        assertEq(pool.ethCredits(attacker), 0);
-        assertEq(pool.totalEthAccounted(), 0);
-        assertEq(pool.pendingCommitDeposits(), DEPOSIT);
-
-        vm.prank(attacker);
-        vm.expectRevert(HuntPool.InsufficientCredit.selector);
-        pool.withdrawEth(attacker, DEPOSIT);
-
-        // 5. Victim resolves h2 (even AFTER h2's deadline has passed!) and recovers 100% of DEPOSIT.
         skip(reg.COMMIT_MATURITY() + reg.REVEAL_WINDOW() + 1);
-        pool.resolveCommit(h2);
-        assertEq(pool.ethCredits(hunter2), DEPOSIT);
-        assertEq(pool.pendingCommitDeposits(), 0);
 
-        uint256 h2BalBefore = hunter2.balance;
+        // 4. Attacker executes the exact NEW-H1 sequence: resolve victim externally on REGISTRY, try pool.resolveCommit
+        //    on victim, try pool.resolveCommit on attacker, try withdrawing from attacker AND victim's escrow.
+        reg.resolveCommit(id, eVictim, h2);
+        assertEq(reg.ethCredits(eVictim), DEPOSIT);
+        assertEq(reg.ethCredits(eAttacker), 0);
+
+        vm.expectRevert(IPopperRegistry.NoSuchCommit.selector);
+        pool.resolveCommit(hunter2, NONCE_1);
+        vm.expectRevert(IPopperRegistry.NoSuchCommit.selector);
+        pool.resolveCommit(attacker, NONCE_1);
+
+        vm.startPrank(attacker);
+        vm.expectRevert(HuntPool.InsufficientCredit.selector);
+        pool.withdrawEth(NONCE_1, attacker, DEPOSIT);
+        vm.expectRevert(HuntCommitEscrow.Unauthorized.selector);
+        HuntCommitEscrow(eVictim).withdrawEth(attacker, DEPOSIT);
+        vm.stopPrank();
+
+        // 5. Victim still holds 100% of DEPOSIT and withdraws cleanly via HuntPool (or directly via HuntCommitEscrow).
+        uint256 vBalBefore = hunter2.balance;
         vm.prank(hunter2);
-        pool.withdrawEth(hunter2, DEPOSIT);
-        assertEq(hunter2.balance - h2BalBefore, DEPOSIT);
-        assertEq(pool.totalEthAccounted(), 0);
-        assertEq(reg.ethCredits(address(pool)), 0);
+        pool.withdrawEth(NONCE_1, hunter2, DEPOSIT);
+        assertEq(hunter2.balance - vBalBefore, DEPOSIT);
+        assertEq(reg.ethCredits(eVictim), 0);
     }
 
-    /// @dev Regression (H-1): when ALL pending commits were genuinely refunded externally after `verifierBroken`,
-    ///      every committer still recovers 100% even if they call `pool.resolveCommit` after their commit deadlines.
-    function test_h1_postDeadlineExternalVerifierBreakRefundsAllCoveredCommits() public {
+    /// @dev Regression (NEW-H2): with zero forfeits, an honest committer whose commit was externally resolved under
+    ///      `verifierBroken` while another honest commit remains unresolved on `REGISTRY` MUST NOT have ETH locked
+    ///      or griefed post-deadline.
+    function test_newH2_honestExternalResolveCannotTrapEthWhenAnotherCommitUnresolved() public {
         uint256 id = _createBond(IERC4626(address(vault)), 0);
         HuntPool pool = _defaultPool(id);
 
-        bytes32 h1 = _poolCommit(pool, hunter1, PROOF, bytes32(uint256(10)));
-        bytes32 h2 = _poolCommit(pool, hunter2, PROOF, bytes32(uint256(20)));
-        assertEq(pool.pendingCommitDeposits(), 2 * DEPOSIT);
-
-        // Verifier breaks while both commits are live; both are refunded externally on PopperRegistry.
+        // Two honest hunters post live commits; verifier then breaks.
+        (address e1,) = _poolCommit(pool, hunter1, NONCE_1, PROOF, bytes32(uint256(10)));
+        (address e2, bytes32 h2) = _poolCommit(pool, hunter2, NONCE_1, PROOF, bytes32(uint256(20)));
         vm.etch(address(verifier), hex"6000");
-        reg.resolveCommit(id, address(pool), h1);
-        reg.resolveCommit(id, address(pool), h2);
-        assertEq(reg.ethCredits(address(pool)), 2 * DEPOSIT);
 
-        // Advance strictly past both commit deadlines before calling pool.resolveCommit.
+        // h2 is resolved directly on REGISTRY while h1 stays unresolved on REGISTRY.
+        reg.resolveCommit(id, e2, h2);
+        assertEq(reg.ethCredits(e2), DEPOSIT);
+
+        // Advance strictly past both commit deadlines; griefer pokes pool.resolveCommit on h2.
         skip(reg.COMMIT_MATURITY() + reg.REVEAL_WINDOW() + 1);
+        vm.prank(attacker);
+        vm.expectRevert(IPopperRegistry.NoSuchCommit.selector);
+        pool.resolveCommit(hunter2, NONCE_1);
 
-        pool.resolveCommit(h1);
-        pool.resolveCommit(h2);
-        assertEq(pool.pendingCommitDeposits(), 0);
-        assertEq(pool.ethCredits(hunter1), DEPOSIT);
-        assertEq(pool.ethCredits(hunter2), DEPOSIT);
+        // Neither hunter's ETH is trapped: hunter1 resolves via pool, both recover 100%.
+        pool.resolveCommit(hunter1, NONCE_1);
+        assertEq(pool.ethCreditOf(hunter1, NONCE_1), DEPOSIT);
+        assertEq(pool.ethCreditOf(hunter2, NONCE_1), DEPOSIT);
 
         uint256 b1 = hunter1.balance;
         uint256 b2 = hunter2.balance;
         vm.prank(hunter1);
-        pool.withdrawEth(hunter1, DEPOSIT);
+        pool.withdrawEth(NONCE_1, hunter1, DEPOSIT);
         vm.prank(hunter2);
-        pool.withdrawEth(hunter2, DEPOSIT);
+        HuntCommitEscrow(e2).withdrawEth(hunter2, DEPOSIT);
         assertEq(hunter1.balance - b1, DEPOSIT);
         assertEq(hunter2.balance - b2, DEPOSIT);
-        assertEq(pool.totalEthAccounted(), 0);
-        assertEq(reg.ethCredits(address(pool)), 0);
+        assertEq(reg.ethCredits(e1), 0);
+        assertEq(reg.ethCredits(e2), 0);
+    }
+
+    /// @dev Direct `HuntCommitEscrow` authorization, single-commit guard, and recipient validation.
+    function test_escrow_directGuardsAndAuthorization() public {
+        uint256 id = _createBond(IERC4626(address(vault)), 0);
+
+        vm.expectRevert(HuntCommitEscrow.ZeroAddress.selector);
+        new HuntCommitEscrow(IPopperRegistry(address(0)), id, hunter1);
+
+        vm.expectRevert(HuntCommitEscrow.ZeroAddress.selector);
+        new HuntCommitEscrow(reg, id, address(0));
+
+        // Deploy standalone escrow with this test contract acting as POOL.
+        HuntCommitEscrow escrow = new HuntCommitEscrow(reg, id, hunter1);
+        bytes32 salt = bytes32(uint256(42));
+        bytes32 h = reg.commitHashOf(id, address(escrow), _digest(PROOF, salt), salt);
+
+        // Non-pool cannot commit, reveal, or withdrawShares.
+        vm.prank(attacker);
+        vm.expectRevert(HuntCommitEscrow.Unauthorized.selector);
+        escrow.commit{value: DEPOSIT}(h);
+
+        vm.prank(attacker);
+        vm.expectRevert(HuntCommitEscrow.Unauthorized.selector);
+        escrow.revealAndFalsify(PROOF, salt);
+
+        vm.prank(attacker);
+        vm.expectRevert(HuntCommitEscrow.Unauthorized.selector);
+        escrow.withdrawShares(address(vault), attacker, 1);
+
+        // Pool commits once; second commit reverts AlreadyCommitted.
+        escrow.commit{value: DEPOSIT}(h);
+        vm.expectRevert(HuntCommitEscrow.AlreadyCommitted.selector);
+        escrow.commit{value: DEPOSIT}(bytes32(uint256(99)));
+
+        // Reveal through pool -> credits shares & ETH on registry.
+        skip(reg.COMMIT_MATURITY());
+        escrow.revealAndFalsify(PROOF, salt);
+
+        // Recipient guards on withdrawShares.
+        vm.expectRevert(HuntCommitEscrow.ZeroAddress.selector);
+        escrow.withdrawShares(address(vault), address(0), 1);
+        vm.expectRevert(HuntCommitEscrow.InvalidRecipient.selector);
+        escrow.withdrawShares(address(vault), address(escrow), 1);
+        vm.expectRevert(HuntCommitEscrow.InvalidRecipient.selector);
+        escrow.withdrawShares(address(vault), address(this), 1);
+
+        // Recipient & auth guards on withdrawEth.
+        vm.prank(attacker);
+        vm.expectRevert(HuntCommitEscrow.Unauthorized.selector);
+        escrow.withdrawEth(attacker, DEPOSIT);
+
+        vm.startPrank(hunter1);
+        vm.expectRevert(HuntCommitEscrow.ZeroAddress.selector);
+        escrow.withdrawEth(address(0), DEPOSIT);
+        vm.expectRevert(HuntCommitEscrow.InvalidRecipient.selector);
+        escrow.withdrawEth(address(escrow), DEPOSIT);
+        vm.expectRevert(HuntCommitEscrow.InvalidRecipient.selector);
+        escrow.withdrawEth(address(this), DEPOSIT);
+        escrow.withdrawEth(payoutDest, DEPOSIT);
+        vm.stopPrank();
+
+        assertEq(payoutDest.balance, DEPOSIT);
+        assertEq(reg.ethCredits(address(escrow)), 0);
     }
 
     /// @dev Regression (M-1): broken verifier reverts `constructor` and `pledge()` with `VerifierCodeChanged`,
@@ -910,7 +997,7 @@ contract HuntPoolTest is Test {
         _pledge(poolNoCommit, bounty, pledger2, 5_000 * ONE);
 
         // Post one commit on poolWithCommit (holdUntil = now + 24h10m << DEADLINE = now + 7d).
-        _poolCommit(poolWithCommit, hunter1, PROOF, bytes32(uint256(7)));
+        _poolCommit(poolWithCommit, hunter1, NONCE_1, PROOF, bytes32(uint256(7)));
         uint40 hold = poolWithCommit.holdUntil();
         assertLt(hold + 1, poolWithCommit.DEADLINE());
 
@@ -1014,10 +1101,10 @@ contract HuntPoolTest is Test {
 
         // Win and test reentry during claimBounty.
         bytes32 salt = bytes32(uint256(77));
-        _poolCommit(pool, hunter1, PROOF, salt);
+        _poolCommit(pool, hunter1, NONCE_1, PROOF, salt);
         skip(reg.COMMIT_MATURITY());
         vm.prank(hunter1);
-        pool.revealAndFalsify(PROOF, salt);
+        pool.revealAndFalsify(NONCE_1, PROOF, salt);
 
         vm.prank(hunter1);
         pool.claimBounty(hunter1);
@@ -1050,16 +1137,16 @@ contract HuntPoolTest is Test {
         _pledge(pool, bounty, pledger1, 5_000 * ONE);
 
         bytes32 salt = bytes32(uint256(5));
-        _poolCommit(pool, hunter1, PROOF, salt);
+        _poolCommit(pool, hunter1, NONCE_1, PROOF, salt);
         skip(reg.COMMIT_MATURITY());
         vm.prank(hunter1);
-        pool.revealAndFalsify(PROOF, salt);
+        pool.revealAndFalsify(NONCE_1, PROOF, salt);
 
         // Reentry via ETH receiver on withdrawEth.
         ReentrantEthReceiver ethRx = new ReentrantEthReceiver();
         ethRx.arm(pool, true);
         vm.prank(hunter1);
-        pool.withdrawEth(address(ethRx), DEPOSIT);
+        pool.withdrawEth(NONCE_1, address(ethRx), DEPOSIT);
         assertEq(ethRx.attempts(), 4);
         assertEq(ethRx.blocked(), 4);
         assertEq(address(ethRx).balance, DEPOSIT);
@@ -1086,12 +1173,12 @@ contract HuntPoolTest is Test {
         advVault.setShareTokenQuirks(0, 0, 0, hunter1);
 
         bytes32 salt = bytes32(uint256(123));
-        _poolCommit(pool, hunter1, PROOF, salt);
+        _poolCommit(pool, hunter1, NONCE_1, PROOF, salt);
         skip(reg.COMMIT_MATURITY());
 
         // Reveal succeeds with ZERO vault share transfers!
         vm.prank(hunter1);
-        pool.revealAndFalsify(PROOF, salt);
+        pool.revealAndFalsify(NONCE_1, PROOF, salt);
         assertEq(pool.winner(), hunter1);
         assertEq(uint8(reg.getBond(id).state), uint8(IPopperRegistry.BondState.FALSIFIED));
 
@@ -1099,7 +1186,7 @@ contract HuntPoolTest is Test {
         uint256 wonShares = pool.poolRegistryShares();
         vm.startPrank(hunter1);
         pool.claimBounty(hunter1);
-        pool.withdrawEth(hunter1, DEPOSIT);
+        pool.withdrawEth(NONCE_1, hunter1, DEPOSIT);
         vm.expectRevert(bytes("blocked")); // hunter1 is blocklisted on advVault
         pool.claimRegistryShares(hunter1, wonShares);
         pool.claimRegistryShares(payoutDest, wonShares);
@@ -1148,16 +1235,18 @@ contract HuntPoolTest is Test {
         vm.stopPrank();
 
         bytes32 salt = bytes32(uint256(777));
-        _poolCommit(shareBountyPool, hunter1, PROOF, salt);
+        (address winEscrow,) = _poolCommit(shareBountyPool, hunter1, NONCE_1, PROOF, salt);
         skip(reg.COMMIT_MATURITY());
         vm.prank(hunter1);
-        shareBountyPool.revealAndFalsify(PROOF, salt);
+        shareBountyPool.revealAndFalsify(NONCE_1, PROOF, salt);
 
         uint256 regShares = shareBountyPool.poolRegistryShares();
         vm.startPrank(hunter1);
-        // Self-recipient blocked so winner cannot accidentally trap shares inside the pool.
+        // Pool/escrow self-recipients blocked so winner cannot accidentally trap shares.
         vm.expectRevert(HuntPool.InvalidRecipient.selector);
         shareBountyPool.claimRegistryShares(address(shareBountyPool), regShares);
+        vm.expectRevert(HuntPool.InvalidRecipient.selector);
+        shareBountyPool.claimRegistryShares(winEscrow, regShares);
         shareBountyPool.claimBounty(payoutDest);
         shareBountyPool.claimRegistryShares(payoutDest, regShares);
         vm.stopPrank();
@@ -1169,6 +1258,9 @@ contract HuntPoolTest is Test {
     function test_inputValidation_boundsAndZeroAndSelfRecipient() public {
         uint256 id = _createBond(IERC4626(address(vault)), 0);
         HuntPool pool = _defaultPool(id);
+
+        vm.expectRevert(HuntPool.ZeroAddress.selector);
+        pool.predictCommitter(address(0), NONCE_1);
 
         vm.prank(pledger1);
         vm.expectRevert(HuntPool.ZeroAmount.selector);
@@ -1182,18 +1274,22 @@ contract HuntPoolTest is Test {
         vm.deal(hunter1, uint256(type(uint96).max) + 2 ether);
         vm.prank(hunter1);
         vm.expectRevert(HuntPool.AmountTooLarge.selector);
-        pool.commitChallenge{value: uint256(type(uint96).max) + 1}(bytes32(uint256(1)));
+        pool.commitChallenge{value: uint256(type(uint96).max) + 1}(NONCE_1, bytes32(uint256(1)));
 
-        // Resolve non-existent commit reverts NoSuchCommit.
+        // Resolve/withdraw non-existent commit reverts NoSuchCommit.
         vm.expectRevert(HuntPool.NoSuchCommit.selector);
-        pool.resolveCommit(bytes32(uint256(404)));
+        pool.resolveCommit(hunter1, bytes32(uint256(404)));
+
+        vm.prank(hunter1);
+        vm.expectRevert(HuntPool.NoSuchCommit.selector);
+        pool.withdrawEth(bytes32(uint256(404)), payoutDest, 1);
 
         // Win with 0 pledged bounty: claimBounty reverts ZeroAmount, shares & ETH still pull cleanly.
         bytes32 salt = bytes32(uint256(19));
-        _poolCommit(pool, hunter1, PROOF, salt);
+        (address escrow,) = _poolCommit(pool, hunter1, NONCE_1, PROOF, salt);
         skip(reg.COMMIT_MATURITY());
         vm.prank(hunter1);
-        pool.revealAndFalsify(PROOF, salt);
+        pool.revealAndFalsify(NONCE_1, PROOF, salt);
 
         vm.startPrank(hunter1);
         vm.expectRevert(HuntPool.ZeroAddress.selector);
@@ -1209,11 +1305,13 @@ contract HuntPoolTest is Test {
         pool.claimRegistryShares(payoutDest, 0);
 
         vm.expectRevert(HuntPool.ZeroAddress.selector);
-        pool.withdrawEth(address(0), 1);
+        pool.withdrawEth(NONCE_1, address(0), 1);
         vm.expectRevert(HuntPool.InvalidRecipient.selector);
-        pool.withdrawEth(address(pool), 1);
+        pool.withdrawEth(NONCE_1, address(pool), 1);
+        vm.expectRevert(HuntPool.InvalidRecipient.selector);
+        pool.withdrawEth(NONCE_1, escrow, 1);
         vm.expectRevert(HuntPool.ZeroAmount.selector);
-        pool.withdrawEth(payoutDest, 0);
+        pool.withdrawEth(NONCE_1, payoutDest, 0);
         vm.stopPrank();
 
         vm.prank(pledger1);
@@ -1235,6 +1333,8 @@ contract HuntPoolTest is Test {
         uint64 p1Amt;
         uint64 p2Amt;
         uint64 p3Amt;
+        address e1;
+        address e2;
         bytes32 h1;
         bytes32 h2;
         bytes32 salt2;
@@ -1260,17 +1360,16 @@ contract HuntPoolTest is Test {
     function _fuzzOutcomeWin(FuzzCtx memory ctx) internal {
         skip(reg.COMMIT_MATURITY());
         vm.prank(hunter2);
-        ctx.pool.revealAndFalsify(PROOF, ctx.salt2);
+        ctx.pool.revealAndFalsify(NONCE_1, PROOF, ctx.salt2);
 
         assertEq(ctx.pool.winner(), hunter2);
         assertFalse(ctx.pool.canRefund());
-        assertLe(ctx.pool.totalEthAccounted(), reg.ethCredits(address(ctx.pool)));
 
         if (ctx.externalResolveFirst) {
-            reg.resolveCommit(ctx.id, address(ctx.pool), ctx.h1);
+            reg.resolveCommit(ctx.id, ctx.e1, ctx.h1);
+        } else {
+            ctx.pool.resolveCommit(hunter1, NONCE_1);
         }
-        ctx.pool.resolveCommit(ctx.h1);
-        assertLe(ctx.pool.totalEthAccounted(), reg.ethCredits(address(ctx.pool)));
 
         uint256 sumPledges = uint256(ctx.p1Amt) + uint256(ctx.p2Amt) + uint256(ctx.p3Amt);
         uint256 expectedShares =
@@ -1279,7 +1378,7 @@ contract HuntPoolTest is Test {
         vm.startPrank(hunter2);
         ctx.pool.claimBounty(hunter2);
         ctx.pool.claimRegistryShares(hunter2, expectedShares);
-        ctx.pool.withdrawEth(hunter2, DEPOSIT);
+        ctx.pool.withdrawEth(NONCE_1, hunter2, DEPOSIT);
         vm.stopPrank();
 
         assertEq(bounty.balanceOf(hunter2), sumPledges);
@@ -1288,16 +1387,15 @@ contract HuntPoolTest is Test {
         assertEq(vault.balanceOf(hunter2), expectedShares);
         assertEq(hunter2.balance - h2EthBefore, DEPOSIT);
 
-        uint256 h1Credit = ctx.pool.ethCredits(hunter1);
+        uint256 h1Credit = ctx.pool.ethCreditOf(hunter1, NONCE_1);
         if (h1Credit > 0) {
             uint256 h1EthBefore = hunter1.balance;
             vm.prank(hunter1);
-            ctx.pool.withdrawEth(hunter1, h1Credit);
+            ctx.pool.withdrawEth(NONCE_1, hunter1, h1Credit);
             assertEq(hunter1.balance - h1EthBefore, DEPOSIT);
         }
-        assertEq(ctx.pool.pendingCommitDeposits(), 0);
-        assertEq(ctx.pool.totalEthAccounted(), 0);
-        assertEq(reg.ethCredits(address(ctx.pool)), 0);
+        assertEq(reg.ethCredits(ctx.e1), 0);
+        assertEq(reg.ethCredits(ctx.e2), 0);
     }
 
     function _fuzzOutcomeExternalSlash(FuzzCtx memory ctx) internal {
@@ -1306,26 +1404,25 @@ contract HuntPoolTest is Test {
         _refundAllAndCheck(ctx.pool, ctx.p1Amt, ctx.p2Amt, ctx.p3Amt);
 
         if (ctx.externalResolveFirst) {
-            reg.resolveCommit(ctx.id, address(ctx.pool), ctx.h1);
-            reg.resolveCommit(ctx.id, address(ctx.pool), ctx.h2);
+            reg.resolveCommit(ctx.id, ctx.e1, ctx.h1);
+            reg.resolveCommit(ctx.id, ctx.e2, ctx.h2);
+        } else {
+            ctx.pool.resolveCommit(hunter1, NONCE_1);
+            ctx.pool.resolveCommit(hunter2, NONCE_1);
         }
-        ctx.pool.resolveCommit(ctx.h1);
-        ctx.pool.resolveCommit(ctx.h2);
-        assertLe(ctx.pool.totalEthAccounted(), reg.ethCredits(address(ctx.pool)));
 
-        uint256 c1 = ctx.pool.ethCredits(hunter1);
+        uint256 c1 = ctx.pool.ethCreditOf(hunter1, NONCE_1);
         if (c1 > 0) {
             vm.prank(hunter1);
-            ctx.pool.withdrawEth(hunter1, c1);
+            ctx.pool.withdrawEth(NONCE_1, hunter1, c1);
         }
-        uint256 c2 = ctx.pool.ethCredits(hunter2);
+        uint256 c2 = ctx.pool.ethCreditOf(hunter2, NONCE_1);
         if (c2 > 0) {
             vm.prank(hunter2);
-            ctx.pool.withdrawEth(hunter2, c2);
+            ctx.pool.withdrawEth(NONCE_1, hunter2, c2);
         }
-        assertEq(ctx.pool.pendingCommitDeposits(), 0);
-        assertEq(ctx.pool.totalEthAccounted(), 0);
-        assertEq(reg.ethCredits(address(ctx.pool)), 0);
+        assertEq(reg.ethCredits(ctx.e1), 0);
+        assertEq(reg.ethCredits(ctx.e2), 0);
     }
 
     function _fuzzOutcomeTimeout(FuzzCtx memory ctx) internal {
@@ -1340,18 +1437,60 @@ contract HuntPoolTest is Test {
         _refundAllAndCheck(ctx.pool, ctx.p1Amt, ctx.p2Amt, ctx.p3Amt);
 
         if (ctx.externalResolveFirst) {
-            reg.resolveCommit(ctx.id, address(ctx.pool), ctx.h1);
-            reg.resolveCommit(ctx.id, address(ctx.pool), ctx.h2);
+            reg.resolveCommit(ctx.id, ctx.e1, ctx.h1);
+            reg.resolveCommit(ctx.id, ctx.e2, ctx.h2);
+        } else {
+            ctx.pool.resolveCommit(hunter1, NONCE_1);
+            ctx.pool.resolveCommit(hunter2, NONCE_1);
         }
-        ctx.pool.resolveCommit(ctx.h1);
-        ctx.pool.resolveCommit(ctx.h2);
 
-        assertEq(ctx.pool.pendingCommitDeposits(), 0);
-        assertEq(ctx.pool.ethCredits(hunter1), 0);
-        assertEq(ctx.pool.ethCredits(hunter2), 0);
-        assertEq(ctx.pool.totalEthAccounted(), 0);
-        assertEq(reg.ethCredits(address(ctx.pool)), 0);
+        assertEq(ctx.pool.ethCreditOf(hunter1, NONCE_1), 0);
+        assertEq(ctx.pool.ethCreditOf(hunter2, NONCE_1), 0);
+        assertEq(reg.ethCredits(ctx.e1), 0);
+        assertEq(reg.ethCredits(ctx.e2), 0);
         assertEq(reg.ethCredits(reg.BURN_ADDRESS()), 2 * DEPOSIT);
+    }
+
+    function _fuzzOutcomeVerifierBroken(FuzzCtx memory ctx) internal {
+        // Resolve e1 BEFORE break if it already expired; then break verifier and resolve e2 (plus e1 if still live).
+        uint256 d1 = uint256(ctx.pool.getPoolCommit(hunter1, NONCE_1).committedAt) + reg.COMMIT_MATURITY()
+            + reg.REVEAL_WINDOW();
+        bool e1Forfeited = block.timestamp > d1;
+        if (e1Forfeited) {
+            reg.resolveCommit(ctx.id, ctx.e1, ctx.h1);
+        }
+
+        vm.etch(address(verifier), hex"6000");
+
+        if (ctx.externalResolveFirst) {
+            reg.resolveCommit(ctx.id, ctx.e2, ctx.h2);
+            if (!e1Forfeited) reg.resolveCommit(ctx.id, ctx.e1, ctx.h1);
+        } else {
+            ctx.pool.resolveCommit(hunter2, NONCE_1);
+            if (!e1Forfeited) ctx.pool.resolveCommit(hunter1, NONCE_1);
+        }
+
+        // Advance past holdUntil so pledgers unlock refund cleanly even before DEADLINE.
+        vm.warp(uint256(ctx.pool.holdUntil()) + 1);
+        assertTrue(ctx.pool.canRefund());
+        _refundAllAndCheck(ctx.pool, ctx.p1Amt, ctx.p2Amt, ctx.p3Amt);
+
+        if (e1Forfeited) {
+            assertEq(ctx.pool.ethCreditOf(hunter1, NONCE_1), 0);
+        } else {
+            uint256 b1 = hunter1.balance;
+            vm.prank(hunter1);
+            ctx.pool.withdrawEth(NONCE_1, hunter1, DEPOSIT);
+            assertEq(hunter1.balance - b1, DEPOSIT);
+        }
+
+        uint256 b2 = hunter2.balance;
+        vm.prank(hunter2);
+        ctx.pool.withdrawEth(NONCE_1, hunter2, DEPOSIT);
+        assertEq(hunter2.balance - b2, DEPOSIT);
+
+        assertEq(reg.ethCredits(ctx.e1), 0);
+        assertEq(reg.ethCredits(ctx.e2), 0);
     }
 
     function testFuzz_solvency_pledgeCommitWinOrRefund(
@@ -1386,15 +1525,18 @@ contract HuntPoolTest is Test {
         assertEq(bounty.balanceOf(address(ctx.pool)), sumPledges);
 
         vm.warp(startTs + commitDelay1);
-        ctx.h1 = _poolCommit(ctx.pool, hunter1, PROOF, keccak256(abi.encode("s1", commitDelay1, outcome)));
+        (ctx.e1, ctx.h1) = _poolCommit(
+            ctx.pool, hunter1, NONCE_1, PROOF, keccak256(abi.encode("s1", commitDelay1, outcome))
+        );
 
         vm.warp(startTs + commitDelay2);
         ctx.salt2 = keccak256(abi.encode("s2", commitDelay2, outcome));
-        ctx.h2 = _poolCommit(ctx.pool, hunter2, PROOF, ctx.salt2);
+        (ctx.e2, ctx.h2) = _poolCommit(ctx.pool, hunter2, NONCE_1, PROOF, ctx.salt2);
 
-        uint8 mode = outcome % 3;
+        uint8 mode = outcome % 4;
         if (mode == 0) _fuzzOutcomeWin(ctx);
         else if (mode == 1) _fuzzOutcomeExternalSlash(ctx);
-        else _fuzzOutcomeTimeout(ctx);
+        else if (mode == 2) _fuzzOutcomeTimeout(ctx);
+        else _fuzzOutcomeVerifierBroken(ctx);
     }
 }

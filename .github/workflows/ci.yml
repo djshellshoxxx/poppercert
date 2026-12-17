@@ -100,7 +100,7 @@ jobs:
         run: |
           set -euo pipefail
           forge build --sizes | tee build-extensions.log
-          for c in PopperTrustGate HuntPool; do
+          for c in PopperTrustGate HuntPool HuntCommitEscrow; do
             size=$(grep -E "^\| ${c} " build-extensions.log | awk -F'|' '{gsub(/[ ,]/,"",$3); print $3}')
             echo "${c} runtime bytes: ${size}"
             test -n "$size" && [ "$size" -lt "$MAX_RUNTIME_BYTES" ]
@@ -160,15 +160,18 @@ jobs:
         run: |
           set -euo pipefail
           npm ci --ignore-scripts --no-audit --no-fund
-          python3 -m pip install --quiet slither-analyzer==0.11.6
+          python3 -m venv ~/.slither-venv
+          ~/.slither-venv/bin/pip install --quiet slither-analyzer==0.11.6
+          echo "$HOME/.slither-venv/bin" >> "$GITHUB_PATH"
 
       # Triaged core exclusions documented in docs/audit-prep.md (private _deposit balance-diff inside nonReentrant,
-      # read-only view reentrancy residual T15, and == 0 guards). Extensions must pass with zero exclusions.
+      # read-only view reentrancy residual T15, and == 0 guards). Trailing slashes prevent `lib/` from matching
+      # `src/libraries/`. Extensions must pass with zero exclusions.
       - name: Slither scan (src/ and extensions/)
         run: |
           set -euo pipefail
           slither . \
-            --filter-paths "test|test-realvault|script|lib|node_modules|extensions|test-extensions" \
+            --filter-paths "test/|test-realvault/|script/|lib/|node_modules/|extensions/|test-extensions/" \
             --exclude-dependencies \
             --exclude reentrancy-balance,reentrancy-no-eth,incorrect-equality \
             --fail-medium

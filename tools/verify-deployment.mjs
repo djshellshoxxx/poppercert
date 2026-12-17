@@ -250,8 +250,8 @@ export function loadArtifact(name, artifactRoot = REPO_ROOT) {
 
 /**
  * Walk EVM bytecode, skipping PUSH1 (0x60)..PUSH32 (0x7f) immediate data bytes (and handling truncated
- * trailing PUSH instructions safely), reporting any SELFDESTRUCT (0xff), DELEGATECALL (0xf4), or
- * CALLCODE (0xf2) instructions.
+ * trailing PUSH instructions safely), reporting any CREATE (0xf0), CALLCODE (0xf2), DELEGATECALL (0xf4),
+ * CREATE2 (0xf5), or SELFDESTRUCT (0xff) instructions.
  * @param {string} bytecodeHex 0x-prefixed even-length hex string
  * @returns {{ok: boolean, byteLength: number, instructionsScanned: number, findings: Array<{pc: number, opcode: string, name: string}>, truncatedPush: null|{pc: number, opcode: string, expectedBytes: number, availableBytes: number}}}
  */
