@@ -19,10 +19,13 @@ import { REGISTRY_ABI } from '../client/js/registry-abi.js';
 import { encodeCall, decodeOutputs, decode, topic0, AbiError } from '../client/js/abi.js';
 import { hashCode, describeFailure } from '../client/js/registry.js';
 import {
+  BPS,
   STATE,
   stateName,
   computeHunterPayout,
   DEFAULT_UNBOND_WARN_SECONDS,
+  unbondWarnThreshold,
+  unbondingProximity,
 } from '../client/js/metrics.js';
 import { PHASE1_BY_CODEHASH } from '../client/js/phase1.js';
 import { parseAddress, toChecksumAddress, shortAddress } from '../client/js/address.js';
@@ -42,11 +45,13 @@ export const DEFAULTS = Object.freeze({
   maxRange: 2_000,
   minMaxRange: 1,
   maxMaxRange: 100_000,
-  forcedInclusionSeconds: DEFAULT_UNBOND_WARN_SECONDS, // 86400n (24h, matching client tiers.js / metrics.js)
+  forcedInclusionSeconds: null, // omitted => unbondWarnThreshold(null) === 86400n (24h, matching client/js/metrics.js)
+  unbondWarnWindowSeconds: DEFAULT_UNBOND_WARN_SECONDS,
   maxReorgDepth: 16n,
   maxBlockSkew: MAX_BLOCK_SKEW, // 12n
   maxLogsPerChunk: 50_000,
   maxUriLength: 256,
+  maxSeenEvents: 4_096,
 });
 
 /** Expected PopperRegistry protocol constants checked on startup (src/PopperRegistry.sol). */
@@ -193,24 +198,64 @@ export class DisagreementError extends Error {
 
 /* ------------------------------------------------------------------ pure helpers & parsers */
 
-/** Host (with trailing DNS dots stripped, lower-cased) and explicit non-default port for same-host detection. */
+/** Decode IPv4-mapped IPv6 addresses (`::ffff:7f00:1`, `::ffff:127.0.0.1`, etc.) into dotted IPv4, or null. */
+function decodeIpv4MappedIpv6(bareIpv6) {
+  const hexMatch = /^(?:::ffff:|(?:0{1,4}:){5}ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(bareIpv6);
+  if (hexMatch) {
+    const hi = parseInt(hexMatch[1], 16);
+    const lo = parseInt(hexMatch[2], 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+  const dotMatch = /^(?:::ffff:|(?:0{1,4}:){5}ffff:)(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(bareIpv6);
+  if (dotMatch) {
+    return dotMatch[1];
+  }
+  return null;
+}
+
+/**
+ * Canonicalize an RPC URL hostname for same-operator / same-host detection:
+ *  - lowercases and strips trailing DNS dots;
+ *  - decodes IPv4-mapped IPv6 (`[::ffff:xxxx:yyyy]` / `[::ffff:a.b.c.d]`) to dotted IPv4;
+ *  - collapses loopback aliases (`localhost`, `127.0.0.1`, `[::1]`, `[::ffff:7f00:1]`, `[::ffff:127.0.0.1]`)
+ *    to canonical `127.0.0.1` (`isLoopback: true`).
+ * For non-loopback hosts, port is intentionally omitted so `https://rpc.example.com` and
+ * `https://rpc.example.com:8443` are treated as the same host/operator; distinct ports are permitted
+ * ONLY on loopback (e.g. two local Anvil proxies).
+ */
 export function normalizedHostKey(url) {
   try {
     const u = new URL(String(url).trim());
-    const host = u.hostname.toLowerCase().replace(/\.+$/, '');
-    return u.port ? `${host}:${u.port}` : host;
+    const rawHost = u.hostname.toLowerCase().replace(/\.+$/, '');
+    const isBracketed = rawHost.startsWith('[') && rawHost.endsWith(']');
+    const bare = isBracketed ? rawHost.slice(1, -1) : rawHost;
+    const mappedV4 = isBracketed ? decodeIpv4MappedIpv6(bare) : null;
+    const canonical = mappedV4 || (isBracketed ? `[${bare}]` : bare);
+
+    const isLoopback =
+      canonical === 'localhost' ||
+      canonical === '127.0.0.1' ||
+      canonical === '[::1]' ||
+      canonical === '[0:0:0:0:0:0:0:1]';
+
+    if (isLoopback) {
+      const effectivePort = u.port || (u.protocol === 'https:' ? '443' : u.protocol === 'http:' ? '80' : '');
+      return effectivePort ? `127.0.0.1:${effectivePort}` : '127.0.0.1';
+    }
+    return canonical;
   } catch (_) {
     return hostKey(url);
   }
 }
 
 /**
- * Strip ANSI/VT100 terminal escape sequences (CSI, OSC, 8-bit CSI, 2-byte ESC) and pass through
- * `sanitizeLine` so untrusted on-chain text (such as `BondMetadata.uri`) can never inject terminal
- * control codes, fake newlines, bidi overrides, or invisible characters into human OR NDJSON output.
+ * Strip ANSI/VT100 terminal escape sequences — 7-bit OSC/DCS/SOS/PM/APC, 8-bit C1 string sequences
+ * (0x90/0x98/0x9d/0x9e/0x9f .. ST/BEL), 7-bit & 8-bit CSI, and 2-byte ESC — then pass through
+ * `sanitizeLine` so untrusted on-chain or RPC text can never inject terminal control codes, fake
+ * newlines, bidi overrides, or invisible characters into human OR NDJSON output.
  */
 // eslint-disable-next-line no-control-regex
-const ANSI_ESCAPE_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
+const ANSI_ESCAPE_RE = /\x1b\][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|\x1b[PX^_][^\x1b\x9c]*(?:\x1b\\|\x9c)|[\x90\x98\x9d\x9e\x9f][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
 
 export function sanitizeUntrustedString(raw, maxLen = DEFAULTS.maxUriLength) {
   const original = typeof raw === 'string' ? raw : '';
@@ -218,6 +263,21 @@ export function sanitizeUntrustedString(raw, maxLen = DEFAULTS.maxUriLength) {
   const stripped = bounded.replace(ANSI_ESCAPE_RE, '');
   const value = sanitizeLine(stripped, maxLen, { ascii: true });
   return { value, modified: value !== original };
+}
+
+function sanitizeErrorMessage(err, maxLen = 240) {
+  const raw = err instanceof DisagreementError ? err.message : describeFailure(err);
+  return sanitizeUntrustedString(raw, maxLen).value;
+}
+
+function redactUnknownToken(token) {
+  const s = typeof token === 'string' ? token : String(token ?? '');
+  const eq = s.indexOf('=');
+  const head = eq >= 0 ? s.slice(0, eq) : s;
+  if (head.includes('://')) {
+    return '<redacted-url>';
+  }
+  return sanitizeUntrustedString(head, 80).value;
 }
 
 function parseDecimalNonNegInt(raw, label, { min = 0n, max = MAX_UINT64, allowHex = false } = {}) {
@@ -236,7 +296,8 @@ function parseDecimalNonNegInt(raw, label, { min = 0n, max = MAX_UINT64, allowHe
 /**
  * Parse CLI arguments strictly:
  *  - trims all flag values and rejects empty values;
- *  - rejects unknown flags, positional arguments, missing values, and duplicate flags.
+ *  - rejects unknown flags, positional arguments, missing values, and duplicate flags;
+ *  - strips `=...` values from unknown-argument error messages so `--rpc=https://.../SECRET` never leaks.
  */
 export function parseArgs(argv) {
   const valueFlags = new Set([
@@ -267,7 +328,7 @@ export function parseArgs(argv) {
       continue;
     }
     if (!token.startsWith('--')) {
-      throw new Error(`unknown argument: ${token}`);
+      throw new Error(`unknown argument: ${redactUnknownToken(token)}`);
     }
     const key = token.slice(2);
     if (boolFlags.has(key)) {
@@ -277,7 +338,7 @@ export function parseArgs(argv) {
       continue;
     }
     if (!valueFlags.has(key)) {
-      throw new Error(`unknown argument: ${token}`);
+      throw new Error(`unknown argument: ${redactUnknownToken(token)}`);
     }
     if (seen.has(key)) {
       throw new Error(`duplicate flag: --${key}`);
@@ -421,7 +482,8 @@ export function validateConfig(raw) {
             return fiInput;
           })()
         : parseDecimalNonNegInt(String(fiInput), '--forced-inclusion-s', { min: 0n, max: MAX_UINT40 })
-      : DEFAULTS.forcedInclusionSeconds;
+      : null;
+  const unbondWarnWindowSeconds = unbondWarnThreshold(forcedInclusionSeconds);
 
   return {
     rpcs,
@@ -434,6 +496,7 @@ export function validateConfig(raw) {
     pollMs,
     maxRange,
     forcedInclusionSeconds,
+    unbondWarnWindowSeconds,
     json,
     quietHeartbeats,
   };
@@ -514,9 +577,13 @@ export function identifyVerifier(codehash) {
 }
 
 /**
- * Evaluate A11 dinner-bell `UNBONDING_SOON` proximity for an UNBONDING bond.
- * Flags `soon = true` iff `state === STATE.UNBONDING` and `0 < unbondReadyAt - blockTimestamp <= forcedInclusionSeconds`.
- * @param {{state: bigint, unbondReadyAt: bigint, holdUntil?: bigint, blockTimestamp: bigint, forcedInclusionSeconds?: bigint}} p
+ * Evaluate A11 dinner-bell `UNBONDING_SOON` proximity for an UNBONDING bond using `client/js/metrics.js`
+ * (`unbondWarnThreshold` + `unbondingProximity`) for exact client parity:
+ *  - `forcedInclusionSeconds == null` -> 86400s (24h) default window;
+ *  - `forcedInclusionSeconds > 0` -> `forcedInclusionSeconds + 3600s` safety margin;
+ *  - `soon = !settleReady && remainingSeconds <= thresholdSeconds` (so `now === unbondReadyAt` and active
+ *    `holdUntil >= now` still raise `UNBONDING_SOON` because `PopperRegistry.settle()` requires strict `>`).
+ * @param {{state: bigint, unbondReadyAt: bigint, holdUntil?: bigint, blockTimestamp: bigint, forcedInclusionSeconds?: bigint|null}} p
  * @returns {{soon: boolean, remainingSeconds: bigint, settleReady: boolean, thresholdSeconds: bigint}}
  */
 export function checkUnbondingSoon({
@@ -524,22 +591,24 @@ export function checkUnbondingSoon({
   unbondReadyAt,
   holdUntil = 0n,
   blockTimestamp,
-  forcedInclusionSeconds = DEFAULTS.forcedInclusionSeconds,
+  forcedInclusionSeconds = null,
 }) {
-  const threshold = typeof forcedInclusionSeconds === 'bigint' ? forcedInclusionSeconds : BigInt(forcedInclusionSeconds);
-  if (state !== STATE.UNBONDING) {
-    return { soon: false, remainingSeconds: 0n, settleReady: false, thresholdSeconds: threshold };
-  }
-  const diff = unbondReadyAt - blockTimestamp;
-  const remainingSeconds = diff > 0n ? diff : 0n;
-  const settleReady = blockTimestamp > unbondReadyAt && blockTimestamp > holdUntil;
-  const soon = remainingSeconds > 0n && remainingSeconds <= threshold;
-  return { soon, remainingSeconds, settleReady, thresholdSeconds: threshold };
+  const thresholdSeconds = unbondWarnThreshold(forcedInclusionSeconds);
+  const prox = unbondingProximity({ state, unbondReadyAt, holdUntil }, blockTimestamp, thresholdSeconds);
+  const settleReady = state === STATE.UNBONDING && blockTimestamp > unbondReadyAt && blockTimestamp > holdUntil;
+  return {
+    soon: prox.soon,
+    remainingSeconds: prox.remainingSeconds,
+    settleReady,
+    thresholdSeconds: prox.thresholdSeconds,
+  };
 }
 
 /**
  * Compute live bond enrichment (A10 net hunter payout, A11 UNBONDING_SOON alert, verifier codehash integrity,
  * and Phase-1 verifier classification) from decoded on-chain state at a pinned block.
+ * Guards hostile `trancheBps` / `slashFeeBps` (sum > 10000 or out of bounds) by setting payout fields to null
+ * and emitting `INVALID_PAYOUT_BPS` instead of throwing.
  */
 export function computeBondEnrichment({
   bond,
@@ -547,15 +616,32 @@ export function computeBondEnrichment({
   verifierCode,
   slashFeeBps = EXPECTED_CONSTANTS.SLASH_FEE_BPS,
   blockTimestamp,
-  forcedInclusionSeconds = DEFAULTS.forcedInclusionSeconds,
+  forcedInclusionSeconds = null,
 }) {
   const alerts = [];
 
-  const sharePayout = computeHunterPayout(bond.shares, slashFeeBps, bond.trancheBps);
+  const validBps =
+    typeof slashFeeBps === 'bigint' &&
+    typeof bond.trancheBps === 'bigint' &&
+    slashFeeBps >= 0n &&
+    bond.trancheBps >= 0n &&
+    slashFeeBps + bond.trancheBps <= BPS;
+  const validShares = typeof bond.shares === 'bigint' && bond.shares >= 0n;
   const slashableOk = Boolean(slashable && slashable.ok);
-  const assetPayout = slashableOk
-    ? computeHunterPayout(slashable.assets, slashFeeBps, bond.trancheBps)
-    : null;
+  const validLiveAssets = slashableOk && typeof slashable.assets === 'bigint' && slashable.assets >= 0n;
+
+  let sharePayout = null;
+  let assetPayout = null;
+  if (validBps) {
+    if (validShares) {
+      sharePayout = computeHunterPayout(bond.shares, slashFeeBps, bond.trancheBps);
+    }
+    if (validLiveAssets) {
+      assetPayout = computeHunterPayout(slashable.assets, slashFeeBps, bond.trancheBps);
+    }
+  } else {
+    alerts.push('INVALID_PAYOUT_BPS');
+  }
 
   const expectedCodehash = String(bond.verifierCodehash).toLowerCase();
   const currentCodehash = verifierCode ? verifierCode.hash.toLowerCase() : null;
@@ -571,7 +657,7 @@ export function computeBondEnrichment({
   const unbond = checkUnbondingSoon({
     state: bond.state,
     unbondReadyAt: bond.unbondReadyAt,
-    holdUntil: bond.holdUntil,
+    holdUntil: bond.holdUntil ?? 0n,
     blockTimestamp,
     forcedInclusionSeconds,
   });
@@ -583,13 +669,13 @@ export function computeBondEnrichment({
     state: stateName(bond.state),
     trancheBps: bond.trancheBps,
     slashFeeBps,
-    hunterBps: sharePayout.hunterBps,
-    depthMultiplierBps: sharePayout.depthMultiplierBps,
+    hunterBps: sharePayout ? sharePayout.hunterBps : null,
+    depthMultiplierBps: sharePayout ? sharePayout.depthMultiplierBps : null,
     shares: bond.shares,
     principalAssets: bond.principalAssets,
-    hunterNetShares: sharePayout.hunter,
-    feeShares: sharePayout.fee,
-    trancheShares: sharePayout.tranche,
+    hunterNetShares: sharePayout ? sharePayout.hunter : null,
+    feeShares: sharePayout ? sharePayout.fee : null,
+    trancheShares: sharePayout ? sharePayout.tranche : null,
     slashableAssetsOk: slashableOk,
     slashableAssets: slashableOk ? slashable.assets : null,
     hunterNetAssets: assetPayout ? assetPayout.hunter : null,
@@ -604,7 +690,9 @@ export function computeBondEnrichment({
 
   if (bond.state === STATE.UNBONDING || bond.unbondReadyAt > 0n) {
     enrichment.unbondReadyAt = bond.unbondReadyAt;
+    enrichment.holdUntil = bond.holdUntil ?? 0n;
     enrichment.unbondRemainingSeconds = unbond.remainingSeconds;
+    enrichment.unbondWarnWindowSeconds = unbond.thresholdSeconds;
     enrichment.settleReady = unbond.settleReady;
   }
 
@@ -616,6 +704,7 @@ export function computeBondEnrichment({
 /**
  * Pure reorg check comparing the previously processed `(blockNumber, blockHash)` against the newly observed chain head
  * and the current canonical block at `lastProcessed.number`.
+ * Checks tip height regression even when `lastProcessed.hash` is null.
  *
  * Returns `{ reorg: false }` when the chain extended cleanly, or `{ reorg: true, reason, previousBlock, previousHash,
  * observedBlock, observedHash, rewindToBlock, depth }` when the tip regressed or the block hash changed.
@@ -626,7 +715,7 @@ export function checkReorg({
   fetchedLastBlock = null,
   maxReorgDepth = DEFAULTS.maxReorgDepth,
 }) {
-  if (!lastProcessed || !lastProcessed.hash) {
+  if (!lastProcessed) {
     return { reorg: false };
   }
   const bound = typeof maxReorgDepth === 'bigint' ? maxReorgDepth : BigInt(maxReorgDepth);
@@ -635,7 +724,7 @@ export function checkReorg({
     return anchor - bound;
   };
 
-  // Case 1: Chain tip regressed below last processed height.
+  // Case 1: Chain tip regressed below last processed height (detectable even without block hashes).
   if (currentBlock.number < lastProcessed.number) {
     const rewindToBlock = clampRewind(currentBlock.number);
     const depth = currentBlock.number - rewindToBlock;
@@ -643,12 +732,16 @@ export function checkReorg({
       reorg: true,
       reason: 'tip_height_regressed',
       previousBlock: lastProcessed.number,
-      previousHash: lastProcessed.hash,
+      previousHash: lastProcessed.hash ?? null,
       observedBlock: currentBlock.number,
-      observedHash: currentBlock.hash,
+      observedHash: currentBlock.hash ?? null,
       rewindToBlock,
       depth,
     };
+  }
+
+  if (!lastProcessed.hash) {
+    return { reorg: false };
   }
 
   // Case 2: Same height, different block hash.
@@ -751,8 +844,9 @@ function compareLogOrder(a, b) {
 }
 
 /**
- * Validate, filter active (`!removed`) logs, sort deterministically by `(blockNumber, transactionIndex, logIndex)`,
- * and return canonicalized logs + fingerprint keys for exact multi-RPC comparison.
+ * Validate, filter active (`!removed`) logs, reject duplicate `(blockNumber, logIndex)` entries within a single
+ * RPC response, sort deterministically by `(blockNumber, transactionIndex, logIndex)`, and return canonicalized
+ * logs + fingerprint keys for exact multi-RPC comparison.
  */
 export function canonicalizeLogs(rawLogs, expectedRegistryLower, range = null) {
   if (!Array.isArray(rawLogs)) {
@@ -762,9 +856,16 @@ export function canonicalizeLogs(rawLogs, expectedRegistryLower, range = null) {
     throw new RpcError('size', `eth_getLogs returned ${rawLogs.length} logs (exceeds limit ${DEFAULTS.maxLogsPerChunk})`);
   }
   const active = [];
+  const seenPositions = new Set();
   for (const raw of rawLogs) {
     const norm = validateRawLog(raw, expectedRegistryLower, range);
-    if (!norm.removed) active.push(norm);
+    if (norm.removed) continue;
+    const posKey = `${norm.blockNumber}:${norm.logIndex}`;
+    if (seenPositions.has(posKey)) {
+      throw new RpcError('shape', `duplicate log entry at block ${norm.blockNumber} logIndex ${norm.logIndex}`);
+    }
+    seenPositions.add(posKey);
+    active.push(norm);
   }
   active.sort(compareLogOrder);
   const keys = active.map(
@@ -966,30 +1067,32 @@ export async function verifyStartup(clients, registry, opts = {}) {
         { constant: name },
       );
     }
-    const decoded = [];
-    for (let r = 0; r < items.length; r++) {
-      const item = items[r];
-      if (!item.ok) {
-        throw new Error(`RPC #${r + 1} ${name}() failed: ${describeFailure(item.error)}`);
-      }
-      try {
-        decoded.push(decodeOutputs(fn, item.data)[0]);
-      } catch (e) {
-        throw new Error(`RPC #${r + 1} ${name}() decode failed: ${describeFailure(e)}`);
-      }
+    const firstFailed = items.find((x) => !x.ok);
+    if (firstFailed) {
+      throw new Error(`${name}() failed: ${sanitizeErrorMessage(firstFailed.error)}`);
     }
-    if (decoded.length > 1 && decoded.some((v) => v !== decoded[0])) {
+    // Compare raw eth_call bytes across endpoints BEFORE ABI decoding so malformed/padded hex on --rpc2 fails closed as DISAGREEMENT.
+    if (items.length > 1 && items.some((x) => x.data !== items[0].data)) {
       throw new DisagreementError(
         'constant',
-        `RPC endpoints disagree on ${name}(): ${decoded.map((v) => v.toString()).join(' vs ')}`,
-        { constant: name, values: decoded },
+        `RPC endpoints disagree on raw ${name}() return data`,
+        {
+          constant: name,
+          rawData: items.map((x) => sanitizeUntrustedString(x.data, 132).value),
+        },
       );
     }
-    const expected = EXPECTED_CONSTANTS[name];
-    if (decoded[0] !== expected) {
-      throw new Error(`registry constant ${name} is ${decoded[0]}, expected ${expected}`);
+    let value;
+    try {
+      value = decodeOutputs(fn, items[0].data)[0];
+    } catch (e) {
+      throw new Error(`${name}() decode failed: ${sanitizeErrorMessage(e)}`);
     }
-    constants[name] = decoded[0];
+    const expected = EXPECTED_CONSTANTS[name];
+    if (value !== expected) {
+      throw new Error(`registry constant ${name} is ${value}, expected ${expected}`);
+    }
+    constants[name] = value;
   }
 
   return {
@@ -1000,6 +1103,18 @@ export async function verifyStartup(clients, registry, opts = {}) {
     constants,
     sources: clients.length,
   };
+}
+
+/** True when an eth_getLogs error indicates provider result-count, payload-size, or block-range limits suitable for chunk bisection. */
+function isSplittableLogError(err) {
+  if (!(err instanceof RpcError)) return false;
+  if (err.kind === 'size') return true;
+  if (err.kind !== 'rpc') return false;
+  if (err.code === -32005) return true;
+  const msg = String(err.message || '').toLowerCase();
+  return /(more than \d+ results|query returned more than|exceed|too many|log response size|block range|max range|range is too large|limit exceeded|response size exceeded|payload too large)/.test(
+    msg,
+  );
 }
 
 /** Fetch & cross-check `eth_getLogs` for one chunk across 1 or 2 RPCs. */
@@ -1045,6 +1160,36 @@ async function fetchChunkLogs(clients, registryLower, chunk) {
 }
 
 /**
+ * Fetch & cross-check logs across `[fromBlock, toBlock]` in `<= maxRange` chunks, adaptively bisecting any chunk
+ * down to single-block granularity when an RPC rejects it for log-count, response-size, or block-range limits.
+ */
+async function fetchRangeLogs(clients, registryLower, fromBlock, toBlock, maxRange) {
+  const stack = [...splitBlockRanges(fromBlock, toBlock, maxRange)].reverse();
+  const logs = [];
+  let chunksScanned = 0;
+
+  while (stack.length > 0) {
+    const chunk = stack.pop();
+    try {
+      const chunkLogs = await fetchChunkLogs(clients, registryLower, chunk);
+      chunksScanned++;
+      for (const l of chunkLogs) logs.push(l);
+    } catch (e) {
+      if (e instanceof DisagreementError) throw e;
+      if (chunk.fromBlock < chunk.toBlock && isSplittableLogError(e)) {
+        const mid = chunk.fromBlock + (chunk.toBlock - chunk.fromBlock) / 2n;
+        stack.push({ fromBlock: mid + 1n, toBlock: chunk.toBlock });
+        stack.push({ fromBlock: chunk.fromBlock, toBlock: mid });
+        continue;
+      }
+      throw e;
+    }
+  }
+
+  return { logs, chunksScanned };
+}
+
+/**
  * Fetch and cross-check live bond state (`getBond`, `slashableAssets`, verifier `eth_getCode`) for a deduplicated set
  * of bondIds at the pinned `block.numberHex` tag.
  */
@@ -1082,7 +1227,7 @@ async function fetchEnrichmentBatch(clients, registryLower, bondIds, block, slas
     }
     const bondFailed = bondItems.find((x) => !x.ok);
     if (bondFailed) {
-      throw new Error(`getBond(${id}) failed: ${describeFailure(bondFailed.error)}`);
+      throw new Error(`getBond(${id}) failed: ${sanitizeErrorMessage(bondFailed.error)}`);
     }
     if (bondItems.length > 1 && bondItems.some((x) => x.data !== bondItems[0].data)) {
       throw new DisagreementError(
@@ -1134,7 +1279,7 @@ async function fetchEnrichmentBatch(clients, registryLower, bondIds, block, slas
     const failed = items.find((x) => !x.ok);
     if (failed) {
       if (failed.error instanceof RpcError) throw failed.error;
-      throw new Error(`eth_getCode(${addr}) failed: ${describeFailure(failed.error)}`);
+      throw new Error(`eth_getCode(${addr}) failed: ${sanitizeErrorMessage(failed.error)}`);
     }
     const normalizedCodes = items.map((x) => {
       if (!isHex(x.result)) throw new RpcError('shape', `eth_getCode(${addr}) returned non-hex`);
@@ -1169,7 +1314,8 @@ async function fetchEnrichmentBatch(clients, registryLower, bondIds, block, slas
 }
 
 /**
- * Scan `[fromBlock, toBlock]` in `<= maxRange` chunks, decode all 7 lifecycle events, and enrich qualifying
+ * Scan `[fromBlock, toBlock]` in `<= maxRange` chunks (with adaptive bisection on size/limit errors),
+ * verify pinned block hash consistency on tip logs, decode all 7 lifecycle events, and enrich qualifying
  * events with live bond state at `pinnedBlock`.
  */
 export async function scanRange({
@@ -1180,19 +1326,23 @@ export async function scanRange({
   maxRange = DEFAULTS.maxRange,
   pinnedBlock,
   slashFeeBps = EXPECTED_CONSTANTS.SLASH_FEE_BPS,
-  forcedInclusionSeconds = DEFAULTS.forcedInclusionSeconds,
+  forcedInclusionSeconds = null,
   enrich = true,
 }) {
   const registryLower = registry.toLowerCase();
-  const chunks = splitBlockRanges(fromBlock, toBlock, maxRange);
+  const { logs, chunksScanned } = await fetchRangeLogs(clients, registryLower, fromBlock, toBlock, maxRange);
+  const pinnedHashLower = pinnedBlock && pinnedBlock.hash ? pinnedBlock.hash.toLowerCase() : null;
   const events = [];
 
-  for (const chunk of chunks) {
-    const logs = await fetchChunkLogs(clients, registryLower, chunk);
-    for (const log of logs) {
-      const ev = decodeEventLog(log, registryLower);
-      if (ev) events.push(ev);
+  for (const log of logs) {
+    if (pinnedHashLower && log.blockNumber === pinnedBlock.number && log.blockHash !== pinnedHashLower) {
+      throw new RpcError(
+        'shape',
+        `log blockHash mismatch with pinned block ${pinnedBlock.number} (${log.blockHash} !== ${pinnedHashLower})`,
+      );
     }
+    const ev = decodeEventLog(log, registryLower);
+    if (ev) events.push(ev);
   }
 
   if (enrich && events.length > 0) {
@@ -1229,12 +1379,13 @@ export async function scanRange({
           forcedInclusionSeconds,
         });
         ev.unbondRemainingSeconds = prox.remainingSeconds;
+        ev.unbondWarnWindowSeconds = prox.thresholdSeconds;
         if (prox.soon) ev.alerts.push('UNBONDING_SOON');
       }
     }
   }
 
-  return { events, chunksScanned: chunks.length };
+  return { events, chunksScanned };
 }
 
 /* ------------------------------------------------------------------ serialization & formatting */
@@ -1259,7 +1410,16 @@ export function formatHumanRecord(rec) {
   switch (rec.type) {
     case 'startup': {
       const hashPart = rec.blockHash ? ` (${shortHex(rec.blockHash, 10, 6)})` : '';
-      return `[STARTUP] PopperRegistry ${rec.registry} | chain=${rec.chainId} | block=${rec.blockNumber}${hashPart} | sources=${rec.sources} (${rec.rpcHosts.join(', ')}) | slashFee=${rec.constants.SLASH_FEE_BPS}bps maxTranche=${rec.constants.MAX_TRANCHE_BPS}bps | A11_window=${rec.forcedInclusionSeconds}s`;
+      const c = rec.constants || {};
+      const fiLabel =
+        rec.forcedInclusionSeconds !== null && rec.forcedInclusionSeconds !== undefined
+          ? `${rec.forcedInclusionSeconds}s`
+          : 'default';
+      const warnWindow =
+        rec.unbondWarnWindowSeconds !== undefined && rec.unbondWarnWindowSeconds !== null
+          ? rec.unbondWarnWindowSeconds
+          : unbondWarnThreshold(rec.forcedInclusionSeconds);
+      return `[STARTUP] PopperRegistry ${rec.registry} | chain=${rec.chainId} | block=${rec.blockNumber}${hashPart} | sources=${rec.sources} (${rec.rpcHosts.join(', ')}) | slashFee=${c.SLASH_FEE_BPS}bps yieldFee=${c.YIELD_FEE_BPS}bps maxTranche=${c.MAX_TRANCHE_BPS}bps maturity=${c.COMMIT_MATURITY}s revealWindow=${c.REVEAL_WINDOW}s | forcedInclusion=${fiLabel} A11_window=${warnWindow}s`;
     }
     case 'event': {
       const a = rec.args || {};
@@ -1274,7 +1434,7 @@ export function formatHumanRecord(rec) {
           parts.push(`tranche=${a.trancheBps}bps`);
           break;
         case 'BondMetadata':
-          parts.push(`uri="${a.uri}"`);
+          parts.push(`uri=${JSON.stringify(a.uri)}`);
           if (a.uriSanitized) parts.push('(sanitized)');
           parts.push(`claimParams=${a.claimParamsBytes}B`);
           break;
@@ -1306,7 +1466,7 @@ export function formatHumanRecord(rec) {
       }
       if (enr) {
         parts.push(`state=${enr.state}`);
-        parts.push(`hunterNetShares=${enr.hunterNetShares}`);
+        parts.push(`hunterNetShares=${enr.hunterNetShares !== null ? enr.hunterNetShares : 'n/a'}`);
         if (enr.slashableAssetsOk && enr.hunterNetAssets !== null) {
           parts.push(`hunterNetAssets=${enr.hunterNetAssets}`);
         }
@@ -1318,22 +1478,27 @@ export function formatHumanRecord(rec) {
     }
     case 'alert':
       if (rec.alert === 'REORG_DETECTED') {
-        return `[ALERT] REORG_DETECTED (${rec.reason}): block ${rec.previousBlock} (${shortHex(rec.previousHash, 10, 6)}) -> observed block ${rec.observedBlock} (${shortHex(rec.observedHash, 10, 6)}); rewinding to block ${rec.rewindToBlock}`;
+        const prevH = rec.previousHash ? shortHex(rec.previousHash, 10, 6) : 'none';
+        const obsH = rec.observedHash ? shortHex(rec.observedHash, 10, 6) : 'none';
+        return `[ALERT] REORG_DETECTED (${rec.reason}): block ${rec.previousBlock} (${prevH}) -> observed block ${rec.observedBlock} (${obsH}); rewinding to block ${rec.rewindToBlock}`;
       }
       if (rec.alert === 'UNBONDING_SOON') {
-        return `[ALERT] UNBONDING_SOON bond=#${rec.bondId} | remaining=${formatDuration(BigInt(rec.unbondRemainingSeconds))} | readyAt=${rec.unbondReadyAt} | hunterNetShares=${rec.hunterNetShares}`;
+        const netShares = rec.hunterNetShares !== null && rec.hunterNetShares !== undefined ? rec.hunterNetShares : 'n/a';
+        const alertTag =
+          Array.isArray(rec.alerts) && rec.alerts.length > 0 ? ` | ALERTS=[${rec.alerts.join(',')}]` : '';
+        return `[ALERT] UNBONDING_SOON bond=#${rec.bondId} | remaining=${formatDuration(BigInt(rec.unbondRemainingSeconds))} | readyAt=${rec.unbondReadyAt} | hunterNetShares=${netShares}${alertTag}`;
       }
-      return `[ALERT] ${sanitizeLine(String(rec.alert || 'UNKNOWN'), 60)}: ${sanitizeLine(String(rec.message || ''), 200)}`;
+      return `[ALERT] ${sanitizeUntrustedString(String(rec.alert || 'UNKNOWN'), 60).value}: ${sanitizeUntrustedString(String(rec.message || ''), 200).value}`;
     case 'heartbeat':
       return `[HEARTBEAT] block=${rec.blockNumber} | range=${rec.scannedFrom ?? '-'}..${rec.scannedTo ?? '-'} | events=${rec.eventsFound}`;
     case 'summary':
       return `[DONE] block=${rec.blockNumber} | range=${rec.scannedFrom ?? '-'}..${rec.scannedTo ?? '-'} | chunks=${rec.chunksScanned} | events=${rec.eventsFound}`;
     case 'error':
-      return `[ERROR] ${rec.code}${rec.kind ? ` (${rec.kind})` : ''}: ${sanitizeLine(String(rec.message || ''), 240)}`;
+      return `[ERROR] ${rec.code}${rec.kind ? ` (${rec.kind})` : ''}: ${sanitizeUntrustedString(String(rec.message || ''), 240).value}`;
     case 'shutdown':
-      return `[SHUTDOWN] ${sanitizeLine(String(rec.reason || 'stopped'), 80)}`;
+      return `[SHUTDOWN] ${sanitizeUntrustedString(String(rec.reason || 'stopped'), 80).value}`;
     default:
-      return sanitizeLine(serializeNdjson(rec), 300);
+      return sanitizeUntrustedString(serializeNdjson(rec), 300).value;
   }
 }
 
@@ -1368,6 +1533,7 @@ function sleepAbortable(ms, signal) {
  *   enrich?: boolean,
  *   maxPolls?: number,
  *   maxReorgDepth?: bigint,
+ *   maxSeenEvents?: number,
  * }} [hooks]
  */
 export async function watchBonds(rawConfig, hooks = {}) {
@@ -1379,13 +1545,14 @@ export async function watchBonds(rawConfig, hooks = {}) {
     enrich = true,
     maxPolls = Infinity,
     maxReorgDepth = DEFAULTS.maxReorgDepth,
+    maxSeenEvents = DEFAULTS.maxSeenEvents,
   } = hooks;
 
   const clients = cfg.rpcs.map((u) => mkClient(u));
   const startup = await verifyStartup(clients, cfg.registry);
 
-  let initialFrom = cfg.fromBlock === 'latest' ? startup.block.number : cfg.fromBlock;
-  let initialTo = cfg.toBlock !== null ? cfg.toBlock : startup.block.number;
+  const initialFrom = cfg.fromBlock === 'latest' ? startup.block.number : cfg.fromBlock;
+  const initialTo = cfg.toBlock !== null ? cfg.toBlock : startup.block.number;
 
   if (cfg.toBlock !== null && cfg.toBlock > startup.block.number) {
     throw new Error(`--to-block (${cfg.toBlock}) exceeds current pinned head (${startup.block.number})`);
@@ -1408,20 +1575,44 @@ export async function watchBonds(rawConfig, hooks = {}) {
     rpcHosts: cfg.rpcHosts,
     constants: startup.constants,
     forcedInclusionSeconds: cfg.forcedInclusionSeconds,
+    unbondWarnWindowSeconds: cfg.unbondWarnWindowSeconds,
     fromBlock: initialFrom,
     toBlock: cfg.toBlock,
     once: cfg.once,
   });
 
-  // Track UNBONDING bonds seen during streaming so we can also fire standalone UNBONDING_SOON alerts
-  // if a bond enters the A11 window on a later poll with no new log emitted.
-  const trackedUnbonding = new Map(); // bondId -> { readyAt, alerted }
+  // Bounded FIFO deduplication set of emitted `${blockHash}:${logIndex}` keys so shallow reorg rewinds
+  // do not re-emit identical events from unaffected earlier blocks while still emitting replaced-fork logs.
+  const seenEventKeys = new Set();
+  const rememberEvent = (ev) => {
+    const key = `${ev.blockHash}:${ev.logIndex}`;
+    if (seenEventKeys.has(key)) return false;
+    seenEventKeys.add(key);
+    if (seenEventKeys.size > maxSeenEvents) {
+      const oldest = seenEventKeys.values().next().value;
+      seenEventKeys.delete(oldest);
+    }
+    return true;
+  };
+
+  // Track UNBONDING bonds seen during streaming so we can fire standalone UNBONDING_SOON alerts
+  // if a bond enters the A11 window on a later poll with no new log emitted, and prune once settled/expired.
+  const trackedUnbonding = new Map(); // bondId -> { readyAt, holdUntil, alerted }
 
   const trackEvents = (events) => {
     for (const ev of events) {
       if (ev.event === 'UnbondingStarted') {
+        const enr = ev.enrichment;
+        if (enr && (enr.state !== 'UNBONDING' || enr.settleReady)) {
+          trackedUnbonding.delete(ev.bondId);
+          continue;
+        }
         const alreadyAlerted = Array.isArray(ev.alerts) && ev.alerts.includes('UNBONDING_SOON');
-        trackedUnbonding.set(ev.bondId, { readyAt: ev.args.readyAt, alerted: alreadyAlerted });
+        trackedUnbonding.set(ev.bondId, {
+          readyAt: ev.args.readyAt,
+          holdUntil: enr && enr.holdUntil !== undefined ? enr.holdUntil : 0n,
+          alerted: alreadyAlerted,
+        });
       } else if (ev.event === 'BondFalsified' || ev.event === 'BondWithdrawn') {
         trackedUnbonding.delete(ev.bondId);
       }
@@ -1444,8 +1635,11 @@ export async function watchBonds(rawConfig, hooks = {}) {
       enrich,
     });
     chunksScanned = res.chunksScanned;
-    totalEvents += res.events.length;
-    for (const ev of res.events) onRecord(ev);
+    for (const ev of res.events) {
+      if (!cfg.once && !rememberEvent(ev)) continue;
+      totalEvents++;
+      onRecord(ev);
+    }
     trackEvents(res.events);
   }
 
@@ -1466,7 +1660,7 @@ export async function watchBonds(rawConfig, hooks = {}) {
     return { startup, summary, eventsFound: totalEvents };
   }
 
-  // Streaming poll loop with reorg detection & clean AbortSignal shutdown.
+  // Streaming poll loop with reorg detection, synchronized cursor updates, and clean AbortSignal shutdown.
   let lastProcessed = {
     number: startup.block.number,
     numberHex: startup.block.numberHex,
@@ -1483,7 +1677,7 @@ export async function watchBonds(rawConfig, hooks = {}) {
     try {
       const { block: head } = await probeAndPin(clients, { expectedChainId: startup.chainId });
 
-      // Check for reorg against lastProcessed block hash.
+      // Check for reorg against lastProcessed block.
       let fetchedLast = null;
       if (lastProcessed.hash && head.number > lastProcessed.number) {
         fetchedLast = await fetchVerifiedBlock(clients, lastProcessed.number);
@@ -1496,6 +1690,9 @@ export async function watchBonds(rawConfig, hooks = {}) {
       });
 
       if (reorg.reorg) {
+        // Clamp rewind against explicit numeric --from-block so we never scan earlier than requested.
+        const effectiveRewind =
+          cfg.fromBlock !== 'latest' && reorg.rewindToBlock < initialFrom ? initialFrom : reorg.rewindToBlock;
         onRecord({
           type: 'alert',
           alert: 'REORG_DETECTED',
@@ -1504,11 +1701,11 @@ export async function watchBonds(rawConfig, hooks = {}) {
           previousHash: reorg.previousHash,
           observedBlock: reorg.observedBlock,
           observedHash: reorg.observedHash,
-          rewindToBlock: reorg.rewindToBlock,
+          rewindToBlock: effectiveRewind,
           depth: reorg.depth,
-          message: `Chain reorg detected (${reorg.reason}); rewinding scan cursor to block ${reorg.rewindToBlock}`,
+          message: `Chain reorg detected (${reorg.reason}); rewinding scan cursor to block ${effectiveRewind}`,
         });
-        nextFrom = reorg.rewindToBlock;
+        nextFrom = effectiveRewind;
       }
 
       let pollEvents = 0;
@@ -1527,64 +1724,93 @@ export async function watchBonds(rawConfig, hooks = {}) {
           forcedInclusionSeconds: cfg.forcedInclusionSeconds,
           enrich,
         });
-        pollEvents = res.events.length;
-        totalEvents += pollEvents;
-        for (const ev of res.events) onRecord(ev);
-        trackEvents(res.events);
+        const emitted = [];
+        for (const ev of res.events) {
+          if (!rememberEvent(ev)) continue;
+          emitted.push(ev);
+          pollEvents++;
+          totalEvents++;
+          onRecord(ev);
+        }
+        trackEvents(emitted);
         nextFrom = head.number + 1n;
       }
 
-      // Check tracked UNBONDING bonds that have newly crossed into the A11 UNBONDING_SOON window.
+      // Synchronize lastProcessed immediately with nextFrom BEFORE standalone unbonding refreshes,
+      // so a transient enrichment error below can never desynchronize the block cursor and reorg anchor.
+      lastProcessed = { number: head.number, numberHex: head.numberHex, hash: head.hash };
+
+      // Check tracked UNBONDING bonds that have newly crossed into the A11 window or passed readyAt (for pruning).
       if (enrich && trackedUnbonding.size > 0) {
         const candidates = [];
         for (const [bondId, meta] of trackedUnbonding.entries()) {
-          if (meta.alerted) continue;
-          const prox = checkUnbondingSoon({
-            state: STATE.UNBONDING,
-            unbondReadyAt: meta.readyAt,
-            blockTimestamp: head.timestamp,
-            forcedInclusionSeconds: cfg.forcedInclusionSeconds,
-          });
-          if (prox.soon) candidates.push(bondId);
+          const pastReady = head.timestamp > meta.readyAt;
+          if (!meta.alerted) {
+            const prox = checkUnbondingSoon({
+              state: STATE.UNBONDING,
+              unbondReadyAt: meta.readyAt,
+              holdUntil: meta.holdUntil ?? 0n,
+              blockTimestamp: head.timestamp,
+              forcedInclusionSeconds: cfg.forcedInclusionSeconds,
+            });
+            if (prox.soon || pastReady) candidates.push(bondId);
+          } else if (pastReady) {
+            // Re-check live state once past readyAt so settled / settle-ready bonds are pruned.
+            candidates.push(bondId);
+          }
         }
         if (candidates.length > 0) {
-          const live = await fetchEnrichmentBatch(
-            clients,
-            cfg.registry,
-            candidates,
-            head,
-            startup.constants.SLASH_FEE_BPS,
-            cfg.forcedInclusionSeconds,
-          );
-          for (const bondId of candidates) {
-            const entry = live.get(bondId);
-            if (!entry) continue;
-            if (entry.enrichment.state !== 'UNBONDING') {
-              trackedUnbonding.delete(bondId);
-              continue;
-            }
-            if (entry.alerts.includes('UNBONDING_SOON')) {
+          try {
+            const live = await fetchEnrichmentBatch(
+              clients,
+              cfg.registry,
+              candidates,
+              head,
+              startup.constants.SLASH_FEE_BPS,
+              cfg.forcedInclusionSeconds,
+            );
+            for (const bondId of candidates) {
+              const entry = live.get(bondId);
+              if (!entry) continue;
+              if (entry.enrichment.state !== 'UNBONDING' || entry.enrichment.settleReady) {
+                trackedUnbonding.delete(bondId);
+                continue;
+              }
               const meta = trackedUnbonding.get(bondId);
-              if (meta) meta.alerted = true;
-              onRecord({
-                type: 'alert',
-                alert: 'UNBONDING_SOON',
-                bondId,
-                blockNumber: head.number,
-                blockTimestamp: head.timestamp,
-                unbondReadyAt: entry.enrichment.unbondReadyAt,
-                unbondRemainingSeconds: entry.enrichment.unbondRemainingSeconds,
-                hunterNetShares: entry.enrichment.hunterNetShares,
-                hunterNetAssets: entry.enrichment.hunterNetAssets,
-                trancheBps: entry.enrichment.trancheBps,
-                message: `Bond #${bondId} is within the A11 unbonding warning window (${entry.enrichment.unbondRemainingSeconds}s remaining)`,
-              });
+              if (meta) {
+                meta.holdUntil = entry.enrichment.holdUntil ?? 0n;
+              }
+              if (meta && !meta.alerted && entry.alerts.includes('UNBONDING_SOON')) {
+                meta.alerted = true;
+                onRecord({
+                  type: 'alert',
+                  alert: 'UNBONDING_SOON',
+                  bondId,
+                  blockNumber: head.number,
+                  blockTimestamp: head.timestamp,
+                  unbondReadyAt: entry.enrichment.unbondReadyAt,
+                  unbondRemainingSeconds: entry.enrichment.unbondRemainingSeconds,
+                  unbondWarnWindowSeconds: entry.enrichment.unbondWarnWindowSeconds,
+                  hunterNetShares: entry.enrichment.hunterNetShares,
+                  hunterNetAssets: entry.enrichment.hunterNetAssets,
+                  trancheBps: entry.enrichment.trancheBps,
+                  verifierCodeMatch: entry.enrichment.verifierCodeMatch,
+                  alerts: [...entry.alerts],
+                  message: `Bond #${bondId} is within the A11 unbonding warning window (${entry.enrichment.unbondRemainingSeconds}s remaining)`,
+                });
+              }
             }
+          } catch (e) {
+            if (e instanceof DisagreementError) throw e;
+            onRecord({
+              type: 'error',
+              code: e instanceof RpcError ? 'RPC_ERROR' : 'POLL_ERROR',
+              transient: true,
+              message: sanitizeErrorMessage(e),
+            });
           }
         }
       }
-
-      lastProcessed = { number: head.number, numberHex: head.numberHex, hash: head.hash };
 
       if (!cfg.quietHeartbeats) {
         onRecord({
@@ -1604,12 +1830,12 @@ export async function watchBonds(rawConfig, hooks = {}) {
         type: 'error',
         code: e instanceof RpcError ? 'RPC_ERROR' : 'POLL_ERROR',
         transient: true,
-        message: describeFailure(e),
+        message: sanitizeErrorMessage(e),
       });
     }
   }
 
-  return { startup, eventsFound: totalEvents, pollsDone };
+  return { startup, eventsFound: totalEvents, pollsDone, trackedUnbondingCount: trackedUnbonding.size };
 }
 
 /* ------------------------------------------------------------------ CLI entrypoint */
@@ -1631,7 +1857,7 @@ export const USAGE = [
   '  --once                       Run one scan pass and exit (0 on clean pass, 1 on error/disagreement)',
   '  --poll-ms <ms>               Streaming poll interval in ms (default: 12000, min: 250)',
   '  --max-range <n>              Max eth_getLogs block span per request (default: 2000, range: 1..100000)',
-  '  --forced-inclusion-s <sec>   A11 UNBONDING_SOON threshold in seconds (default: 86400)',
+  '  --forced-inclusion-s <sec>   L2 forced-inclusion delay in seconds; A11 warn window = value + 3600s (default: 86400s when omitted)',
   '  --json                       Emit compact NDJSON (one JSON object per line) to stdout',
   '  --quiet-heartbeats           Suppress periodic heartbeat lines in streaming mode',
   '  --help, -h                   Show this help message',
@@ -1648,7 +1874,7 @@ export async function main(argv, io = {}) {
   try {
     args = parseArgs(argv);
   } catch (e) {
-    writeErr(`error: ${e.message}\n\n${USAGE}`);
+    writeErr(`error: ${sanitizeLine(e && e.message ? e.message : String(e), 240)}\n\n${USAGE}`);
     return 2;
   }
 
@@ -1661,7 +1887,7 @@ export async function main(argv, io = {}) {
   try {
     cfg = validateConfig(args);
   } catch (e) {
-    writeErr(`error: ${e.message}\n\n${USAGE}`);
+    writeErr(`error: ${sanitizeLine(e && e.message ? e.message : String(e), 240)}\n\n${USAGE}`);
     return 2;
   }
 
@@ -1702,7 +1928,7 @@ export async function main(argv, io = {}) {
         type: 'error',
         code: 'DISAGREEMENT',
         kind: e.kind,
-        message: sanitizeLine(e.message, 240),
+        message: sanitizeErrorMessage(e, 240),
         detail: e.detail,
       };
       if (cfg.json) writeOut(serializeNdjson(rec));
@@ -1712,7 +1938,7 @@ export async function main(argv, io = {}) {
     const rec = {
       type: 'error',
       code: e instanceof RpcError ? 'RPC_ERROR' : 'ERROR',
-      message: describeFailure(e),
+      message: sanitizeErrorMessage(e, 240),
     };
     if (cfg.json) writeOut(serializeNdjson(rec));
     writeErr(formatHumanRecord(rec));
@@ -1729,7 +1955,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   main(process.argv.slice(2)).then(
     (code) => void (process.exitCode = code),
     (e) => {
-      process.stderr.write('error: ' + sanitizeLine(e && e.message ? e.message : String(e), 240) + '\n');
+      process.stderr.write('error: ' + sanitizeUntrustedString(e && e.message ? e.message : String(e), 240).value + '\n');
       process.exitCode = 1;
     },
   );

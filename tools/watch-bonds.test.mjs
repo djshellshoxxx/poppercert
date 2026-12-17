@@ -30,10 +30,12 @@ import {
   checkUnbondingSoon,
   computeBondEnrichment,
   checkReorg,
+  canonicalizeLogs,
   decodeEventLog,
   formatHumanRecord,
   serializeNdjson,
   verifyStartup,
+  scanRange,
   watchBonds,
   main,
 } from './watch-bonds.mjs';
@@ -221,6 +223,9 @@ function makeMockClient(url, state) {
     }
     if (method === 'eth_getLogs') {
       const logs = typeof state.getLogs === 'function' ? state.getLogs(params[0]) : state.logs || [];
+      if (logs && !Array.isArray(logs) && logs.error) {
+        return { jsonrpc: '2.0', id, error: logs.error };
+      }
       return { jsonrpc: '2.0', id, result: logs };
     }
     return { jsonrpc: '2.0', id, error: { code: -32601, message: 'method not found' } };
@@ -237,7 +242,7 @@ function makeMockClient(url, state) {
 
 /* ------------------------------------------------------------------ 1. CLI argument parsing & validation */
 
-test('parseArgs & validateConfig: accepts all valid flags, trims values, and sets expected defaults', () => {
+test('parseArgs & validateConfig: accepts all valid flags, trims values, and sets expected defaults (H-1)', () => {
   const args = parseArgs([
     '--rpc', '  https://rpc-a.example.com/v1  ',
     '--rpc2', ' https://rpc-b.example.com/v2 ',
@@ -262,22 +267,24 @@ test('parseArgs & validateConfig: accepts all valid flags, trims values, and set
   assert.equal(cfg.pollMs, 500);
   assert.equal(cfg.maxRange, 1000);
   assert.equal(cfg.forcedInclusionSeconds, 43200n);
+  assert.equal(cfg.unbondWarnWindowSeconds, 46800n); // H-1: 43200s + 3600s safety margin matching client/js/metrics.js
   assert.equal(cfg.json, true);
   assert.equal(cfg.quietHeartbeats, true);
 
-  // Defaults check
+  // Defaults check (H-1: forcedInclusionSeconds === null => unbondWarnWindowSeconds === 86400n)
   const defCfg = validateConfig(parseArgs(['--rpc', 'http://127.0.0.1:8545', '--registry', REG_ADDR.toLowerCase()]));
   assert.equal(defCfg.fromBlock, 'latest');
   assert.equal(defCfg.toBlock, null);
   assert.equal(defCfg.once, false);
   assert.equal(defCfg.pollMs, DEFAULTS.pollMs);
   assert.equal(defCfg.maxRange, DEFAULTS.maxRange);
-  assert.equal(defCfg.forcedInclusionSeconds, 86400n);
+  assert.equal(defCfg.forcedInclusionSeconds, null);
+  assert.equal(defCfg.unbondWarnWindowSeconds, 86400n);
   assert.equal(defCfg.json, false);
   assert.equal(defCfg.quietHeartbeats, false);
 });
 
-test('parseArgs & validateConfig: rejects missing required args, unknown/duplicate flags, bad addresses, bad schemes, same-host rpc2, and out-of-range ints', async () => {
+test('parseArgs & validateConfig: rejects invalid flags/addresses/schemes, hardened same-host M-1 aliases, and redacts --rpc=SECRET M-4', async () => {
   // Unknown, positional, missing value, empty value, duplicate flags
   assert.throws(() => parseArgs(['--bogus', '1']), /unknown argument/);
   assert.throws(() => parseArgs(['positional']), /unknown argument/);
@@ -286,6 +293,24 @@ test('parseArgs & validateConfig: rejects missing required args, unknown/duplica
   assert.throws(() => parseArgs(['--rpc', 'https://a.example', '--rpc', 'https://b.example']), /duplicate flag: --rpc/);
   assert.throws(() => parseArgs(['--once', '--once']), /duplicate flag: --once/);
   assert.throws(() => parseArgs(['--help', '-h']), /duplicate flag: --help/);
+
+  // M-4: --rpc=https://host/SECRET never leaks the secret value in parseArgs error or CLI stderr
+  assert.throws(
+    () => parseArgs(['--rpc=https://rpc.example.com/SUPER_SECRET_KEY?api=hunter2']),
+    (e) => /unknown argument: --rpc/.test(e.message) && !e.message.includes('SUPER_SECRET_KEY') && !e.message.includes('hunter2'),
+  );
+  const secretErr = [];
+  assert.equal(
+    await main(['--rpc=https://rpc.example.com/SUPER_SECRET_KEY\x1b[31m\nFAKE'], {
+      writeOut: () => {},
+      writeErr: (l) => secretErr.push(l),
+    }),
+    2,
+  );
+  const joinedSecretErr = secretErr.join('\n');
+  assert.equal(joinedSecretErr.includes('SUPER_SECRET_KEY'), false, 'secret after = must never leak to stderr');
+  assert.equal(joinedSecretErr.includes('\x1b'), false, 'ANSI escape in CLI error must be sanitized');
+  assert.equal(joinedSecretErr.includes('FAKE'), false, 'injected text after = must not leak');
 
   // Missing --rpc or --registry
   assert.throws(() => validateConfig(parseArgs(['--registry', REG_ADDR])), /--rpc is required/);
@@ -313,18 +338,31 @@ test('parseArgs & validateConfig: rejects missing required args, unknown/duplica
     );
   }
 
-  // Same-host --rpc vs --rpc2 including trailing DNS dot, case, and default port normalization
+  // M-1: normalizedHostKey strips trailing DNS dots, drops non-loopback ports, decodes IPv4-mapped IPv6, and unifies loopback aliases
   assert.equal(normalizedHostKey('https://RPC.EXAMPLE.COM./a'), 'rpc.example.com');
   assert.equal(normalizedHostKey('https://rpc.example.com:443/b'), 'rpc.example.com');
-  assert.equal(normalizedHostKey('https://rpc.example.com.:8443/c'), 'rpc.example.com:8443');
+  assert.equal(normalizedHostKey('https://rpc.example.com.:8443/c'), 'rpc.example.com');
+  assert.equal(normalizedHostKey('https://[::ffff:192.0.2.1]:8443/a'), '192.0.2.1');
+  assert.equal(normalizedHostKey('https://[::ffff:c000:201]/b'), '192.0.2.1');
+  assert.equal(normalizedHostKey('http://localhost:8545'), '127.0.0.1:8545');
+  assert.equal(normalizedHostKey('https://[::1]:8545'), '127.0.0.1:8545');
+  assert.equal(normalizedHostKey('https://[::ffff:7f00:1]:8545'), '127.0.0.1:8545');
+  assert.equal(normalizedHostKey('https://[::ffff:127.0.0.1]:8545'), '127.0.0.1:8545');
 
   for (const [u1, u2] of [
     ['https://rpc.example.com', 'https://rpc.example.com'],
     ['https://rpc.example.com/a', 'https://rpc.example.com/b'],
     ['https://rpc.example.com/a', 'https://rpc.example.com./b'],
     ['https://RPC.EXAMPLE.COM:443/a', 'https://rpc.example.com.../b'],
-    ['https://rpc.example.com:8443/a', 'https://rpc.example.com.:8443/b'],
+    ['https://rpc.example.com', 'https://rpc.example.com:8443'], // M-1: remote port bypass blocked
+    ['https://rpc.example.com:8443/a', 'https://rpc.example.com.:9443/b'], // M-1: remote distinct ports blocked
+    ['https://192.0.2.1/a', 'https://[::ffff:192.0.2.1]:8443/b'], // M-1: IPv4-mapped IPv6 blocked
+    ['https://192.0.2.1/a', 'https://[::ffff:c000:201]/b'],
     ['http://127.0.0.1:8545/a', 'http://127.0.0.1:8545/b'],
+    ['http://localhost:8545', 'http://127.0.0.1:8545'], // M-1: loopback alias blocked
+    ['https://localhost', 'https://[::1]'], // M-1: IPv6 loopback alias blocked
+    ['https://127.0.0.1', 'https://[::ffff:7f00:1]'], // M-1: IPv4-mapped IPv6 loopback blocked
+    ['https://localhost:8545', 'https://[::ffff:127.0.0.1]:8545'],
   ]) {
     assert.throws(
       () => validateConfig({ rpc: u1, rpc2: u2, registry: REG_ADDR }),
@@ -513,10 +551,16 @@ test('decodeEventLog: decodes all 7 lifecycle events cleanly and rejects malform
   assert.throws(() => decodeEventLog(badTopics), /expected 2 topics/);
 });
 
-test('BondMetadata URI sanitization: neutralizes ANSI escapes, OSC, 8-bit CSI, CRLF log forging, bidi RLO, NUL/DEL, and overlong text', () => {
+test('BondMetadata URI & RPC error sanitization (L-4): strips CSI, OSC, DCS, APC, PM, SOS, 8-bit C1, CRLF, bidi RLO, NUL/DEL, and escapes quotes', () => {
   const hostilePayloads = [
     'ipfs://ok\x1b[31mRED_INJECTED\x1b[0m',
     '\x1b]0;PWNED_TERMINAL_TITLE\x07https://example.com',
+    'ipfs://\x1bP1$rDCS_PAYLOAD\x1b\\ok',
+    'ipfs://\x1b_APC_CMD\x1b\\ok',
+    'ipfs://\x1b^PM_MSG\x1b\\ok',
+    'ipfs://\x1bXSOS_STR\x1b\\ok',
+    'ipfs://\x9d0;8BIT_OSC\x9cok',
+    'ipfs://\x908BIT_DCS\x9cok',
     'ipfs://\x9b31mCSI8',
     'ipfs://line1\r\n[block 999] BondFalsified bond=#1',
     'ipfs://safe\u202eevil.exe',
@@ -542,6 +586,23 @@ test('BondMetadata URI sanitization: neutralizes ANSI escapes, OSC, 8-bit CSI, C
     assert.equal(FORBIDDEN_OUTPUT_RE.test(ndjson), false, `unsafe char in ndjson output: ${JSON.stringify(ndjson)}`);
     assert.doesNotThrow(() => JSON.parse(ndjson));
   }
+
+  // L-4: 7-bit DCS/APC/PM/SOS & 8-bit C1 sequences are fully stripped (not just ESC removed)
+  assert.equal(sanitizeUntrustedString('ipfs://\x1bP1$rSECRET\x1b\\clean').value, 'ipfs://clean');
+  assert.equal(sanitizeUntrustedString('ipfs://\x9d0;title\x9cclean').value, 'ipfs://clean');
+  assert.equal(sanitizeUntrustedString('ipfs://\x90dcs\x9cclean').value, 'ipfs://clean');
+
+  // L-4: quote breakout in BondMetadata.uri is escaped via JSON.stringify in formatHumanRecord
+  const quoteRaw = makeRawLog('BondMetadata', { bondId: 100n, claimParams: '0x', uri: 'ipfs://a" | ALERTS=[FAKE]' });
+  const quoteDecoded = decodeEventLog(quoteRaw, REG_ADDR.toLowerCase());
+  const quoteHuman = formatHumanRecord(quoteDecoded);
+  assert.ok(quoteHuman.includes('uri="ipfs://a\\" | ALERTS=[FAKE]"'), `expected escaped quote in ${quoteHuman}`);
+
+  // L-4: RPC error messages routed through sanitizeUntrustedString in formatHumanRecord
+  const errLine = formatHumanRecord({ type: 'error', code: 'RPC_ERROR', message: 'boom \x1bP1$r\x1b\\\x9d0;x\x9c\r\nFAKE' });
+  assert.equal(FORBIDDEN_OUTPUT_RE.test(errLine), false);
+  assert.equal(errLine.includes('\n'), false);
+  assert.equal(errLine.includes('1$r'), false);
 
   // Clean helper check
   assert.deepEqual(sanitizeUntrustedString('ipfs://QmClean'), { value: 'ipfs://QmClean', modified: false });
@@ -571,9 +632,9 @@ test('splitBlockRanges: exact inclusive maxRange slices, single-block range, emp
   assert.throws(() => splitBlockRanges(-1n, 10n, 10), RangeError);
 });
 
-/* ------------------------------------------------------------------ 4. A10 payout, A11 UNBONDING_SOON, VERIFIER_CODE_CHANGED, Phase-1, reorg */
+/* ------------------------------------------------------------------ 4. A10 payout, A11 UNBONDING_SOON (H-1), H-3 guard, VERIFIER_CODE_CHANGED, Phase-1, reorg */
 
-test('computeBondEnrichment & checkUnbondingSoon: A10 payout math, A11 boundary checks, VERIFIER_CODE_CHANGED, and Phase-1 classification', () => {
+test('computeBondEnrichment & checkUnbondingSoon: A10 math, H-1 client A11 parity (+3600s margin & now===unbondReadyAt), H-3 hostile bps guard, VERIFIER_CODE_CHANGED, and Phase-1', () => {
   const [canaryHash, keyHash, releaseHash, invHash] = Object.keys(PHASE1_BY_CODEHASH);
 
   // All 4 Phase-1 verifiers identified with claimClass 'A'
@@ -619,14 +680,14 @@ test('computeBondEnrichment & checkUnbondingSoon: A10 payout math, A11 boundary 
     claimParams: '0x',
   };
 
-  // A11 exact boundary: remaining = 86400 => UNBONDING_SOON; remaining = 86401 => NOT soon
+  // H-1: Default (forcedInclusionSeconds = null) => 86400s window: remaining = 86400 => UNBONDING_SOON; 86401 => NOT soon
   const atBoundary = computeBondEnrichment({
     bond: baseBond,
     slashable: { ok: true, assets: 20_003n },
     verifierCode: { hash: canaryHash, size: 123 },
     slashFeeBps: 300n,
     blockTimestamp: 100_000n - 86_400n,
-    forcedInclusionSeconds: 86_400n,
+    forcedInclusionSeconds: null,
   });
   assert.equal(atBoundary.enrichment.feeShares, 300n);
   assert.equal(atBoundary.enrichment.trancheShares, 500n);
@@ -637,52 +698,115 @@ test('computeBondEnrichment & checkUnbondingSoon: A10 payout math, A11 boundary 
   assert.equal(atBoundary.enrichment.hunterBps, 9_200n);
   assert.equal(atBoundary.enrichment.trancheBps, 500n);
   assert.equal(atBoundary.enrichment.unbondRemainingSeconds, 86_400n);
+  assert.equal(atBoundary.enrichment.unbondWarnWindowSeconds, 86_400n);
   assert.deepEqual(atBoundary.alerts, ['UNBONDING_SOON']);
   assert.equal(atBoundary.enrichment.verifierCodeMatch, true);
   assert.equal(atBoundary.enrichment.verifierInfo.shortName, 'CanaryPreimage');
 
-  const justOutside = checkUnbondingSoon({
+  const justOutsideDefault = checkUnbondingSoon({
     state: STATE.UNBONDING,
     unbondReadyAt: 100_000n,
     blockTimestamp: 100_000n - 86_401n,
-    forcedInclusionSeconds: 86_400n,
+    forcedInclusionSeconds: null,
   });
-  assert.equal(justOutside.soon, false);
-  assert.equal(justOutside.remainingSeconds, 86_401n);
+  assert.equal(justOutsideDefault.soon, false);
+  assert.equal(justOutsideDefault.remainingSeconds, 86_401n);
+  assert.equal(justOutsideDefault.thresholdSeconds, 86_400n);
 
-  const oneSecLeft = checkUnbondingSoon({
+  // H-1: Explicit forcedInclusionSeconds = 43200s (12h) => threshold is 43200 + 3600 = 46800s (13h) matching client metrics.js
+  const customInside = checkUnbondingSoon({
     state: STATE.UNBONDING,
     unbondReadyAt: 100_000n,
-    blockTimestamp: 99_999n,
-    forcedInclusionSeconds: 86_400n,
+    blockTimestamp: 100_000n - 46_800n,
+    forcedInclusionSeconds: 43_200n,
   });
-  assert.equal(oneSecLeft.soon, true);
-  assert.equal(oneSecLeft.remainingSeconds, 1n);
+  assert.equal(customInside.soon, true);
+  assert.equal(customInside.thresholdSeconds, 46_800n);
+  assert.equal(customInside.remainingSeconds, 46_800n);
 
-  // At remaining == 0 (unbondReadyAt == now) or past unbondReadyAt: NOT UNBONDING_SOON (must be > 0)
-  assert.equal(
-    checkUnbondingSoon({ state: STATE.UNBONDING, unbondReadyAt: 100_000n, blockTimestamp: 100_000n, forcedInclusionSeconds: 86_400n }).soon,
-    false,
-  );
-  const pastReady = checkUnbondingSoon({
+  const customOutside = checkUnbondingSoon({
+    state: STATE.UNBONDING,
+    unbondReadyAt: 100_000n,
+    blockTimestamp: 100_000n - 46_801n,
+    forcedInclusionSeconds: 43_200n,
+  });
+  assert.equal(customOutside.soon, false);
+  assert.equal(customOutside.thresholdSeconds, 46_800n);
+
+  // H-1: Exact PopperRegistry strict `>` parity: at now === unbondReadyAt, settle() still reverts so UNBONDING_SOON IS true!
+  const atExactReady = checkUnbondingSoon({
     state: STATE.UNBONDING,
     unbondReadyAt: 100_000n,
     holdUntil: 0n,
-    blockTimestamp: 100_001n,
-    forcedInclusionSeconds: 86_400n,
+    blockTimestamp: 100_000n,
+    forcedInclusionSeconds: null,
+  });
+  assert.equal(atExactReady.soon, true);
+  assert.equal(atExactReady.remainingSeconds, 0n);
+  assert.equal(atExactReady.settleReady, false);
+
+  // H-1: Active challenge holdback (now > unbondReadyAt && now <= holdUntil) is NOT settleReady => UNBONDING_SOON stays true!
+  const heldBack = checkUnbondingSoon({
+    state: STATE.UNBONDING,
+    unbondReadyAt: 100_000n,
+    holdUntil: 105_000n,
+    blockTimestamp: 105_000n,
+    forcedInclusionSeconds: null,
+  });
+  assert.equal(heldBack.soon, true);
+  assert.equal(heldBack.remainingSeconds, 0n);
+  assert.equal(heldBack.settleReady, false);
+
+  // Strictly past BOTH unbondReadyAt and holdUntil => settleReady = true, UNBONDING_SOON = false
+  const pastReady = checkUnbondingSoon({
+    state: STATE.UNBONDING,
+    unbondReadyAt: 100_000n,
+    holdUntil: 105_000n,
+    blockTimestamp: 105_001n,
+    forcedInclusionSeconds: null,
   });
   assert.equal(pastReady.soon, false);
   assert.equal(pastReady.settleReady, true);
 
   // Non-UNBONDING states never alert UNBONDING_SOON
   assert.equal(
-    checkUnbondingSoon({ state: STATE.WITHDRAWN, unbondReadyAt: 100_000n, blockTimestamp: 99_000n, forcedInclusionSeconds: 86_400n }).soon,
+    checkUnbondingSoon({ state: STATE.WITHDRAWN, unbondReadyAt: 100_000n, blockTimestamp: 99_000n, forcedInclusionSeconds: null }).soon,
     false,
   );
   assert.equal(
-    checkUnbondingSoon({ state: STATE.ACTIVE, unbondReadyAt: 100_000n, blockTimestamp: 99_000n, forcedInclusionSeconds: 86_400n }).soon,
+    checkUnbondingSoon({ state: STATE.ACTIVE, unbondReadyAt: 100_000n, blockTimestamp: 99_000n, forcedInclusionSeconds: null }).soon,
     false,
   );
+
+  // H-3: Hostile trancheBps (> 9700 when slashFeeBps = 300) never crashes; nulls payout fields and flags INVALID_PAYOUT_BPS
+  const hostileBps = computeBondEnrichment({
+    bond: { ...baseBond, state: STATE.ACTIVE, trancheBps: 9_800n },
+    slashable: { ok: true, assets: 20_000n },
+    verifierCode: { hash: canaryHash, size: 123 },
+    slashFeeBps: 300n,
+    blockTimestamp: 50_000n,
+    forcedInclusionSeconds: null,
+  });
+  assert.deepEqual(hostileBps.alerts, ['INVALID_PAYOUT_BPS']);
+  assert.equal(hostileBps.enrichment.hunterBps, null);
+  assert.equal(hostileBps.enrichment.depthMultiplierBps, null);
+  assert.equal(hostileBps.enrichment.hunterNetShares, null);
+  assert.equal(hostileBps.enrichment.feeShares, null);
+  assert.equal(hostileBps.enrichment.trancheShares, null);
+  assert.equal(hostileBps.enrichment.hunterNetAssets, null);
+  assert.equal(hostileBps.enrichment.feeAssets, null);
+  assert.equal(hostileBps.enrichment.trancheAssets, null);
+  const hostileHuman = formatHumanRecord({
+    type: 'event',
+    event: 'BondCreated',
+    bondId: 1n,
+    blockNumber: 1n,
+    args: { claimant: ADDR_A, vault: ADDR_B, verifier: ADDR_C, shares: 10_001n, trancheBps: 9_800n },
+    enrichment: hostileBps.enrichment,
+    alerts: hostileBps.alerts,
+  });
+  assert.match(hostileHuman, /hunterNetShares=n\/a/);
+  assert.match(hostileHuman, /ALERTS=\[INVALID_PAYOUT_BPS\]/);
 
   // VERIFIER_CODE_CHANGED detection & slashableAssets failure graceful handling
   const mutatedVerifier = computeBondEnrichment({
@@ -691,7 +815,7 @@ test('computeBondEnrichment & checkUnbondingSoon: A10 payout math, A11 boundary 
     verifierCode: { hash: HASH_2, size: 50 },
     slashFeeBps: 300n,
     blockTimestamp: 100_000n - 1_000n,
-    forcedInclusionSeconds: 86_400n,
+    forcedInclusionSeconds: null,
   });
   assert.equal(mutatedVerifier.enrichment.verifierCodeMatch, false);
   assert.equal(mutatedVerifier.enrichment.verifierInfo.isPhase1, false);
@@ -710,7 +834,8 @@ test('computeBondEnrichment & checkUnbondingSoon: A10 payout math, A11 boundary 
   assert.deepEqual(emptyVerifier.alerts, ['VERIFIER_CODE_CHANGED']);
 });
 
-test('checkReorg & streaming reorg rewind: detects same-height flip, ancestor hash change, tip regression, and bounds rewind depth', async () => {
+test('checkReorg & streaming reorg rewind (H-4, L-5): detects flips, tip regression with null hash, clamps explicit --from-block, and dedupes unaffected blocks', async () => {
+  const h18 = '0x' + '18'.repeat(32);
   const hA = '0x' + '11'.repeat(32);
   const hB = '0x' + '22'.repeat(32);
   const hC = '0x' + '33'.repeat(32);
@@ -760,63 +885,105 @@ test('checkReorg & streaming reorg rewind: detects same-height flip, ancestor ha
   assert.equal(rReg.rewindToBlock, 0n);
   assert.equal(rReg.depth, 3n);
 
-  // Streaming watchBonds() end-to-end reorg test across 2 polls
+  // H-4: Tip height regression MUST still be detected even when lastProcessed.hash is null!
+  const rRegNoHash = checkReorg({
+    lastProcessed: { number: 20n, hash: null },
+    currentBlock: { number: 18n, hash: null },
+    maxReorgDepth: 5n,
+  });
+  assert.equal(rRegNoHash.reorg, true);
+  assert.equal(rRegNoHash.reason, 'tip_height_regressed');
+  assert.equal(rRegNoHash.rewindToBlock, 13n);
+  assert.equal(rRegNoHash.previousHash, null);
+  assert.equal(rRegNoHash.observedHash, null);
+  assert.match(formatHumanRecord({ type: 'alert', alert: 'REORG_DETECTED', ...rRegNoHash }), /REORG_DETECTED \(tip_height_regressed\)/);
+
+  // (a) Streaming reorg with fromBlock='latest' rewinds to 17..21 AND L-5 dedupes unaffected earlier block 18 while emitting replaced block 20
   let pollPhase = 0;
   const requestedLogRanges = [];
-  const state = {
+  const unaffectedLog18 = makeRawLog('BondWithdrawn', { bondId: 1n, claimantShares: 111n }, { blockNumber: '0x12', blockHash: h18, logIndex: '0x0' });
+  const replacedLog20 = makeRawLog('BondWithdrawn', { bondId: 4n, claimantShares: 777n }, { blockNumber: '0x14', blockHash: hB, logIndex: '0x0' });
+  const mkReorgState = () => ({
     chainId: 31337n,
     getBlock: (tag) => {
       if (tag === 'latest') {
-        if (pollPhase === 0) return { number: 20n, timestamp: 1000n, hash: hA };
-        return { number: 21n, timestamp: 1012n, hash: hC };
+        return pollPhase === 0
+          ? { number: 20n, timestamp: 1000n, hash: hA }
+          : { number: 21n, timestamp: 1012n, hash: hC };
       }
-      if (tag === '0x14') {
-        // Block 20 hash flips on poll #2 (reorg!)
-        return { number: 20n, timestamp: 1000n, hash: pollPhase === 0 ? hA : hB };
-      }
+      if (tag === '0x14') return { number: 20n, timestamp: 1000n, hash: pollPhase === 0 ? hA : hB };
       return { number: 21n, timestamp: 1012n, hash: hC };
     },
     getLogs: (filter) => {
-      requestedLogRanges.push([BigInt(filter.fromBlock), BigInt(filter.toBlock)]);
+      const from = BigInt(filter.fromBlock);
+      const to = BigInt(filter.toBlock);
+      requestedLogRanges.push([from, to]);
       if (pollPhase === 0) {
-        pollPhase = 1; // advance chain with reorg before next poll
-        return [];
+        pollPhase = 1;
+        return from <= 18n ? [unaffectedLog18] : [];
       }
-      return [
-        makeRawLog(
-          'BondWithdrawn',
-          { bondId: 4n, claimantShares: 777n },
-          { blockNumber: '0x14', blockHash: hB },
-        ),
-      ];
+      const out = [];
+      if (from <= 18n && to >= 18n) out.push(unaffectedLog18);
+      if (from <= 20n && to >= 20n) out.push(replacedLog20);
+      return out;
     },
-  };
-  const records = [];
+  });
+
+  // Start at fromBlock=18n so initial scan sees unaffectedLog18 at block 18; reorg rewinds to max(18n, 17n)=18n and dedupes block 18!
+  const recordsClamped = [];
   await watchBonds(
-    { rpc: 'https://rpc-reorg.example', registry: REG_ADDR, fromBlock: 20n, pollMs: 250, once: false },
+    { rpc: 'https://rpc-reorg.example', registry: REG_ADDR, fromBlock: 18n, pollMs: 250, once: false },
     {
-      mkClient: (u) => makeMockClient(u, state),
-      onRecord: (r) => records.push(r),
+      mkClient: (u) => makeMockClient(u, mkReorgState()),
+      onRecord: (r) => recordsClamped.push(r),
       maxPolls: 2,
       maxReorgDepth: 3n,
       enrich: false,
     },
   );
-  const reorgAlert = records.find((r) => r.type === 'alert' && r.alert === 'REORG_DETECTED');
-  assert.ok(reorgAlert, 'expected REORG_DETECTED alert');
-  assert.equal(reorgAlert.reason, 'ancestor_hash_changed');
-  assert.equal(reorgAlert.rewindToBlock, 17n);
-  // First poll scanned 20..20, second poll rewound to 17..21
+  const clampedReorg = recordsClamped.find((r) => r.type === 'alert' && r.alert === 'REORG_DETECTED');
+  assert.ok(clampedReorg, 'expected REORG_DETECTED alert');
+  assert.equal(clampedReorg.reason, 'ancestor_hash_changed');
+  assert.equal(clampedReorg.rewindToBlock, 18n, 'H-4: explicit numeric --from-block must clamp rewindToBlock');
+  assert.deepEqual(requestedLogRanges, [
+    [18n, 20n],
+    [18n, 21n],
+  ]);
+  const emittedWithdrawals = recordsClamped.filter((r) => r.type === 'event' && r.event === 'BondWithdrawn');
+  assert.equal(emittedWithdrawals.filter((e) => e.bondId === 1n).length, 1, 'L-5: unaffected block 18 event must be deduped on rewind');
+  assert.equal(emittedWithdrawals.filter((e) => e.bondId === 4n).length, 1, 'replaced fork block 20 event must be emitted');
+
+  // (b) Streaming reorg with fromBlock='latest' rewinds full maxReorgDepth (20 - 3 = 17)
+  pollPhase = 0;
+  requestedLogRanges.length = 0;
+  const recordsLatest = [];
+  await watchBonds(
+    { rpc: 'https://rpc-reorg.example', registry: REG_ADDR, fromBlock: 'latest', pollMs: 250, once: false },
+    {
+      mkClient: (u) => makeMockClient(u, mkReorgState()),
+      onRecord: (r) => recordsLatest.push(r),
+      maxPolls: 2,
+      maxReorgDepth: 3n,
+      enrich: false,
+    },
+  );
+  const latestReorg = recordsLatest.find((r) => r.type === 'alert' && r.alert === 'REORG_DETECTED');
+  assert.equal(latestReorg.rewindToBlock, 17n);
   assert.deepEqual(requestedLogRanges, [
     [20n, 20n],
     [17n, 21n],
   ]);
-  assert.ok(records.some((r) => r.type === 'event' && r.event === 'BondWithdrawn' && r.args.claimantShares === 777n));
 });
 
-/* ------------------------------------------------------------------ 5. Two-RPC cross-check unit tests */
+/* ------------------------------------------------------------------ 5. Two-RPC cross-check & M-2 integrity unit tests */
 
-test('two-RPC cross-check: passes on agreeing mocks and raises DisagreementError on chainId, blockHash, constant, and log lies', async () => {
+test('two-RPC cross-check & M-2 integrity: raw constant mismatch, log blockHash mismatch, duplicate logs, adaptive chunk bisection, and enrichment disagreements', async () => {
+  const fnGetBond = REGISTRY_ABI.find((f) => f.type === 'function' && f.name === 'getBond');
+  const fnSlashable = REGISTRY_ABI.find((f) => f.type === 'function' && f.name === 'slashableAssets');
+  const getBondSel = selector(fnGetBond);
+  const slashableSel = selector(fnSlashable);
+  const slashFeeSel = selector(REGISTRY_ABI.find((f) => f.name === 'SLASH_FEE_BPS'));
+
   const baseBlock = { number: 10n, timestamp: 5000n, hash: BLK_HASH };
   const sampleLog = makeRawLog('BondWithdrawn', { bondId: 1n, claimantShares: 500n }, { blockNumber: '0xa', blockHash: BLK_HASH });
 
@@ -833,6 +1000,12 @@ test('two-RPC cross-check: passes on agreeing mocks and raises DisagreementError
     },
   );
   assert.equal(goodRecords.filter((r) => r.type === 'event').length, 1);
+
+  // L-3: startup human line prints all 5 constants + forcedInclusion + A11_window
+  const startupRec = goodRecords.find((r) => r.type === 'startup');
+  const startupHuman = formatHumanRecord(startupRec);
+  assert.match(startupHuman, /slashFee=300bps yieldFee=1000bps maxTranche=1500bps maturity=600s revealWindow=86400s/);
+  assert.match(startupHuman, /forcedInclusion=default A11_window=86400s/);
 
   // (b) Disagreeing chainId -> DISAGREEMENT (chain_id)
   await assert.rejects(
@@ -855,7 +1028,7 @@ test('two-RPC cross-check: passes on agreeing mocks and raises DisagreementError
     (e) => e instanceof DisagreementError && e.code === 'DISAGREEMENT' && e.kind === 'block_hash',
   );
 
-  // (d) Disagreeing registry constant (SLASH_FEE_BPS) -> DISAGREEMENT (constant)
+  // (d) Disagreeing registry constant (value) -> DISAGREEMENT (constant)
   await assert.rejects(
     verifyStartup(
       [
@@ -866,6 +1039,24 @@ test('two-RPC cross-check: passes on agreeing mocks and raises DisagreementError
     ),
     (e) => e instanceof DisagreementError && e.code === 'DISAGREEMENT' && e.kind === 'constant',
   );
+
+  // (d2) M-2: Raw constant hex mismatch on rpc2 (empty '0x' OR padded trailing garbage bytes) -> DISAGREEMENT BEFORE ABI decoding!
+  for (const badRawHex of ['0x', bytesToHex(bigintToBytes(300n, 32)) + 'deadbeef']) {
+    await assert.rejects(
+      verifyStartup(
+        [
+          makeMockClient('https://a.example', honestState()),
+          makeMockClient('https://b.example', {
+            ...honestState(),
+            ethCall: (tx) => (String(tx.data).toLowerCase().startsWith(slashFeeSel) ? badRawHex : undefined),
+          }),
+        ],
+        REG_ADDR,
+      ),
+      (e) => e instanceof DisagreementError && e.code === 'DISAGREEMENT' && e.kind === 'constant',
+      `expected raw constant DISAGREEMENT for ${badRawHex}`,
+    );
+  }
 
   // (e) Disagreeing registry code (rpc2 lies '0x') -> DISAGREEMENT (registry_code)
   await assert.rejects(
@@ -879,7 +1070,7 @@ test('two-RPC cross-check: passes on agreeing mocks and raises DisagreementError
     (e) => e instanceof DisagreementError && e.code === 'DISAGREEMENT' && e.kind === 'registry_code',
   );
 
-  // (f) Disagreeing logs (rpc2 drops log) -> DISAGREEMENT (logs)
+  // (f) Disagreeing logs (rpc2 drops log or alters log data) -> DISAGREEMENT (logs)
   await assert.rejects(
     watchBonds(
       { rpc: 'https://a.example', rpc2: 'https://b.example', registry: REG_ADDR, fromBlock: 0n, once: true },
@@ -890,8 +1081,6 @@ test('two-RPC cross-check: passes on agreeing mocks and raises DisagreementError
     ),
     (e) => e instanceof DisagreementError && e.code === 'DISAGREEMENT' && e.kind === 'logs',
   );
-
-  // (g) Disagreeing logs (rpc2 alters log data) -> DISAGREEMENT (logs)
   const alteredLog = makeRawLog('BondWithdrawn', { bondId: 1n, claimantShares: 999n }, { blockNumber: '0xa', blockHash: BLK_HASH });
   await assert.rejects(
     watchBonds(
@@ -903,18 +1092,198 @@ test('two-RPC cross-check: passes on agreeing mocks and raises DisagreementError
     ),
     (e) => e instanceof DisagreementError && e.code === 'DISAGREEMENT' && e.kind === 'logs',
   );
+
+  // (g) M-2: Duplicate (blockNumber, logIndex) in a single RPC response -> RpcError('shape')
+  assert.throws(
+    () => canonicalizeLogs([sampleLog, { ...sampleLog }], REG_ADDR.toLowerCase()),
+    (e) => e instanceof RpcError && e.kind === 'shape' && /duplicate log entry/.test(e.message),
+  );
+
+  // (h) M-2: Log at pinnedBlock.number with mismatched blockHash -> RpcError('shape')
+  const forkBLog = makeRawLog('BondWithdrawn', { bondId: 1n, claimantShares: 500n }, { blockNumber: '0xa', blockHash: HASH_1 });
+  await assert.rejects(
+    scanRange({
+      clients: [makeMockClient('https://a.example', { ...honestState(), logs: [forkBLog] })],
+      registry: REG_ADDR,
+      fromBlock: 10n,
+      toBlock: 10n,
+      pinnedBlock: { number: 10n, numberHex: '0xa', timestamp: 5000n, hash: BLK_HASH },
+      enrich: false,
+    }),
+    (e) => e instanceof RpcError && e.kind === 'shape' && /log blockHash mismatch with pinned block/.test(e.message),
+  );
+
+  // (i) M-2: Adaptive iterative chunk bisection on provider -32005 / limit errors down to working span
+  const bisectCalls = [];
+  const logAt2 = makeRawLog('BondWithdrawn', { bondId: 2n, claimantShares: 20n }, { blockNumber: '0x2', blockHash: HASH_1, logIndex: '0x0' });
+  const logAt7 = makeRawLog('BondWithdrawn', { bondId: 7n, claimantShares: 70n }, { blockNumber: '0x7', blockHash: HASH_2, logIndex: '0x0' });
+  const bisectClient = makeMockClient('https://bisect.example', {
+    chainId: 31337n,
+    block: { number: 7n, timestamp: 1000n, hash: HASH_2 },
+    getLogs: (filter) => {
+      const f = BigInt(filter.fromBlock);
+      const t = BigInt(filter.toBlock);
+      bisectCalls.push([f, t]);
+      if (t - f + 1n > 2n) {
+        return { error: { code: -32005, message: 'query returned more than 10000 results' } };
+      }
+      const res = [];
+      if (f <= 2n && t >= 2n) res.push(logAt2);
+      if (f <= 7n && t >= 7n) res.push(logAt7);
+      return res;
+    },
+  });
+  const bisected = await scanRange({
+    clients: [bisectClient],
+    registry: REG_ADDR,
+    fromBlock: 0n,
+    toBlock: 7n,
+    maxRange: 8,
+    pinnedBlock: { number: 7n, numberHex: '0x7', timestamp: 1000n, hash: HASH_2 },
+    enrich: false,
+  });
+  assert.deepEqual(
+    bisected.events.map((e) => e.bondId),
+    [2n, 7n],
+    'bisected chunks must preserve chronological order',
+  );
+  assert.equal(bisected.chunksScanned, 4);
+  assert.deepEqual(bisectCalls, [
+    [0n, 7n],
+    [0n, 3n],
+    [0n, 1n],
+    [2n, 3n],
+    [4n, 7n],
+    [4n, 5n],
+    [6n, 7n],
+  ]);
+
+  // (j) M-2: Enrichment disagreements across 2 RPCs on getBond, slashableAssets, and verifier eth_getCode
+  const canaryHash = Object.keys(PHASE1_BY_CODEHASH)[0];
+  const mkBond = (shares) =>
+    bytesToHex(
+      encode(fnGetBond.outputs, [
+        {
+          claimant: ADDR_A,
+          state: STATE.ACTIVE,
+          createdAt: 100n,
+          unbondReadyAt: 0n,
+          unbondingPeriod: 1209600n,
+          holdUntil: 0n,
+          challengeDeadline: 0n,
+          scdCheckpoint: 100n,
+          closedAt: 0n,
+          lastSkimAt: 100n,
+          trancheBps: 0n,
+          vault: ADDR_B,
+          verifier: ADDR_C,
+          asset: ADDR_D,
+          commitDepositWei: 10n ** 16n,
+          verifierCodehash: canaryHash,
+          specHash: HASH_1,
+          shares,
+          principalAssets: shares,
+          baselineAssets: shares,
+          scdAccum: 0n,
+          claimParams: '0x',
+        },
+      ]),
+    );
+  const unbondLog = makeRawLog('UnbondingStarted', { bondId: 1n, readyAt: 99999n }, { blockNumber: '0xa', blockHash: BLK_HASH });
+  const baseEnrichState = {
+    chainId: 31337n,
+    block: baseBlock,
+    logs: [unbondLog],
+    ethCall: (tx) => {
+      const sel = String(tx.data).toLowerCase().slice(0, 10);
+      if (sel === getBondSel) return mkBond(1000n);
+      if (sel === slashableSel) return bytesToHex(encode(fnSlashable.outputs, [true, 1000n]));
+      return undefined;
+    },
+    getCode: () => '0x6001600101',
+  };
+
+  // getBond mismatch
+  await assert.rejects(
+    watchBonds(
+      { rpc: 'https://a.example', rpc2: 'https://b.example', registry: REG_ADDR, fromBlock: 10n, once: true },
+      {
+        mkClient: (u) =>
+          makeMockClient(
+            u,
+            u.includes('b.example')
+              ? {
+                  ...baseEnrichState,
+                  ethCall: (tx) => {
+                    const sel = String(tx.data).toLowerCase().slice(0, 10);
+                    if (sel === getBondSel) return mkBond(2000n);
+                    if (sel === slashableSel) return bytesToHex(encode(fnSlashable.outputs, [true, 1000n]));
+                    return undefined;
+                  },
+                }
+              : baseEnrichState,
+          ),
+      },
+    ),
+    (e) => e instanceof DisagreementError && e.kind === 'bond_state',
+  );
+
+  // slashableAssets mismatch
+  await assert.rejects(
+    watchBonds(
+      { rpc: 'https://a.example', rpc2: 'https://b.example', registry: REG_ADDR, fromBlock: 10n, once: true },
+      {
+        mkClient: (u) =>
+          makeMockClient(
+            u,
+            u.includes('b.example')
+              ? {
+                  ...baseEnrichState,
+                  ethCall: (tx) => {
+                    const sel = String(tx.data).toLowerCase().slice(0, 10);
+                    if (sel === getBondSel) return mkBond(1000n);
+                    if (sel === slashableSel) return bytesToHex(encode(fnSlashable.outputs, [true, 9999n]));
+                    return undefined;
+                  },
+                }
+              : baseEnrichState,
+          ),
+      },
+    ),
+    (e) => e instanceof DisagreementError && e.kind === 'bond_state',
+  );
+
+  // verifier eth_getCode mismatch
+  await assert.rejects(
+    watchBonds(
+      { rpc: 'https://a.example', rpc2: 'https://b.example', registry: REG_ADDR, fromBlock: 10n, once: true },
+      {
+        mkClient: (u) =>
+          makeMockClient(
+            u,
+            u.includes('b.example')
+              ? {
+                  ...baseEnrichState,
+                  getCode: (addr) => (addr === ADDR_C.toLowerCase() ? '0x6002600201' : '0x6001600101'),
+                }
+              : baseEnrichState,
+          ),
+      },
+    ),
+    (e) => e instanceof DisagreementError && e.kind === 'verifier_code',
+  );
 });
 
-test('streaming mode: --quiet-heartbeats suppresses heartbeats and tracked UNBONDING bond emits standalone UNBONDING_SOON alert on crossing threshold', async () => {
+test('streaming mode (H-4, L-5): quiet-heartbeats, standalone UNBONDING_SOON + VERIFIER_CODE_CHANGED surfacing, cursor preservation on transient enrichment failure, and pruning', async () => {
   const fnGetBond = REGISTRY_ABI.find((f) => f.type === 'function' && f.name === 'getBond');
   const fnSlashable = REGISTRY_ABI.find((f) => f.type === 'function' && f.name === 'slashableAssets');
   const getBondSel = selector(fnGetBond);
   const slashableSel = selector(fnSlashable);
   const canaryHash = Object.keys(PHASE1_BY_CODEHASH)[0];
   const readyAt = 200_000n;
-  const bondTuple = {
+  const mkBondTuple = (state) => ({
     claimant: ADDR_A,
-    state: STATE.UNBONDING,
+    state,
     createdAt: 1_000n,
     unbondReadyAt: readyAt,
     unbondingPeriod: 199_000n,
@@ -935,60 +1304,104 @@ test('streaming mode: --quiet-heartbeats suppresses heartbeats and tracked UNBON
     baselineAssets: 10_000n,
     scdAccum: 0n,
     claimParams: '0x',
-  };
-  const encodedBond = bytesToHex(encode(fnGetBond.outputs, [bondTuple]));
+  });
+  const encodedUnbonding = bytesToHex(encode(fnGetBond.outputs, [mkBondTuple(STATE.UNBONDING)]));
   const encodedSlash = bytesToHex(encode(fnSlashable.outputs, [true, 10_000n]));
   const h1 = '0x' + '11'.repeat(32);
   const h2 = '0x' + '22'.repeat(32);
+  const h3 = '0x' + '33'.repeat(32);
+  const h4 = '0x' + '44'.repeat(32);
 
-  let phase = 0;
-  const mkState = () => ({
+  // 4-poll lifecycle test:
+  //  - Poll 1 (blk 10, t = readyAt - 100000): UnbondingStarted (outside A11 window)
+  //  - Poll 2 (blk 11, t = readyAt - 3600): transient RPC error on trackedUnbonding refresh -> H-4 cursor MUST still advance to blk 11!
+  //  - Poll 3 (blk 12, t = readyAt - 3500): trackedUnbonding refresh succeeds -> emits standalone UNBONDING_SOON + VERIFIER_CODE_CHANGED!
+  //  - Poll 4 (blk 13, t = readyAt + 10): settleReady === true -> L-5 prunes trackedUnbonding (count drops to 0)!
+  let pollIdx = 0;
+  const blocksByPoll = [
+    { number: 10n, timestamp: readyAt - 100_000n, hash: h1 },
+    { number: 11n, timestamp: readyAt - 3_600n, hash: h2 },
+    { number: 12n, timestamp: readyAt - 3_500n, hash: h3 },
+    { number: 13n, timestamp: readyAt + 10n, hash: h4 },
+  ];
+  const blockByTag = new Map(blocksByPoll.map((b) => ['0x' + b.number.toString(16), b]));
+  const logRanges = [];
+  let failedOnce = false;
+
+  const mkState = (injectTransientOnPoll2) => ({
     chainId: 31337n,
     getBlock: (tag) => {
       if (tag === 'latest') {
-        // Poll 1: 100_000s remaining (> 86_400s); Poll 2: 3_600s remaining (inside 86_400s A11 window!)
-        return phase === 0
-          ? { number: 10n, timestamp: readyAt - 100_000n, hash: h1 }
-          : { number: 11n, timestamp: readyAt - 3_600n, hash: h2 };
+        const cur = blocksByPoll[Math.min(pollIdx, blocksByPoll.length - 1)];
+        return cur;
       }
-      if (tag === '0xa') return { number: 10n, timestamp: readyAt - 100_000n, hash: h1 };
-      return { number: 11n, timestamp: readyAt - 3_600n, hash: h2 };
+      return blockByTag.get(tag) || blocksByPoll[0];
     },
-    getLogs: () => {
-      if (phase === 0) {
-        phase = 1;
+    getLogs: (filter) => {
+      const f = BigInt(filter.fromBlock);
+      const t = BigInt(filter.toBlock);
+      logRanges.push([f, t]);
+      const cur = pollIdx;
+      pollIdx++;
+      if (cur === 0) {
         return [makeRawLog('UnbondingStarted', { bondId: 2n, readyAt }, { blockNumber: '0xa', blockHash: h1 })];
       }
       return [];
     },
-    ethCall: (tx) => {
+    ethCall: (tx, tag) => {
       const sel = String(tx.data).toLowerCase().slice(0, 10);
-      if (sel === getBondSel) return encodedBond;
+      if (sel === getBondSel) {
+        if (injectTransientOnPoll2 && tag === '0xb' && !failedOnce) {
+          failedOnce = true;
+          return { error: { code: -32000, message: 'upstream rate limited' } };
+        }
+        return encodedUnbonding;
+      }
       if (sel === slashableSel) return encodedSlash;
       return undefined;
     },
-    getCode: () => '0x6001600101',
+    getCode: () => '0x6001600101', // does not match canaryHash -> triggers VERIFIER_CODE_CHANGED!
   });
 
-  // With quietHeartbeats: false -> heartbeat emitted AND standalone UNBONDING_SOON alert fires on poll 2
   const recsLoud = [];
-  await watchBonds(
+  const resLoud = await watchBonds(
     { rpc: 'https://rpc-stream.example', registry: REG_ADDR, fromBlock: 10n, pollMs: 250, once: false, quietHeartbeats: false },
-    { mkClient: (u) => makeMockClient(u, mkState()), onRecord: (r) => recsLoud.push(r), maxPolls: 2 },
+    { mkClient: (u) => makeMockClient(u, mkState(true)), onRecord: (r) => recsLoud.push(r), maxPolls: 4 },
   );
-  assert.ok(recsLoud.some((r) => r.type === 'heartbeat'));
+
+  // H-4: transient enrichment failure on poll 2 emitted RPC_ERROR, did NOT trigger false reorg, and advanced cursor cleanly (10, 11, 12, 13)
+  assert.ok(recsLoud.some((r) => r.type === 'error' && r.code === 'RPC_ERROR' && r.transient === true));
+  assert.equal(recsLoud.some((r) => r.type === 'alert' && r.alert === 'REORG_DETECTED'), false);
+  assert.deepEqual(logRanges, [
+    [10n, 10n],
+    [11n, 11n],
+    [12n, 12n],
+    [13n, 13n],
+  ]);
+
+  // Standalone UNBONDING_SOON alert fired on poll 3 AND surfaced VERIFIER_CODE_CHANGED (L-5)
   const standalone = recsLoud.find((r) => r.type === 'alert' && r.alert === 'UNBONDING_SOON');
-  assert.ok(standalone, 'expected standalone UNBONDING_SOON alert when bond crossed threshold on poll 2');
+  assert.ok(standalone, 'expected standalone UNBONDING_SOON alert on poll 3');
   assert.equal(standalone.bondId, 2n);
-  assert.equal(standalone.unbondRemainingSeconds, 3_600n);
+  assert.equal(standalone.unbondRemainingSeconds, 3_500n);
   assert.equal(standalone.hunterNetShares, 9_200n);
+  assert.equal(standalone.verifierCodeMatch, false);
+  assert.ok(standalone.alerts.includes('UNBONDING_SOON'));
+  assert.ok(standalone.alerts.includes('VERIFIER_CODE_CHANGED'));
+  assert.match(formatHumanRecord(standalone), /ALERTS=\[VERIFIER_CODE_CHANGED,UNBONDING_SOON\]/);
+
+  // Heartbeats emitted when quietHeartbeats: false AND trackedUnbonding pruned to 0 once settleReady (L-5)
+  assert.ok(recsLoud.some((r) => r.type === 'heartbeat'));
+  assert.equal(resLoud.trackedUnbondingCount, 0, 'L-5: settle-ready bond must be pruned from trackedUnbonding');
 
   // With quietHeartbeats: true -> zero heartbeat records emitted
-  phase = 0;
+  pollIdx = 0;
+  logRanges.length = 0;
+  failedOnce = false;
   const recsQuiet = [];
   await watchBonds(
     { rpc: 'https://rpc-stream.example', registry: REG_ADDR, fromBlock: 10n, pollMs: 250, once: false, quietHeartbeats: true },
-    { mkClient: (u) => makeMockClient(u, mkState()), onRecord: (r) => recsQuiet.push(r), maxPolls: 2 },
+    { mkClient: (u) => makeMockClient(u, mkState(false)), onRecord: (r) => recsQuiet.push(r), maxPolls: 2 },
   );
   assert.equal(recsQuiet.filter((r) => r.type === 'heartbeat').length, 0);
   assert.ok(recsQuiet.some((r) => r.type === 'alert' && r.alert === 'UNBONDING_SOON'));
@@ -1167,6 +1580,8 @@ test('live Anvil: watches all 7 SeedLocal lifecycle events across 2 proxies, ver
     assert.equal(startup.constants.MAX_TRANCHE_BPS, '1500');
     assert.equal(startup.constants.COMMIT_MATURITY, '600');
     assert.equal(startup.constants.REVEAL_WINDOW, '86400');
+    assert.equal(startup.forcedInclusionSeconds, null);
+    assert.equal(startup.unbondWarnWindowSeconds, '86400');
     assert.ok(summary && summary.chunksScanned >= 2, `expected multi-chunk scan with --max-range 5, got ${summary?.chunksScanned}`);
 
     const events = records.filter((r) => r.type === 'event');
@@ -1269,6 +1684,8 @@ test('live Anvil: watches all 7 SeedLocal lifecycle events across 2 proxies, ver
       { cwd: REPO_ROOT, encoding: 'utf8', env: ENV },
     );
     assert.match(humanOut, /\[STARTUP\] PopperRegistry/);
+    assert.match(humanOut, /slashFee=300bps yieldFee=1000bps maxTranche=1500bps maturity=600s revealWindow=86400s/);
+    assert.match(humanOut, /forcedInclusion=default A11_window=86400s/);
     assert.match(humanOut, /CanaryPreimage \[Class A\]/);
     assert.match(humanOut, /ALERTS=\[UNBONDING_SOON\]/);
     assert.match(humanOut, /BondFalsified/);
