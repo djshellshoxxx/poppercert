@@ -7,6 +7,8 @@ import {IPopperRegistry} from "../src/interfaces/IPopperRegistry.sol";
 import {IFalsifier} from "../src/interfaces/IFalsifier.sol";
 import {IERC4626} from "@openzeppelin/contracts/interfaces/IERC4626.sol";
 import {AlwaysFalseFalsifier, AlwaysTrueFalsifier} from "./mocks/MockFalsifiers.sol";
+import {MockVault} from "./mocks/MockVault.sol";
+import {MockERC20} from "./mocks/MockERC20.sol";
 
 /// @dev Every function and every revert of the registry.
 contract RegistryUnitTest is Base {
@@ -586,10 +588,14 @@ contract RegistryUnitTest is Base {
         bytes32 h = reg.commitHashOf(id, hunter, keccak256(PROOF), SALT);
         PopperRegistry other2 = new PopperRegistry(sink, MIN_DEP, MAX_DEP);
         assertTrue(h != other2.commitHashOf(id, hunter, keccak256(PROOF), SALT));
-        vm.chainId(block.chainid + 1);
-        assertTrue(h != reg.commitHashOf(id, hunter, keccak256(PROOF), SALT));
+        // binds bond, hunter, proof, salt
         assertTrue(h != reg.commitHashOf(id + 1, hunter, keccak256(PROOF), SALT));
         assertTrue(h != reg.commitHashOf(id, other, keccak256(PROOF), SALT));
+        assertTrue(h != reg.commitHashOf(id, hunter, keccak256("p2"), SALT));
+        assertTrue(h != reg.commitHashOf(id, hunter, keccak256(PROOF), bytes32(uint256(1))));
+        // and the chain
+        vm.chainId(block.chainid + 1);
+        assertTrue(h != reg.commitHashOf(id, hunter, keccak256(PROOF), SALT));
     }
 
     function testFuzz_survival_isLinearInTimeAndPrincipal(uint256 principal, uint32 dt) public {
@@ -597,5 +603,92 @@ contract RegistryUnitTest is Base {
         uint256 id = createBond(principal);
         skip(dt);
         assertEq(reg.survivalCapitalSeconds(id), principal * dt);
+    }
+
+    // ---------------- regressions found by the mutation sweep ----------------
+    function test_reveal_deletesWinningCommit_noDoubleCredit() public {
+        uint256 id = createBond(P);
+        bytes32 h = commit(id, hunter, PROOF, SALT);
+        skip(reg.COMMIT_MATURITY());
+        vm.prank(hunter);
+        reg.revealAndFalsify(id, PROOF, SALT);
+        vm.expectRevert(IPopperRegistry.NoSuchCommit.selector);
+        reg.resolveCommit(id, hunter, h); // would refund the deposit a second time
+        assertEq(reg.ethCredits(hunter), 0.01 ether);
+        assertEq(reg.getCommit(hunter, h).committedAt, 0);
+    }
+
+    function test_resolve_refundAtExactDeadlineClose() public {
+        uint256 id = createBond(P);
+        bytes32 h = commit(id, other, "x", SALT);
+        commit(id, hunter, PROOF, bytes32(uint256(4))); // same block: identical window
+        // bond closes exactly on the last second of `other`'s reveal window
+        skip(reg.COMMIT_MATURITY() + reg.REVEAL_WINDOW());
+        vm.prank(hunter);
+        reg.revealAndFalsify(id, PROOF, bytes32(uint256(4)));
+        reg.resolveCommit(id, other, h);
+        assertEq(reg.ethCredits(other), 0.01 ether, "closed inside window: refund, not forfeit");
+    }
+
+    function test_scd_finalOnSlashAndFrozenOnUnbond() public {
+        uint256 id = createBond(P);
+        skip(10 days);
+        falsify(id, hunter, PROOF, SALT); // matures 10 minutes later
+        uint256 expected = P * (10 days + reg.COMMIT_MATURITY());
+        assertEq(reg.survivalCapitalSeconds(id), expected, "slash accrues up to the reveal");
+        skip(30 days);
+        assertEq(reg.survivalCapitalSeconds(id), expected, "then frozen");
+
+        uint256 id2 = createBond(P);
+        skip(10 days);
+        vm.prank(claimant);
+        reg.initiateUnbond(id2);
+        skip(20 days);
+        assertEq(reg.survivalCapitalSeconds(id2), P * 10 days, "unbond freezes at initiation");
+    }
+
+    function test_harvest_resetsFeeMark() public {
+        uint256 id = createBond(P);
+        vault.simulateYield(100_000 * ONE);
+        vm.prank(claimant);
+        reg.harvestYield(id); // fee on first 100k, claimant takes the rest
+        uint256 feeAfterFirst = reg.shareCredits(address(vault), sink);
+        vault.simulateYield(100_000 * ONE);
+        reg.skimYield(id);
+        uint256 second = reg.shareCredits(address(vault), sink) - feeAfterFirst;
+        // The bond holds ~1.0M of ~1.1M vault assets, so it earns ~90.9k of the second 100k: fee ~9.09k.
+        // If the fee mark were left stale after harvest this would be ~0.09k.
+        assertApproxEqAbs(vault.convertToAssets(second), 9_090 * ONE, 100 * ONE);
+    }
+
+    function test_settle_zerosBondSharesAndMovesThemToClaimant() public {
+        uint256 id = createBond(P);
+        uint256 s = reg.getBond(id).shares;
+        vm.prank(claimant);
+        reg.initiateUnbond(id);
+        skip(14 days);
+        reg.settle(id);
+        assertEq(reg.getBond(id).shares, 0);
+        assertEq(reg.shareCredits(address(vault), claimant), s);
+        assertEq(reg.getBond(id).closedAt, block.timestamp);
+    }
+
+    function test_deposit_underpullingVaultLeavesNoAllowance() public {
+        UnderPullVault uv = new UnderPullVault(usd);
+        IPopperRegistry.CreateParams memory p = params(P);
+        p.vault = IERC4626(address(uv));
+        createBond(p);
+        assertEq(usd.allowance(address(reg), address(uv)), 0, "allowance cleared even if the vault pulled less");
+    }
+}
+
+/// @dev TEST ONLY. Vault that pulls only half of the approved assets but mints full shares.
+contract UnderPullVault is MockVault {
+    constructor(MockERC20 a) MockVault(a, 3) {}
+
+    function deposit(uint256 assets, address receiver) external override returns (uint256 shares) {
+        shares = previewDeposit(assets);
+        require(underlying.transferFrom(msg.sender, address(this), assets / 2), "pull");
+        _mint(receiver, shares);
     }
 }
