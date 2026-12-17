@@ -17,8 +17,8 @@
 //      ERC-7201 (Ownable/Initializable zero; ReentrancyGuard status 0 or 1), slot 0 == bondCount (not an owner address),
 //      plus runtime checks rejecting EIP-1167 minimal proxies and EIP-7702 delegation designators.
 //   5. Static EVM opcode scanner (skipping PUSH1..PUSH32 immediate bytes, handling truncated pushes safely):
-//      asserts zero SELFDESTRUCT (0xff), DELEGATECALL (0xf4), CALLCODE (0xf2) in PopperRegistry + all 4 Phase-1
-//      verifier artifacts AND live deployed bytecode.
+//      asserts zero CREATE (0xf0), CALLCODE (0xf2), DELEGATECALL (0xf4), CREATE2 (0xf5), SELFDESTRUCT (0xff)
+//      in PopperRegistry + all 4 Phase-1 verifier artifacts AND live deployed bytecode.
 //   6. On-chain protocol constants & immutables verification across all RPC endpoints.
 //
 // Exit codes: 0 = all checks passed (and no warnings under --strict), 1 = verification failed, 2 = CLI usage error.
@@ -80,10 +80,12 @@ export const REENTRANCY_GUARD_SLOT = '0x9b779b17422d0df92223018b32b4d1fa46e07172
 /** Storage slot 0 (PopperRegistry.bondCount in OZ 5.6.1 layout; also guards against Ownable._owner at slot 0). */
 export const SLOT_ZERO = ZERO_WORD;
 
-/** Forbidden EVM opcodes for immutable, non-delegating contracts. */
+/** Forbidden EVM opcodes for immutable, non-delegating, non-factory contracts. */
 export const FORBIDDEN_OPCODES = Object.freeze({
+  0xf0: 'CREATE',
   0xf2: 'CALLCODE',
   0xf4: 'DELEGATECALL',
+  0xf5: 'CREATE2',
   0xff: 'SELFDESTRUCT',
 });
 
@@ -116,6 +118,17 @@ const GETTER_SPECS = Object.freeze([
 const PHASE1_NAMES = new Set(PHASE1_VERIFIERS.map((v) => v.name));
 
 /* ------------------------------------------------------------------ pure helpers & parsers */
+
+/** Host (with trailing DNS dots stripped) and port of an RPC URL, for same-host detection. */
+export function normalizedHostKey(url) {
+  try {
+    const u = new URL(url);
+    const host = u.hostname.toLowerCase().replace(/\.+$/, '');
+    return u.port ? `${host}:${u.port}` : host;
+  } catch (_) {
+    return hostKey(url);
+  }
+}
 
 /** Parse a non-negative integer (decimal or 0x hex) to BigInt. Throws on malformed input. */
 export function parseUint(raw, label = 'value') {
@@ -306,11 +319,21 @@ export function checkDelegationBytecode(bytecodeHex) {
     reasons.push(`EIP-7702 delegation designator detected (${bytes.length} bytes starting 0xef0100)`);
   }
 
-  // EIP-1167 minimal proxy: standard 45-byte runtime `363d3d373d3d3d363d73<20-byte-impl>5af43d82803e903d91602b57fd5bf3`
-  // or zero-trimmed vanity clone `363d3d373d3d3d363d<PUSH1..PUSH20><impl>5af43d82803e903d91602b57fd5bf3`.
-  const isStandard1167 = hex.startsWith('0x363d3d373d3d3d363d73');
-  const isVanity1167 = bytes.length <= 45 && hex.startsWith('0x363d3d373d3d3d363d') && hex.endsWith('5af43d82803e903d91602b57fd5bf3');
-  const isEip1167 = isStandard1167 || isVanity1167;
+  // EIP-1167 minimal proxy: standard 45-byte runtime `363d3d373d3d3d363d73<20B>5af43d82803e903d91602b57fd5bf3`,
+  // zero-trimmed vanity clone `363d3d373d3d3d363d<PUSH(n)><nB>5af43d82803e903d9160<23+n>57fd5bf3`,
+  // and immutable-arg clones that append data after `5bf3`.
+  const eip1167Re = /^0x363d3d373d3d3d363d(6[0-9a-f]|7[0-3])([0-9a-f]{2,40}?)5af43d82803e903d9160([0-9a-f]{2})57fd5bf3/;
+  let isEip1167 = false;
+  const m1167 = eip1167Re.exec(hex);
+  if (m1167) {
+    const pushOp = parseInt(m1167[1], 16);
+    const addrByteLen = pushOp - 0x5f; // PUSH1=1 .. PUSH20=20
+    const expectedJumpdest = 23 + addrByteLen; // 0x2b - (20 - addrByteLen)
+    const actualJumpdest = parseInt(m1167[3], 16);
+    if (m1167[2].length === 2 * addrByteLen && actualJumpdest === expectedJumpdest) {
+      isEip1167 = true;
+    }
+  }
   if (isEip1167) {
     reasons.push(`EIP-1167 minimal proxy bytecode detected (${bytes.length} bytes)`);
   }
@@ -447,6 +470,43 @@ function encodeExpectedImmutableWord(name, value) {
 }
 
 /**
+ * Resolve immutable reference IDs from a Foundry artifact's AST (when present).
+ * Maps variable name -> refId string, verifying mutability === 'immutable' when present.
+ */
+function resolveImmutableNamesFromAst(ast, refIdSet) {
+  const nameToRefId = new Map();
+  if (!ast || typeof ast !== 'object') return { ok: true, map: nameToRefId };
+  const visited = new Set();
+  const stack = [ast];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object' || visited.has(node)) continue;
+    visited.add(node);
+    if (node.id !== undefined && refIdSet.has(String(node.id))) {
+      const refId = String(node.id);
+      if (typeof node.name !== 'string' || node.name.length === 0) {
+        return { ok: false, error: `AST node ${refId} matching immutableReferences has no name` };
+      }
+      if (node.mutability !== undefined && node.mutability !== 'immutable') {
+        return { ok: false, error: `AST node ${refId} (${node.name}) has mutability "${node.mutability}", expected "immutable"` };
+      }
+      if (nameToRefId.has(node.name) && nameToRefId.get(node.name) !== refId) {
+        return { ok: false, error: `duplicate AST immutable name "${node.name}" (${nameToRefId.get(node.name)} vs ${refId})` };
+      }
+      nameToRefId.set(node.name, refId);
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) stack.push(item);
+    } else {
+      for (const val of Object.values(node)) {
+        if (val && typeof val === 'object') stack.push(val);
+      }
+    }
+  }
+  return { ok: true, map: nameToRefId };
+}
+
+/**
  * Trace a Solidity public immutable getter (`name()`) inside compiled runtime bytecode to find which
  * `immutableReferences` refId it pushes via PUSH32. Works purely from the artifact bytecode (no AST/source needed).
  */
@@ -459,8 +519,8 @@ function traceGetterImmutableRef(artBytes, funcName, offsetToRefId) {
   for (let pc = 0; pc < artBytes.length; ) {
     const op = artBytes[pc];
     const immLen = op >= 0x60 && op <= 0x7f ? op - 0x5f : 0;
-    instrs.push({ pc, op, immLen });
     if (pc + 1 + immLen > artBytes.length) break;
+    instrs.push({ pc, op, immLen });
     pc += 1 + immLen;
   }
 
@@ -533,17 +593,21 @@ function traceGetterImmutableRef(artBytes, funcName, offsetToRefId) {
 /**
  * Verify on-chain runtime bytecode against a compiled Foundry artifact.
  *
- * Masks ONLY the exact byte offsets listed in `artifact.deployedBytecode.immutableReferences`, asserts every
- * non-immutable byte matches byte-for-byte, asserts all occurrences of each immutable reference hold identical
- * bytes, and verifies the decoded embedded immutable values match `expectedImmutables` (when supplied).
+ * Masks ONLY the exact byte offsets listed in `artifact.deployedBytecode.immutableReferences` (each validated
+ * to be a 32-byte all-zero placeholder immediately preceded by PUSH32 0x7f), asserts every non-immutable byte
+ * matches byte-for-byte, asserts all occurrences of each immutable reference hold identical bytes, and resolves
+ * each immutable via `artifact.ast` (when present) cross-checked against bytecode getter dispatch tracing,
+ * failing closed if any immutable cannot be uniquely mapped.
  * When `expectedImmutables` is null/empty, asserts the artifact has zero immutableReferences (exact 100% match).
  *
- * @param {object} artifact Foundry artifact object ({ deployedBytecode: { object, immutableReferences? } })
+ * @param {object} artifact Foundry artifact object ({ deployedBytecode: { object, immutableReferences? }, ast? })
  * @param {string} onchainCodeHex 0x-prefixed hex returned by eth_getCode
  * @param {Record<string, string|bigint>|null} expectedImmutables e.g. { FEE_SINK, MIN_COMMIT_DEPOSIT, MAX_COMMIT_DEPOSIT }
+ * @param {{allowSynthetic?: boolean}} opts explicit opt-in for synthetic unit-test artifacts whose immutableReferences keys are named directly
  * @returns {{ok: boolean, error?: string, artifactLength?: number, onchainLength?: number, maskedByteCount?: number, staticByteCount?: number, firstMismatchOffset?: number, mismatchCount?: number, onchainCodehash?: string, immutables?: Record<string, {refId: string, occurrences: number, offsets: number[], word: string}>}}
  */
-export function verifyRuntimeBytecode(artifact, onchainCodeHex, expectedImmutables = null) {
+export function verifyRuntimeBytecode(artifact, onchainCodeHex, expectedImmutables = null, opts = {}) {
+  const { allowSynthetic = false } = opts;
   if (!artifact || !artifact.deployedBytecode || typeof artifact.deployedBytecode.object !== 'string') {
     return { ok: false, error: 'missing or malformed Foundry artifact (no deployedBytecode.object)' };
   }
@@ -579,6 +643,7 @@ export function verifyRuntimeBytecode(artifact, onchainCodeHex, expectedImmutabl
 
   const mask = new Uint8Array(artBytes.length);
   const refEntries = Object.entries(rawRefs);
+  const refIdSet = new Set(refEntries.map(([k]) => k));
   const offsetToRefId = new Map();
   let maskedByteCount = 0;
 
@@ -591,13 +656,28 @@ export function verifyRuntimeBytecode(artifact, onchainCodeHex, expectedImmutabl
         !r ||
         !Number.isSafeInteger(r.start) ||
         !Number.isSafeInteger(r.length) ||
-        r.start < 0 ||
-        r.length <= 0 ||
+        r.length !== 32 ||
+        r.start < 1 ||
         r.start + r.length > artBytes.length
       ) {
-        return { ok: false, error: `immutableReferences[${refId}] has out-of-bounds range ${JSON.stringify(r)}` };
+        return {
+          ok: false,
+          error: `immutableReferences[${refId}] has invalid range ${JSON.stringify(r)} (expected length 32, start >= 1, within bytecode bounds)`,
+        };
+      }
+      if (artBytes[r.start - 1] !== 0x7f) {
+        return {
+          ok: false,
+          error: `immutableReferences[${refId}] at offset ${r.start} is not preceded by PUSH32 (0x7f), found 0x${artBytes[r.start - 1].toString(16).padStart(2, '0')}`,
+        };
       }
       for (let i = r.start; i < r.start + r.length; i++) {
+        if (artBytes[i] !== 0x00) {
+          return {
+            ok: false,
+            error: `immutableReferences[${refId}] at offset ${r.start} has non-zero artifact placeholder byte 0x${artBytes[i].toString(16).padStart(2, '0')} at offset ${i}`,
+          };
+        }
         if (mask[i] !== 0) {
           return { ok: false, error: `overlapping immutableReferences at byte offset ${i}` };
         }
@@ -702,78 +782,65 @@ export function verifyRuntimeBytecode(artifact, onchainCodeHex, expectedImmutabl
     }
   }
 
-  // Resolve refId -> expectedName via direct key match or bytecode getter dispatch trace.
+  // Resolve refId -> expectedName via artifact.ast (preferred when present) cross-checked with bytecode getter trace.
+  // Fails closed if any immutable cannot be uniquely mapped (no silent multiset fallback).
+  const astRes = resolveImmutableNamesFromAst(artifact.ast, refIdSet);
+  if (!astRes.ok) {
+    return { ok: false, error: astRes.error, onchainCodehash };
+  }
+  const astNameToRefId = astRes.map;
+
   const nameToRefId = new Map();
   const usedRefIds = new Set();
   for (const name of expectedNames) {
-    let refId = null;
-    if (extractedByRefId.has(name)) {
+    const fromAst = astNameToRefId.has(name) ? astNameToRefId.get(name) : null;
+    const fromTrace = traceGetterImmutableRef(artBytes, name, offsetToRefId);
+    if (fromAst !== null && fromTrace !== null && fromAst !== fromTrace) {
+      return {
+        ok: false,
+        error: `AST and bytecode getter trace disagree for immutable ${name} (AST ref ${fromAst} vs bytecode ref ${fromTrace})`,
+        onchainCodehash,
+      };
+    }
+    let refId = fromAst ?? fromTrace;
+    if (refId === null && allowSynthetic && extractedByRefId.has(name)) {
       refId = name;
-    } else {
-      refId = traceGetterImmutableRef(artBytes, name, offsetToRefId);
     }
-    if (refId !== null) {
-      if (usedRefIds.has(refId)) {
-        return {
-          ok: false,
-          error: `multiple expected immutables resolved to the same immutableReferences id ${refId}`,
-          onchainCodehash,
-        };
-      }
-      nameToRefId.set(name, refId);
-      usedRefIds.add(refId);
+    if (refId === null) {
+      return {
+        ok: false,
+        error: `cannot uniquely map immutable "${name}" to an immutableReferences id (no matching AST node and no bytecode getter trace)`,
+        onchainCodehash,
+      };
     }
+    if (usedRefIds.has(refId)) {
+      return {
+        ok: false,
+        error: `multiple expected immutables resolved to the same immutableReferences id ${refId}`,
+        onchainCodehash,
+      };
+    }
+    nameToRefId.set(name, refId);
+    usedRefIds.add(refId);
   }
 
   const resolvedImmutables = {};
-  if (nameToRefId.size === expectedNames.length) {
-    // Full 1-to-1 resolution: check every single immutable by exact slot!
-    for (const name of expectedNames) {
-      const refId = nameToRefId.get(name);
-      const ext = extractedByRefId.get(refId);
-      const want = expectedWords.get(name);
-      if (ext.length !== 32) {
-        return { ok: false, error: `immutable ${name} (ref ${refId}) has length ${ext.length}, expected 32`, onchainCodehash };
-      }
-      if (ext.word !== want) {
-        return {
-          ok: false,
-          error: `embedded immutable ${name} (ref ${refId}, ${ext.occurrences} occurrence(s)) is ${ext.word}, expected ${want}`,
-          artifactLength: artBytes.length,
-          onchainLength: liveBytes.length,
-          maskedByteCount,
-          staticByteCount: artBytes.length - maskedByteCount,
-          onchainCodehash,
-        };
-      }
-      resolvedImmutables[name] = { refId, occurrences: ext.occurrences, offsets: ext.offsets, word: ext.word };
+  for (const name of expectedNames) {
+    const refId = nameToRefId.get(name);
+    const ext = extractedByRefId.get(refId);
+    const want = expectedWords.get(name);
+    if (ext.word !== want) {
+      return {
+        ok: false,
+        error: `embedded immutable ${name} (ref ${refId}, ${ext.occurrences} occurrence(s)) is ${ext.word}, expected ${want}`,
+        artifactLength: artBytes.length,
+        onchainLength: liveBytes.length,
+        maskedByteCount,
+        staticByteCount: artBytes.length - maskedByteCount,
+        onchainCodehash,
+      };
     }
-  } else if (nameToRefId.size === 0) {
-    // Fallback for minimal synthetic bytecodes without a Solidity dispatcher: verify exact multiset match.
-    const remaining = [...extractedByRefId.values()];
-    for (const name of expectedNames) {
-      const want = expectedWords.get(name);
-      const idx = remaining.findIndex((r) => r.word === want);
-      if (idx < 0) {
-        return {
-          ok: false,
-          error: `no embedded immutable matches expected ${name} (${want})`,
-          artifactLength: artBytes.length,
-          onchainLength: liveBytes.length,
-          maskedByteCount,
-          staticByteCount: artBytes.length - maskedByteCount,
-          onchainCodehash,
-        };
-      }
-      const [matched] = remaining.splice(idx, 1);
-      resolvedImmutables[name] = { refId: matched.refId, occurrences: matched.occurrences, offsets: matched.offsets, word: matched.word };
-    }
-  } else {
-    return {
-      ok: false,
-      error: `could only resolve ${nameToRefId.size}/${expectedNames.length} immutable getter references from bytecode`,
-      onchainCodehash,
-    };
+    resolvedImmutables[name] = { refId, occurrences: ext.occurrences, offsets: ext.offsets, word: ext.word };
   }
 
   return {
@@ -874,15 +941,27 @@ export async function verifyDeployment(options) {
 
   if (urls.length === 1) {
     warnings.push('single RPC endpoint only; pass --rpc2 <independent url> to cross-check against a second source');
-  } else if (hostKey(urls[0]) === hostKey(urls[1])) {
-    warnings.push(`both RPC URLs share the same host (${hostKey(urls[0])}): that is one source, not two independent endpoints`);
+  } else if (normalizedHostKey(urls[0]) === normalizedHostKey(urls[1])) {
+    warnings.push(`both RPC URLs share the same host (${normalizedHostKey(urls[0])}): that is one source, not two independent endpoints`);
+  }
+  if (expectedChain === null) {
+    warnings.push('--chain not supplied; chain ID was read from RPC(s) without an independent expected chain check');
+  }
+  if (expectedFeeSink === null) {
+    warnings.push('--fee-sink not supplied; FEE_SINK was verified self-consistent between bytecode and RPC(s) only');
+  }
+  if (expectedMinDeposit === null) {
+    warnings.push('--min-deposit not supplied; MIN_COMMIT_DEPOSIT was verified self-consistent between bytecode and RPC(s) only');
+  }
+  if (expectedMaxDeposit === null) {
+    warnings.push('--max-deposit not supplied; MAX_COMMIT_DEPOSIT was verified self-consistent between bytecode and RPC(s) only');
   }
 
   const clients = urls.map((u) => mkClient(u));
   const summary = {
     registry: registryChecksum,
     sources: urls.length,
-    rpcHosts: urls.map(hostKey),
+    rpcHosts: urls.map(normalizedHostKey),
     chainId: null,
     block: null,
     blockHash: null,
@@ -1078,7 +1157,7 @@ export async function verifyDeployment(options) {
   } else if (registryArtifactError) {
     addCheck(checks, 'registry_bytecode', 'Registry exact bytecode match', false, registryArtifactError);
   } else if (!onchainImmutables) {
-    // Still run static-byte comparison so diagnostics are maximally helpful, then fail closed on immutables.
+    // Fail closed: embedded immutables cannot be verified without consistent on-chain FEE_SINK / MIN_COMMIT_DEPOSIT / MAX_COMMIT_DEPOSIT reads.
     addCheck(
       checks,
       'registry_bytecode',
@@ -1188,6 +1267,7 @@ export async function verifyDeployment(options) {
       const slotCalls = slotsToRead.map(([, slot]) => ({ method: 'eth_getStorageAt', params: [registry, slot, tag] }));
       const perRpcSlots = await Promise.all(clients.map((c) => c.batch(slotCalls)));
       const agreedSlotMap = {};
+      let storageIoFailed = false;
       for (let i = 0; i < slotsToRead.length; i++) {
         const [name, slot] = slotsToRead[i];
         const words = [];
@@ -1197,6 +1277,7 @@ export async function verifyDeployment(options) {
           if (!item.ok) {
             proxyReasons.push(`RPC #${r + 1} eth_getStorageAt(${name}) failed: ${describeFailure(item.error)}`);
             okAll = false;
+            storageIoFailed = true;
             break;
           }
           try {
@@ -1204,17 +1285,20 @@ export async function verifyDeployment(options) {
           } catch (e) {
             proxyReasons.push(`RPC #${r + 1} eth_getStorageAt(${name}): ${e.message}`);
             okAll = false;
+            storageIoFailed = true;
             break;
           }
         }
         if (!okAll) continue;
         if (words.some((w) => w !== words[0])) {
           proxyReasons.push(`RPC endpoints disagree on storage slot ${name} (${slot}): ${words.join(' vs ')}`);
+          storageIoFailed = true;
           continue;
         }
         agreedSlotMap[slot] = words[0];
       }
-      if (proxyReasons.length === 0) {
+      // Always evaluate storage slots whenever eth_getStorageAt succeeded, even if checkDelegationBytecode failed.
+      if (!storageIoFailed) {
         const storageCheck = checkProxyStorage(agreedSlotMap, {
           bondCount: onchainValues && onchainValues.bondCount !== undefined ? onchainValues.bondCount : null,
           requireErc7201: true,
@@ -1280,7 +1364,7 @@ export async function verifyDeployment(options) {
     addCheck(
       checks,
       'forbidden_opcodes',
-      'Static EVM opcode scan (no SELFDESTRUCT / DELEGATECALL / CALLCODE)',
+      'Static EVM opcode scan (no CREATE / CREATE2 / SELFDESTRUCT / DELEGATECALL / CALLCODE)',
       opcodeFailures.length === 0,
       opcodeFailures.length === 0
         ? `0 forbidden opcodes across ${scanned.length} bytecode image(s) (${scanned.map((s) => `${s.label}:${s.bytes}B`).join(', ')})`

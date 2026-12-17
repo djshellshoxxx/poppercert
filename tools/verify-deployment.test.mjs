@@ -22,6 +22,7 @@ import {
   ZERO_WORD,
   parseArgs,
   parseVerifiersArg,
+  normalizedHostKey,
   loadArtifact,
   scanForbiddenOpcodes,
   verifyRuntimeBytecode,
@@ -31,6 +32,7 @@ import {
   formatReport,
 } from './verify-deployment.mjs';
 import { PHASE1_VERIFIERS } from '../client/tools/phase1.mjs';
+import { RpcClient } from '../client/js/rpc.js';
 import { selector } from '../client/js/abi.js';
 import { hexToBytes, bytesToHex, bigintToBytes } from '../client/js/bytes.js';
 
@@ -150,30 +152,32 @@ function flipByte(hex, byteOffset) {
 
 /* ------------------------------------------------------------------ 1. Static EVM opcode scanner unit tests */
 
-test('scanForbiddenOpcodes: detects real SELFDESTRUCT, DELEGATECALL, and CALLCODE with exact pc', () => {
-  // PUSH1 0x00, SELFDESTRUCT (pc=2), CALLCODE (pc=3), PUSH2 0x1234, DELEGATECALL (pc=7)
-  const code = '0x6000fff2611234f4';
+test('scanForbiddenOpcodes (L2): detects real CREATE, CALLCODE, DELEGATECALL, CREATE2, and SELFDESTRUCT with exact pc', () => {
+  // PUSH1 0x00, CREATE (pc=2), SELFDESTRUCT (pc=3), CALLCODE (pc=4), PUSH2 0x1234, DELEGATECALL (pc=8), CREATE2 (pc=9)
+  const code = '0x6000f0fff2611234f4f5';
   const res = scanForbiddenOpcodes(code);
   assert.equal(res.ok, false);
-  assert.equal(res.findings.length, 3);
+  assert.equal(res.findings.length, 5);
   assert.deepEqual(
     res.findings.map((f) => ({ pc: f.pc, name: f.name, opcode: f.opcode })),
     [
-      { pc: 2, name: 'SELFDESTRUCT', opcode: '0xff' },
-      { pc: 3, name: 'CALLCODE', opcode: '0xf2' },
-      { pc: 7, name: 'DELEGATECALL', opcode: '0xf4' },
+      { pc: 2, name: 'CREATE', opcode: '0xf0' },
+      { pc: 3, name: 'SELFDESTRUCT', opcode: '0xff' },
+      { pc: 4, name: 'CALLCODE', opcode: '0xf2' },
+      { pc: 8, name: 'DELEGATECALL', opcode: '0xf4' },
+      { pc: 9, name: 'CREATE2', opcode: '0xf5' },
     ],
   );
   assert.equal(res.truncatedPush, null);
 });
 
-test('scanForbiddenOpcodes: does NOT false-positive on 0xff/0xf4/0xf2 inside PUSH1..PUSH32 immediate data', () => {
+test('scanForbiddenOpcodes: does NOT false-positive on 0xf0/0xf2/0xf4/0xf5/0xff inside PUSH1..PUSH32 immediate data', () => {
   const parts = [];
+  const pattern = ['f0', 'f2', 'f4', 'f5', 'ff'];
   for (let n = 1; n <= 32; n++) {
     const pushOp = (0x5f + n).toString(16).padStart(2, '0');
     let imm = '';
-    const pattern = ['ff', 'f4', 'f2'];
-    for (let k = 0; k < n; k++) imm += pattern[k % 3];
+    for (let k = 0; k < n; k++) imm += pattern[k % pattern.length];
     parts.push(pushOp + imm);
   }
   // End with STOP (0x00)
@@ -280,6 +284,92 @@ test('verifyRuntimeBytecode: exact match passes; flipping any non-immutable byte
   assert.throws(() => loadArtifact('NonExistentContract', REPO_ROOT), /cannot read Foundry artifact/);
 });
 
+test('verifyRuntimeBytecode (L1): enforces PUSH32 + length=32 + zero placeholder, AST cross-check, and fail-closed unmappable refs', () => {
+  const art = loadArtifact('PopperRegistry', REPO_ROOT);
+  const imm = {
+    FEE_SINK: '0x90f79bf6eb2c4f870365e785982e1f101e93b906',
+    MIN_COMMIT_DEPOSIT: 10n ** 15n,
+    MAX_COMMIT_DEPOSIT: 10n ** 18n,
+  };
+  const { hex: liveHex, ids } = patchPopperRegistryImmutables(art, imm);
+
+  // Matching AST cross-checked with bytecode getter trace passes
+  const withGoodAst = {
+    ...art,
+    ast: {
+      nodes: [
+        { id: Number(ids[0]), name: 'FEE_SINK', mutability: 'immutable' },
+        { id: Number(ids[1]), name: 'MIN_COMMIT_DEPOSIT', mutability: 'immutable' },
+        { id: Number(ids[2]), name: 'MAX_COMMIT_DEPOSIT', mutability: 'immutable' },
+      ],
+    },
+  };
+  assert.equal(verifyRuntimeBytecode(withGoodAst, liveHex, imm).ok, true);
+
+  // Conflicting AST (swapped MIN/MAX node IDs) fails closed on AST vs bytecode getter cross-check
+  const withSwappedAst = {
+    ...art,
+    ast: {
+      nodes: [
+        { id: Number(ids[0]), name: 'FEE_SINK', mutability: 'immutable' },
+        { id: Number(ids[2]), name: 'MIN_COMMIT_DEPOSIT', mutability: 'immutable' },
+        { id: Number(ids[1]), name: 'MAX_COMMIT_DEPOSIT', mutability: 'immutable' },
+      ],
+    },
+  };
+  const swappedRes = verifyRuntimeBytecode(withSwappedAst, liveHex, imm);
+  assert.equal(swappedRes.ok, false);
+  assert.match(swappedRes.error, /AST and bytecode getter trace disagree/);
+
+  // Invalid immutable range (length !== 32) fails closed
+  const badLenArt = {
+    deployedBytecode: {
+      object: '0x7f' + '00'.repeat(32),
+      immutableReferences: { '1': [{ start: 1, length: 20 }] },
+    },
+  };
+  assert.match(verifyRuntimeBytecode(badLenArt, '0x7f' + '11'.repeat(32), { X: 1n }).error, /expected length 32/);
+
+  // Not preceded by PUSH32 (0x7f) fails closed
+  const noPush32Art = {
+    deployedBytecode: {
+      object: '0x60' + '00'.repeat(32),
+      immutableReferences: { '1': [{ start: 1, length: 32 }] },
+    },
+  };
+  assert.match(verifyRuntimeBytecode(noPush32Art, '0x60' + '11'.repeat(32), { X: 1n }).error, /not preceded by PUSH32/);
+
+  // Non-zero placeholder byte in artifact fails closed
+  const nonZeroPlaceholderArt = {
+    deployedBytecode: {
+      object: '0x7f' + '00'.repeat(31) + '01',
+      immutableReferences: { '1': [{ start: 1, length: 32 }] },
+    },
+  };
+  assert.match(verifyRuntimeBytecode(nonZeroPlaceholderArt, '0x7f' + '00'.repeat(31) + '02', { X: 2n }).error, /non-zero artifact placeholder/);
+
+  // Opaque synthetic artifact with no AST and no Solidity getter fails closed (no silent multiset fallback!)
+  const unmappableArt = {
+    deployedBytecode: {
+      object: '0x7f' + '00'.repeat(32) + '00',
+      immutableReferences: { '99': [{ start: 1, length: 32 }] },
+    },
+  };
+  const unmappableLive = '0x7f' + '00'.repeat(31) + '2a' + '00';
+  const unmappableRes = verifyRuntimeBytecode(unmappableArt, unmappableLive, { FOO: 0x2an });
+  assert.equal(unmappableRes.ok, false);
+  assert.match(unmappableRes.error, /cannot uniquely map immutable/);
+
+  // Explicit allowSynthetic opt-in with directly named ref key still works for unit tests
+  const namedSynthArt = {
+    deployedBytecode: {
+      object: '0x7f' + '00'.repeat(32) + '00',
+      immutableReferences: { FOO: [{ start: 1, length: 32 }] },
+    },
+  };
+  assert.equal(verifyRuntimeBytecode(namedSynthArt, unmappableLive, { FOO: 0x2an }, { allowSynthetic: true }).ok, true);
+});
+
 test('verifyRuntimeBytecode: Phase-1 verifiers have zero immutables and exact 100% byte match', () => {
   for (const v of PHASE1_VERIFIERS) {
     const art = loadArtifact(v.name, REPO_ROOT);
@@ -294,19 +384,25 @@ test('verifyRuntimeBytecode: Phase-1 verifiers have zero immutables and exact 10
 
 /* ------------------------------------------------------------------ 3. Proxy / EIP-1167 / EIP-7702 unit tests */
 
-test('checkDelegationBytecode: detects EIP-1167 minimal proxies and EIP-7702 delegation designators', () => {
-  // Standard 45-byte EIP-1167 clone
+test('checkDelegationBytecode (M5): detects standard, genuine vanity zero-trimmed, and immutable-arg EIP-1167 clones plus EIP-7702', () => {
+  // Standard 45-byte EIP-1167 clone (PUSH20 = 0x73, JUMPDEST = 0x2b)
   const eip1167 = '0x363d3d373d3d3d363d73' + 'ab'.repeat(20) + '5af43d82803e903d91602b57fd5bf3';
   const r1 = checkDelegationBytecode(eip1167);
   assert.equal(r1.ok, false);
   assert.equal(r1.isEip1167, true);
   assert.equal(r1.isEip7702, false);
 
-  // Zero-trimmed vanity EIP-1167 clone (PUSH18 instead of PUSH20)
-  const vanity1167 = '0x363d3d373d3d3d363d71' + 'ab'.repeat(18) + '5af43d82803e903d91602b57fd5bf3';
+  // Genuine zero-trimmed vanity EIP-1167 clone (PUSH18 = 0x71, 2 leading zero bytes omitted -> JUMPDEST = 0x2b - 2 = 0x29)
+  const vanity1167 = '0x363d3d373d3d3d363d71' + 'ab'.repeat(18) + '5af43d82803e903d91602957fd5bf3';
   const r2 = checkDelegationBytecode(vanity1167);
   assert.equal(r2.ok, false);
   assert.equal(r2.isEip1167, true);
+
+  // Immutable-arg EIP-1167 clone (trailing immutable args appended after 5bf3)
+  const immArg1167 = eip1167 + 'deadbeef'.repeat(8);
+  const r2b = checkDelegationBytecode(immArg1167);
+  assert.equal(r2b.ok, false);
+  assert.equal(r2b.isEip1167, true);
 
   // EIP-7702 delegation designator (23 bytes: 0xef0100 + 20-byte delegate)
   const eip7702 = '0xef0100' + 'cd'.repeat(20);
@@ -321,6 +417,11 @@ test('checkDelegationBytecode: detects EIP-1167 minimal proxies and EIP-7702 del
   assert.equal(r4.ok, true);
   assert.equal(r4.isEip1167, false);
   assert.equal(r4.isEip7702, false);
+
+  // Trailing DNS dot normalization helper (M1)
+  assert.equal(normalizedHostKey('https://rpc.example.com./a'), 'rpc.example.com');
+  assert.equal(normalizedHostKey('https://RPC.EXAMPLE.COM:8443/b'), 'rpc.example.com:8443');
+  assert.equal(normalizedHostKey('https://rpc.example.com.:8443/c'), 'rpc.example.com:8443');
 });
 
 test('checkProxyStorage: rejects non-zero EIP-1967 / EIP-1822 / ERC-7201 slots, bad ReentrancyGuard status, and Ownable slot 0', () => {
@@ -499,18 +600,75 @@ test('live Anvil: SeedLocal deployment passes with 2 proxies + all 4 Phase-1 ver
     assert.equal(singleStrict.strictOk, false);
     assert.equal(singleStrict.exitCode, 1);
 
-    // (c2) Same-host two RPC URLs warn and fail under --strict
+    // (c2) Same-host two RPC URLs (including trailing DNS dot normalization, M1) warn and fail under --strict
+    const fullExpected = {
+      chain: 31337n,
+      feeSink: seed.feeSink,
+      minDeposit: 10n ** 15n,
+      maxDeposit: 10n ** 18n,
+    };
     const sameHost = await verifyDeployment({
       rpc: honestA.url + '/a',
       rpc2: honestA.url + '/b',
       registry: seed.registry,
+      ...fullExpected,
       artifactRoot: REPO_ROOT,
       strict: true,
     });
     assert.equal(sameHost.ok, true);
     assert.equal(sameHost.strictOk, false);
     assert.equal(sameHost.exitCode, 1);
+    assert.equal(sameHost.warnings.length, 1);
     assert.ok(sameHost.warnings.some((w) => /same host/.test(w)));
+
+    const trailingDotSameHost = await verifyDeployment({
+      rpc: 'https://rpc.example.com/a',
+      rpc2: 'https://rpc.example.com./b',
+      registry: seed.registry,
+      ...fullExpected,
+      artifactRoot: REPO_ROOT,
+      strict: true,
+      mkClient: (u) => new RpcClient(u.includes('/a') ? honestA.url : honestB.url),
+    });
+    assert.equal(trailingDotSameHost.ok, true);
+    assert.equal(trailingDotSameHost.strictOk, false);
+    assert.equal(trailingDotSameHost.exitCode, 1);
+    assert.ok(trailingDotSameHost.warnings.some((w) => /same host/.test(w)));
+
+    // (c3) M2: omitting any of --chain, --fee-sink, --min-deposit, or --max-deposit warns and fails --strict
+    for (const [omitKey, flagRe] of [
+      ['chain', /--chain not supplied/],
+      ['feeSink', /--fee-sink not supplied/],
+      ['minDeposit', /--min-deposit not supplied/],
+      ['maxDeposit', /--max-deposit not supplied/],
+    ]) {
+      const partial = { ...fullExpected };
+      delete partial[omitKey];
+      const rDefault = await verifyDeployment({
+        rpc: honestA.url,
+        rpc2: honestB.url,
+        registry: seed.registry,
+        ...partial,
+        artifactRoot: REPO_ROOT,
+        strict: false,
+      });
+      assert.equal(rDefault.ok, true, `omitting ${omitKey} should still pass in default mode`);
+      assert.equal(rDefault.strictOk, false);
+      assert.equal(rDefault.exitCode, 0);
+      assert.ok(rDefault.warnings.some((w) => flagRe.test(w)), `expected warning for omitted ${omitKey}`);
+
+      const rStrict = await verifyDeployment({
+        rpc: honestA.url,
+        rpc2: honestB.url,
+        registry: seed.registry,
+        ...partial,
+        artifactRoot: REPO_ROOT,
+        strict: true,
+      });
+      assert.equal(rStrict.ok, true);
+      assert.equal(rStrict.strictOk, false);
+      assert.equal(rStrict.exitCode, 1, `omitting ${omitKey} MUST fail under --strict`);
+    }
 
     // (d) Adversarial mutation 1: flip 1 bytecode byte on proxy 2 (RPC disagreement on registry code)
     const flipByteMut = (r, resp) => {
@@ -680,6 +838,27 @@ test('live Anvil: SeedLocal deployment passes with 2 proxies + all 4 Phase-1 ver
     const cWrongSinkArg = rWrongSinkArg.checks.find((c) => c.id === 'constants_and_immutables');
     assert.equal(cWrongSinkArg.ok, false);
     assert.match(cWrongSinkArg.detail, /FEE_SINK:.*expected --fee-sink/);
+
+    // (m) I1: checkProxyStorage still runs and reports non-zero proxy slots even when checkDelegationBytecode fails
+    const delegatedAndProxySlot = await startProxy(anvilUrl, (r, resp) => {
+      if (r.method === 'eth_getCode' && String(r.params[0]).toLowerCase() === seed.registry.toLowerCase()) {
+        resp.result = '0xef0100' + 'cd'.repeat(20);
+      }
+      if (r.method === 'eth_getStorageAt' && String(r.params[1]).toLowerCase() === PROXY_SLOTS.EIP1967_IMPLEMENTATION) {
+        resp.result = '0x' + '0'.repeat(24) + 'de'.repeat(20);
+      }
+    });
+    proxies.push(delegatedAndProxySlot);
+    const rCombined = await verifyDeployment({
+      rpc: delegatedAndProxySlot.url,
+      registry: seed.registry,
+      artifactRoot: REPO_ROOT,
+    });
+    assert.equal(rCombined.ok, false);
+    const cCombined = rCombined.checks.find((c) => c.id === 'proxy_and_delegation');
+    assert.equal(cCombined.ok, false);
+    assert.match(cCombined.detail, /EIP-7702/);
+    assert.match(cCombined.detail, /EIP1967_IMPLEMENTATION.*non-zero/);
   } finally {
     await Promise.all(proxies.map((p) => p.close().catch(() => {})));
     if (anvil.exitCode === null) {
