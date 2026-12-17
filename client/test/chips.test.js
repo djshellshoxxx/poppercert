@@ -275,7 +275,7 @@ test('L3: no flag chip in views.js and no severity mapping in badge.js carries a
   const badge = readFileSync(new URL('../js/badge.js', import.meta.url), 'utf8');
   // chips with a LITERAL red / amber / info level are allowed only for things that are not assess flags
   const literal = [...views.matchAll(/\bchip\(\s*'([^']+)'\s*,\s*'(red|amber|info)'\s*\)/g)].map((m) => m[1]);
-  const notFlags = ['BROKEN', 'ERROR', 'NO CHECKSUM - compare every character with your wallet', 'MISMATCH', 'CHECK FAILED'];
+  const notFlags = ['BROKEN', 'ERROR', 'NO CHECKSUM - compare every character with your wallet', 'MISMATCH', 'CHECK FAILED', 'RPC DISAGREE'];
   assert.deepEqual(literal.filter((t) => !notFlags.includes(t)), [], 'a flag chip must be built with flagChip(code, text)');
   assert.ok(!/\b1000n\b/.test(views) && !/\b1000n\b/.test(badge), 'the 10% drawdown threshold lives in assess.js only');
   assert.match(badge, /import \{[^}]*\bBADGE_LEVEL\b[^}]*\bseverityOf\b[^}]*\} from '\.\/assess\.js'/, 'the badge maps severities with the shared helpers');

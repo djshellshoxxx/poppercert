@@ -7,7 +7,7 @@ traffic is JSON-RPC reads to the URLs you type in, plus one same-origin fetch of
 The client **never sends a transaction** and has no wallet code. The "How to hunt" panel computes the blinded proof
 digest and the commitment hash **locally** (your proof and salt are never sent to an RPC) and prints `cast send`
 commands; you sign with your own tools. It never reads event logs and never follows or
-renders a bond's `uri` (that field exists only in the `BondCreated` event, not in storage); `specHash` is displayed
+renders a bond's `uri` (that field exists only in the `BondMetadata` event, not in storage); `specHash` is displayed
 as one more field and bonds are never grouped by it.
 
 ## Run it

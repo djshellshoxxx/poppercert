@@ -81,9 +81,10 @@ export function effectiveRisk(entry) {
  */
 export function effectiveClaimMeta(entry) {
   const fixed = entry ? phase1Verifier(entry.codehash) : null;
+  const kindNeedsPublicData = !fixed && !!(entry && entry.claimKind === 'signedRelease');
   return {
     claimClass: (fixed && fixed.claimClass) || (entry && entry.claimClass) || null,
-    needsPublicData: !!(fixed && fixed.needsPublicData) || !!(entry && entry.needsPublicData),
+    needsPublicData: !!(fixed && fixed.needsPublicData) || kindNeedsPublicData || !!(entry && entry.needsPublicData),
   };
 }
 

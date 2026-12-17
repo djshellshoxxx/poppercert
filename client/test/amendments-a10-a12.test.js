@@ -19,12 +19,15 @@ import { parseTiers, TiersError, CLAIM_CLASSES, CLAIM_CLASS_LABELS, effectiveCla
 import { assessBond, assessRegistry, FLAGS } from '../js/assess.js';
 import { badgeFor, loadBadgeView } from '../js/badge.js';
 import { RegistryReader, hashCode } from '../js/registry.js';
-import { Sources, SourceDisagreement, infoDigest } from '../js/sources.js';
+import { RpcError } from '../js/rpc.js';
+import { AbiError } from '../js/abi.js';
+import { Sources, SourceDisagreement, infoDigest, hostKey } from '../js/sources.js';
 import {
   COMMIT_BACKUP_WARNING, buildCommitBackup, parseCommitLookupInput, classifyCommitStatus,
   proofDigestOf, commitHashLocal,
 } from '../js/commit.js';
 import { renderList, renderDetail, renderHunt, decorate, HUNT_PROTECTION_TEXT } from '../js/views.js';
+import { downloadJson } from '../js/dom.js';
 import { utf8ToBytes, bytesToHex } from '../js/bytes.js';
 import { toChecksumAddress } from '../js/address.js';
 import { fakeNode, word, strWord, REG, VAULT, VERIFIER, ASSET } from './helpers/fake-node.js';
@@ -633,3 +636,348 @@ test('SPEC 8.2: Check-commit UI renders MATURING, REVEALABLE, and REFUNDABLE pha
   assert.match(refundableVerifier, /verifier code changed/);
   assert.match(refundableVerifier, /resolveCommit\(uint256,address,bytes32\)/);
 });
+
+/* ------------------------------------------------------------------ Audit Regression Tests: H3, H4, M1, M3, L4, I2 */
+
+test('Audit H3: Sources.commitHashOnChain and getCommit use allSettled, flag value-vs-revert/AbiError RED, stay non-RED on transient, and reject when already RED', async () => {
+  const hash = '0x' + '55'.repeat(32);
+  const rec = { bondId: 2n, deposit: 10n ** 16n, committedAt: 1000n };
+
+  const mkReader = (url, overrides) => {
+    const r = reader({ url });
+    Object.assign(r, overrides);
+    return r;
+  };
+
+  for (const [method, invoke, code] of [
+    ['commitHashOnChain', (s) => s.commitHashOnChain(1n, HUNTER.toLowerCase(), H1, SALT), 'COMMIT_DISAGREE'],
+    ['getCommit', (s) => s.getCommit(HUNTER.toLowerCase(), hash), 'COMMIT_RECORD_DISAGREE'],
+  ]) {
+    const goodValue = method === 'commitHashOnChain' ? hash : rec;
+
+    // 1. Value vs RpcError('revert') -> RED SourceDisagreement
+    const sRev = new Sources([
+      mkReader('https://a.example', { [method]: async () => goodValue }),
+      mkReader('https://b.example', { [method]: async () => { throw new RpcError('revert', 'execution reverted', '0x'); } }),
+    ]);
+    await sRev.connect();
+    await assert.rejects(invoke(sRev), SourceDisagreement, `${method}: value vs revert`);
+    assert.equal(sRev.agreement.level, 'red', `${method}: value vs revert turns RED`);
+    assert.equal(sRev.agreement.code, code);
+    // Already RED -> immediately throws SourceDisagreement without calling endpoints again
+    let calledAfterRed = false;
+    sRev.active[0][method] = async () => { calledAfterRed = true; return goodValue; };
+    sRev.active[1][method] = async () => { calledAfterRed = true; return goodValue; };
+    await assert.rejects(invoke(sRev), SourceDisagreement, `${method}: stays RED`);
+    assert.equal(calledAfterRed, false, `${method}: already-RED guard short-circuits`);
+
+    // 2. Value vs AbiError -> RED SourceDisagreement
+    const sAbi = new Sources([
+      mkReader('https://a.example', { [method]: async () => goodValue }),
+      mkReader('https://b.example', { [method]: async () => { throw new AbiError('short', 'truncated'); } }),
+    ]);
+    await sAbi.connect();
+    await assert.rejects(invoke(sAbi), SourceDisagreement, `${method}: value vs AbiError`);
+    assert.equal(sAbi.agreement.level, 'red');
+    assert.equal(sAbi.agreement.code, code);
+
+    // 3. RpcError('revert') vs AbiError -> RED SourceDisagreement
+    const sRevAbi = new Sources([
+      mkReader('https://a.example', { [method]: async () => { throw new RpcError('revert', 'execution reverted', '0x'); } }),
+      mkReader('https://b.example', { [method]: async () => { throw new AbiError('short', 'truncated'); } }),
+    ]);
+    await sRevAbi.connect();
+    await assert.rejects(invoke(sRevAbi), SourceDisagreement, `${method}: revert vs AbiError`);
+    assert.equal(sRevAbi.agreement.level, 'red');
+    assert.equal(sRevAbi.agreement.code, code);
+
+    // 4. Value vs transient RpcError ('network' / 'timeout' / 'rpc') -> throws transient, stays non-RED
+    for (const kind of ['network', 'timeout', 'rpc']) {
+      const sTr = new Sources([
+        mkReader('https://a.example', { [method]: async () => goodValue }),
+        mkReader('https://b.example', { [method]: async () => { throw new RpcError(kind, 'transient ' + kind); } }),
+      ]);
+      await sTr.connect();
+      await assert.rejects(invoke(sTr), (e) => e instanceof RpcError && e.kind === kind && !(e instanceof SourceDisagreement), `${method}: transient ${kind}`);
+      assert.equal(sTr.agreement.level, 'ok', `${method}: transient ${kind} does not turn RED`);
+    }
+
+    // 5. Both endpoints revert -> throws RpcError('revert'), stays non-RED
+    const sBothRev = new Sources([
+      mkReader('https://a.example', { [method]: async () => { throw new RpcError('revert', 'reverted', '0x'); } }),
+      mkReader('https://b.example', { [method]: async () => { throw new RpcError('revert', 'reverted', '0x'); } }),
+    ]);
+    await sBothRev.connect();
+    await assert.rejects(invoke(sBothRev), (e) => e instanceof RpcError && e.kind === 'revert' && !(e instanceof SourceDisagreement), `${method}: both revert`);
+    assert.equal(sBothRev.agreement.level, 'ok', `${method}: both reverting is not a disagreement`);
+  }
+});
+
+test('Audit H3: renderHunt crossCheck & checkCommit call onDisagreement and render red RPC DISAGREE banner; app.js wires onDisagreement -> renderStatus', async () => {
+  const appSrc = readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
+  assert.match(appSrc, /onDisagreement\s*:\s*\(\)\s*=>\s*\{[\s\S]*?renderStatus\(\)/, 'app.js wires onDisagreement to renderStatus()');
+
+  const hash = '0x' + '55'.repeat(32);
+  let disagreeCalls = 0;
+  const disagreeReader = {
+    commitHashOnChain: async () => { throw new SourceDisagreement('commit hashes differ', { level: 'red', code: 'COMMIT_DISAGREE' }); },
+    getCommit: async () => { throw new SourceDisagreement('commit records differ', { level: 'red', code: 'COMMIT_RECORD_DISAGREE' }); },
+  };
+
+  await withFakeDom(async () => {
+    const root = renderHunt({
+      reader: disagreeReader,
+      settings: { chainId: 31337n, registry: REG },
+      info: { commitMaturity: 600n, revealWindow: 86400n, block: { timestamp: 20_000n } },
+      regAssess: { known: true, entry: null, flags: [] },
+      onDisagreement: () => { disagreeCalls++; },
+    });
+    const byId = (id) => findAll(root, (n) => n.attrs.id === id)[0];
+
+    // 1. crossCheck throws SourceDisagreement -> calls onDisagreement, renders banner-red + chip-red "RPC DISAGREE"
+    byId('h-bond').value = '1';
+    byId('h-hunter').value = HUNTER;
+    byId('h-proof').value = PROOF;
+    byId('h-salt').value = SALT;
+    const crossBtn = findAll(root, (n) => n.tag === 'button' && n.text === 'Compute and cross-check with registry')[0];
+    await crossBtn.listeners.click[0]();
+    assert.equal(disagreeCalls, 1, 'crossCheck calls onDisagreement');
+    const hOut = byId('h-out');
+    assert.ok(findAll(hOut, (n) => (n.attrs.class || '').includes('banner-red')).length >= 1, 'crossCheck renders banner-red');
+    assert.ok(findAll(hOut, (n) => (n.attrs.class || '').includes('chip-red') && n.text === 'RPC DISAGREE').length === 1, 'crossCheck renders red RPC DISAGREE chip');
+    assert.doesNotMatch(textOf(hOut), /CHECK FAILED/);
+
+    // 2. checkCommit throws SourceDisagreement -> calls onDisagreement, renders banner-red + chip-red "RPC DISAGREE"
+    byId('hc-hunter').value = HUNTER;
+    byId('hc-hash').value = hash;
+    await fire(findAll(root, (n) => n.attrs.class === 'commit-check-form')[0], 'submit');
+    assert.equal(disagreeCalls, 2, 'checkCommit calls onDisagreement');
+    const hcOut = byId('hc-out');
+    assert.ok(findAll(hcOut, (n) => (n.attrs.class || '').includes('banner-red')).length >= 1, 'checkCommit renders banner-red');
+    assert.ok(findAll(hcOut, (n) => (n.attrs.class || '').includes('chip-red') && n.text === 'RPC DISAGREE').length === 1, 'checkCommit renders red RPC DISAGREE chip');
+    assert.doesNotMatch(textOf(hcOut), /CHECK FAILED/);
+  });
+});
+
+test('Audit H4: checkCommit fails closed on missing bond or verifierCode, reloads incomplete preset.view, and flags unchecked critical parts', async () => {
+  const hash = '0x' + '88'.repeat(32);
+  const committedAt = 10_000n;
+  const pastDeadline = committedAt + 600n + 86400n + 100n; // would wrongly classify FORFEITABLE if bond/verifierCode missing
+
+  // 1. loadBonds returns bond: null -> fail closed (amber retry banner + raw commit fields, NO FORFEITABLE / resolveCommit)
+  for (const [label, returnedView] of [
+    ['bond null', { id: 7n, bond: null, verifierCode: { hash: H1, size: 10 } }],
+    ['verifierCode null', { id: 7n, bond: { closedAt: 0n, verifierCodehash: H1 }, verifierCode: null }],
+  ]) {
+    await withFakeDom(async () => {
+      const root = renderHunt({
+        reader: {
+          getCommit: async () => ({ bondId: 7n, deposit: 10n ** 16n, committedAt }),
+          loadBonds: async () => [returnedView],
+        },
+        settings: { chainId: 31337n, registry: REG },
+        info: { commitMaturity: 600n, revealWindow: 86400n, block: { timestamp: pastDeadline } },
+        regAssess: { known: true, entry: null, flags: [] },
+      });
+      const byId = (id) => findAll(root, (n) => n.attrs.id === id)[0];
+      byId('hc-hunter').value = HUNTER;
+      byId('hc-hash').value = hash;
+      await fire(findAll(root, (n) => n.attrs.class === 'commit-check-form')[0], 'submit');
+      const hcOut = byId('hc-out');
+      const txt = textOf(hcOut);
+      assert.match(txt, /Cannot verify commit status: bond state or verifier code could not be read \(transient RPC error\); retry before acting\./, label);
+      assert.ok(findAll(hcOut, (n) => (n.attrs.class || '').includes('banner-amber')).length >= 1, label);
+      assert.match(txt, /#7/, `${label}: raw bondId shown`);
+      assert.match(txt, /0\.01 \(native token\) \(raw 10000000000000000 wei\)/, `${label}: raw deposit shown`);
+      assert.match(txt, /10000/, `${label}: raw committedAt shown`);
+      assert.doesNotMatch(txt, /FORFEITABLE|REVEALABLE|MATURING|REFUNDABLE|resolveCommit/, `${label}: must not misclassify`);
+    });
+  }
+
+  // 2. preset.view with verifierCode: null MUST trigger loadBonds reload (not blindly trust preset.view)
+  await withFakeDom(async () => {
+    let reloadedIds = null;
+    const root = renderHunt(
+      {
+        reader: {
+          getCommit: async () => ({ bondId: 7n, deposit: 10n ** 16n, committedAt }),
+          loadBonds: async (ids) => {
+            reloadedIds = ids;
+            // Fresh read reveals verifier code changed -> REFUNDABLE!
+            return [{ id: 7n, bond: { closedAt: 0n, verifierCodehash: H1 }, verifierCode: { hash: H2, size: 10 }, unchecked: [] }];
+          },
+        },
+        settings: { chainId: 31337n, registry: REG },
+        info: { commitMaturity: 600n, revealWindow: 86400n, block: { timestamp: pastDeadline } },
+        regAssess: { known: true, entry: null, flags: [] },
+      },
+      { view: { id: 7n, bond: { closedAt: 0n, verifierCodehash: H1 }, verifierCode: null } },
+    );
+    const byId = (id) => findAll(root, (n) => n.attrs.id === id)[0];
+    byId('hc-hunter').value = HUNTER;
+    byId('hc-hash').value = hash;
+    await fire(findAll(root, (n) => n.attrs.class === 'commit-check-form')[0], 'submit');
+    assert.deepEqual(reloadedIds, [7n], 'incomplete preset.view forces fresh loadBonds');
+    const txt = textOf(byId('hc-out'));
+    assert.match(txt, /REFUNDABLE/, 'fresh loadBonds detects changed verifier -> REFUNDABLE instead of FORFEITABLE');
+  });
+
+  // 3. loadedView with unchecked: ['bond'] or ['verifierCode'] displays amber NOT FULLY CROSS-CHECKED warning banner
+  for (const part of ['bond', 'verifierCode']) {
+    await withFakeDom(async () => {
+      let retried = false;
+      const root = renderHunt(
+        {
+          reader: {
+            getCommit: async () => ({ bondId: 7n, deposit: 10n ** 16n, committedAt }),
+            loadBonds: async () => {
+              retried = true;
+              return [{ id: 7n, bond: { closedAt: 0n, verifierCodehash: H1 }, verifierCode: { hash: H1, size: 10 }, unchecked: [part] }];
+            },
+          },
+          settings: { chainId: 31337n, registry: REG },
+          info: { commitMaturity: 600n, revealWindow: 86400n, block: { timestamp: committedAt + 700n } },
+          regAssess: { known: true, entry: null, flags: [] },
+        },
+        { view: { id: 7n, bond: { closedAt: 0n, verifierCodehash: H1 }, verifierCode: { hash: H1, size: 10 }, unchecked: [part] } },
+      );
+      const byId = (id) => findAll(root, (n) => n.attrs.id === id)[0];
+      byId('hc-hunter').value = HUNTER;
+      byId('hc-hash').value = hash;
+      await fire(findAll(root, (n) => n.attrs.class === 'commit-check-form')[0], 'submit');
+      assert.equal(retried, true, `${part}: unchecked preset.view retries loadBonds`);
+      const hcOut = byId('hc-out');
+      const txt = textOf(hcOut);
+      assert.match(txt, /NOT FULLY CROSS-CHECKED/, part);
+      assert.match(txt, new RegExp(part), part);
+      assert.match(txt, /REVEALABLE/, `${part}: status still shown alongside warning`);
+      assert.ok(findAll(hcOut, (n) => (n.attrs.class || '').includes('banner-amber')).length >= 1, part);
+    });
+  }
+});
+
+test('Audit M1: hostKey normalises trailing DNS dots and preserves IPv6 brackets', () => {
+  assert.equal(hostKey('https://rpc.example.com/a'), hostKey('https://rpc.example.com./b'));
+  assert.equal(hostKey('https://rpc.example.com:8443/a'), hostKey('https://rpc.example.com.:8443/b'));
+  assert.equal(hostKey('http://[::1]:8545/rpc'), '[::1]:8545');
+  assert.equal(hostKey('http://[::1]/rpc'), '[::1]');
+});
+
+test('Audit M3: renderDetail handles hostile slashFeeBps/trancheBps without throwing and handles 0% hunter share without +0%', async () => {
+  await withFakeDom(async () => {
+    const codeHash = hashCode('0x60016000').hash;
+    const tiers = parseTiers({
+      version: 1,
+      registries: [],
+      verifiers: [{ name: 'V', codehash: codeHash, source: 's', audited: false }],
+      vaults: [{ name: 'Vault', chainId: 31337, address: VAULT, source: 's', audited: false }],
+    });
+    const renderHostile = async (slashFeeBps, trancheBps) => {
+      const rd = reader({ bondOverrides: { verifierCodehash: codeHash, trancheBps } });
+      const info = { ...(await rd.connect()), slashFeeBps };
+      const [v] = await rd.loadBonds([1n]);
+      const regAssess = assessRegistry(tiers, { chainId: 31337n, address: REG, code: info.registryCode });
+      const ctx = { reader: rd, info, settings: { chainId: 31337n, registry: REG }, tiers, regAssess };
+      decorate(ctx, [v]);
+      return renderDetail(ctx, v);
+    };
+
+    // Hostile bps (> 10000 or sum > 10000 or negative): MUST NOT throw; preserves red UNKNOWN REGISTRY banner
+    for (const [fee, tranche] of [[12000n, 0n], [9000n, 2000n], [-1n, 0n]]) {
+      const dom = await renderHostile(fee, tranche);
+      const txt = textOf(dom);
+      assert.match(txt, /unavailable \(invalid fee\/tranche bps\)/, `fee=${fee}, tranche=${tranche}`);
+      assert.ok(findAll(dom, (n) => (n.attrs.class || '').includes('banner-red')).length >= 1, 'preserves red banners on page');
+    }
+
+    // 0% hunter share (fee + tranche == 10000n -> depthMultiplierBps === null): must NOT print "+0%"
+    for (const [fee, tranche] of [[300n, 9700n], [10000n, 0n]]) {
+      const dom = await renderHostile(fee, tranche);
+      const txt = textOf(dom);
+      assert.match(txt, /0% hunter share \(fee \+ tranche = 100%\)/, `fee=${fee}, tranche=${tranche}`);
+      assert.doesNotMatch(txt, /\+0%/, `fee=${fee}, tranche=${tranche}: no misleading +0%`);
+    }
+  });
+});
+
+test('Audit L4 + I2 + README: 60s revokeObjectURL timer, proof autocomplete=off, probeCmd hex validation, prototype-safe claimClass, forked signedRelease needsPublicData, BondMetadata doc', async () => {
+  // L4: downloadJson schedules URL.revokeObjectURL after 60_000 ms (and calls .unref())
+  await withFakeDom(async () => {
+    let scheduledMs = null;
+    let unrefCalled = false;
+    const origSetTimeout = globalThis.setTimeout;
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    globalThis.setTimeout = (fn, ms) => {
+      scheduledMs = ms;
+      return { unref: () => { unrefCalled = true; } };
+    };
+    URL.createObjectURL = () => 'blob:mock-url';
+    URL.revokeObjectURL = () => {};
+    try {
+      downloadJson('test.json', { a: 1 });
+      assert.equal(scheduledMs, 60_000, 'revokeObjectURL delay must be 60_000 ms');
+      assert.equal(unrefCalled, true, 'timer must be unref()ed');
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+    }
+  });
+
+  // L4/I2: views.js h-proof autocomplete="off" and probeCmd rejects non-hex claimParams
+  await withFakeDom(async () => {
+    const root = renderHunt(
+      {
+        reader: {},
+        settings: { chainId: 31337n, registry: REG },
+        info: { commitMaturity: 600n, revealWindow: 86400n },
+        regAssess: { known: true, entry: null, flags: [] },
+      },
+      { verifier: VERIFIER, claimParams: '0x12; rm -rf /' },
+    );
+    const proofEl = findAll(root, (n) => n.attrs.id === 'h-proof')[0];
+    assert.equal(proofEl.attrs.autocomplete, 'off', 'h-proof textarea must have autocomplete=off');
+    const txt = textOf(root);
+    assert.match(txt, /"isFalsified\(bytes,bytes\)\(bool\)" <claimParamsHex> <dummyProofHex>/, 'non-hex claimParams falls back to placeholder');
+    assert.doesNotMatch(txt, /rm -rf/, 'injected non-hex claimParams must never appear in probeCmd');
+  });
+
+  // I2: prototype property name on raw claimClass cannot resolve Object.prototype.constructor
+  await withFakeDom(async () => {
+    const codeHash = hashCode('0x60016000').hash;
+    const rd = reader({ bondOverrides: { verifierCodehash: codeHash } });
+    const info = await rd.connect();
+    const [v] = await rd.loadBonds([1n]);
+    const tiers = parseTiers({ version: 1, registries: [], verifiers: [], vaults: [] });
+    const ctx = { reader: rd, info, settings: { chainId: 31337n, registry: REG }, tiers, regAssess: { known: true, entry: null, flags: [] } };
+    decorate(ctx, [v]);
+    // Simulate raw unparsed verifier entry carrying prototype key 'constructor'
+    v.assess.verifier = { known: true, entry: { name: 'Raw', codehash: codeHash, audited: false, claimClass: 'constructor', needsPublicData: false } };
+    const txt = textOf(renderDetail(ctx, v));
+    assert.match(txt, /Claim class Class constructor/);
+    assert.doesNotMatch(txt, /function Object/);
+  });
+
+  // I2: effectiveClaimMeta defaults needsPublicData=true for forked signedRelease verifiers, while Phase-1 stays authoritative
+  assert.deepEqual(
+    effectiveClaimMeta({ codehash: H2, claimKind: 'signedRelease', needsPublicData: false }),
+    { claimClass: null, needsPublicData: true },
+    'forked signedRelease verifier defaults needsPublicData: true',
+  );
+  assert.deepEqual(
+    effectiveClaimMeta({ codehash: H2, claimKind: 'signedRelease', claimClass: 'A' }),
+    { claimClass: 'A', needsPublicData: true },
+  );
+  assert.deepEqual(
+    effectiveClaimMeta({ codehash: shippedHash('CanaryPreimageFalsifier'), claimKind: 'signedRelease' }),
+    { claimClass: 'A', needsPublicData: false },
+    'Phase-1 codehash stays authoritative over tampered claimKind',
+  );
+
+  // Doc fix: README references BondMetadata (not BondCreated) for uri
+  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+  assert.match(readme, /BondMetadata/);
+  assert.doesNotMatch(readme, /BondCreated/);
+});
+

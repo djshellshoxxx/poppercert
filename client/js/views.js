@@ -12,11 +12,12 @@ import { assessBond, severityOf, drawdownLevel } from './assess.js';
 import { effectiveRisk, effectiveClaimMeta, CLAIM_CLASS_LABELS } from './tiers.js';
 import { STATE, stateName, BPS, DEFAULT_SLASH_FEE_BPS, computeHunterPayout, unbondingTierNote } from './metrics.js';
 import { describeFailure } from './registry.js';
+import { SourceDisagreement } from './sources.js';
 import {
   commitHashLocal, proofDigestOf, parseHuntInput, crossCheckVector, COMMIT_DOMAIN_HASH,
   buildCommitBackup, parseCommitLookupInput, classifyCommitStatus,
 } from './commit.js';
-import { bytesToHex } from './bytes.js';
+import { bytesToHex, isHex } from './bytes.js';
 import { amountText, capitalDaysText, tierName } from './display.js';
 import { claimCaveat } from './claims.js';
 
@@ -260,7 +261,10 @@ function verifierSection(ctx, view) {
   }
   const meta = code && code.size > 0 ? effectiveClaimMeta({ ...(a.verifier.entry || {}), codehash: code.hash }) : { claimClass: null, needsPublicData: false };
   if (meta.claimClass) {
-    add('Claim class', CLAIM_CLASS_LABELS[meta.claimClass] || ('Class ' + meta.claimClass));
+    const clsLabel = Object.prototype.hasOwnProperty.call(CLAIM_CLASS_LABELS, meta.claimClass)
+      ? CLAIM_CLASS_LABELS[meta.claimClass]
+      : 'Class ' + sanitizeText(String(meta.claimClass), 20);
+    add('Claim class', clsLabel);
   } else if (code && code.size > 0) {
     add('Claim class', 'unclassified (not listed in tiers.json)');
   }
@@ -328,14 +332,19 @@ export function renderDetail(ctx, view) {
     const slashFeeBps = ctx.info && ctx.info.slashFeeBps !== undefined ? ctx.info.slashFeeBps : DEFAULT_SLASH_FEE_BPS;
     if (slashFeeBps === null) {
       add('Hunter net payout now', 'unavailable (SLASH_FEE_BPS could not be read from the registry)');
+    } else if (typeof slashFeeBps !== 'bigint' || typeof b.trancheBps !== 'bigint' || slashFeeBps < 0n || b.trancheBps < 0n || slashFeeBps + b.trancheBps > BPS) {
+      add('Hunter net payout now', el('span', { class: 'banner banner-amber', text: 'unavailable (invalid fee/tranche bps)' }));
     } else {
       const p = computeHunterPayout(view.slashable.assets, slashFeeBps, b.trancheBps);
       const breakdown = `Hunter net share: ${formatPercent(p.hunterBps, BPS)} (${formatPercent(slashFeeBps, BPS)} sink fee: ${amount(view, p.fee)}, ${formatPercent(b.trancheBps, BPS)} burned tranche: ${amount(view, p.tranche)})`;
-      const extraDepthBps = p.depthMultiplierBps !== null && p.depthMultiplierBps > BPS ? p.depthMultiplierBps - BPS : 0n;
       const baseShareBps = BPS - slashFeeBps;
-      const tradeoff = b.trancheBps > 0n
-        ? `Deterrence trade-off: the ${formatPercent(b.trancheBps, BPS)} burned tranche raises self-slash cost, but lowers hunter net share from ${formatPercent(baseShareBps, BPS)} to ${formatPercent(p.hunterBps, BPS)} and raises required bond depth by +${formatPercent(extraDepthBps, BPS)} to offer hunters the same net payout.`
-        : null;
+      let tradeoff = null;
+      if (p.depthMultiplierBps === null) {
+        tradeoff = '0% hunter share (fee + tranche = 100%): a slash leaves no net payout for a hunter.';
+      } else if (b.trancheBps > 0n) {
+        const extraDepthBps = p.depthMultiplierBps > BPS ? p.depthMultiplierBps - BPS : 0n;
+        tradeoff = `Deterrence trade-off: the ${formatPercent(b.trancheBps, BPS)} burned tranche raises self-slash cost, but lowers hunter net share from ${formatPercent(baseShareBps, BPS)} to ${formatPercent(p.hunterBps, BPS)} and raises required bond depth by +${formatPercent(extraDepthBps, BPS)} to offer hunters the same net payout.`;
+      }
       add(
         'Hunter net payout now',
         amount(view, p.hunter) + ' (before gas and vault exit haircut)',
@@ -404,12 +413,13 @@ export function renderHunt(ctx, preset = {}) {
   const f = {
     bond: el('input', { id: 'h-bond', type: 'text', inputmode: 'numeric', autocomplete: 'off', value: preset.bondId ? String(preset.bondId) : '' }),
     hunter: el('input', { id: 'h-hunter', type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: '0x... your hunting address (checksummed)' }),
-    proof: el('textarea', { id: 'h-proof', rows: 3, spellcheck: 'false', placeholder: 'the proof exactly as the verifier expects it' }),
+    proof: el('textarea', { id: 'h-proof', rows: 3, autocomplete: 'off', spellcheck: 'false', placeholder: 'the proof exactly as the verifier expects it' }),
     fmt: el('select', { id: 'h-fmt' }, el('option', { value: 'utf8', text: 'proof is UTF-8 text' }), el('option', { value: 'hex', text: 'proof is 0x hex bytes' })),
     salt: el('input', { id: 'h-salt', type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: '0x + 64 hex chars (keep secret)' }),
   };
   const out = el('div', { id: 'h-out', role: 'status', 'aria-live': 'polite' });
   const reg = toChecksumAddress(ctx.settings.registry);
+  const isDisagreement = (e) => e instanceof SourceDisagreement || !!(e && e.name === 'SourceDisagreement');
 
   const compute = async (crossCheck) => {
     out.replaceChildren();
@@ -453,7 +463,12 @@ export function renderHunt(ctx, preset = {}) {
             ? el('div', {}, chip('MATCH', 'ok'), ' registry.commitHashOf returned the same hash as this page for a throwaway test vector (random salt and random proof, same chain, registry, bond and hunter), so the formula, registry address and chain id agree. Your real proof, salt and digest were not sent to the RPC.')
             : el('div', {}, chip('MISMATCH', 'red'), ' the registry returned ' + onChain + ' for a throwaway test vector where this page computed ' + tLocal + '. Do NOT commit; the RPC, registry address or chain id is wrong.'));
         } catch (e) {
-          lines.push(el('div', {}, chip('CHECK FAILED', 'amber'), ' ' + describeFailure(e)));
+          if (isDisagreement(e)) {
+            if (typeof ctx.onDisagreement === 'function') ctx.onDisagreement();
+            lines.push(el('div', { class: 'banner banner-red', role: 'alert' }, chip('RPC DISAGREE', 'red'), ' ' + describeFailure(e) + ' Do NOT commit; your RPC endpoints disagree.'));
+          } else {
+            lines.push(el('div', {}, chip('CHECK FAILED', 'amber'), ' ' + describeFailure(e)));
+          }
         }
       }
       const dep = preset.deposit !== undefined ? ' --value ' + preset.deposit + ' (wei: exactly the bond\'s commitDepositWei)' : ' --value <exactly the bond\'s commitDepositWei>';
@@ -500,23 +515,48 @@ export function renderHunt(ctx, preset = {}) {
     }
     try {
       const commit = await ctx.reader.getCommit(lk.hunter, lk.commitHash);
-      let bond = null;
-      let verifierChanged = false;
-      if (commit && commit.committedAt > 0n) {
-        if (preset.view && preset.view.bond && preset.view.id === commit.bondId) {
-          bond = preset.view.bond;
-          verifierChanged = !!(preset.view.verifierCode && preset.view.verifierCode.hash !== String(bond.verifierCodehash).toLowerCase());
-        } else if (typeof ctx.reader.loadBonds === 'function') {
-          const [v] = await ctx.reader.loadBonds([commit.bondId]);
-          if (v && v.bond) {
-            bond = v.bond;
-            verifierChanged = !!(v.verifierCode && v.verifierCode.hash !== String(bond.verifierCodehash).toLowerCase());
-          }
-        }
-      }
+      const hunterEcho = el('div', { class: 'hunter-echo' },
+        el('strong', { text: 'Hunter address (checksummed): ' }), el('code', { text: lk.hunterChecksum }), ' ',
+        lk.unchecksummed ? chip('NO CHECKSUM - compare every character with your wallet', 'amber') : chip('CHECKSUM OK', 'ok'));
       const nowSeconds = ctx.info.block && typeof ctx.info.block.timestamp === 'bigint'
         ? ctx.info.block.timestamp
         : BigInt(Math.floor(Date.now() / 1000));
+
+      let loadedView = null;
+      if (commit && commit.committedAt > 0n) {
+        // Only reuse preset.view when BOTH bond state and verifierCode are present (and cross-checked); otherwise reload from chain (H4).
+        const presetComplete = !!(preset.view && preset.view.id === commit.bondId && preset.view.bond && preset.view.verifierCode);
+        const presetUnchecked = presetComplete && Array.isArray(preset.view.unchecked)
+          && preset.view.unchecked.some((k) => k === 'bond' || k === 'verifierCode');
+        if (presetComplete && !presetUnchecked) {
+          loadedView = preset.view;
+        } else if (typeof ctx.reader.loadBonds === 'function') {
+          const [v] = await ctx.reader.loadBonds([commit.bondId]);
+          loadedView = v || null;
+        } else if (presetComplete) {
+          loadedView = preset.view;
+        }
+        const bond = loadedView && loadedView.bond ? loadedView.bond : null;
+        const verifierCode = loadedView && loadedView.verifierCode ? loadedView.verifierCode : null;
+        // Fail closed (H4): without both bond state and verifierCode we cannot know closedInWindow or verifierChanged,
+        // so refuse to classify as MATURING / REVEALABLE / FORFEITABLE.
+        if (!bond || !verifierCode) {
+          const rawKv = [
+            el('div', { class: 'kv' }, el('dt', { text: 'Bond' }), el('dd', { class: 'mono', text: '#' + commit.bondId })),
+            el('div', { class: 'kv' }, el('dt', { text: 'Deposit' }), el('dd', { class: 'mono', text: formatNative(commit.deposit) + ' (raw ' + rawUnits(commit.deposit) + ' wei)' })),
+            el('div', { class: 'kv' }, el('dt', { text: 'Committed at' }), el('dd', { class: 'mono', text: formatTimestamp(commit.committedAt) + ' (raw ' + commit.committedAt + ')' })),
+          ];
+          cOut.append(
+            hunterEcho,
+            el('div', { class: 'banner banner-amber', role: 'alert', text: 'Cannot verify commit status: bond state or verifier code could not be read (transient RPC error); retry before acting.' }),
+            el('dl', { class: 'summary' }, rawKv),
+          );
+          return;
+        }
+      }
+
+      const bond = loadedView ? loadedView.bond : null;
+      const verifierChanged = !!(bond && loadedView.verifierCode && loadedView.verifierCode.hash !== String(bond.verifierCodehash).toLowerCase());
       const res = classifyCommitStatus({
         commit,
         bond,
@@ -525,12 +565,18 @@ export function renderHunt(ctx, preset = {}) {
         verifierChanged,
         nowSeconds,
       });
-      const lines = [
-        el('div', { class: 'hunter-echo' },
-          el('strong', { text: 'Hunter address (checksummed): ' }), el('code', { text: lk.hunterChecksum }), ' ',
-          lk.unchecksummed ? chip('NO CHECKSUM - compare every character with your wallet', 'amber') : chip('CHECKSUM OK', 'ok')),
-        el('div', {}, el('strong', { text: 'Commit status: ' }), chip(res.status, COMMIT_STATUS_LEVEL[res.status] || 'info'), ' ' + res.summary),
-      ];
+      const lines = [hunterEcho];
+      const uncheckedCritical = loadedView && Array.isArray(loadedView.unchecked)
+        ? loadedView.unchecked.filter((k) => k === 'bond' || k === 'verifierCode')
+        : [];
+      if (uncheckedCritical.length > 0) {
+        lines.push(el('div', {
+          class: 'banner banner-amber',
+          role: 'alert',
+          text: `NOT FULLY CROSS-CHECKED: ${uncheckedCritical.join(', ')} could not be read from one of the two RPC endpoints (transient RPC error), so this commit status was not cross-checked across both endpoints; retry before acting.`,
+        }));
+      }
+      lines.push(el('div', {}, el('strong', { text: 'Commit status: ' }), chip(res.status, COMMIT_STATUS_LEVEL[res.status] || 'info'), ' ' + res.summary));
       if (res.status !== 'NOT_FOUND') {
         const kv = [
           el('div', { class: 'kv' }, el('dt', { text: 'Bond' }), el('dd', { class: 'mono', text: '#' + commit.bondId })),
@@ -550,14 +596,18 @@ export function renderHunt(ctx, preset = {}) {
       }
       cOut.append(...lines);
     } catch (e) {
-      const cls = e && e.name === 'SourceDisagreement' ? 'banner banner-red' : 'banner banner-amber';
-      cOut.append(el('div', { class: cls, role: 'alert' }, chip('CHECK FAILED', 'amber'), ' ' + describeFailure(e)));
+      if (isDisagreement(e)) {
+        if (typeof ctx.onDisagreement === 'function') ctx.onDisagreement();
+        cOut.append(el('div', { class: 'banner banner-red', role: 'alert' }, chip('RPC DISAGREE', 'red'), ' ' + describeFailure(e)));
+      } else {
+        cOut.append(el('div', { class: 'banner banner-amber', role: 'alert' }, chip('CHECK FAILED', 'amber'), ' ' + describeFailure(e)));
+      }
     }
   };
 
   const forcedSec = ctx.regAssess && ctx.regAssess.entry ? ctx.regAssess.entry.forcedInclusionSeconds : null;
   const verAddr = preset.verifier && isAddress(preset.verifier) ? toChecksumAddress(preset.verifier) : '<verifier>';
-  const claimHex = preset.claimParams && preset.claimParams.length >= 2 ? preset.claimParams : '<claimParamsHex>';
+  const claimHex = typeof preset.claimParams === 'string' && isHex(preset.claimParams) ? preset.claimParams : '<claimParamsHex>';
   const probeCmd = 'cast call ' + verAddr + ' "isFalsified(bytes,bytes)(bool)" ' + claimHex + ' <dummyProofHex> --from ' + reg + ' --rpc-url http://127.0.0.1:8545';
 
   const field = (label, input) => el('div', { class: 'field' }, el('label', { for: input.getAttribute('id'), text: label }), input);

@@ -374,3 +374,15 @@ test('R6: a second endpoint that cannot serve the last bond degrades to amber si
   assert.equal(info.agreement.level, 'amber');
   assert.equal(info.sources, 1);
 });
+
+test('M1: hostKey normalises trailing DNS dots so rpc.example.com and rpc.example.com. cannot bypass SAME_HOST', () => {
+  assert.equal(hostKey('https://rpc.example.com/a'), 'rpc.example.com');
+  assert.equal(hostKey('https://rpc.example.com./b'), 'rpc.example.com');
+  assert.equal(hostKey('https://rpc.example.com/a'), hostKey('https://rpc.example.com./b'));
+  assert.equal(hostKey('https://RPC.Example.COM.:8443/a'), hostKey('https://rpc.example.com:8443/b'));
+  assert.equal(hostKey('https://rpc.example.com../a'), 'rpc.example.com');
+  assert.equal(hostKey('http://[::1]:8545/x'), '[::1]:8545');
+  assert.equal(hostKey('http://[::1]/x'), '[::1]');
+  assert.equal(hostKey('http://[2001:db8::1]:443/rpc'), '[2001:db8::1]:443');
+});
+

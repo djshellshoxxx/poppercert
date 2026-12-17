@@ -105,6 +105,6 @@ export function downloadJson(filename, data) {
   if (document.body && typeof document.body.appendChild === 'function') document.body.appendChild(a);
   if (typeof a.click === 'function') a.click();
   if (typeof a.remove === 'function') a.remove();
-  const t = setTimeout(() => URL.revokeObjectURL(href), 1000);
+  const t = setTimeout(() => URL.revokeObjectURL(href), 60_000);
   if (t && typeof t.unref === 'function') t.unref();
 }
