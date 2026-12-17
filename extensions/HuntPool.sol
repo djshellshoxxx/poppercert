@@ -30,8 +30,12 @@ interface IPopperRegistryTiming {
 ///          Because new commits revert after `DEADLINE`, `holdUntil` is strictly bounded by
 ///          `DEADLINE + COMMIT_MATURITY + REVEAL_WINDOW`.
 ///        - External-resolution safety: even if a third party calls `REGISTRY.resolveCommit` directly for a commit
-///          posted through this pool, {resolveCommit} reconciles the commit and credits the committer without
-///          trapping ETH or violating `totalEthAccounted <= REGISTRY.ethCredits(address(this))`.
+///          posted through this pool, {resolveCommit} reconciles the commit against `pendingCommitDeposits` and
+///          `totalEthAccounted` without trapping ETH, allowing cross-committer theft, or violating
+///          `totalEthAccounted <= REGISTRY.ethCredits(address(this))`.
+///        - Token support: fee-on-transfer and rebasing ERC-20 tokens are unsupported as `BOUNTY_TOKEN`. Transfer-time
+///          fees are rejected via exact balance-diff verification at {pledge} and {_sendBounty}; off-transfer rebasing
+///          tokens can desynchronise `totalPledged` from real balances and must not be used.
 ///      Author: Popper protocol contributors. Licence: MIT.
 contract HuntPool is ReentrancyGuard {
     using SafeERC20 for IERC20;
@@ -75,12 +79,15 @@ contract HuntPool is ReentrancyGuard {
     bool public bountyClaimed;
     /// @notice Latest commit reveal deadline across commits posted through this pool (blocks early pledge refunds).
     uint40 public holdUntil;
-    /// @notice Active ERC-20 side-bounty pool balance owed either to `winner` or back to pledgers on refund.
+    /// @notice Live unclaimed ERC-20 side-bounty liability owed either to `winner` or back to pledgers on refund.
+    ///         Zeroed on {claimBounty} or as pledgers pull refunds.
     uint256 public totalPledged;
     /// @notice Vault shares credited to this pool on `REGISTRY` when the pool won, remaining to be pulled by `winner`.
     uint256 public poolRegistryShares;
     /// @notice Sum of all outstanding `ethCredits[account]` owed by this pool (backed by `REGISTRY.ethCredits(this)`).
     uint256 public totalEthAccounted;
+    /// @notice Sum of ETH deposits across all unresolved commits currently tracked by this pool.
+    uint256 public pendingCommitDeposits;
 
     /// @notice Individual pledger contributions in `BOUNTY_TOKEN`.
     mapping(address pledger => uint256) public pledges;
@@ -120,6 +127,7 @@ contract HuntPool is ReentrancyGuard {
     error InvalidDeadline();
     error InvalidTiming();
     error BondNotOpen();
+    error VerifierCodeChanged();
     error ZeroAmount();
     error AmountTooLarge();
     error DeadlinePassed();
@@ -157,6 +165,7 @@ contract HuntPool is ReentrancyGuard {
             revert BondNotOpen();
         }
         if (address(b.vault) == address(0)) revert ZeroAddress();
+        if (address(b.verifier).codehash != b.verifierCodehash) revert VerifierCodeChanged();
 
         REGISTRY = registry_;
         BOND_ID = bondId_;
@@ -172,17 +181,19 @@ contract HuntPool is ReentrancyGuard {
     //////////////////////////////////////////////////////////////*/
 
     /// @notice Adds `amount` of `BOUNTY_TOKEN` to the side-bounty pool.
-    /// @dev Rejects fee-on-transfer or rebasing tokens whose received balance delta does not equal `amount`.
+    /// @dev Rejects transfer-time fee-on-transfer tokens whose received balance delta does not equal `amount`;
+    ///      off-transfer rebasing tokens are unsupported and must not be used as `BOUNTY_TOKEN`.
     function pledge(uint256 amount) external nonReentrant {
         if (winner != address(0)) revert AlreadyWon();
         if (block.timestamp > DEADLINE) revert DeadlinePassed();
         if (amount == 0) revert ZeroAmount();
         if (amount > MAX_AMOUNT || totalPledged + amount > MAX_AMOUNT) revert AmountTooLarge();
 
-        IPopperRegistry.BondState st = REGISTRY.getBond(BOND_ID).state;
-        if (st != IPopperRegistry.BondState.ACTIVE && st != IPopperRegistry.BondState.UNBONDING) {
+        IPopperRegistry.Bond memory b = REGISTRY.getBond(BOND_ID);
+        if (b.state != IPopperRegistry.BondState.ACTIVE && b.state != IPopperRegistry.BondState.UNBONDING) {
             revert BondNotOpen();
         }
+        if (address(b.verifier).codehash != b.verifierCodehash) revert VerifierCodeChanged();
 
         uint256 before_ = BOUNTY_TOKEN.balanceOf(address(this));
         pledges[msg.sender] += amount;
@@ -213,6 +224,7 @@ contract HuntPool is ReentrancyGuard {
         uint40 nextHold = commitDeadline > holdUntil ? commitDeadline : holdUntil;
 
         _commits[commitHash] = PoolCommit({owner: msg.sender, deposit: uint96(msg.value), committedAt: now_});
+        pendingCommitDeposits += msg.value;
         holdUntil = nextHold;
 
         REGISTRY.commitChallenge{value: msg.value}(BOND_ID, commitHash);
@@ -233,6 +245,7 @@ contract HuntPool is ReentrancyGuard {
         if (c.owner != msg.sender) revert NotCommitOwner();
 
         delete _commits[commitHash];
+        pendingCommitDeposits -= c.deposit;
         winner = msg.sender;
 
         uint256 sharesBefore = REGISTRY.shareCredits(BOND_VAULT, address(this));
@@ -256,11 +269,15 @@ contract HuntPool is ReentrancyGuard {
     ///         original committer.
     /// @dev Handles both normal resolution (calling `REGISTRY.resolveCommit`) and the edge case where a third party
     ///      already invoked `REGISTRY.resolveCommit(BOND_ID, address(this), commitHash)` directly on the registry.
+    ///      When reconciling an externally resolved commit under `verifierBroken`, post-deadline credits require that
+    ///      unallocated registry ETH covers `c.deposit` plus all remaining `pendingCommitDeposits`, preventing an
+    ///      earlier externally-forfeited commit from stealing another committer's refunded deposit.
     function resolveCommit(bytes32 commitHash) external nonReentrant {
         PoolCommit memory c = _commits[commitHash];
         if (c.owner == address(0)) revert NoSuchCommit();
 
         delete _commits[commitHash];
+        pendingCommitDeposits -= c.deposit;
 
         uint256 refunded = 0;
         IPopperRegistry.Commit memory rc = REGISTRY.getCommit(address(this), commitHash);
@@ -274,9 +291,14 @@ contract HuntPool is ReentrancyGuard {
                 uint256(c.committedAt) + uint256(COMMIT_MATURITY) + uint256(REVEAL_WINDOW);
             bool closedInWindow = b.closedAt != 0 && b.closedAt <= commitDeadline;
             bool verifierBroken = address(b.verifier).codehash != b.verifierCodehash;
-            if (closedInWindow || verifierBroken) {
-                uint256 regBal = REGISTRY.ethCredits(address(this));
-                uint256 available = regBal > totalEthAccounted ? regBal - totalEthAccounted : 0;
+            uint256 regBal = REGISTRY.ethCredits(address(this));
+            uint256 available = regBal > totalEthAccounted ? regBal - totalEthAccounted : 0;
+            if (
+                closedInWindow
+                    || (verifierBroken
+                        && (block.timestamp <= commitDeadline
+                            || available >= pendingCommitDeposits + uint256(c.deposit)))
+            ) {
                 if (available >= c.deposit) {
                     refunded = c.deposit;
                 }
@@ -305,6 +327,7 @@ contract HuntPool is ReentrancyGuard {
         if (amount == 0) revert ZeroAmount();
 
         bountyClaimed = true;
+        totalPledged = 0;
         _sendBounty(to, amount);
         emit BountyClaimed(msg.sender, to, amount);
     }
@@ -380,12 +403,16 @@ contract HuntPool is ReentrancyGuard {
 
     /// @notice True iff the pool can no longer win and pledgers may safely call {refundPledge}.
     /// @dev Mutually exclusive with a future successful {revealAndFalsify}: requires `winner == address(0)` and
-    ///      either the target bond closed externally (`FALSIFIED` or `WITHDRAWN`), or both `DEADLINE` and `holdUntil`
-    ///      have strictly elapsed.
+    ///      either the target bond closed externally (`FALSIFIED` or `WITHDRAWN`), the target bond's verifier code
+    ///      changed and `holdUntil` has strictly elapsed, or both `DEADLINE` and `holdUntil` have strictly elapsed.
     function canRefund() public view returns (bool) {
         if (winner != address(0)) return false;
-        IPopperRegistry.BondState st = REGISTRY.getBond(BOND_ID).state;
-        if (st == IPopperRegistry.BondState.FALSIFIED || st == IPopperRegistry.BondState.WITHDRAWN) {
+        IPopperRegistry.Bond memory b = REGISTRY.getBond(BOND_ID);
+        if (b.state == IPopperRegistry.BondState.FALSIFIED || b.state == IPopperRegistry.BondState.WITHDRAWN)
+        {
+            return true;
+        }
+        if (address(b.verifier).codehash != b.verifierCodehash && block.timestamp > holdUntil) {
             return true;
         }
         return block.timestamp > DEADLINE && block.timestamp > holdUntil;

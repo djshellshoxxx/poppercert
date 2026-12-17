@@ -261,6 +261,22 @@ contract PopperTrustGateTest is Test {
         _assertEvalAndEnforce(999, p, gate.FAIL_NOT_OPEN() | gate.FAIL_LIVE_UNAVAILABLE());
     }
 
+    /// @dev Regression (M-2): `NONE` bonds must set `FAIL_VERIFIER_CHANGED` when `requireVerifierIntact` is true
+    ///      deterministically across chains, regardless of whether `address(0)` is empty (`codehash == 0`) or funded
+    ///      (`codehash == keccak256("")`, as on Mainnet/L2s where ETH has been burned to `address(0)`).
+    function test_state_none_requireVerifierIntact_chainStateIndependent() public {
+        PopperTrustGateLib.Policy memory p = _permissivePolicy();
+        p.requireVerifierIntact = true;
+
+        uint256 expected = gate.FAIL_NOT_OPEN() | gate.FAIL_VERIFIER_CHANGED();
+        assertEq(address(0).codehash, bytes32(0));
+        _assertEvalAndEnforce(999, p, expected);
+
+        vm.deal(address(0), 1);
+        assertEq(address(0).codehash, keccak256(""));
+        _assertEvalAndEnforce(999, p, expected);
+    }
+
     function test_state_falsified_alwaysFailsNotOpen() public {
         uint256 id = _defaultBond();
         bytes32 salt = bytes32(uint256(42));
@@ -561,7 +577,9 @@ contract PopperTrustGateTest is Test {
         uint16 trancheBps;
         uint32 elapsed;
         uint8 mode;
+        uint8 policyMode;
         bool doChallenge;
+        bool breakVerifier;
         bool reqActive;
         bool reqUnchallenged;
         bool reqIntact;
@@ -590,7 +608,10 @@ contract PopperTrustGateTest is Test {
         if (p.expectedVerifierCodehash != bytes32(0) && b.verifierCodehash != p.expectedVerifierCodehash) {
             expected |= gate.FAIL_VERIFIER_CODEHASH();
         }
-        if (p.requireVerifierIntact && address(b.verifier).codehash != b.verifierCodehash) {
+        if (
+            p.requireVerifierIntact
+                && (b.verifierCodehash == bytes32(0) || address(b.verifier).codehash != b.verifierCodehash)
+        ) {
             expected |= gate.FAIL_VERIFIER_CHANGED();
         }
         if (b.principalAssets < p.minPrincipalAssets) expected |= gate.FAIL_PRINCIPAL_LOW();
@@ -608,39 +629,64 @@ contract PopperTrustGateTest is Test {
         if (p.requireUnchallenged && reg.isChallenged(id)) expected |= gate.FAIL_CHALLENGED();
     }
 
+    function _pickVault(uint8 sel) internal view returns (address) {
+        uint8 m = sel % 3;
+        if (m == 0) return address(0);
+        if (m == 1) return address(vault);
+        return address(otherVault);
+    }
+
+    function _pickCodehash(uint8 sel, bytes32 originalCodehash) internal pure returns (bytes32) {
+        uint8 m = sel % 3;
+        if (m == 0) return bytes32(0);
+        if (m == 1) return originalCodehash;
+        return bytes32(uint256(1));
+    }
+
     function testFuzz_evaluate_matchesIndependentOracle(FuzzInput memory f) public {
-        uint256 assets = bound(uint256(f.assets), 1000 * ONE, 1_000_000 * ONE);
-        uint40 unbondPeriod = uint40(bound(f.unbondPeriod, reg.MIN_UNBONDING(), reg.MAX_UNBONDING()));
-        uint16 trancheBps = uint16(bound(f.trancheBps, 0, reg.MAX_TRANCHE_BPS()));
-        uint32 elapsed = uint32(bound(f.elapsed, 0, 120 days));
+        bytes32 originalVerifierHash = address(verifier).codehash;
+        uint8 stateMode = f.mode % 5;
+        uint256 id;
 
-        uint256 id = _createBond(
-            IERC4626(address(vault)), IFalsifier(address(verifier)), unbondPeriod, trancheBps, assets
-        );
+        if (stateMode == 4) {
+            // NONE bond (optionally with funded address(0) to exercise chain-state independence).
+            if (f.breakVerifier) vm.deal(address(0), 1);
+            id = 999;
+        } else {
+            uint256 assets = bound(uint256(f.assets), 1000 * ONE, 1_000_000 * ONE);
+            uint40 unbondPeriod = uint40(bound(f.unbondPeriod, reg.MIN_UNBONDING(), reg.MAX_UNBONDING()));
+            uint16 trancheBps = uint16(bound(f.trancheBps, 0, reg.MAX_TRANCHE_BPS()));
+            uint32 elapsed = uint32(bound(f.elapsed, 0, 120 days));
 
-        if (elapsed > 0) skip(elapsed);
-        if (f.doChallenge) _commit(id, bytes32(uint256(9)));
+            id = _createBond(
+                IERC4626(address(vault)), IFalsifier(address(verifier)), unbondPeriod, trancheBps, assets
+            );
 
-        uint8 stateMode = f.mode % 4;
-        if (stateMode == 1) {
-            vm.prank(claimant);
-            reg.initiateUnbond(id);
-        } else if (stateMode == 2) {
-            bytes32 salt = bytes32(uint256(10));
-            _commit(id, salt);
-            skip(reg.COMMIT_MATURITY());
-            vm.prank(hunter);
-            reg.revealAndFalsify(id, PROOF, salt);
-        } else if (stateMode == 3) {
-            vm.prank(claimant);
-            reg.initiateUnbond(id);
-            skip(uint256(unbondPeriod) + reg.COMMIT_MATURITY() + reg.REVEAL_WINDOW() + 1);
-            reg.settle(id);
+            if (elapsed > 0) skip(elapsed);
+            if (f.doChallenge) _commit(id, bytes32(uint256(9)));
+
+            if (stateMode == 1) {
+                vm.prank(claimant);
+                reg.initiateUnbond(id);
+            } else if (stateMode == 2) {
+                bytes32 salt = bytes32(uint256(10));
+                _commit(id, salt);
+                skip(reg.COMMIT_MATURITY());
+                vm.prank(hunter);
+                reg.revealAndFalsify(id, PROOF, salt);
+            } else if (stateMode == 3) {
+                vm.prank(claimant);
+                reg.initiateUnbond(id);
+                skip(uint256(unbondPeriod) + reg.COMMIT_MATURITY() + reg.REVEAL_WINDOW() + 1);
+                reg.settle(id);
+            }
+
+            if (f.breakVerifier) vm.etch(address(verifier), hex"6001");
         }
 
         PopperTrustGateLib.Policy memory p = PopperTrustGateLib.Policy({
-            requiredVault: (f.mode & 8) != 0 ? address(otherVault) : address(vault),
-            expectedVerifierCodehash: (f.mode & 16) != 0 ? bytes32(uint256(1)) : address(verifier).codehash,
+            requiredVault: _pickVault(f.policyMode),
+            expectedVerifierCodehash: _pickCodehash(f.policyMode >> 2, originalVerifierHash),
             minPrincipalAssets: bound(uint256(f.minPrincipal), 0, 2_000_000 * ONE),
             minLiveSlashableAssets: bound(uint256(f.minLive), 0, 2_000_000 * ONE),
             minSurvivalCapitalSeconds: bound(uint256(f.minScd), 0, uint256(1_000_000 * ONE) * 150 days),

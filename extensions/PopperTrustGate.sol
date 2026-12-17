@@ -28,7 +28,8 @@ library PopperTrustGateLib {
     /// @param requireActive When true, bond state must be `ACTIVE`. When false, allows `ACTIVE` or `UNBONDING`
     ///        (never allows `NONE`, `FALSIFIED`, or `WITHDRAWN`).
     /// @param requireUnchallenged When true, requires `!registry.isChallenged(bondId)`.
-    /// @param requireVerifierIntact When true, requires `address(b.verifier).codehash == b.verifierCodehash`.
+    /// @param requireVerifierIntact When true, requires `b.verifierCodehash != bytes32(0)` and
+    ///        `address(b.verifier).codehash == b.verifierCodehash` (chain-state-independent on `NONE` bonds).
     struct Policy {
         address requiredVault;
         bytes32 expectedVerifierCodehash;
@@ -98,7 +99,10 @@ library PopperTrustGateLib {
             failMask |= FAIL_VERIFIER_CODEHASH;
         }
 
-        if (policy.requireVerifierIntact && address(b.verifier).codehash != b.verifierCodehash) {
+        if (
+            policy.requireVerifierIntact
+                && (b.verifierCodehash == bytes32(0) || address(b.verifier).codehash != b.verifierCodehash)
+        ) {
             failMask |= FAIL_VERIFIER_CHANGED;
         }
 
