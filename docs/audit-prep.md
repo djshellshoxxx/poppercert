@@ -22,8 +22,8 @@
 | Scope Tier | Files | Purpose |
 |---|---|---|
 | **In-Scope Core (`src/`)** | `src/PopperRegistry.sol` (615 LOC)<br>`src/interfaces/IPopperRegistry.sol` (193 LOC)<br>`src/interfaces/IFalsifier.sol` (16 LOC)<br>`src/libraries/SafeCalls.sol` (51 LOC)<br>`src/libraries/StrictSig.sol` (29 LOC)<br>`src/libraries/MerkleLib.sol` (33 LOC)<br>`src/falsifiers/CanaryPreimageFalsifier.sol` (44 LOC)<br>`src/falsifiers/KeyCompromiseFalsifier.sol` (49 LOC)<br>`src/falsifiers/SignedReleaseFalsifier.sol` (81 LOC)<br>`src/falsifiers/OnChainInvariantFalsifier.sol` (101 LOC) | Frozen v1 immutable core (1,212 LOC total). Target for primary human audits. |
-| **In-Scope Ops & Client** | `script/Deploy.s.sol` (86 LOC)<br>`tools/verify-deployment.mjs`<br>`client/js/*`, `client/tools/*`, `client/tiers.json` | Deterministic deployment, reproducible immutability verification (SPEC §9.3), and zero-backend static client. |
-| **Isolated Extensions (`extensions/`)** | `extensions/PopperTrustGate.sol` (184 LOC)<br>`extensions/HuntPool.sol` (442 LOC)<br>`extensions/HuntCommitEscrow.sol` (65 LOC) | Second-order permissionless primitives (SPEC §6, Research A18(2)), compiled under `[profile.extensions]`. Strictly outside `src/` v1 core bytecode and audit scope unless explicitly added. |
+| **In-Scope Ops & Client** | `script/Deploy.s.sol` (86 LOC)<br>`tools/verify-deployment.mjs`<br>`tools/watch-bonds.mjs`<br>`client/js/*`, `client/tools/*`, `client/tiers.json` | Deterministic deployment, reproducible immutability verification (SPEC §9.3), read-only Hunter Watcher CLI (SPEC §7.3), and zero-backend static client (269 unit tests + 200 real Chrome E2E checks). |
+| **Isolated Extensions (`extensions/`)** | `extensions/PopperTrustGate.sol` (184 LOC)<br>`extensions/HuntPool.sol` (442 LOC)<br>`extensions/HuntCommitEscrow.sol` (65 LOC)<br>`extensions/RegistrySolvencyFalsifier.sol` (524 LOC) | Second-order permissionless primitives (SPEC §6, Research A18(2), Design §11b dogfood solvency verifier), compiled under `[profile.extensions]`. Strictly outside `src/` v1 core bytecode; Wave 1 includes `PopperTrustGate`, Wave 2 covers `HuntPool`/`HuntCommitEscrow`. |
 | **Out of Scope (Test/Dev Only)** | `test/`, `test-realvault/`, `test-extensions/`, `script/SeedLocal.s.sol`, `client/test/`, `client/e2e/`, `lib/forge-std/`, `node_modules/@openzeppelin/` | Test harnesses, vendored `forge-std v1.12.0`, and pinned OpenZeppelin `5.6.1`. |
 
 ### Pinned Toolchain & Build Instructions
@@ -41,6 +41,7 @@ FOUNDRY_PROFILE=extensions forge build --sizes
 node client/tools/gen-abi.mjs --check
 node client/tools/verifier-codehashes.mjs --check
 node --test tools/verify-deployment.test.mjs
+node --test tools/watch-bonds.test.mjs
 (cd client && CI_REQUIRE_BUILD=1 node --test test/*.test.js)
 forge test
 FOUNDRY_PROFILE=extensions forge test
@@ -60,9 +61,11 @@ FOUNDRY_PROFILE=ci forge test
 | `PopperTrustGate` | `extensions` | 3,232 | 24,576 | 21,344 | 3,260 |
 | `HuntCommitEscrow` | `extensions` | 2,701 | 24,576 | 21,875 | 3,068 |
 | `HuntPool` | `extensions` | 17,477 | 24,576 | 7,099 | 19,694 |
+| `RegistrySolvencyFalsifier` | `extensions` | 4,764 | 24,576 | 19,812 | 4,792 |
 
-All 5 core contracts contain **zero** `SELFDESTRUCT` (`0xff`), `DELEGATECALL` (`0xf4`), `CALLCODE` (`0xf2`),
-`CREATE` (`0xf0`), and `CREATE2` (`0xf5`) opcodes (verified statically by `tools/verify-deployment.test.mjs`).
+All 5 core contracts (plus `RegistrySolvencyFalsifier`) contain **zero** `SELFDESTRUCT` (`0xff`), `DELEGATECALL`
+(`0xf4`), `CALLCODE` (`0xf2`), `CREATE` (`0xf0`), and `CREATE2` (`0xf5`) opcodes (verified statically by
+`tools/verify-deployment.test.mjs` and `test-extensions/RegistrySolvencyFalsifier.t.sol`).
 
 ## 3. Measured Test Coverage (`forge coverage`)
 
@@ -84,6 +87,7 @@ are invalidated by coverage instrumentation):
 | `extensions/PopperTrustGate.sol` | 100.00% (41/41) | 100.00% (52/52) | 100.00% (17/17) | 100.00% (4/4) |
 | `extensions/HuntCommitEscrow.sol` | 100.00% (23/23) | 100.00% (32/32) | 100.00% (8/8) | 100.00% (6/6) |
 | `extensions/HuntPool.sol` | 100.00% (146/146) | 99.57% (231/232) | 97.87% (46/47) | 100.00% (16/16) |
+| `extensions/RegistrySolvencyFalsifier.sol` | 100.00% (215/215) | 100.00% (310/310) | 100.00% (51/51) | 100.00% (17/17) |
 
 \*The 3 unhit branches in `script/Deploy.s.sol` are the unreachable false paths of the post-constructor echo `require`s.
 
@@ -106,7 +110,7 @@ Measured in `test/Registry.VerifierGasBenchmark.t.sol` on Shanghai (`solc 0.8.28
 
 **Caveat for Phase-2 ZK Verifiers:** The 400.2k total tx figure assumes compact hashed 32-byte `claimParams`. Storing a
 full `MAX_CLAIM_PARAMS = 2048`-byte statement adds ~132k cold SLOAD gas and requires a higher tx gas limit (above 500k).
-Precompile pricing (`0x01`, `0x06`, `0x07`, `0x08`) must still be verified on the exact target L2 (`docs/deployment-checklist.md`).
+Precompile pricing (`0x01`, `0x06`, `0x07`, `0x08`) must still be verified on the exact target L2 (`docs/deployment-checklist.md`, `docs/base-sepolia-runbook.md`).
 
 ## 5. Static Analysis Triage (`slither-analyzer 0.11.6`)
 
@@ -120,15 +124,15 @@ Precompile pricing (`0x01`, `0x06`, `0x07`, `0x08`) must still be verified on th
 | Low | `timestamp` | `PopperRegistry` timing comparisons | **Accepted by design (D7).** Seconds-based timestamps are required for portable L2 maturity (10 min), reveal window (24 h), unbonding (>= 14 d), and rate-cap clamping (`90 d`); sequencer timestamp assumptions are documented in `docs/deployment-checklist.md` §3. |
 | Info | `assembly`, `low-level-calls`, `naming-convention`, `too-many-digits` | `PopperRegistry._isDelegated`, `SafeCalls.staticWord`, `StrictSig.recover`, `withdrawEth`, immutables | **Intentional.** Memory-safe EIP-7702 3-byte prefix check, gas-bounded return-bomb-safe `staticcall` (`SafeCalls`), canonical 65-byte signature parsing (`StrictSig`), pull-only ETH transfer with CEI + `nonReentrant`, `SCREAMING_SNAKE_CASE` immutables. |
 
-### Extensions (`extensions/` — 18 contracts, 102 detectors)
+### Extensions (`extensions/` — 20 contracts, 102 detectors)
 
-**0 High, 0 Medium** findings (`--fail-medium` enforced with zero exclusions in CI).
+**0 High, 0 Medium** findings (`--fail-medium` enforced with zero exclusions in CI; `RegistrySolvencyFalsifier.sol` has **0 High, 0 Medium, 0 Low**).
 
 | Impact | Detector | Location | Triage Verdict |
 |---|---|---|---|
 | Low | `reentrancy-benign` | `HuntPool.revealAndFalsify` | **Benign by design.** `nonReentrant`, writes `winner` / `winningEscrow` before calling the deterministic `HuntCommitEscrow` -> immutable `PopperRegistry`, and snapshots the exact `shareCredits` delta. |
 | Low | `timestamp` | `HuntPool` deadline / `holdUntil` checks | **Accepted by design.** Mirrors `PopperRegistry` D7/D16 timestamp semantics. |
-| Info | `cyclomatic-complexity`, `naming-convention`, `too-many-digits` | `PopperTrustGateLib.evaluate`, `HuntPool`/`HuntCommitEscrow` immutables, `predictCommitter` | **Intentional.** Flat single-pass policy bitmask evaluator; `SCREAMING_SNAKE_CASE` immutables; `type(HuntCommitEscrow).creationCode` literal inside `CREATE2` initcode hash. |
+| Info | `assembly`, `cyclomatic-complexity`, `naming-convention`, `too-many-digits` | `RegistrySolvencyFalsifier` scratch-space `staticcall` helpers, `PopperTrustGateLib.evaluate`, `HuntPool`/`HuntCommitEscrow` immutables, `predictCommitter` | **Intentional.** Memory-safe return-bomb-proof raw `staticcall`s; flat policy evaluator; `SCREAMING_SNAKE_CASE` immutables; `type(HuntCommitEscrow).creationCode` literal inside `CREATE2` initcode hash. |
 
 ## 6. Architecture, State Machine & Actor Privilege Matrix
 

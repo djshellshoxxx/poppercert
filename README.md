@@ -20,12 +20,13 @@ Capital-Seconds*. There is no owner, proxy, pause switch, allowlist, oracle, gov
 | `src/PopperRegistry.sol` | the singleton registry (the only stateful contract in v1 core) |
 | `src/falsifiers/` | phase-1 verifiers: `CanaryPreimage`, `KeyCompromise`, `SignedRelease`, `OnChainInvariant` |
 | `src/libraries/` | `SafeCalls` (gas-bounded strict STATICCALL), `StrictSig`, `MerkleLib` |
-| `extensions/` | isolated second-order primitives (`PopperTrustGate`, `HuntPool`), outside `src/` v1 audit scope |
+| `extensions/` | isolated second-order primitives (`PopperTrustGate`, `HuntPool`/`HuntCommitEscrow`, `RegistrySolvencyFalsifier`), outside `src/` v1 bytecode |
 | `test/` | unit, boundary, adversarial, fuzz, invariant, deploy, verifier gas benchmark, and stress suites |
 | `test-realvault/` | real OpenZeppelin 5.6.1 ERC-4626 compatibility suite (`FOUNDRY_PROFILE=realvault`, Cancun) |
 | `test-extensions/` | unit, adversarial, and fuzz suites for `extensions/` (`FOUNDRY_PROFILE=extensions`, Shanghai) |
 | `script/Deploy.s.sol` | deploy with env-supplied operational values, dry-run first; `script/SeedLocal.s.sol` seeds a local anvil |
 | `tools/verify-deployment.mjs` | reproducible deployment and immutability verifier (exact bytecode, zero proxy slots, opcode scan, constants) |
+| `tools/watch-bonds.mjs` | zero-dependency read-only Hunter Watcher CLI (SPEC §7.3: streams bond events, A10 payouts, A11 `UNBONDING_SOON`, 2-RPC checks) |
 | `client/` | static, zero-backend, read-only browser client (no build step, no third-party code) |
 | `docs/SPEC.md` | the original brief (cleaned; recovered remainder of section 7 and sections 8-9 appended) |
 | `docs/superpowers/specs/` | the design: decisions D1-D23, deviations V1-V15, normative accounting, release gates |
@@ -34,6 +35,7 @@ Capital-Seconds*. There is no owner, proxy, pause switch, allowlist, oracle, gov
 | `docs/review-2.md` | second adversarial review: lenses, findings, verdicts, status (AI-assisted, not an audit) |
 | `docs/audit-prep.md` | audit-prep package: scope, bytecode sizes, coverage, gas benchmarks, Slither triage, diagrams |
 | `docs/deployment-checklist.md` | per-chain checks the tests do not cover, to run before a deployment |
+| `docs/base-sepolia-runbook.md` | copy-paste Base Sepolia testnet deployment, precompile check, dogfood solvency bond, and watcher rehearsal runbook |
 | `NOTES.md` | working notes and pitfalls |
 
 ## Build and test
@@ -41,13 +43,14 @@ Capital-Seconds*. There is no owner, proxy, pause switch, allowlist, oracle, gov
 Foundry (pinned in CI to v1.5.1), Solidity 0.8.28, `evm_version = shanghai`.
 
 ```bash
-npm ci --ignore-scripts --no-audit --no-fund   # OpenZeppelin 5.6.1 (interfaces, SafeERC20, Math, ReentrancyGuard)
+npm ci --ignore-scripts --no-audit --no-fund   # OpenZeppelin 5.6.1 (interfaces, SafeERC20, Math, ReentrancyGuard, Create2)
 forge build --sizes                            # PopperRegistry must stay under 24,576 bytes
 forge test                                     # default profile (unit, adversarial, fuzz, invariant, deploy, stress, benchmarks)
 FOUNDRY_PROFILE=ci forge test                  # deep fuzz/invariant campaign (what CI runs on main and nightly)
 FOUNDRY_PROFILE=realvault forge test           # real OpenZeppelin ERC-4626 compatibility suite (Cancun)
-FOUNDRY_PROFILE=extensions forge test          # isolated second-order primitives (PopperTrustGate, HuntPool)
+FOUNDRY_PROFILE=extensions forge test          # isolated primitives (PopperTrustGate, HuntPool, RegistrySolvencyFalsifier)
 node --test tools/verify-deployment.test.mjs   # deployment/immutability verifier tests (uses local anvil)
+node --test tools/watch-bonds.test.mjs         # Hunter Watcher CLI tests (uses local anvil)
 (cd client && CI_REQUIRE_BUILD=1 node --test test/*.test.js)  # client unit & contract-drift tests, zero dependencies
 ```
 

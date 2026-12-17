@@ -12,6 +12,14 @@ on:
   schedule:
     - cron: "17 4 * * *"
   workflow_dispatch:
+    inputs:
+      campaign:
+        description: "Test campaign depth ('standard' = ci + realvault; 'audit-freeze' = §11b 10^6-call invariant matrix)"
+        type: choice
+        default: standard
+        options:
+          - standard
+          - audit-freeze
 
 permissions:
   contents: read
@@ -88,10 +96,13 @@ jobs:
           node client/tools/verifier-codehashes.mjs --check
           (cd client && CI_REQUIRE_BUILD=1 node --test test/*.test.js)
 
-      # Reproducible deployment & immutability verifier (SPEC 9.3): verifies artifacts, opcode scan, proxy slots,
-      # and live Anvil SeedLocal + adversarial RPC mutations.
-      - name: Deployment immutability verifier tests (anvil + artifacts)
-        run: node --test tools/verify-deployment.test.mjs
+      # Reproducible deployment & immutability verifier (SPEC 9.3) + Hunter Watcher CLI (SPEC 7.3):
+      # verifies artifacts, opcode scan, proxy slots, event streaming, and live Anvil + adversarial RPC mutations.
+      - name: Deployment verifier and Hunter Watcher CLI tests (anvil + artifacts)
+        run: |
+          set -euo pipefail
+          node --test tools/verify-deployment.test.mjs
+          node --test tools/watch-bonds.test.mjs
 
       # Isolated second-order primitives (extensions/): kept outside src/ v1 audit scope, built on Shanghai.
       - name: Extensions build, size gate, and tests (extensions profile, shanghai)
@@ -100,7 +111,7 @@ jobs:
         run: |
           set -euo pipefail
           forge build --sizes | tee build-extensions.log
-          for c in PopperTrustGate HuntPool HuntCommitEscrow; do
+          for c in PopperTrustGate HuntPool HuntCommitEscrow RegistrySolvencyFalsifier; do
             size=$(grep -E "^\| ${c} " build-extensions.log | awk -F'|' '{gsub(/[ ,]/,"",$3); print $3}')
             echo "${c} runtime bytes: ${size}"
             test -n "$size" && [ "$size" -lt "$MAX_RUNTIME_BYTES" ]
@@ -126,6 +137,52 @@ jobs:
         env:
           FOUNDRY_PROFILE: realvault
         run: forge test
+
+  # On-demand §11b audit-freeze gate: 5,000 runs x 200 depth = 1,000,000 calls per invariant property, sharded by suite.
+  audit-freeze-invariants:
+    if: github.event_name == 'workflow_dispatch' && inputs.campaign == 'audit-freeze'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        suite:
+          - RegistryInvariantTest
+          - RegistryThesisInvariantTest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Cache npm, solc, and Foundry binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.npm
+            ~/.svm
+            ~/.foundry/bin
+          key: audit-freeze-${{ env.FOUNDRY_VERSION }}-${{ env.FOUNDRY_SHA256 }}-${{ hashFiles('package-lock.json', 'foundry.toml') }}
+
+      - name: Install Foundry if not cached (pinned, sha256-verified)
+        run: |
+          set -euo pipefail
+          if [ ! -x ~/.foundry/bin/forge ]; then
+            mkdir -p ~/.foundry/bin
+            f="foundry_${FOUNDRY_VERSION}_linux_amd64.tar.gz"
+            curl -fsSL -o "$f" "https://github.com/foundry-rs/foundry/releases/download/${FOUNDRY_VERSION}/${f}"
+            echo "${FOUNDRY_SHA256}  ${f}" | sha256sum -c -
+            tar -xzf "$f" -C ~/.foundry/bin
+          fi
+          echo "$HOME/.foundry/bin" >> "$GITHUB_PATH"
+
+      - name: Install JS dependencies (lockfile, no scripts)
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Run 1,000,000-call invariant campaign (${{ matrix.suite }})
+        env:
+          FOUNDRY_INVARIANT_RUNS: "5000"
+          FOUNDRY_INVARIANT_DEPTH: "200"
+        run: forge test --match-contract "^${{ matrix.suite }}$"
 
   static-analysis:
     runs-on: ubuntu-latest
