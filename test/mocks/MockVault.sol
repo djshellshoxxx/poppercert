@@ -31,11 +31,11 @@ contract MockVault is SimpleERC20 {
         return underlying.balanceOf(address(this));
     }
 
-    function convertToShares(uint256 assets) public view returns (uint256) {
+    function convertToShares(uint256 assets) public view virtual returns (uint256) {
         return Math.mulDiv(assets, totalSupply + _virtualShares, totalAssets() + 1, Math.Rounding.Floor);
     }
 
-    function convertToAssets(uint256 shares) public view returns (uint256) {
+    function convertToAssets(uint256 shares) public view virtual returns (uint256) {
         return Math.mulDiv(shares, totalAssets() + 1, totalSupply + _virtualShares, Math.Rounding.Floor);
     }
 
@@ -63,7 +63,7 @@ contract MockVault is SimpleERC20 {
         return Math.mulDiv(shares, totalAssets() + 1, totalSupply + _virtualShares, Math.Rounding.Ceil);
     }
 
-    function previewWithdraw(uint256 assets) public view returns (uint256) {
+    function previewWithdraw(uint256 assets) public view virtual returns (uint256) {
         return Math.mulDiv(assets, totalSupply + _virtualShares, totalAssets() + 1, Math.Rounding.Ceil);
     }
 
@@ -71,7 +71,7 @@ contract MockVault is SimpleERC20 {
         return convertToAssets(shares);
     }
 
-    function deposit(uint256 assets, address receiver) external returns (uint256 shares) {
+    function deposit(uint256 assets, address receiver) external virtual returns (uint256 shares) {
         shares = previewDeposit(assets);
         require(underlying.transferFrom(msg.sender, address(this), assets), "pull");
         _mint(receiver, shares);

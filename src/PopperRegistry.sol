@@ -424,7 +424,8 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
     function isChallenged(uint256 bondId) external view returns (bool) {
         Bond storage b = _bonds[bondId];
         BondState st = b.state;
-        return (st == BondState.ACTIVE || st == BondState.UNBONDING) && block.timestamp < b.challengeDeadline;
+        // Inclusive: the reveal window's last second is still a live challenge (matches revealAndFalsify/resolveCommit).
+        return (st == BondState.ACTIVE || st == BondState.UNBONDING) && block.timestamp <= b.challengeDeadline;
     }
 
     /*//////////////////////////////////////////////////////////////

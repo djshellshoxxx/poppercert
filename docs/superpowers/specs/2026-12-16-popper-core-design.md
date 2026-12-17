@@ -109,7 +109,7 @@ ACTIVE|UNBONDING --revealAndFalsify (valid)--> FALSIFIED (terminal)
 UNBONDING --settle (>= unbondReadyAt, >= holdUntil)--> WITHDRAWN (terminal)
 ```
 
-`isChallenged(id)` = `now < challengeDeadline(id)` (informational). After a terminal state nothing changes except
+`isChallenged(id)` = `now <= challengeDeadline(id)` (informational; inclusive, since the last second of the reveal window is still a valid reveal). After a terminal state nothing changes except
 ledger withdrawals and `resolveCommit`.
 
 External calls:
