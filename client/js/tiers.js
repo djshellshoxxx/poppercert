@@ -19,6 +19,15 @@ export const EMPTY_TIERS = Object.freeze({ version: 1, registries: [], verifiers
 /** How the client decodes claimParams for a verifier (js/claims.js). tiers.json is NON-AUTHORITATIVE: this only picks a decoder. */
 export const CLAIM_KINDS = Object.freeze(['canary', 'keyCompromise', 'signedRelease', 'onChainInvariant']);
 
+/** Claim classes A..D (research amendment A12). */
+export const CLAIM_CLASSES = Object.freeze(['A', 'B', 'C', 'D']);
+export const CLAIM_CLASS_LABELS = Object.freeze({
+  A: 'Class A (digital deterministic, self-contained)',
+  B: 'Class B (digital, off-chain attested: notary / prover trust anchor)',
+  C: 'Class C (attested physical: custody-dependent, procedural evidence)',
+  D: 'Class D (subjective / negative / victim-only: not machine-verifiable)',
+});
+
 const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
 /**
@@ -26,7 +35,7 @@ const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
  * `tools/verifier-codehashes.mjs --check`) for a runtime codehash, or null. This is the AUTHORITATIVE source of a Phase-1
  * verifier's risk class and claim decoder: it is keyed by the codehash the client computed itself, never by anything the
  * (host-controlled, non-authoritative) tiers.json says about the entry.
- * @returns {{name: string, claimKind: string, insiderProvable: boolean, flipContestable: boolean}|null}
+ * @returns {{name: string, claimKind: string, claimClass: string, needsPublicData: boolean, insiderProvable: boolean, flipContestable: boolean}|null}
  */
 export function phase1Verifier(codehash) {
   if (typeof codehash !== 'string') return null;
@@ -61,6 +70,21 @@ export function effectiveRisk(entry) {
   const fixed = entry ? phase1Verifier(entry.codehash) : null;
   const d = fixed || (entry && hasOwn(RISK_DEFAULTS, entry.claimKind) && RISK_DEFAULTS[entry.claimKind]) || none;
   return { insiderProvable: !!(entry && entry.insiderProvable) || d.insiderProvable, flipContestable: !!(entry && entry.flipContestable) || d.flipContestable };
+}
+
+/**
+ * Effective A12 claim metadata (`claimClass`, `needsPublicData`): hardcoded Phase-1 codehashes supply their baseline
+ * class and `needsPublicData` (additive only, so tiers.json cannot clear `needsPublicData` on SignedReleaseFalsifier);
+ * custom verifiers use their tiers.json fields.
+ * @param {{codehash?: string, claimClass?: string|null, needsPublicData?: boolean}|null} entry
+ * @returns {{claimClass: string|null, needsPublicData: boolean}}
+ */
+export function effectiveClaimMeta(entry) {
+  const fixed = entry ? phase1Verifier(entry.codehash) : null;
+  return {
+    claimClass: (fixed && fixed.claimClass) || (entry && entry.claimClass) || null,
+    needsPublicData: !!(fixed && fixed.needsPublicData) || !!(entry && entry.needsPublicData),
+  };
 }
 
 /**
@@ -185,7 +209,13 @@ export function parseTiers(obj) {
   const base = (e) => ({ name: str(e, 'name', 80), source: str(e, 'source'), audited: optBool(e, 'audited') });
   const registries = [];
   for (const e of list(obj, 'registries')) {
-    const entry = { ...base(e), codehash: hash32(e, 'codehash'), chainId: chain(e, 'chainId', false), address: addr(e, 'address', false) };
+    const entry = {
+      ...base(e),
+      codehash: hash32(e, 'codehash'),
+      chainId: chain(e, 'chainId', false),
+      address: addr(e, 'address', false),
+      forcedInclusionSeconds: chain(e, 'forcedInclusionSeconds', false),
+    };
     if (entry.chainId === null || entry.address === null) {
       const missing = [entry.chainId === null ? 'chainId' : null, entry.address === null ? 'address' : null].filter(Boolean).join(' and ');
       warnings.push(`tiers.json: registry entry "${e.name}" ignored: ${missing} not pinned. Registry entries must pin chainId and address, otherwise any deployment of the same bytecode would match.`);
@@ -196,6 +226,8 @@ export function parseTiers(obj) {
   const verifiers = list(obj, 'verifiers').map((e) => {
     const claimKind = optString(e, 'claimKind', 40);
     if (claimKind !== null && !CLAIM_KINDS.includes(claimKind)) throw new TiersError(`field "claimKind" must be one of ${CLAIM_KINDS.join(', ')}`);
+    const claimClass = optString(e, 'claimClass', 40);
+    if (claimClass !== null && !CLAIM_CLASSES.includes(claimClass)) throw new TiersError(`field "claimClass" must be one of ${CLAIM_CLASSES.join(', ')}`);
     const entry = {
       ...base(e),
       codehash: hash32(e, 'codehash'),
@@ -203,8 +235,10 @@ export function parseTiers(obj) {
       insiderProvable: optFlag(e, 'insiderProvable'),
       flipContestable: optFlag(e, 'flipContestable'),
       claimKind,
+      claimClass,
+      needsPublicData: optFlag(e, 'needsPublicData'),
     };
-    return { ...entry, ...effectiveRisk(entry) }; // the file may add flags, never remove the hardcoded ones
+    return { ...entry, ...effectiveRisk(entry), ...effectiveClaimMeta(entry) }; // the file may add flags, never remove the hardcoded ones
   });
   const vaults = list(obj, 'vaults').map((e) => ({ ...base(e), chainId: chain(e, 'chainId', true), address: addr(e, 'address', true) }));
   const rpcs = obj.rpcs === undefined ? [] : list(obj, 'rpcs').map((e) => ({ name: str(e, 'name', 80), origin: origin(e, 'origin'), chainId: chain(e, 'chainId', false) }));

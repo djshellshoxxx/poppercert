@@ -30,8 +30,8 @@ export function word(v) {
  * chain) or with a revert (the EVM's own deterministic answer), respectively. The three arrays are read at call time, so a test can
  * mutate them to make a node fail once and then recover.
  */
-export function fakeNode({ decimals, symbol, assetReverts = false, vaultAsset = ASSET, codeFails = false, latestOnly = false, validate = 'true', bondOverrides = {}, bondOverridesById = {}, latest = 5n, hashOf = defaultHash, chainIdHex = '0x7a69', url = 'https://rpc.example', timestamp = 100 + 86400 * 3, registryCode = '0x6001600101', blockOf = null, consts = {}, failCalls = [], revertCalls = [] }) {
-  const K = { bondCount: 1, feeSink: 7, minDeposit: 10n ** 15n, maxDeposit: 10n ** 18n, ...consts };
+export function fakeNode({ decimals, symbol, assetReverts = false, vaultAsset = ASSET, codeFails = false, latestOnly = false, validate = 'true', bondOverrides = {}, bondOverridesById = {}, commits = {}, latest = 5n, hashOf = defaultHash, chainIdHex = '0x7a69', url = 'https://rpc.example', timestamp = 100 + 86400 * 3, registryCode = '0x6001600101', blockOf = null, consts = {}, failCalls = [], revertCalls = [] }) {
+  const K = { bondCount: 1, feeSink: 7, minDeposit: 10n ** 15n, maxDeposit: 10n ** 18n, slashFeeBps: 300, yieldFeeBps: 1000, maxTrancheBps: 1500, ...consts };
   const blobFor = (id) => bytesToHex(encode(getBond.outputs, [{
     claimant: '0x' + '01'.repeat(20), state: 1n, createdAt: 100n, unbondReadyAt: 0n, unbondingPeriod: 1209600n, holdUntil: 0n,
     challengeDeadline: 0n, scdCheckpoint: 100n, closedAt: 0n, lastSkimAt: 100n, trancheBps: 0n, vault: VAULT, verifier: VERIFIER,
@@ -40,6 +40,13 @@ export function fakeNode({ decimals, symbol, assetReverts = false, vaultAsset = 
     ...bondOverrides,
     ...(bondOverridesById[String(id)] || {}),
   }]));
+  const getCommitFn = REGISTRY_ABI.find((f) => f.name === 'getCommit');
+  const commitBlobFor = (data) => {
+    const hunter = ('0x' + data.slice(10 + 24, 10 + 64)).toLowerCase();
+    const hash = ('0x' + data.slice(10 + 64, 10 + 128)).toLowerCase();
+    const rec = commits[hunter + ':' + hash] || commits[hash] || { bondId: 0n, deposit: 0n, committedAt: 0n };
+    return bytesToHex(encode(getCommitFn.outputs, [rec]));
+  };
   const sel = (name, abi = REGISTRY_ABI) => abi.find((f) => f.name === name);
   const selectorsOf = (names) => new Set(names.map((n) => {
     const f = [REGISTRY_ABI, VERIFIER_ABI, VAULT_ABI, TOKEN_ABI].map((abi) => abi.find((i) => i.type === 'function' && i.name === n)).find(Boolean);
@@ -71,6 +78,7 @@ export function fakeNode({ decimals, symbol, assetReverts = false, vaultAsset = 
       if (to === REG) {
         if (s === encodeSel(sel('bondCount'))) return ok(word(K.bondCount));
         if (s === encodeSel(sel('getBond'))) return ok(blobFor(BigInt('0x' + data.slice(10, 74))));
+        if (s === encodeSel(sel('getCommit'))) return ok(commitBlobFor(data));
         if (s === encodeSel(sel('survivalCapitalSeconds'))) return ok(word(86400 * 3 * 1_000_000));
         if (s === encodeSel(sel('slashableAssets'))) return ok(word(1) + word(900_000).slice(2));
         if (s === encodeSel(sel('isChallenged'))) return ok(word(0));
@@ -79,6 +87,9 @@ export function fakeNode({ decimals, symbol, assetReverts = false, vaultAsset = 
         if (s === encodeSel(sel('FEE_SINK'))) return ok(word(K.feeSink));
         if (s === encodeSel(sel('MIN_COMMIT_DEPOSIT'))) return ok(word(K.minDeposit));
         if (s === encodeSel(sel('MAX_COMMIT_DEPOSIT'))) return ok(word(K.maxDeposit));
+        if (s === encodeSel(sel('SLASH_FEE_BPS'))) return ok(word(K.slashFeeBps));
+        if (s === encodeSel(sel('YIELD_FEE_BPS'))) return ok(word(K.yieldFeeBps));
+        if (s === encodeSel(sel('MAX_TRANCHE_BPS'))) return ok(word(K.maxTrancheBps));
       }
       if (to === VAULT && s === '0x38d52e0f') return assetReverts ? err('execution reverted') : ok(word(BigInt(vaultAsset)));
       if (to === ASSET && s === '0x313ce567') return decimals === 'revert' ? err('execution reverted') : ok(decimals);

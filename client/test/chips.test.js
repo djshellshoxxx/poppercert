@@ -180,6 +180,18 @@ const SCENARIOS = [
       ['UNVETTED', 'UNVETTED_VAULT'],
     ],
   },
+  {
+    name: 'unbonding bond within 24h proximity threshold raises UNBONDING_SOON (amber)',
+    tiers: TIERS,
+    mutate: (v) => {
+      const now = v.metrics.now;
+      v.bond = { ...v.bond, state: STATE.UNBONDING, unbondReadyAt: now + 3600n * 12n, holdUntil: 0n };
+      v.metrics = { ...v.metrics, state: 'UNBONDING', unbondCountdown: 3600n * 12n, slashableUntil: now + 3600n * 12n, settleReady: false };
+    },
+    chips: [
+      ['UNBONDING SOON', 'UNBONDING_SOON'],
+    ],
+  },
 ];
 
 test('L3: every flag chip of the bond list and detail has the level the shared FLAGS table gives its flag', async () => {

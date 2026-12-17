@@ -135,13 +135,19 @@ export function infoDigest(info) {
     feeSink: info.feeSink,
     minCommitDeposit: info.minCommitDeposit,
     maxCommitDeposit: info.maxCommitDeposit,
+    slashFeeBps: info.slashFeeBps ?? null,
+    yieldFeeBps: info.yieldFeeBps ?? null,
+    maxTrancheBps: info.maxTrancheBps ?? null,
     lastBond: info.lastBond ? { id: info.lastBond.id, stateHash: info.lastBond.stateHash } : null,
   };
   return bytesToHex(keccak256(utf8ToBytes(canon(o))));
 }
 
 /** The registry-level values every pair of endpoints must agree on at the pinned block (code is handled separately). */
-const CONSTANT_KEYS = ['chainId', 'bondCount', 'commitMaturity', 'revealWindow', 'feeSink', 'minCommitDeposit', 'maxCommitDeposit'];
+const CONSTANT_KEYS = [
+  'chainId', 'bondCount', 'commitMaturity', 'revealWindow', 'feeSink', 'minCommitDeposit', 'maxCommitDeposit',
+  'slashFeeBps', 'yieldFeeBps', 'maxTrancheBps',
+];
 
 function differing(a, b, keys) {
   return keys.filter((k) => canon(a[k]) !== canon(b[k]));
@@ -172,6 +178,9 @@ export class Sources {
   }
   get block() {
     return this.primary.block;
+  }
+  get registryCode() {
+    return this.primary.registryCode;
   }
 
   _red(code, text, detail = {}) {
@@ -349,6 +358,19 @@ export class Sources {
     if (all.some((h) => h !== all[0])) {
       const text = 'The two RPC endpoints returned different commit hashes.';
       this._red('COMMIT_DISAGREE', text);
+      throw new SourceDisagreement(text, this.agreement);
+    }
+    return all[0];
+  }
+
+  /** registry.getCommit(hunter, commitHash) from every active endpoint; they must agree. */
+  async getCommit(hunter, commitHash) {
+    if (this.agreement.level === 'red') throw new SourceDisagreement(this.agreement.text, this.agreement);
+    const all = await Promise.all(this.active.map((r) => r.getCommit(hunter, commitHash)));
+    const first = canon(all[0]);
+    if (all.some((c) => canon(c) !== first)) {
+      const text = 'The two RPC endpoints returned different commit records.';
+      this._red('COMMIT_RECORD_DISAGREE', text);
       throw new SourceDisagreement(text, this.agreement);
     }
     return all[0];

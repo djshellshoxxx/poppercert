@@ -20,7 +20,7 @@ import { el, setChildren, localLink } from './dom.js';
 import { RpcClient } from './rpc.js';
 import { RegistryReader, describeFailure } from './registry.js';
 import { Sources, SourceDisagreement, assessConnection, hostKey } from './sources.js';
-import { loadTiers, classifyRpcTrust, claimLoadOpts } from './tiers.js';
+import { loadTiers, classifyRpcTrust, claimLoadOpts, classifyRegistry } from './tiers.js';
 import { assessRegistry, assessBond, FLAGS, BADGE_LEVEL, severityOf, drawdownLevel } from './assess.js';
 import { validateSettings, paramsFromLocation, loadSaved } from './config.js';
 import { compactUnits, formatDays, parseBondId, sanitizeText } from './format.js';
@@ -156,7 +156,12 @@ export function badgeFor({ regAssess, view, bondId, source }) {
  */
 export async function loadBadgeView(sources, tiers, chainId, bondId) {
   const [view] = await sources.loadBonds([bondId], claimLoadOpts(tiers));
-  if (view.bond && view.bond.state !== STATE.NONE) view.assess = assessBond(tiers, chainId, view);
+  if (view.bond && view.bond.state !== STATE.NONE) {
+    const regCode = sources.registryCode;
+    const regEntry = regCode && regCode.size > 0 ? classifyRegistry(tiers, { chainId, address: sources.registry, codehash: regCode.hash }).entry : null;
+    const opts = regEntry && regEntry.forcedInclusionSeconds ? { forcedInclusionSeconds: regEntry.forcedInclusionSeconds } : {};
+    view.assess = assessBond(tiers, chainId, view, opts);
+  }
   return view;
 }
 

@@ -14,12 +14,24 @@ const shipped = JSON.parse(readFileSync(new URL('../tiers.json', import.meta.url
 const built = PHASE1_VERIFIERS.every((v) => existsSync(artifactPath(v.name)));
 const hashOf = (name) => shipped.verifiers.find((v) => v.name === name).codehash;
 // what a fresh forge build gives, reconstructed from the shipped tiers.json (the test below checks the build itself)
-const entriesFromShipped = () => PHASE1_VERIFIERS.map((v) => ({ name: v.name, codehash: hashOf(v.name), claimKind: v.claimKind, insiderProvable: v.insiderProvable, flipContestable: v.flipContestable }));
+const entriesFromShipped = () => PHASE1_VERIFIERS.map((v) => ({
+  name: v.name,
+  codehash: hashOf(v.name),
+  claimKind: v.claimKind,
+  claimClass: v.claimClass,
+  needsPublicData: v.needsPublicData,
+  insiderProvable: v.insiderProvable,
+  flipContestable: v.flipContestable,
+}));
 
 test('L4: the hardcoded table holds exactly the four shipped Phase-1 codehashes, with the design flags and claim kinds', () => {
   assert.deepEqual(Object.keys(PHASE1_BY_CODEHASH).sort(), shipped.verifiers.map((v) => v.codehash).sort(), 'the same four codehashes as tiers.json');
   for (const v of PHASE1_VERIFIERS) {
-    assert.deepEqual({ ...PHASE1_BY_CODEHASH[hashOf(v.name)] }, { name: v.name, claimKind: v.claimKind, insiderProvable: v.insiderProvable, flipContestable: v.flipContestable }, v.name);
+    assert.deepEqual(
+      { ...PHASE1_BY_CODEHASH[hashOf(v.name)] },
+      { name: v.name, claimKind: v.claimKind, claimClass: v.claimClass, needsPublicData: v.needsPublicData, insiderProvable: v.insiderProvable, flipContestable: v.flipContestable },
+      v.name,
+    );
   }
   assert.deepEqual(diffPhase1Table(PHASE1_BY_CODEHASH, entriesFromShipped()), []);
   for (const h of Object.keys(PHASE1_BY_CODEHASH)) assert.match(h, /^0x[0-9a-f]{64}$/, 'lower-case 32-byte hex keys: lookups lower-case the computed hash');

@@ -1,7 +1,7 @@
 // views.js - renders the bond list, bond detail and "How to hunt" panels into DOM nodes. All values pass through
 // dom.js (text nodes only). `ctx` = {reader, info, settings, tiers, regAssess}. Licence: MIT.
 
-import { el, chip, banners, link } from './dom.js';
+import { el, chip, banners, link, downloadJson } from './dom.js';
 import {
   formatUnits, formatDays, formatDuration, formatNative, formatPercent, formatTimestamp, rawUnits,
   shortHex, sanitizeText,
@@ -9,12 +9,14 @@ import {
 import { toChecksumAddress, shortAddress, isAddress } from './address.js';
 import { REGISTRY_ABI } from './registry-abi.js';
 import { assessBond, severityOf, drawdownLevel } from './assess.js';
-import { effectiveRisk } from './tiers.js';
-import { STATE, stateName } from './metrics.js';
+import { effectiveRisk, effectiveClaimMeta, CLAIM_CLASS_LABELS } from './tiers.js';
+import { STATE, stateName, BPS, DEFAULT_SLASH_FEE_BPS, computeHunterPayout, unbondingTierNote } from './metrics.js';
 import { describeFailure } from './registry.js';
-import { commitHashLocal, proofDigestOf, parseHuntInput, crossCheckVector } from './commit.js';
+import {
+  commitHashLocal, proofDigestOf, parseHuntInput, crossCheckVector, COMMIT_DOMAIN_HASH,
+  buildCommitBackup, parseCommitLookupInput, classifyCommitStatus,
+} from './commit.js';
 import { bytesToHex } from './bytes.js';
-import { COMMIT_DOMAIN_HASH } from './commit.js';
 import { amountText, capitalDaysText, tierName } from './display.js';
 import { claimCaveat } from './claims.js';
 
@@ -33,6 +35,7 @@ const flagChip = (code, text, level) => chip(text, severityOf(code, level));
 /** Chips of the bond list's "Flags" column: [flag code, label], in this order, each at the severity of the flag the bond actually carries. */
 const LIST_FLAG_CHIPS = [
   ['CHALLENGED', 'CHALLENGED'],
+  ['UNBONDING_SOON', 'UNBONDING SOON'],
   ['VERIFIER_CHANGED', 'VERIFIER CHANGED'],
   ['CLAIM_INVALID', 'CLAIM INVALID'],
   ['CLAIM_TARGET_CHANGED', 'CLAIM TARGET CHANGED'],
@@ -132,9 +135,11 @@ function trancheText(b) {
 
 /** Attach metrics and assessment to loaded views. */
 export function decorate(ctx, views) {
+  const forced = ctx.regAssess && ctx.regAssess.entry ? ctx.regAssess.entry.forcedInclusionSeconds : null;
+  const opts = forced ? { forcedInclusionSeconds: forced } : {};
   for (const v of views) {
     if (!v.bond || v.bond.state === STATE.NONE) continue;
-    v.assess = assessBond(ctx.tiers, ctx.info.chainId, v);
+    v.assess = assessBond(ctx.tiers, ctx.info.chainId, v, opts);
   }
   return views;
 }
@@ -253,6 +258,17 @@ function verifierSection(ctx, view) {
   } else {
     add('Tier label', code && code.size > 0 ? flagChip('UNAUDITED_VERIFIER', 'UNAUDITED') : flagChip(code ? 'NO_VERIFIER_CODE' : 'VERIFIER_CODE_UNAVAILABLE', 'NO CODE / UNAVAILABLE'));
   }
+  const meta = code && code.size > 0 ? effectiveClaimMeta({ ...(a.verifier.entry || {}), codehash: code.hash }) : { claimClass: null, needsPublicData: false };
+  if (meta.claimClass) {
+    add('Claim class', CLAIM_CLASS_LABELS[meta.claimClass] || ('Class ' + meta.claimClass));
+  } else if (code && code.size > 0) {
+    add('Claim class', 'unclassified (not listed in tiers.json)');
+  }
+  if (meta.needsPublicData) {
+    add('Public data needed', 'Yes (needsPublicData): hunters require the published off-chain data referenced at the bond\'s creation-event uri (for SignedRelease, the release manifest for Merkle siblings); this client never reads logs or follows that uri automatically.');
+  } else if (meta.claimClass) {
+    add('Public data needed', 'No (self-contained on-chain claimParams)');
+  }
   sec.append(el('dl', { class: 'summary' }, rows));
   if (view.claim) sec.append(claimBlock(view.claim));
   return sec;
@@ -297,10 +313,40 @@ export function renderDetail(ctx, view) {
 
   const kv = [];
   const add = (k, ...v) => kv.push(el('div', { class: 'kv' }, el('dt', { text: k }), el('dd', {}, v)));
-  add('State', chip(m.state, b.state === STATE.ACTIVE ? 'ok' : b.state === STATE.FALSIFIED ? 'red' : 'info'), view.challenged ? ' ' : '', view.challenged ? flagChip('CHALLENGED', 'CHALLENGED') : '');
+  const unbondSoon = view.assess.flags.find((f) => f.code === 'UNBONDING_SOON');
+  add(
+    'State',
+    chip(m.state, b.state === STATE.ACTIVE ? 'ok' : b.state === STATE.FALSIFIED ? 'red' : 'info'),
+    view.challenged ? ' ' : '',
+    view.challenged ? flagChip('CHALLENGED', 'CHALLENGED') : '',
+    unbondSoon ? ' ' : '',
+    unbondSoon ? flagChip('UNBONDING_SOON', 'UNBONDING SOON', unbondSoon.level) : '',
+  );
   add('Bonded (principal)', amount(view, b.principalAssets), view.assess.vault.known ? '' : el('div', { class: 'muted', text: 'Principal is booked at the vault\'s own convertToAssets(shares received); a vault that misreports can inflate it. This vault is not in tiers.json.' }));
   add('Live slashable value', liveCell(view));
+  if ((b.state === STATE.ACTIVE || b.state === STATE.UNBONDING) && view.slashable && view.slashable.ok) {
+    const slashFeeBps = ctx.info && ctx.info.slashFeeBps !== undefined ? ctx.info.slashFeeBps : DEFAULT_SLASH_FEE_BPS;
+    if (slashFeeBps === null) {
+      add('Hunter net payout now', 'unavailable (SLASH_FEE_BPS could not be read from the registry)');
+    } else {
+      const p = computeHunterPayout(view.slashable.assets, slashFeeBps, b.trancheBps);
+      const breakdown = `Hunter net share: ${formatPercent(p.hunterBps, BPS)} (${formatPercent(slashFeeBps, BPS)} sink fee: ${amount(view, p.fee)}, ${formatPercent(b.trancheBps, BPS)} burned tranche: ${amount(view, p.tranche)})`;
+      const extraDepthBps = p.depthMultiplierBps !== null && p.depthMultiplierBps > BPS ? p.depthMultiplierBps - BPS : 0n;
+      const baseShareBps = BPS - slashFeeBps;
+      const tradeoff = b.trancheBps > 0n
+        ? `Deterrence trade-off: the ${formatPercent(b.trancheBps, BPS)} burned tranche raises self-slash cost, but lowers hunter net share from ${formatPercent(baseShareBps, BPS)} to ${formatPercent(p.hunterBps, BPS)} and raises required bond depth by +${formatPercent(extraDepthBps, BPS)} to offer hunters the same net payout.`
+        : null;
+      add(
+        'Hunter net payout now',
+        amount(view, p.hunter) + ' (before gas and vault exit haircut)',
+        el('div', { class: 'muted', text: breakdown }),
+        tradeoff ? el('div', { class: 'muted', text: tradeoff }) : '',
+      );
+    }
+  }
   add('Days unbroken', unbrokenCell(view), el('div', { class: 'muted', text: m.unbrokenLabel }));
+  const tier = unbondingTierNote(b.unbondingPeriod);
+  add('Unbonding period', formatDuration(b.unbondingPeriod), el('div', { class: 'muted', text: tier.note }));
   add('Survival capital-days', capitalDays(view), el('div', { class: 'muted', text: 'raw survivalCapitalSeconds: ' + (view.scs === null ? '?' : rawUnits(view.scs)) }));
   add('Hunter commit deposit', formatNative(b.commitDepositWei), el('div', { class: 'muted', text: 'exactly this value must be sent with a commit; a deposit that is forfeited is burned' }));
   add('Tranche', trancheText(b));
@@ -322,7 +368,7 @@ export function renderDetail(ctx, view) {
     el('div', { class: 'table-wrap' }, el('table', { class: 'fields' }, el('caption', { text: 'Bond struct' }), el('tbody', {}, rows))),
   );
   if (view.errors.length) root.append(el('p', { class: 'muted', text: 'Partial read errors: ' + view.errors.join('; ') }));
-  root.append(renderHunt(ctx, { bondId: view.id, deposit: b.commitDepositWei }));
+  root.append(renderHunt(ctx, { bondId: view.id, deposit: b.commitDepositWei, verifier: b.verifier, claimParams: b.claimParams, view }));
   return root;
 }
 
@@ -336,11 +382,20 @@ export function renderDetail(ctx, view) {
 export const REVEAL_GAS = 500000;
 const withCommas = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 
-/** The honest statement of what the commit scheme stops and what it does not (design D8, D23; threat model T5, T12). Plain text only. */
+const COMMIT_STATUS_LEVEL = Object.freeze({
+  NOT_FOUND: 'info',
+  MATURING: 'info',
+  REVEALABLE: 'ok',
+  REFUNDABLE: 'amber',
+  FORFEITABLE: 'red',
+});
+
+/** The honest statement of what the commit scheme stops and what it does not (design D8, D23; threat model T5, T12, T13; A11). Plain text only. */
 export const HUNT_PROTECTION_TEXT = Object.freeze({
   steps: 'A hunter proves a bond false in two steps. Step 1 commits a hash that is bound to your address, the bond, this registry and this chain, and is blinded by a secret salt. Step 2 reveals the proof after the maturity delay. This panel computes the commitment locally with the same formula as the contract and cross-checks it against the registry. It never sends a transaction.',
   stops: 'What it stops: address binding stops copied commitments (a commit hash made for another address can never be revealed by you or by anyone else for you). The blinded digest keccak256(salt ++ proof) stops pre-commits by anyone who lacks the proof: it cannot be computed without the proof, which matters because for a canary claim keccak256(proof) is the public claimParams word.',
   doesNot: 'What it does not stop: an ordering authority (block builder, sequencer, any node that sees your reveal before it is included) can withhold your reveal for the whole maturity delay, commit its own digest and reveal first, which delays or takes your hunt. Reveal through a private relay or private mempool where one is available, and reveal promptly once the maturity delay has passed. A state-only verifier (OnChainInvariant: the proof is ignored, so there is no secret to blind) can be raced by any mature commit.',
+  forcedInclusion: 'Forced inclusion (L2 rollups, A11): L1 forced inclusion is safe for commits (hash only) — use it if the sequencer delays your commit, and commit well before unbondReadyAt because a commit delayed past unbondReadyAt gets no holdback under D16. L1 forced inclusion is unsafe for reveals (exposes proof in calldata for the full delay, giving an ordering authority time to commit and reveal first); use it for a reveal only as a last resort. Contract-wallet sender aliasing on forced paths is unverified.',
   local: 'Privacy of this page: the digest and the commit hash are computed locally in this page. Your proof and your salt are never sent to an RPC or anywhere else, not even by the cross-check (it uses a throwaway test vector, see below). The proof first becomes public when you send the reveal transaction in step 2.',
 });
 
@@ -354,6 +409,7 @@ export function renderHunt(ctx, preset = {}) {
     salt: el('input', { id: 'h-salt', type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: '0x + 64 hex chars (keep secret)' }),
   };
   const out = el('div', { id: 'h-out', role: 'status', 'aria-live': 'polite' });
+  const reg = toChecksumAddress(ctx.settings.registry);
 
   const compute = async (crossCheck) => {
     out.replaceChildren();
@@ -367,6 +423,8 @@ export function renderHunt(ctx, preset = {}) {
       // Everything up to here is local: the digest needs the proof, so it is computed in this page and the proof goes nowhere.
       const proofDigest = proofDigestOf(p.proof, p.salt);
       const local = commitHashLocal({ chainId: ctx.settings.chainId, registry: ctx.settings.registry, bondId: p.bondId, hunter: p.hunter, proofDigest, salt: p.salt });
+      const backup = buildCommitBackup({ chainId: ctx.settings.chainId, registry: ctx.settings.registry, bondId: p.bondId, hunter: p.hunter, proof: p.proof, salt: p.salt, proofDigest, commitHash: local });
+      const backupName = 'popper-commit-bond-' + p.bondId + '-' + local.slice(2, 10) + '.json';
       // The hunter address is bound into the hash. Echo its checksummed form FIRST and say loudly if the input carried no checksum.
       const lines = [
         el('div', { class: 'hunter-echo' },
@@ -378,6 +436,10 @@ export function renderHunt(ctx, preset = {}) {
         el('div', {}, el('strong', { text: 'proofDigest = keccak256(salt ++ proof): ' }), el('code', { text: proofDigest })),
         el('div', {}, el('strong', { text: 'commitHash (computed here): ' }), el('code', { text: local })),
         el('p', { class: 'muted', text: 'Computed locally in this page. The proof and the salt were not sent to any RPC.' }),
+        el('div', { class: 'actions' },
+          el('button', { type: 'button', text: 'Download commitment backup (JSON)', on: { click: () => downloadJson(backupName, backup) } }),
+        ),
+        el('p', { class: 'muted', text: 'Local Blob download only (zero network traffic). Keep the backup file secret until reveal: it contains your proof and salt.' }),
       );
       if (crossCheck) {
         try {
@@ -394,7 +456,6 @@ export function renderHunt(ctx, preset = {}) {
           lines.push(el('div', {}, chip('CHECK FAILED', 'amber'), ' ' + describeFailure(e)));
         }
       }
-      const reg = toChecksumAddress(ctx.settings.registry);
       const dep = preset.deposit !== undefined ? ' --value ' + preset.deposit + ' (wei: exactly the bond\'s commitDepositWei)' : ' --value <exactly the bond\'s commitDepositWei>';
       lines.push(
         el('p', { class: 'muted', text: 'Step 1 - commit (with your own wallet or cast; this page never sends transactions):' }),
@@ -414,6 +475,91 @@ export function renderHunt(ctx, preset = {}) {
     f.salt.value = bytesToHex(b);
   };
 
+  // SPEC 8.2: Live getCommit(hunter, commitHash) status lookup + resolveCommit helper. Never accepts proof or salt.
+  const cInputs = {
+    hunter: el('input', { id: 'hc-hunter', type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: '0x... hunter address (checksummed)' }),
+    hash: el('input', { id: 'hc-hash', type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: '0x + 64 hex chars (commitHash only; never proof or salt)' }),
+  };
+  const cOut = el('div', { id: 'hc-out', role: 'status', 'aria-live': 'polite' });
+
+  const checkCommit = async () => {
+    cOut.replaceChildren();
+    const parsed = parseCommitLookupInput({ hunter: cInputs.hunter.value, commitHash: cInputs.hash.value });
+    if (!parsed.ok) {
+      cOut.append(el('div', { class: 'banner banner-amber', role: 'alert', text: parsed.error }));
+      return;
+    }
+    const lk = parsed.value;
+    if (!ctx.reader || typeof ctx.reader.getCommit !== 'function') {
+      cOut.append(el('div', { class: 'banner banner-amber', role: 'alert', text: 'No active RPC reader available.' }));
+      return;
+    }
+    if (ctx.info.commitMaturity == null || ctx.info.revealWindow == null) {
+      cOut.append(el('div', { class: 'banner banner-amber', role: 'alert', text: 'COMMIT_MATURITY or REVEAL_WINDOW could not be read from the registry; reconnect and retry.' }));
+      return;
+    }
+    try {
+      const commit = await ctx.reader.getCommit(lk.hunter, lk.commitHash);
+      let bond = null;
+      let verifierChanged = false;
+      if (commit && commit.committedAt > 0n) {
+        if (preset.view && preset.view.bond && preset.view.id === commit.bondId) {
+          bond = preset.view.bond;
+          verifierChanged = !!(preset.view.verifierCode && preset.view.verifierCode.hash !== String(bond.verifierCodehash).toLowerCase());
+        } else if (typeof ctx.reader.loadBonds === 'function') {
+          const [v] = await ctx.reader.loadBonds([commit.bondId]);
+          if (v && v.bond) {
+            bond = v.bond;
+            verifierChanged = !!(v.verifierCode && v.verifierCode.hash !== String(bond.verifierCodehash).toLowerCase());
+          }
+        }
+      }
+      const nowSeconds = ctx.info.block && typeof ctx.info.block.timestamp === 'bigint'
+        ? ctx.info.block.timestamp
+        : BigInt(Math.floor(Date.now() / 1000));
+      const res = classifyCommitStatus({
+        commit,
+        bond,
+        commitMaturity: ctx.info.commitMaturity,
+        revealWindow: ctx.info.revealWindow,
+        verifierChanged,
+        nowSeconds,
+      });
+      const lines = [
+        el('div', { class: 'hunter-echo' },
+          el('strong', { text: 'Hunter address (checksummed): ' }), el('code', { text: lk.hunterChecksum }), ' ',
+          lk.unchecksummed ? chip('NO CHECKSUM - compare every character with your wallet', 'amber') : chip('CHECKSUM OK', 'ok')),
+        el('div', {}, el('strong', { text: 'Commit status: ' }), chip(res.status, COMMIT_STATUS_LEVEL[res.status] || 'info'), ' ' + res.summary),
+      ];
+      if (res.status !== 'NOT_FOUND') {
+        const kv = [
+          el('div', { class: 'kv' }, el('dt', { text: 'Bond' }), el('dd', { class: 'mono', text: '#' + commit.bondId })),
+          el('div', { class: 'kv' }, el('dt', { text: 'Deposit' }), el('dd', { class: 'mono', text: formatNative(commit.deposit) + ' (raw ' + rawUnits(commit.deposit) + ' wei)' })),
+          el('div', { class: 'kv' }, el('dt', { text: 'Committed at' }), el('dd', { class: 'mono', text: formatTimestamp(commit.committedAt) + ' (raw ' + commit.committedAt + ')' })),
+          el('div', { class: 'kv' }, el('dt', { text: 'Matures at' }), el('dd', { class: 'mono', text: formatTimestamp(res.maturesAt) + ' (raw ' + res.maturesAt + ')' })),
+          el('div', { class: 'kv' }, el('dt', { text: 'Reveal deadline (inclusive)' }), el('dd', { class: 'mono', text: formatTimestamp(res.deadline) + ' (raw ' + res.deadline + ')' })),
+          el('div', { class: 'kv' }, el('dt', { text: 'Evaluated at block time' }), el('dd', { class: 'mono', text: formatTimestamp(nowSeconds) + ' (raw ' + nowSeconds + ')' })),
+        ];
+        lines.push(el('dl', { class: 'summary' }, kv));
+      }
+      if (res.canResolve) {
+        lines.push(
+          el('p', { class: 'muted', text: 'Resolve this commit (anyone may call resolveCommit; this page never sends transactions):' }),
+          el('pre', { class: 'mono', text: 'cast send ' + reg + ' "resolveCommit(uint256,address,bytes32)" ' + commit.bondId + ' ' + lk.hunterChecksum + ' ' + lk.commitHash + ' --rpc-url <rpc> --private-key <your key>' }),
+        );
+      }
+      cOut.append(...lines);
+    } catch (e) {
+      const cls = e && e.name === 'SourceDisagreement' ? 'banner banner-red' : 'banner banner-amber';
+      cOut.append(el('div', { class: cls, role: 'alert' }, chip('CHECK FAILED', 'amber'), ' ' + describeFailure(e)));
+    }
+  };
+
+  const forcedSec = ctx.regAssess && ctx.regAssess.entry ? ctx.regAssess.entry.forcedInclusionSeconds : null;
+  const verAddr = preset.verifier && isAddress(preset.verifier) ? toChecksumAddress(preset.verifier) : '<verifier>';
+  const claimHex = preset.claimParams && preset.claimParams.length >= 2 ? preset.claimParams : '<claimParamsHex>';
+  const probeCmd = 'cast call ' + verAddr + ' "isFalsified(bytes,bytes)(bool)" ' + claimHex + ' <dummyProofHex> --from ' + reg + ' --rpc-url http://127.0.0.1:8545';
+
   const field = (label, input) => el('div', { class: 'field' }, el('label', { for: input.getAttribute('id'), text: label }), input);
   return el('section', { class: 'hunt', 'aria-labelledby': 'hunt-title' },
     el('h3', { id: 'hunt-title', text: 'How to hunt' }),
@@ -421,6 +567,8 @@ export function renderHunt(ctx, preset = {}) {
     el('p', { class: 'mono muted', text: 'commitHash = keccak256(abi.encode(keccak256("POPPER/Commit/v1") [' + shortHex(COMMIT_DOMAIN_HASH, 10, 6) + '], chainid, registry, bondId, hunter, proofDigest, salt)),  proofDigest = keccak256(salt ++ proof)  (the 32 salt bytes first, then the raw proof bytes)' }),
     el('p', { class: 'hunt-stops', text: HUNT_PROTECTION_TEXT.stops }),
     el('p', { class: 'hunt-doesnot banner banner-amber', text: HUNT_PROTECTION_TEXT.doesNot }),
+    el('p', { class: 'hunt-forced muted', text: HUNT_PROTECTION_TEXT.forcedInclusion }),
+    forcedSec ? el('p', { class: 'muted', text: 'Pinned registry forced-inclusion delay: ' + formatDuration(forcedSec) + ' (reveal window: ' + (ctx.info.revealWindow !== null ? formatDuration(ctx.info.revealWindow) : '?') + ').' }) : '',
     el('p', { class: 'hunt-local', text: HUNT_PROTECTION_TEXT.local }),
     el('form', { class: 'hunt-form', on: { submit: (e) => { e.preventDefault(); compute(false); } } },
       field('Bond id', f.bond), field('Hunter address', f.hunter), field('Proof', f.proof), field('Proof format', f.fmt), field('Salt (bytes32)', f.salt),
@@ -431,6 +579,21 @@ export function renderHunt(ctx, preset = {}) {
       ),
     ),
     out,
+    el('div', { class: 'commit-check' },
+      el('h4', { text: 'Check existing on-chain commit' }),
+      el('p', { class: 'muted', text: 'Reads only public on-chain commit records via getCommit(hunter, commitHash). Never enter your proof or salt here.' }),
+      el('form', { class: 'commit-check-form', on: { submit: (e) => { e.preventDefault(); return checkCommit(); } } },
+        field('Hunter address', cInputs.hunter),
+        field('Commit hash (bytes32)', cInputs.hash),
+        el('div', { class: 'actions' }, el('button', { type: 'submit', text: 'Check commit status' })),
+      ),
+      cOut,
+    ),
+    el('div', { class: 'verifier-probe' },
+      el('h4', { text: 'Custom / unaudited verifier diagnostic (read-only)' }),
+      el('p', { class: 'muted', text: 'Run against a local fork with a dummy proof only — never send a real proof to a third-party RPC. Passing --from <registry> checks whether the verifier behaves cleanly when invoked by the registry, but this probe is necessary-not-sufficient (a hostile verifier can still branch on block state, gas, or specific proof bytes).' }),
+      el('pre', { class: 'mono', text: probeCmd }),
+    ),
   );
 }
 

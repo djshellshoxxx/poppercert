@@ -11,11 +11,14 @@
 import { encode } from './abi.js';
 import { keccak256 } from './keccak.js';
 import { bytesToHex, utf8ToBytes, isHexN, isHex, hexToBytes, concatBytes } from './bytes.js';
-import { isAddress, parseAddress } from './address.js';
-import { parseBondId } from './format.js';
+import { isAddress, parseAddress, toChecksumAddress } from './address.js';
+import { parseBondId, formatDuration, formatTimestamp } from './format.js';
 
 /** keccak256 of the domain string; a constant of the protocol. */
 export const COMMIT_DOMAIN_HASH = bytesToHex(keccak256(utf8ToBytes('POPPER/Commit/v1')));
+
+/** Warning embedded in local JSON commitment backup files (SPEC 8.2). */
+export const COMMIT_BACKUP_WARNING = 'KEEP SECRET UNTIL REVEAL - never upload or send to an RPC';
 
 /**
  * The salt-blinded proof digest the registry's commit hash binds: keccak256(salt ++ proof), i.e.
@@ -82,4 +85,119 @@ export function parseHuntInput(f) {
     proof = utf8ToBytes(String(f.proof ?? ''));
   }
   return { ok: true, value: { bondId, hunter: ha.address, hunterChecksum: ha.checksum, unchecksummed: ha.unchecksummed, salt, proof } };
+}
+
+/**
+ * Validate the "Check existing on-chain commit" inputs (pure, no DOM). Accepts ONLY hunter address + commitHash
+ * (never proof or salt).
+ * @param {{hunter: string, commitHash: string}} f
+ * @returns {{ok: true, value: {hunter: string, hunterChecksum: string, unchecksummed: boolean, commitHash: string}} | {ok: false, error: string}}
+ */
+export function parseCommitLookupInput(f) {
+  const ha = parseAddress(String(f.hunter ?? ''));
+  if (!ha.ok) return { ok: false, error: 'Hunter address: ' + ha.error };
+  const commitHash = String(f.commitHash ?? '').trim().toLowerCase();
+  if (!isHexN(commitHash, 32)) return { ok: false, error: 'Commit hash must be 32 bytes of hex (0x + 64 chars)' };
+  return { ok: true, value: { hunter: ha.address, hunterChecksum: ha.checksum, unchecksummed: ha.unchecksummed, commitHash } };
+}
+
+/**
+ * Build a deterministic, JSON-serialisable local commitment backup (SPEC 8.2). Pure and local: never leaves the browser.
+ * BigInts are stringified and `proof` is encoded as `0x` hex (`proofHex`).
+ * @param {{chainId: bigint|number|string, registry: string, bondId: bigint|number|string, hunter: string, proof: Uint8Array, salt: string, proofDigest?: string, commitHash?: string}} p
+ */
+export function buildCommitBackup(p) {
+  if (!(p.proof instanceof Uint8Array)) throw new TypeError('proof must be a Uint8Array');
+  if (!isAddress(p.registry) || !isAddress(p.hunter)) throw new TypeError('registry and hunter must be addresses');
+  const salt = String(p.salt).toLowerCase();
+  if (!isHexN(salt, 32)) throw new TypeError('salt must be 32-byte hex');
+  const chainId = BigInt(p.chainId);
+  const bondId = BigInt(p.bondId);
+  const proofDigest = p.proofDigest !== undefined ? String(p.proofDigest).toLowerCase() : proofDigestOf(p.proof, salt);
+  if (!isHexN(proofDigest, 32)) throw new TypeError('proofDigest must be 32-byte hex');
+  const commitHash = p.commitHash !== undefined
+    ? String(p.commitHash).toLowerCase()
+    : commitHashLocal({ chainId, registry: p.registry, bondId, hunter: p.hunter, proofDigest, salt });
+  if (!isHexN(commitHash, 32)) throw new TypeError('commitHash must be 32-byte hex');
+  return {
+    schema: 'popper-commit-backup/v1',
+    warning: COMMIT_BACKUP_WARNING,
+    chainId: chainId.toString(),
+    registry: toChecksumAddress(p.registry),
+    bondId: bondId.toString(),
+    hunter: toChecksumAddress(p.hunter),
+    proofHex: bytesToHex(p.proof),
+    salt,
+    proofDigest,
+    commitHash,
+  };
+}
+
+/**
+ * Classify an on-chain Commit record against PopperRegistry.revealAndFalsify & resolveCommit exact boundaries (SPEC 8.2):
+ *  - `committedAt == 0` -> NOT_FOUND
+ *  - `maturesAt = committedAt + commitMaturity`, `deadline = maturesAt + revealWindow`
+ *  - `(closedAt != 0 && closedAt <= deadline) || verifierChanged` -> REFUNDABLE (canResolve: true)
+ *  - `nowSeconds > deadline` (strict `>`) -> FORFEITABLE (canResolve: true)
+ *  - `nowSeconds < maturesAt` (strict `<`) -> MATURING (canResolve: false)
+ *  - `maturesAt <= nowSeconds && nowSeconds <= deadline` (both inclusive) -> REVEALABLE (canResolve: false)
+ * @param {{commit: {bondId: bigint, deposit: bigint, committedAt: bigint}|null, bond?: {closedAt?: bigint}|null, commitMaturity: bigint, revealWindow: bigint, verifierChanged?: boolean, nowSeconds: bigint}} p
+ * @returns {{status: 'NOT_FOUND'|'MATURING'|'REVEALABLE'|'REFUNDABLE'|'FORFEITABLE', maturesAt: bigint|null, deadline: bigint|null, canResolve: boolean, summary: string}}
+ */
+export function classifyCommitStatus({ commit, bond = null, commitMaturity, revealWindow, verifierChanged = false, nowSeconds }) {
+  if (!commit || BigInt(commit.committedAt) === 0n) {
+    return {
+      status: 'NOT_FOUND',
+      maturesAt: null,
+      deadline: null,
+      canResolve: false,
+      summary: 'No active on-chain commit found for this hunter and commitHash (never committed, already revealed, or already resolved).',
+    };
+  }
+  const committedAt = BigInt(commit.committedAt);
+  const maturity = BigInt(commitMaturity);
+  const window_ = BigInt(revealWindow);
+  const now = BigInt(nowSeconds);
+  const maturesAt = committedAt + maturity;
+  const deadline = maturesAt + window_;
+  const closedAt = bond && bond.closedAt !== undefined && bond.closedAt !== null ? BigInt(bond.closedAt) : 0n;
+  const closedInWindow = closedAt !== 0n && closedAt <= deadline;
+  const verifierBroken = !!verifierChanged;
+  if (closedInWindow || verifierBroken) {
+    const why = verifierBroken
+      ? 'the bond verifier code changed since creation'
+      : 'the bond closed inside the reveal window';
+    return {
+      status: 'REFUNDABLE',
+      maturesAt,
+      deadline,
+      canResolve: true,
+      summary: `Refundable (${why}): anyone can call resolveCommit() to credit the deposit back to the hunter.`,
+    };
+  }
+  if (now > deadline) {
+    return {
+      status: 'FORFEITABLE',
+      maturesAt,
+      deadline,
+      canResolve: true,
+      summary: 'Reveal window closed: anyone can call resolveCommit() to burn the forfeited deposit.',
+    };
+  }
+  if (now < maturesAt) {
+    return {
+      status: 'MATURING',
+      maturesAt,
+      deadline,
+      canResolve: false,
+      summary: `Commit is maturing (${formatDuration(maturesAt - now)} left until ${formatTimestamp(maturesAt)}). Wait until maturity before revealing.`,
+    };
+  }
+  return {
+    status: 'REVEALABLE',
+    maturesAt,
+    deadline,
+    canResolve: false,
+    summary: `Reveal window is open (${formatDuration(deadline - now)} left until ${formatTimestamp(deadline)}). Reveal promptly through a private relay or private mempool where available.`,
+  };
 }
