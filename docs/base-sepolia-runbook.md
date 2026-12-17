@@ -180,8 +180,10 @@ cast estimate 0x0000000000000000000000000000000000000007 \
   "0x$(printf '%064x%064x%064x' 1 2 2)" \
   --rpc-url "$RPC_URL"
 
-#    0x08 ecPairing (empty input baseline; full 4-pair cost is measured by BenchGroth16Verifier above)
-cast estimate 0x0000000000000000000000000000000000000008 "0x" --rpc-url "$RPC_URL"
+#    0x08 ecPairing (1-pair 192-byte input — invokes ecPairing, ~100.8k gas; full 4-pair cost is measured by BenchGroth16Verifier above)
+cast estimate 0x0000000000000000000000000000000000000008 \
+  "0x$(printf '%0384x' 0)" \
+  --rpc-url "$RPC_URL"
 ```
 
 Confirm all Phase-1 verifiers and 4-pair BN254 Groth16 benchmarks fit comfortably inside `VERIFIER_GAS = 300,000`
@@ -203,7 +205,7 @@ cast call "$L1_BLOCK_PREDEPLOY" "sequenceNumber()(uint64)" --rpc-url "$RPC_URL"
 # Check consecutive L2 block timestamps (confirm whether Base Sepolia can emit equal timestamps in consecutive blocks)
 HEAD=$(cast block-number --rpc-url "$RPC_URL")
 for b in $((HEAD-3)) $((HEAD-2)) $((HEAD-1)) "$HEAD"; do
-  echo "block $b: $(cast block "$b" timestamp --rpc-url "$RPC_URL")"
+  echo "block $b: $(cast block "$b" --field timestamp --rpc-url "$RPC_URL")"
 done
 
 # Look up the official Base Sepolia L1 OptimismPortal and SystemConfig addresses from the Base / Superchain Registry
@@ -281,7 +283,8 @@ export CANARY_HASH="$(cast keccak "$PROOF_HEX")"
 export CANARY_CLAIM_PARAMS="$(cast abi-encode 'f(bytes32)' "$CANARY_HASH")"
 export CANARY_SPEC_HASH="$(cast keccak "Base Sepolia hunter dry-run canary")"
 
-cast send "$TEST_ASSET" "approve(address,uint256)" "$REGISTRY" "$((TEST_ASSETS * 2))" \
+APPROVE_TOTAL="$(python3 -c 'import os; print(int(os.environ["TEST_ASSETS"]) * 2)')"
+cast send "$TEST_ASSET" "approve(address,uint256)" "$REGISTRY" "$APPROVE_TOTAL" \
   --rpc-url "$RPC_URL" --account "$DEPLOYER_ACCOUNT"
 
 cast send "$REGISTRY" \
@@ -325,8 +328,9 @@ cast send "$REGISTRY" "revealAndFalsify(uint256,bytes,bytes32)" 2 "$PROOF_HEX" "
   --rpc-url "$RPC_URL" --account "$HUNTER_ACCOUNT"
 
 # 5. Pull hunter vault shares, pull refunded hunter ETH deposit, and sweep protocol fees to FEE_SINK
-HUNTER_SHARES="$(cast call "$REGISTRY" "shareCredits(address,address)(uint256)" "$TEST_VAULT" "$HUNTER_ADDR" --rpc-url "$RPC_URL")"
-HUNTER_ETH="$(cast call "$REGISTRY" "ethCredits(address)(uint256)" "$HUNTER_ADDR" --rpc-url "$RPC_URL")"
+#    Strip Foundry's trailing scientific-notation annotation (e.g. "5000000000000000 [5e15]") via awk '{print $1}'.
+HUNTER_SHARES="$(cast call "$REGISTRY" "shareCredits(address,address)(uint256)" "$TEST_VAULT" "$HUNTER_ADDR" --rpc-url "$RPC_URL" | awk '{print $1}')"
+HUNTER_ETH="$(cast call "$REGISTRY" "ethCredits(address)(uint256)" "$HUNTER_ADDR" --rpc-url "$RPC_URL" | awk '{print $1}')"
 
 cast send "$REGISTRY" "withdrawShares(address,address,uint256)" "$TEST_VAULT" "$HUNTER_ADDR" "$HUNTER_SHARES" \
   --gas-limit 1000000 --rpc-url "$RPC_URL" --account "$HUNTER_ACCOUNT"
@@ -349,7 +353,7 @@ After Bond #3's 14-day unbonding period elapses (`block.timestamp > unbondReadyA
 cast send "$REGISTRY" "settle(uint256)" 3 \
   --gas-limit 3000000 --rpc-url "$RPC_URL" --account "$DEPLOYER_ACCOUNT"
 
-CLAIMANT_SHARES="$(cast call "$REGISTRY" "shareCredits(address,address)(uint256)" "$TEST_VAULT" "$CLAIMANT_ADDR" --rpc-url "$RPC_URL")"
+CLAIMANT_SHARES="$(cast call "$REGISTRY" "shareCredits(address,address)(uint256)" "$TEST_VAULT" "$CLAIMANT_ADDR" --rpc-url "$RPC_URL" | awk '{print $1}')"
 cast send "$REGISTRY" "withdrawShares(address,address,uint256)" "$TEST_VAULT" "$CLAIMANT_ADDR" "$CLAIMANT_SHARES" \
   --gas-limit 1000000 --rpc-url "$RPC_URL" --account "$DEPLOYER_ACCOUNT"
 ```

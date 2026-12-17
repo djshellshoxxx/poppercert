@@ -58,9 +58,12 @@ async function launchBrowser() {
   try {
     return await tryLaunch(undefined);
   } catch (defaultErr) {
-    const found = SYSTEM_CHROMES.find((p) => existsSync(p));
-    if (!found) throw defaultErr;
-    return tryLaunch(found);
+    for (const candidate of SYSTEM_CHROMES.filter((p) => existsSync(p))) {
+      try {
+        return await tryLaunch(candidate);
+      } catch (_) {}
+    }
+    throw defaultErr;
   }
 }
 
@@ -81,6 +84,8 @@ const UNBOND_READY_WORD = 1 + GETBOND.outputs[0].components.findIndex((c) => c.n
 
 const children = [];
 const servers = [];
+const tmpDirs = [];
+let activeBrowser = null;
 let passes = 0;
 let failures = 0;
 const log = (...a) => console.log(...a);
@@ -115,6 +120,12 @@ async function rpc(url, method, params = []) {
 const cast = (...args) => execFileSync('cast', args, { encoding: 'utf8', env: process.env }).trim();
 
 function stopAll() {
+  if (activeBrowser) {
+    try {
+      activeBrowser.process()?.kill('SIGKILL');
+    } catch (_) {}
+    activeBrowser = null;
+  }
   for (const s of servers) {
     try {
       s.close();
@@ -123,6 +134,11 @@ function stopAll() {
   for (const c of children) {
     try {
       process.kill(c.pid, 'SIGTERM');
+    } catch (_) {}
+  }
+  for (const d of tmpDirs) {
+    try {
+      rmSync(d, { recursive: true, force: true });
     } catch (_) {}
   }
 }
@@ -310,69 +326,72 @@ async function main() {
   // 4. client copies: trusted tiers for this deployment (shipped Phase-1 verifiers + the pins this deployment needs),
   //    the shipped tiers.json as is, an unpinned-registry tiers, and a pinned forcedInclusionSeconds (12h OP Stack) tiers.
   const tmp = mkdtempSync(join(tmpdir(), 'popper-e2e-'));
-  const dirs = { trusted: join(tmp, 'trusted'), forced: join(tmp, 'forced'), shipped: join(tmp, 'shipped'), unpinned: join(tmp, 'unpinned'), norpcs: join(tmp, 'norpcs'), noflags: join(tmp, 'noflags'), nophase1: join(tmp, 'nophase1') };
-  for (const d of Object.values(dirs)) cpSync(join(repo, 'client'), d, { recursive: true, filter: (s) => !/\/(test|e2e|tools)(\/|$)/.test(s) });
-  const hashOf = (a) => cast('keccak', cast('code', a, '--rpc-url', rpcUrl));
-  const shippedTiers = JSON.parse(readFileSync(join(repo, 'client', 'tiers.json'), 'utf8'));
-  const regCodehash = hashOf(seed.registry);
-  writeFileSync(join(dirs.trusted, 'tiers.json'), JSON.stringify({
-    ...shippedTiers,
-    registries: [{ name: 'PopperRegistry (local e2e)', codehash: regCodehash, chainId: 31337, address: seed.registry, source: 'local e2e', audited: false }],
-    verifiers: [...shippedTiers.verifiers, { name: 'HashPreimageFalsifier (mock)', codehash: hashOf(seed.honestVerifier), source: 'test/mocks/MockFalsifiers.sol', audited: false }],
-    vaults: [{ name: 'MockVault A', chainId: 31337, address: seed.vaultA, source: 'test/mocks/MockVault.sol', audited: false }],
-    rpcs: [
-      { name: 'local anvil', origin: rpcUrl, chainId: 31337 },
-      { name: 'second local endpoint', origin: `http://127.0.0.1:${P.honest2}`, chainId: 31337 },
-      { name: 'getCommit-reverting stand-in', origin: getCommitRevertsUrl, chainId: 31337 },
-    ],
-  }));
-  // A11: pinned registry with OP Stack forcedInclusionSeconds = 43200 (12h -> 13h warning threshold).
-  const trustedTiers = JSON.parse(readFileSync(join(dirs.trusted, 'tiers.json'), 'utf8'));
-  writeFileSync(join(dirs.forced, 'tiers.json'), JSON.stringify({
-    ...trustedTiers,
-    registries: trustedTiers.registries.map((r) => ({ ...r, forcedInclusionSeconds: 43200 })),
-  }));
-  // R1: the registry is pinned but rpcs[] is empty: RPCs that arrive in a link are neither saved nor allow-listed.
-  writeFileSync(join(dirs.norpcs, 'tiers.json'), JSON.stringify({ ...trustedTiers, rpcs: [] }));
-  // R8 / L4 / A12: a tiers.json whose Phase-1 verifier entries omit or falsify risk flags, claim kinds, claimClass and
-  // needsPublicData (the four codehashes are hardcoded in phase1.js, so none of this can strip flags, decoders, or metadata).
-  writeFileSync(join(dirs.noflags, 'tiers.json'), JSON.stringify({
-    ...trustedTiers,
-    verifiers: trustedTiers.verifiers.map((v, i) => {
-      const { insiderProvable, flipContestable, claimKind, claimClass, needsPublicData, ...rest } = v;
-      return i % 2 === 0
-        ? { ...rest, needsPublicData: false }
-        : { ...rest, insiderProvable: false, flipContestable: false, needsPublicData: false, claimKind: claimKind === 'onChainInvariant' ? 'signedRelease' : 'canary' };
-    }),
-  }));
-  // L4: a tiers.json that does not list the four Phase-1 verifiers at all (only the mock verifier of this deployment).
-  writeFileSync(join(dirs.nophase1, 'tiers.json'), JSON.stringify({ ...trustedTiers, verifiers: trustedTiers.verifiers.filter((v) => !shippedTiers.verifiers.some((x) => x.codehash === v.codehash)) }));
-  writeFileSync(join(dirs.unpinned, 'tiers.json'), JSON.stringify({
-    ...shippedTiers,
-    registries: [{ name: 'PopperRegistry (UNPINNED)', codehash: regCodehash, source: 'local e2e', audited: false }],
-  }));
-  const ports = {};
-  for (const k of Object.keys(dirs)) {
-    ports[k] = await freePort();
-    serveDir(dirs[k], ports[k]);
-    await waitFor(async () => (await fetch(`http://127.0.0.1:${ports[k]}/index.html`)).ok, k + ' http server');
-  }
-  const base = `http://127.0.0.1:${ports.trusted}`;
-  const forcedBase = `http://127.0.0.1:${ports.forced}`;
-  const q = (opts = {}) => {
-    const p = new URLSearchParams();
-    p.set('rpc', opts.rpc ?? rpcUrl);
-    if (opts.rpc2) p.set('rpc2', opts.rpc2);
-    p.set('registry', opts.registry ?? seed.registry);
-    p.set('chain', opts.chain ?? '31337');
-    if (opts.bond) p.set('bond', String(opts.bond));
-    return '?' + p.toString();
-  };
-  const two = { rpc2: rpc2Secret };
-
-  // 5. browser
-  const browser = await launchBrowser();
+  tmpDirs.push(tmp);
+  let browser = null;
   try {
+    const dirs = { trusted: join(tmp, 'trusted'), forced: join(tmp, 'forced'), shipped: join(tmp, 'shipped'), unpinned: join(tmp, 'unpinned'), norpcs: join(tmp, 'norpcs'), noflags: join(tmp, 'noflags'), nophase1: join(tmp, 'nophase1') };
+    for (const d of Object.values(dirs)) cpSync(join(repo, 'client'), d, { recursive: true, filter: (s) => !/\/(test|e2e|tools)(\/|$)/.test(s) });
+    const hashOf = (a) => cast('keccak', cast('code', a, '--rpc-url', rpcUrl));
+    const shippedTiers = JSON.parse(readFileSync(join(repo, 'client', 'tiers.json'), 'utf8'));
+    const regCodehash = hashOf(seed.registry);
+    writeFileSync(join(dirs.trusted, 'tiers.json'), JSON.stringify({
+      ...shippedTiers,
+      registries: [{ name: 'PopperRegistry (local e2e)', codehash: regCodehash, chainId: 31337, address: seed.registry, source: 'local e2e', audited: false }],
+      verifiers: [...shippedTiers.verifiers, { name: 'HashPreimageFalsifier (mock)', codehash: hashOf(seed.honestVerifier), source: 'test/mocks/MockFalsifiers.sol', audited: false }],
+      vaults: [{ name: 'MockVault A', chainId: 31337, address: seed.vaultA, source: 'test/mocks/MockVault.sol', audited: false }],
+      rpcs: [
+        { name: 'local anvil', origin: rpcUrl, chainId: 31337 },
+        { name: 'second local endpoint', origin: `http://127.0.0.1:${P.honest2}`, chainId: 31337 },
+        { name: 'getCommit-reverting stand-in', origin: getCommitRevertsUrl, chainId: 31337 },
+      ],
+    }));
+    // A11: pinned registry with OP Stack forcedInclusionSeconds = 43200 (12h -> 13h warning threshold).
+    const trustedTiers = JSON.parse(readFileSync(join(dirs.trusted, 'tiers.json'), 'utf8'));
+    writeFileSync(join(dirs.forced, 'tiers.json'), JSON.stringify({
+      ...trustedTiers,
+      registries: trustedTiers.registries.map((r) => ({ ...r, forcedInclusionSeconds: 43200 })),
+    }));
+    // R1: the registry is pinned but rpcs[] is empty: RPCs that arrive in a link are neither saved nor allow-listed.
+    writeFileSync(join(dirs.norpcs, 'tiers.json'), JSON.stringify({ ...trustedTiers, rpcs: [] }));
+    // R8 / L4 / A12: a tiers.json whose Phase-1 verifier entries omit or falsify risk flags, claim kinds, claimClass and
+    // needsPublicData (the four codehashes are hardcoded in phase1.js, so none of this can strip flags, decoders, or metadata).
+    writeFileSync(join(dirs.noflags, 'tiers.json'), JSON.stringify({
+      ...trustedTiers,
+      verifiers: trustedTiers.verifiers.map((v, i) => {
+        const { insiderProvable, flipContestable, claimKind, claimClass, needsPublicData, ...rest } = v;
+        return i % 2 === 0
+          ? { ...rest, needsPublicData: false }
+          : { ...rest, insiderProvable: false, flipContestable: false, needsPublicData: false, claimKind: claimKind === 'onChainInvariant' ? 'signedRelease' : 'canary' };
+      }),
+    }));
+    // L4: a tiers.json that does not list the four Phase-1 verifiers at all (only the mock verifier of this deployment).
+    writeFileSync(join(dirs.nophase1, 'tiers.json'), JSON.stringify({ ...trustedTiers, verifiers: trustedTiers.verifiers.filter((v) => !shippedTiers.verifiers.some((x) => x.codehash === v.codehash)) }));
+    writeFileSync(join(dirs.unpinned, 'tiers.json'), JSON.stringify({
+      ...shippedTiers,
+      registries: [{ name: 'PopperRegistry (UNPINNED)', codehash: regCodehash, source: 'local e2e', audited: false }],
+    }));
+    const ports = {};
+    for (const k of Object.keys(dirs)) {
+      ports[k] = await freePort();
+      serveDir(dirs[k], ports[k]);
+      await waitFor(async () => (await fetch(`http://127.0.0.1:${ports[k]}/index.html`)).ok, k + ' http server');
+    }
+    const base = `http://127.0.0.1:${ports.trusted}`;
+    const forcedBase = `http://127.0.0.1:${ports.forced}`;
+    const q = (opts = {}) => {
+      const p = new URLSearchParams();
+      p.set('rpc', opts.rpc ?? rpcUrl);
+      if (opts.rpc2) p.set('rpc2', opts.rpc2);
+      p.set('registry', opts.registry ?? seed.registry);
+      p.set('chain', opts.chain ?? '31337');
+      if (opts.bond) p.set('bond', String(opts.bond));
+      return '?' + p.toString();
+    };
+    const two = { rpc2: rpc2Secret };
+
+    // 5. browser
+    browser = await launchBrowser();
+    activeBrowser = browser;
     const ctx = await browser.newContext({ viewport: { width: 1500, height: 1050 }, deviceScaleFactor: 1, acceptDownloads: true });
     const page = await ctx.newPage();
     const problems = [];
@@ -1169,8 +1188,15 @@ async function main() {
     check(relevant.length === 0, 'no page errors / CSP violations on http pages', relevant.join(' | '));
     if (relevant.length) log(relevant);
   } finally {
-    await browser.close();
-    rmSync(tmp, { recursive: true, force: true });
+    if (browser) {
+      try {
+        await browser.close();
+      } catch (_) {}
+      if (activeBrowser === browser) activeBrowser = null;
+    }
+    try {
+      rmSync(tmp, { recursive: true, force: true });
+    } catch (_) {}
   }
 }
 
