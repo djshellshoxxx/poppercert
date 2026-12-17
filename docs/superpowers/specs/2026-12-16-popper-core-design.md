@@ -388,42 +388,48 @@ functions are covered by a deploy-script dry run, and sanctions screening of `FE
   hunters; the credits stay recorded and become withdrawable again if the token behaves (review 2 I-4). `settle`
   always writes the credit.
 
-## 12. Open items for the owner
+## 12. Owner decisions and remaining pre-mainnet gates
 
-1. *(Closed in `d7ace27`)* Recovered SPEC sections 7-9 have been appended to `docs/SPEC.md`; confirm whether the launch
-   wedge should remain the four Phase-1 verifiers or expand before mainnet.
-2. **Q1 target chain(s)** and whether the bytecode is identical across chains. This fixes `REVEAL_WINDOW` (section 11b)
-   and the commit-deposit bounds per chain.
-3. **Q2 phase-2 scope:** must on-chain proof verifiers (Groth16, RISC Zero) run under the current core? Local Shanghai
-   benchmarks (`test/Registry.VerifierGasBenchmark.t.sol`) confirm 4-pair BN254 Groth16 verifiers (1-5 public inputs)
-   fit under `VERIFIER_GAS = 300_000` with 73k-102k live headroom (>24%) assuming compact 32-byte `claimParams`; confirm
-   target-L2 precompile pricing before deploy or state that phase 2 would use a new registry (which resets SCD).
-4. **Q3 `FEE_SINK`:** plain address or splitter; counsel review before routing fees to a personal off-ramp (SPEC 5.8).
-   Not an engineering decision.
-5. **Q4 launch wedge framing:** Canary, KeyCompromise and SignedRelease are insider-provable (section 9). Do you accept
-   that framing in public text?
-6. Confirm D1 (single-claimant core; co-underwriting only through wrapper contracts, deviation V1) or ask for the
-   pooled-units variant.
-7. **Q5 tranche cap** (`MAX_TRANCHE_BPS` 1500; a full tranche lowers hunter net by about 15.5 %, from 0.97 to 0.82 of
-   value, and raises the depth needed to attract hunters by about 18 %) and **Q6 unbonding floor** (`MIN_UNBONDING` 14
-   days; the client tiers by claim type).
-8. **Q7 physical goods** stay out of v1; **Q8 wrapper ownership** (canary or hunt-pool wrappers: yours, others', both).
-9. **Q9 referee documents** to supply when convenient: Luu et al. 2015 (Verifier's Dilemma), the EigenLayer and EIGEN
-   whitepapers, the Hydra extended version (ePrint 2017/1090). Until then those claims carry caveats in the notes.
-10. **Q10 publication:** apply corrected wording to `docs/SPEC.md` (the brief as source of truth) or keep it in the
-    design doc with a deviations list. Currently the latter; `docs/SPEC.md` is untouched.
-11. **Q11 sources** for the SPEC statements about UMA, Kleros, Hats, Sky/Aave vaults, FATF COSI and OECD CARF: no note
-    covers them; do you want a second research pass?
-12. Independent human audit before holding real value. This repo's reviews are AI-assisted, not an audit (second
-    review: [`docs/review-2.md`](../../review-2.md)).
-13. **Q12 skim constants (open owner decision, before the constants freeze).** `MAX_SKIM_ELAPSED` (90 days) and
-    `MAX_YIELD_BPS_PER_YEAR` (10,000) set how much a transient price spike can move in one call on a flash-manipulable
-    vault (D21: fee leg about 2.47 %, harvest leg about 22.2 % of the mark per call after >= 90 days idle). Options,
-    none with a bytecode-size cost: (a) keep both; (b) `MAX_SKIM_ELAPSED = 7 days`: the per-call cap falls to about
-    1.9 % of the mark (fee about 0.19 %, harvest about 1.7 %) with the same annual bound, but a keeper must then call
-    `skimYield` about every 7 days instead of every ~90, or fee on ordinary yield is forgone (ACC-2 gets worse); (c)
-    `MAX_YIELD_BPS_PER_YEAR = 5000`: halves both legs, but forgoes more sink fee on vaults yielding above 50 %/yr. No
-    code removes the spike without an oracle (G1). Changing either constant means updating the constants-pinning test.
-14. **Research-note fidelity is UNVERIFIED.** The notes in `docs/research/` are paraphrases; nobody has re-checked them
-    page by page against the source PDFs. The owner can re-supply the papers (Q9 lists the ones never read) so the notes
-    can be audited against them.
+Decisions below were confirmed by the owner (2026-12-17) so core bytecode can freeze for external audits. Items marked
+**Deferred (pre-mainnet)** are not needed for code freeze, testnet soak, or external audits, and must be completed before
+deploying with real value.
+
+1. *(Closed in `d7ace27`, confirmed 2026-12-17)* Launch wedge remains the four Phase-1 verifiers (`CanaryPreimage`,
+   `KeyCompromise`, `SignedRelease`, `OnChainInvariant`).
+2. **Q1 target chain(s) — DECIDED:** Primary v1 launch targets **Base (OP Stack)** using `REVEAL_WINDOW = 24 hours`
+   and deploy-time deposit bounds `MIN_COMMIT_DEPOSIT = 0.005 ether`, `MAX_COMMIT_DEPOSIT = 1 ether` (re-verify live OP
+   Stack forced-inclusion delay `F` on Base before deploy). Any future **Arbitrum One** deployment is deferred to a
+   separate deployment with `REVEAL_WINDOW = 48 hours` after verifying live `SequencerInbox.maxTimeVariation`.
+3. **Q2 phase-2 scope — DECIDED:** Keep `VERIFIER_GAS = 300_000`. Local Shanghai benchmarks
+   (`test/Registry.VerifierGasBenchmark.t.sol`) confirm 4-pair BN254 Groth16 verifiers (1–5 public inputs) fit in
+   193k–222k gas (73k–102k live headroom, >24%) assuming compact 32-byte `claimParams`. Phase-2 ZK verifiers must hash
+   large statements into a compact `claimParams` commitment; target-L2 precompile pricing (`0x01`, `0x06`, `0x07`,
+   `0x08`) remains a pre-deploy check in `docs/deployment-checklist.md`.
+4. **Q3 `FEE_SINK` & legal counsel — ARCHITECTURE DECIDED; ADDRESS & COUNSEL DEFERRED (pre-mainnet):** Use a
+   dedicated Gnosis Safe multisig (or minimal immutable splitter routing to Safe multisigs) deployed before
+   `PopperRegistry` and passed via the `FEE_SINK` env var with `ALLOW_CONTRACT_SINK=1` in `script/Deploy.s.sol` (never a
+   single personal EOA, and no real ETH address committed in the repo). Final multisig address creation and crypto-legal
+   counsel review (SPEC §5.8) are intentionally deferred until pre-mainnet before routing real-value fees.
+5. **Q4 launch wedge framing — DECIDED:** Accept and state explicitly in public docs and client UI that `Canary`,
+   `KeyCompromise`, and `SignedRelease` are insider-provable (section 9).
+6. **D1 core architecture — CONFIRMED:** Keep `PopperRegistry` single-claimant per bond (deviation V1); co-underwriting
+   and adversarial verification syndicates live in external wrappers (`extensions/`).
+7. **Q5 & Q6 economic floors — DECIDED:** Keep `MAX_TRANCHE_BPS = 1500` (15%) and `MIN_UNBONDING = 14 days`.
+8. **Q7 & Q8 scope & wrappers — DECIDED:** Physical goods remain out of v1; `extensions/` (`PopperTrustGate`,
+   `HuntPool`, `HuntCommitEscrow`) are published as MIT, zero-admin public-good reference wrappers.
+9. **Q9 referee documents — DEFERRED (non-blocking):** Luu et al. 2015, EigenLayer/EIGEN whitepapers, and Hydra
+   ePrint 2017/1090 keep explicit caveats in `docs/research/` until supplied by the owner.
+10. **Q10 publication — DECIDED:** Keep `docs/SPEC.md` untouched as the historical brief; this design document is the
+    normative v1 specification with explicit deviations V1–V14.
+11. **Q11 secondary research sources — DEFERRED (non-blocking):** UMA, Kleros, Hats, Sky/Aave vaults, FATF COSI, and
+    OECD CARF notes are not required to block engineering or audits.
+12. **External audits & scope — DECIDED; EXECUTION OPEN (pre-mainnet):** All in-repo reviews are AI-assisted prep
+    ([`docs/review-2.md`](../../review-2.md), [`docs/audit-prep.md`](../../audit-prep.md)), not independent human audits.
+    - **Audit Wave 1:** `src/` (1,212 LOC) + `extensions/PopperTrustGate.sol` (184 LOC) + `script/Deploy.s.sol` +
+      `tools/verify-deployment.mjs` + `client/`.
+    - **Audit Wave 2:** `extensions/HuntPool.sol` + `extensions/HuntCommitEscrow.sol` (507 LOC) before promoting
+      side-bounty pools for real value.
+13. **Q12 skim constants — DECIDED:** Keep `MAX_SKIM_ELAPSED = 90 days` and `MAX_YIELD_BPS_PER_YEAR = 10_000` (zero
+    core bytecode change; matches blue-chip ERC-4626 vaults with ~90-day keeper cadence).
+14. **Research-note fidelity — UNVERIFIED (non-blocking):** Notes in `docs/research/` remain paraphrased summaries with
+    explicit caveats until page-by-page verification against original PDFs before any external whitepaper release.
