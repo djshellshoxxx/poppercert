@@ -15,11 +15,13 @@ contract ContractSink {
 }
 
 /// @notice End-to-end test suite for {Deploy} (`script/Deploy.s.sol`).
-/// @dev Foundry's `vm.setEnv` writes to the OS process environment (shared across parallel test threads) and has no
-///      `unsetEnv` cheatcode (`vm.setEnv(k, "")` leaves `vm.envExists(k) == true`). Running all scenarios sequentially
-///      inside a single test entry point — with `vm.snapshotState`/`vm.revertToState` isolation between cases and a
-///      monotonic progression from unset optional env vars (`ALLOW_CONTRACT_SINK`, `EXPECTED_CHAIN_ID`, `DEPLOY_SALT`)
-///      to set ones — eliminates parallel env races and exercises every real `!vm.envExists(...)` branch of `Deploy`.
+/// @dev All env-mutating phases intentionally live inside a single test entry point: Foundry's `vm.setEnv` mutates
+///      the OS process environment (shared across parallel test threads) and has no `unsetEnv` cheatcode
+///      (`vm.setEnv(k, "")` leaves `vm.envExists(k) == true`). Run `forge test` without pre-exported deploy env vars
+///      or a `.env` file defining `FEE_SINK`, `MIN_COMMIT_DEPOSIT`, `MAX_COMMIT_DEPOSIT`, `ALLOW_CONTRACT_SINK`,
+///      `EXPECTED_CHAIN_ID`, or `DEPLOY_SALT`. Phases progress monotonically from unset optional env vars to set ones
+///      with `vm.snapshotState`/`vm.revertToState` isolation between cases, exercising every real `!vm.envExists(...)`
+///      branch of `Deploy` with zero parallel env races.
 contract DeployTest is Test {
     address internal eoaSink = makeAddr("deploy-eoa-sink");
     address internal altSink = makeAddr("deploy-alt-sink");
@@ -71,6 +73,9 @@ contract DeployTest is Test {
         _checkCreate2ZeroSaltRegressionI2();
         _checkCreate2NonZeroSaltDeterminismAndArgSensitivity();
         _checkCreate2WithContractSink();
+
+        // Leave the process environment in a safe default state (M-5).
+        _env("ALLOW_CONTRACT_SINK", "0");
     }
 
     // ------------------------------------------------------------------ Phase 0: Missing required env vars
@@ -330,6 +335,14 @@ contract DeployTest is Test {
         PopperRegistry regA = new Deploy().run();
         assertEq(address(regA), expectedRegBase, "non-zero salt registry CREATE2 address");
         _assertFullDeployment(regA, expectedVerifiers, eoaSink, MIN_DEP, MAX_DEP);
+
+        // L-4 CREATE2 collision regression: a second CREATE2 run with the same salt on the same state reverts.
+        // Cap forwarded gas above a normal deploy (~6.2M) so the CREATE2 collision does not burn 63/64 of the test budget.
+        Deploy colliding = new Deploy();
+        vm.expectRevert();
+        colliding.run{gas: 10_000_000}();
+        // Reset broadcast state since the reverted script exited before `vm.stopBroadcast()`.
+        vm.stopBroadcast();
         vm.revertToState(snap);
 
         // Run A2: different chainId + different deployer nonce, identical constructor args -> identical addresses.
@@ -397,6 +410,7 @@ contract DeployTest is Test {
         );
 
         vm.revertToState(snap);
+        _env("ALLOW_CONTRACT_SINK", "0");
     }
 
     // ------------------------------------------------------------------ Helpers

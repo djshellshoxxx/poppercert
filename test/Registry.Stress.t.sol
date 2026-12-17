@@ -238,6 +238,9 @@ contract RegistryStressTest is AdvBase {
                     reg.withdrawShares(vAddr, st.hunters[i], hCred / 2);
                     reg.withdrawShares(vAddr, st.hunters[i], hCred - hCred / 2);
                     vm.stopPrank();
+                } else if (hCred == 1) {
+                    vm.prank(st.hunters[i]);
+                    reg.withdrawShares(vAddr, st.hunters[i], 1);
                 }
             }
         }
@@ -277,6 +280,8 @@ contract RegistryStressTest is AdvBase {
                     reg.withdrawShares(vAddr, st.claimants[i], cCred);
                 }
             }
+            // Every vault had at least one slashed bond with trancheBps > 0 (bonds 6, 1/7, 2).
+            assertGt(reg.shareCredits(vAddr, BURN), 0, "slashed non-zero tranche credited BURN on vault");
             // Only permanently burned tranche shares + unsolicited share donation remain in the registry.
             assertEq(
                 st.vs[vi].vault.balanceOf(address(reg)),
@@ -379,10 +384,11 @@ contract RegistryStressTest is AdvBase {
 
         // Winner (Hunter 35 from Batch 3) reveals and falsifies the bond!
         uint256 winner = 35;
+        uint256 sharesBeforeSlash = reg.getBond(id).shares;
         reveal(id, hs[winner], secret, salts[winner]);
         assertState(id, IPopperRegistry.BondState.FALSIFIED);
         assertEq(reg.ethCredits(hs[winner]), dep, "winner deposit credited immediately");
-        assertGt(reg.shareCredits(address(vault), hs[winner]), 0, "winner credited bond shares");
+        _assertExactSlashShares(id, hs[winner], sharesBeforeSlash, p.trancheBps);
 
         // Another valid mature hunter (Hunter 46 from Batch 4) can no longer reveal.
         revealExpectRevert(IPopperRegistry.NotSlashable.selector, id, hs[46], secret, salts[46]);
@@ -458,8 +464,10 @@ contract RegistryStressTest is AdvBase {
         }
 
         // Hunter 0 reveals while ACTIVE (every other commit still has closedAt <= deadline).
+        uint256 sharesBeforeSlash = reg.getBond(id).shares;
         reveal(id, hs[0], secret, salts[0]);
         assertState(id, IPopperRegistry.BondState.FALSIFIED);
+        _assertExactSlashShares(id, hs[0], sharesBeforeSlash, p.trancheBps);
 
         // Resolve remaining 59 -> every single one refunds, 0 burned.
         for (uint256 i = 1; i < 60; ++i) {
@@ -569,8 +577,9 @@ contract RegistryStressTest is AdvBase {
         assertEq(vault.balanceOf(address(reg)), 0, "all shares cleanly exited after 10-year run");
     }
 
-    /// @dev High-magnitude 10-year oscillation on an 18-decimal asset starting at 1e27 (1B tokens) to verify zero
-    ///      overflow across `shares`, `principalAssets`, `baselineAssets`, `scdAccum`, and rate-cap `Math.mulDiv`.
+    /// @dev High-magnitude 10-year oscillation on an 18-decimal asset starting at 1e27 (1B tokens) with +60% spikes
+    ///      and -25% drawdowns (net compounding growth) so the 90-day rate cap is actively triggered across multiple
+    ///      years while exercising high-scale 18-dec values up to `<= MAX_AMOUNT` with zero overflow.
     function test_stress_tenYear_highScale18DecimalsNoOverflow() public {
         MockERC20 dai = new MockERC20("HighScale DAI", "hDAI", 18);
         MockVault daiVault = new MockVault(dai, 3);
@@ -580,29 +589,40 @@ contract RegistryStressTest is AdvBase {
         p.claimParams = claimParams();
         uint256 id = createFor(address(dai), p);
         uint256 maxAmount = reg.MAX_AMOUNT();
+        uint256 rateCapHits;
 
         for (uint256 y; y < 10; ++y) {
-            // +50% spike after 180 days (clamped to 90 days) -> skim -> harvest -> -30% drop after 185 days -> skim.
+            // +60% spike after 180 days (clamped to MAX_SKIM_ELAPSED = 90 days -> ~24.66% cap) -> skim -> harvest.
             skip(180 days);
-            daiVault.simulateYield(daiVault.totalAssets() / 2);
-            uint256 baseBefore = reg.getBond(id).baselineAssets;
+            daiVault.simulateYield(daiVault.totalAssets() * 60 / 100);
+            IPopperRegistry.Bond memory bBefore = reg.getBond(id);
+            uint256 curBefore = daiVault.convertToAssets(bBefore.shares);
+            uint256 cap90 = Math.mulDiv(
+                bBefore.baselineAssets,
+                uint256(reg.MAX_YIELD_BPS_PER_YEAR()) * uint256(reg.MAX_SKIM_ELAPSED()),
+                10_000 * uint256(365 days)
+            );
+            if (curBefore > bBefore.baselineAssets + cap90) ++rateCapHits;
+
             reg.skimYield(id);
             IPopperRegistry.Bond memory b = reg.getBond(id);
-            assertGe(b.baselineAssets, baseBefore, "high-scale HWM monotonic");
+            assertGe(b.baselineAssets, bBefore.baselineAssets, "high-scale HWM monotonic");
             assertLe(b.shares, maxAmount);
             assertLe(b.principalAssets, maxAmount);
             assertLe(b.baselineAssets, maxAmount);
 
-            if (b.baselineAssets > b.principalAssets) {
+            // Harvest on alternating years so unrecognised excess + principal scale up across the 10-year run.
+            if (y % 2 == 0 && b.baselineAssets > b.principalAssets) {
                 vm.prank(claimant);
                 reg.harvestYield(id);
                 b = reg.getBond(id);
                 assertGe(daiVault.convertToAssets(b.shares), b.principalAssets, "high-scale principal intact");
             }
 
+            // -25% drawdown after 185 days -> skim (HWM stays monotonic).
             skip(185 days);
-            daiVault.simulateLoss(daiVault.totalAssets() * 30 / 100);
-            baseBefore = reg.getBond(id).baselineAssets;
+            daiVault.simulateLoss(daiVault.totalAssets() * 25 / 100);
+            uint256 baseBefore = reg.getBond(id).baselineAssets;
             reg.skimYield(id);
             b = reg.getBond(id);
             assertGe(b.baselineAssets, baseBefore);
@@ -610,6 +630,9 @@ contract RegistryStressTest is AdvBase {
             assertLe(b.principalAssets, maxAmount);
             assertLe(b.baselineAssets, maxAmount);
         }
+
+        // Confirm the 90-day rate cap actively clamped yield recognition across multiple years (not just years 0-1).
+        assertGe(rateCapHits, 8, "90-day rate cap must trigger across most years of the 10-year run");
 
         // Exact 10-year SCD = initial * 10 * 365 days (~3.15e35), fits comfortably in uint256 without overflow.
         uint256 expectedScd = reg.getBond(id).principalAssets * (10 * 365 days);
@@ -625,6 +648,24 @@ contract RegistryStressTest is AdvBase {
     // ==================================================================
     // Helpers
     // ==================================================================
+
+    function _assertExactSlashShares(uint256 id, address winner, uint256 sharesBeforeSlash, uint16 trancheBps)
+        internal
+        view
+    {
+        assertEq(reg.getBond(id).shares, 0, "slashed bond shares zeroed");
+        uint256 feeShares = Math.mulDiv(sharesBeforeSlash, reg.SLASH_FEE_BPS(), 10_000);
+        uint256 trancheShares = Math.mulDiv(sharesBeforeSlash, trancheBps, 10_000);
+        uint256 hunterShares = sharesBeforeSlash - feeShares - trancheShares;
+        assertEq(reg.shareCredits(address(vault), winner), hunterShares, "exact hunter slash shares");
+        assertEq(reg.shareCredits(address(vault), sink), feeShares, "exact FEE_SINK slash shares");
+        assertEq(reg.shareCredits(address(vault), BURN), trancheShares, "exact BURN tranche shares");
+        assertEq(
+            vault.balanceOf(address(reg)),
+            hunterShares + feeShares + trancheShares,
+            "vault balance == sum(shareCredits)"
+        );
+    }
 
     function _tenYearUpswingStep(uint256 id, bool doHarvest, uint256 expectedScd) internal {
         vault.simulateYield(vault.totalAssets() / 2); // +50% spike

@@ -12,8 +12,8 @@ import {SignedReleaseFalsifier} from "../src/falsifiers/SignedReleaseFalsifier.s
 import {OnChainInvariantFalsifier} from "../src/falsifiers/OnChainInvariantFalsifier.sol";
 import {MerkleLib} from "../src/libraries/MerkleLib.sol";
 
-/// @dev Cold-storage target for {OnChainInvariantFalsifier} worst-case benchmarking: accepts a full 512-byte
-///      calldata payload, executes a cold SLOAD, and returns one 32-byte word without modifying state (STATICCALL-safe).
+/// @dev Typical cold-storage target for {OnChainInvariantFalsifier} benchmarking: accepts a full 512-byte
+///      calldata payload, executes 1 cold SLOAD, and returns one 32-byte word without modifying state (STATICCALL-safe).
 contract BenchInvariantTarget {
     uint256 public value;
 
@@ -26,6 +26,30 @@ contract BenchInvariantTarget {
         // Mix the first and last byte into a pure check so the compiler keeps the 512-byte payload live.
         require(data[0] != 0 && data[511] != 0, "nonzero payload");
         return abi.encode(value);
+    }
+}
+
+/// @dev Worst-case valid target for {OnChainInvariantFalsifier} benchmarking (M-3): accepts a full 512-byte calldata
+///      payload, executes a cold SLOAD, and burns gas down to a small deterministic reserve inside
+///      `OnChainInvariantFalsifier.TARGET_GAS = 150_000` (~142k-145k gas consumed by the target) before returning
+///      one 32-byte word.
+contract BenchHeavyInvariantTarget {
+    uint256 public value;
+
+    function set(uint256 v) external {
+        value = v;
+    }
+
+    fallback(bytes calldata data) external returns (bytes memory) {
+        require(data.length == 512, "expected max calldata");
+        require(data[0] != 0 && data[511] != 0, "nonzero payload");
+        uint256 v = value;
+        bytes32 acc = keccak256(data);
+        while (gasleft() > 6_500) {
+            acc = keccak256(abi.encodePacked(acc, v));
+        }
+        require(acc != bytes32(0), "acc");
+        return abi.encode(v);
     }
 }
 
@@ -201,40 +225,60 @@ contract BenchGroth16Verifier is IFalsifier {
 ///         at worst-case valid inputs plus a real BN254 Groth16 4-pairing benchmark verifier.
 /// @dev Measured on Shanghai EVM (solc 0.8.28, optimizer_runs = 20_000, `vm.cool` before every timed call):
 ///
+///      EIP-2929 cold-account caveat (M-4): Foundry's `vm.cool()` cools storage slots (`+2,000`/cold SLOAD or SSTORE)
+///      but does NOT charge EIP-2929 cold account access (`+2,500`) for contracts created earlier in the same test
+///      execution. On a live EIP-2929 chain, `PopperRegistry.revealAndFalsify` pays `+2,500` on cold
+///      `EXTCODEHASH(verifier)` (the verifier itself is then warm when entered inside `VERIFIER_GAS`), and
+///      `OnChainInvariantFalsifier.isFalsified` pays an additional `+2,500` inside `VERIFIER_GAS` on cold
+///      `EXTCODEHASH(target)`. Every headroom assertion and tx-budget check below therefore reserves
+///      `LIVE_COLD_ACCOUNT_MARGIN = 5_000` gas (`+2,500` verifier + `+2,500` target) on top of the measured figures so
+///      every asserted headroom holds strictly on live EIP-2929 chains.
+///
 ///        Verifier (worst-case valid input)              isFalsified   300k Headroom   reveal(15%)   Intrinsic   Total Tx   500k Headroom
 ///        -------------------------------------------------------------------------------------------------------------------------------
 ///        CanaryPreimageFalsifier (1024 B non-zero)            1,566         298,434       153,394      38,020    191,414         308,586
 ///        KeyCompromiseFalsifier (65 B canonical sig)          5,112         294,888       156,494      22,800    179,294         320,706
 ///        SignedReleaseFalsifier (depth-32 + 65 B sig)        24,993         275,007       180,071      41,816    221,887         278,113
-///        OnChainInvariantFalsifier (512 B + cold tgt)         6,653         293,347       201,416      21,624    223,040         276,960
-///        BenchGroth16Verifier (4-pair + 1 pubInput)         192,974         107,026       342,897      26,224    369,121         130,879
+///        OnChainInvariantFalsifier (512 B, 1-SLOAD)           6,653         293,347       201,416      21,624    223,040         276,960
+///        OnChainInvariantFalsifier (512 B, ~144k tgt)       147,944         152,056       342,707      21,624    364,331         135,669
+///        BenchGroth16Verifier (4-pair + 1 pubInput)         192,974         107,026       342,898      26,224    369,122         130,878
 ///        BenchGroth16Verifier (4-pair + 2 pub, SP1)         200,284          99,716       350,298      26,640    376,938         123,062
-///        BenchGroth16Verifier (4-pair + 5 pub, RISC0)       222,332          77,668       372,617      27,600    400,217          99,783
+///        BenchGroth16Verifier (4-pair + 5 pub, RISC0)       222,332          77,668       372,618      27,600    400,218          99,782
 ///
-///      Note on OnChainInvariantFalsifier: storing 512 B of calldata inside `claimParams` produces a 736-byte storage
-///      array (23 cold slots), which adds ~48k gas inside `PopperRegistry.revealAndFalsify` outside the verifier frame.
+///      Note on OnChainInvariantFalsifier (I-2): storing 512 B of calldata inside `claimParams` produces a 704-byte
+///      storage array (22 data slots + 1 length slot = 23 slots), which adds ~48k cold SLOAD gas inside
+///      `PopperRegistry.revealAndFalsify` outside the verifier frame.
 ///      Takeaway for Q2 / A8: `VERIFIER_GAS = 300_000` fits standard 4-pair BN254 Groth16 verifiers (both SP1-class
-///      2-input and RISC Zero-class 5-input) with ~78k-107k gas of verifier headroom and ~100k-131k tx headroom under
-///      the documented 500,000-gas reveal limit.
+///      2-input and RISC Zero-class 5-input) with ~73k-102k gas of live EIP-2929 verifier headroom and ~95k-126k live
+///      tx headroom under the documented 500,000-gas reveal limit — assuming compact hashed 32-byte `claimParams`
+///      (pinning a digest of public inputs / vkey). Storing a full `MAX_CLAIM_PARAMS = 2048`-byte `claimParams`
+///      (64 data slots + 1 length slot) would add ~132k cold SLOAD gas inside `PopperRegistry.revealAndFalsify`.
 contract RegistryVerifierGasBenchmarkTest is AdvBase {
     uint256 internal constant VERIFIER_CAP = 300_000;
     uint256 internal constant REVEAL_TX_BUDGET = 500_000;
+    /// @dev Conservative EIP-2929 cold-account delta omitted by Foundry's `vm.cool()` (`+2,500` cold
+    ///      `EXTCODEHASH(verifier)` in `revealAndFalsify` + `+2,500` cold `EXTCODEHASH(target)` inside
+    ///      `OnChainInvariantFalsifier`). Subtracted from headroom assertions so all bounds hold on live chains.
+    uint256 internal constant LIVE_COLD_ACCOUNT_MARGIN = 5_000;
 
     CanaryPreimageFalsifier internal canary;
     KeyCompromiseFalsifier internal keyComp;
     SignedReleaseFalsifier internal signedRel;
     OnChainInvariantFalsifier internal onChainInv;
     BenchInvariantTarget internal invTarget;
+    BenchHeavyInvariantTarget internal heavyInvTarget;
     BenchGroth16Verifier internal groth16;
 
     struct GasReport {
         uint256 verifierColdGas;
         uint256 verifierHeadroom;
+        uint256 liveVerifierHeadroom;
         uint256 revealExecTranche0;
         uint256 revealExecTrancheMax;
         uint256 intrinsicGas;
         uint256 totalTxTrancheMax;
         uint256 txHeadroom500k;
+        uint256 liveTxHeadroom500k;
     }
 
     function setUp() public override {
@@ -245,6 +289,8 @@ contract RegistryVerifierGasBenchmarkTest is AdvBase {
         onChainInv = new OnChainInvariantFalsifier();
         invTarget = new BenchInvariantTarget();
         invTarget.set(42);
+        heavyInvTarget = new BenchHeavyInvariantTarget();
+        heavyInvTarget.set(42);
         groth16 = new BenchGroth16Verifier();
     }
 
@@ -257,12 +303,12 @@ contract RegistryVerifierGasBenchmarkTest is AdvBase {
         GasReport memory r =
             _benchmark("CanaryPreimageFalsifier (1024B)", address(canary), address(0), claim, preimage);
 
-        // Measured: verifier 1,566 (298,434 headroom), reveal(15%) 153,394 + intrinsic 38,020 = 191,414 total tx.
+        // Measured: verifier 1,566 (live headroom >= 293,434), total tx(15%) 191,414 (live headroom >= 303,586).
         assertGt(r.verifierColdGas, 1_000);
-        assertLt(r.verifierColdGas, 5_000, "canary worst-case verifier gas");
-        assertGt(r.verifierHeadroom, 295_000, "canary headroom under VERIFIER_GAS");
-        assertLt(r.totalTxTrancheMax, 210_000, "canary full reveal tx gas");
-        assertGt(r.txHeadroom500k, 290_000, "canary headroom under 500k tx budget");
+        assertLt(r.verifierColdGas + LIVE_COLD_ACCOUNT_MARGIN, 10_000, "canary worst-case verifier gas");
+        assertGt(r.liveVerifierHeadroom, 290_000, "canary live EIP-2929 headroom under VERIFIER_GAS");
+        assertLt(r.totalTxTrancheMax + LIVE_COLD_ACCOUNT_MARGIN, 210_000, "canary full reveal tx gas");
+        assertGt(r.liveTxHeadroom500k, 290_000, "canary live EIP-2929 headroom under 500k tx budget");
     }
 
     function test_bench_keyCompromise_canonicalSig() public {
@@ -277,12 +323,14 @@ contract RegistryVerifierGasBenchmarkTest is AdvBase {
         GasReport memory r =
             _benchmark("KeyCompromiseFalsifier (65B sig)", address(keyComp), address(0), claim, sig);
 
-        // Measured: verifier 5,112 (294,888 headroom), reveal(15%) 156,494 + intrinsic 22,800 = 179,294 total tx.
+        // Measured: verifier 5,112 (live headroom >= 289,888), total tx(15%) 179,294 (live headroom >= 315,706).
         assertGt(r.verifierColdGas, 3_500, "must execute ecrecover (3,000 gas)");
-        assertLt(r.verifierColdGas, 10_000, "key compromise worst-case verifier gas");
-        assertGt(r.verifierHeadroom, 290_000, "key compromise headroom under VERIFIER_GAS");
-        assertLt(r.totalTxTrancheMax, 195_000, "key compromise full reveal tx gas");
-        assertGt(r.txHeadroom500k, 305_000, "key compromise headroom under 500k tx budget");
+        assertLt(
+            r.verifierColdGas + LIVE_COLD_ACCOUNT_MARGIN, 15_000, "key compromise worst-case verifier gas"
+        );
+        assertGt(r.liveVerifierHeadroom, 285_000, "key compromise live EIP-2929 headroom under VERIFIER_GAS");
+        assertLt(r.totalTxTrancheMax + LIVE_COLD_ACCOUNT_MARGIN, 195_000, "key compromise full reveal tx gas");
+        assertGt(r.liveTxHeadroom500k, 305_000, "key compromise live EIP-2929 headroom under 500k tx budget");
     }
 
     function test_bench_signedRelease_depth32MerklePlusSig() public {
@@ -310,12 +358,16 @@ contract RegistryVerifierGasBenchmarkTest is AdvBase {
             "SignedReleaseFalsifier (depth-32 + sig)", address(signedRel), address(0), claim, proof
         );
 
-        // Measured: verifier 24,993 (275,007 headroom), reveal(15%) 180,071 + intrinsic 41,816 = 221,887 total tx.
+        // Measured: verifier 24,993 (live headroom >= 270,007), total tx(15%) 221,887 (live headroom >= 273,113).
         assertGt(r.verifierColdGas, 15_000, "must hash 32 Merkle levels + ecrecover");
-        assertLt(r.verifierColdGas, 35_000, "signed release depth-32 worst-case verifier gas");
-        assertGt(r.verifierHeadroom, 265_000, "signed release headroom under VERIFIER_GAS");
-        assertLt(r.totalTxTrancheMax, 240_000, "signed release full reveal tx gas");
-        assertGt(r.txHeadroom500k, 260_000, "signed release headroom under 500k tx budget");
+        assertLt(
+            r.verifierColdGas + LIVE_COLD_ACCOUNT_MARGIN,
+            35_000,
+            "signed release depth-32 worst-case verifier gas"
+        );
+        assertGt(r.liveVerifierHeadroom, 265_000, "signed release live EIP-2929 headroom under VERIFIER_GAS");
+        assertLt(r.totalTxTrancheMax + LIVE_COLD_ACCOUNT_MARGIN, 240_000, "signed release full reveal tx gas");
+        assertGt(r.liveTxHeadroom500k, 260_000, "signed release live EIP-2929 headroom under 500k tx budget");
     }
 
     function test_bench_onChainInvariant_max512BytesColdTarget() public {
@@ -326,20 +378,61 @@ contract RegistryVerifierGasBenchmarkTest is AdvBase {
         );
 
         GasReport memory r = _benchmark(
-            "OnChainInvariantFalsifier (512B + cold target)",
+            "OnChainInvariantFalsifier (512B + 1-SLOAD cold target)",
             address(onChainInv),
             address(invTarget),
             claim,
             ""
         );
 
-        // Measured: verifier 6,653 (293,347 headroom), reveal(15%) 201,416 + intrinsic 21,624 = 223,040 total tx.
-        // The extra ~48k inside revealAndFalsify comes from reading the 736-byte claimParams (23 cold slots).
+        // Measured: verifier 6,653 (live headroom >= 288,347), total tx(15%) 223,040 (live headroom >= 271,960).
+        // The extra ~48k inside revealAndFalsify comes from reading the 704-byte claimParams
+        // (22 data slots + 1 length slot = 23 cold SLOADs).
         assertGt(r.verifierColdGas, 4_000, "must pay cold target SLOAD + canonical parse");
-        assertLt(r.verifierColdGas, 15_000, "on-chain invariant worst-case verifier gas");
-        assertGt(r.verifierHeadroom, 285_000, "on-chain invariant headroom under VERIFIER_GAS");
-        assertLt(r.totalTxTrancheMax, 240_000, "on-chain invariant full reveal tx gas");
-        assertGt(r.txHeadroom500k, 260_000, "on-chain invariant headroom under 500k tx budget");
+        assertLt(
+            r.verifierColdGas + LIVE_COLD_ACCOUNT_MARGIN, 15_000, "on-chain invariant 1-SLOAD verifier gas"
+        );
+        assertGt(
+            r.liveVerifierHeadroom, 285_000, "on-chain invariant 1-SLOAD live headroom under VERIFIER_GAS"
+        );
+        assertLt(r.totalTxTrancheMax + LIVE_COLD_ACCOUNT_MARGIN, 240_000, "on-chain invariant 1-SLOAD tx gas");
+        assertGt(
+            r.liveTxHeadroom500k, 260_000, "on-chain invariant 1-SLOAD live headroom under 500k tx budget"
+        );
+    }
+
+    /// @dev Worst-case valid OnChainInvariantFalsifier benchmark (M-3): target consumes ~140k-145k gas (near
+    ///      `OnChainInvariantFalsifier.TARGET_GAS = 150_000`) on a full 512-byte calldata payload before returning.
+    function test_bench_onChainInvariant_max512BytesHeavyTargetNear150kCap() public {
+        bytes memory callData = _nonzeroBytes(onChainInv.MAX_CALLDATA()); // 512 non-zero bytes
+        bytes memory claim = abi.encode(
+            address(heavyInvTarget),
+            address(heavyInvTarget).codehash,
+            callData,
+            onChainInv.OP_GTE(),
+            uint256(100)
+        );
+
+        GasReport memory r = _benchmark(
+            "OnChainInvariantFalsifier (512B + ~144k heavy target)",
+            address(onChainInv),
+            address(heavyInvTarget),
+            claim,
+            ""
+        );
+
+        // Target burns ~140k-145k gas inside TARGET_GAS = 150_000, plus ~4k verifier overhead + 704-byte claimParams.
+        assertGt(r.verifierColdGas, 144_000, "heavy target must burn ~140k-145k gas near TARGET_GAS");
+        assertLt(
+            r.verifierColdGas + LIVE_COLD_ACCOUNT_MARGIN,
+            162_000,
+            "heavy invariant verifier gas fits comfortably under VERIFIER_GAS"
+        );
+        assertGt(r.liveVerifierHeadroom, 138_000, "heavy invariant live EIP-2929 headroom under VERIFIER_GAS");
+        assertLt(
+            r.totalTxTrancheMax + LIVE_COLD_ACCOUNT_MARGIN, 385_000, "heavy invariant full reveal tx gas"
+        );
+        assertGt(r.liveTxHeadroom500k, 115_000, "heavy invariant live EIP-2929 headroom under 500k tx budget");
     }
 
     // ------------------------------------------------------------------ Phase-2 Groth16 BN254 Pairing Benchmark (Q2/A8)
@@ -353,12 +446,16 @@ contract RegistryVerifierGasBenchmarkTest is AdvBase {
             "BenchGroth16Verifier (4-pair + 1 pubInput)", address(groth16), address(0), claim, proof
         );
 
-        // Measured: verifier 192,974 (107,026 headroom), reveal(15%) 342,897 + intrinsic 26,224 = 369,121 total tx.
+        // Measured: verifier 192,974 (live headroom >= 102,026), total tx(15%) 369,121 (live headroom >= 125,879).
         assertGt(r.verifierColdGas, 187_000, "must execute full 4-pair ecPairing (181k) + 1 ecMul (6k)");
-        assertLt(r.verifierColdGas, 205_000, "1-input Groth16 fits inside VERIFIER_GAS");
-        assertGt(r.verifierHeadroom, 95_000, "1-input Groth16 headroom under 300k");
-        assertLt(r.totalTxTrancheMax, 385_000, "1-input Groth16 full reveal tx gas");
-        assertGt(r.txHeadroom500k, 115_000, "1-input Groth16 headroom under 500k tx budget");
+        assertLt(
+            r.verifierColdGas + LIVE_COLD_ACCOUNT_MARGIN, 205_000, "1-input Groth16 fits inside VERIFIER_GAS"
+        );
+        assertGt(r.liveVerifierHeadroom, 95_000, "1-input Groth16 live EIP-2929 headroom under 300k");
+        assertLt(
+            r.totalTxTrancheMax + LIVE_COLD_ACCOUNT_MARGIN, 385_000, "1-input Groth16 full reveal tx gas"
+        );
+        assertGt(r.liveTxHeadroom500k, 115_000, "1-input Groth16 live EIP-2929 headroom under 500k tx budget");
     }
 
     function test_bench_groth16_2pubInputs_sp1Class() public {
@@ -371,12 +468,20 @@ contract RegistryVerifierGasBenchmarkTest is AdvBase {
             "BenchGroth16Verifier (4-pair + 2 pubInputs / SP1)", address(groth16), address(0), claim, proof
         );
 
-        // Measured: verifier 200,284 (99,716 headroom), reveal(15%) 350,298 + intrinsic 26,640 = 376,938 total tx.
+        // Measured: verifier 200,284 (live headroom >= 94,716), total tx(15%) 376,938 (live headroom >= 118,062).
         assertGt(r.verifierColdGas, 193_000, "must execute full 4-pair ecPairing (181k) + 2 ecMul (12k)");
-        assertLt(r.verifierColdGas, 212_000, "SP1-class Groth16 fits inside VERIFIER_GAS");
-        assertGt(r.verifierHeadroom, 88_000, "SP1-class Groth16 headroom under 300k");
-        assertLt(r.totalTxTrancheMax, 395_000, "SP1-class Groth16 full reveal tx gas");
-        assertGt(r.txHeadroom500k, 105_000, "SP1-class Groth16 headroom under 500k tx budget");
+        assertLt(
+            r.verifierColdGas + LIVE_COLD_ACCOUNT_MARGIN,
+            212_000,
+            "SP1-class Groth16 fits inside VERIFIER_GAS"
+        );
+        assertGt(r.liveVerifierHeadroom, 88_000, "SP1-class Groth16 live EIP-2929 headroom under 300k");
+        assertLt(
+            r.totalTxTrancheMax + LIVE_COLD_ACCOUNT_MARGIN, 395_000, "SP1-class Groth16 full reveal tx gas"
+        );
+        assertGt(
+            r.liveTxHeadroom500k, 105_000, "SP1-class Groth16 live EIP-2929 headroom under 500k tx budget"
+        );
     }
 
     function test_bench_groth16_5pubInputs_risc0Class() public {
@@ -392,12 +497,20 @@ contract RegistryVerifierGasBenchmarkTest is AdvBase {
             "BenchGroth16Verifier (4-pair + 5 pubInputs / RISC0)", address(groth16), address(0), claim, proof
         );
 
-        // Measured: verifier 222,332 (77,668 headroom), reveal(15%) 372,617 + intrinsic 27,600 = 400,217 total tx.
+        // Measured: verifier 222,332 (live headroom >= 72,668), total tx(15%) 400,217 (live headroom >= 94,783).
         assertGt(r.verifierColdGas, 211_000, "must execute full 4-pair ecPairing (181k) + 5 ecMul (30k)");
-        assertLt(r.verifierColdGas, 235_000, "RISC0-class Groth16 fits inside VERIFIER_GAS");
-        assertGt(r.verifierHeadroom, 65_000, "RISC0-class Groth16 headroom under 300k");
-        assertLt(r.totalTxTrancheMax, 420_000, "RISC0-class Groth16 full reveal tx gas");
-        assertGt(r.txHeadroom500k, 80_000, "RISC0-class Groth16 headroom under 500k tx budget");
+        assertLt(
+            r.verifierColdGas + LIVE_COLD_ACCOUNT_MARGIN,
+            235_000,
+            "RISC0-class Groth16 fits inside VERIFIER_GAS"
+        );
+        assertGt(r.liveVerifierHeadroom, 65_000, "RISC0-class Groth16 live EIP-2929 headroom under 300k");
+        assertLt(
+            r.totalTxTrancheMax + LIVE_COLD_ACCOUNT_MARGIN, 420_000, "RISC0-class Groth16 full reveal tx gas"
+        );
+        assertGt(
+            r.liveTxHeadroom500k, 80_000, "RISC0-class Groth16 live EIP-2929 headroom under 500k tx budget"
+        );
     }
 
     /// @dev Negative control: perturbing proof point A by +G1 causes the real BN254 pairing check to return 0
@@ -435,7 +548,7 @@ contract RegistryVerifierGasBenchmarkTest is AdvBase {
         bytes memory claim,
         bytes memory proof
     ) internal returns (GasReport memory r) {
-        // (1) Measure cold direct verifier STATICCALL gas inside VERIFIER_GAS = 300_000.
+        // (1) Measure cold-storage direct verifier STATICCALL gas inside VERIFIER_GAS = 300_000.
         bytes memory verifierCalldata = abi.encodeCall(IFalsifier.isFalsified, (claim, proof));
         uint256 snap = vm.snapshotState();
         vm.cool(v);
@@ -449,26 +562,36 @@ contract RegistryVerifierGasBenchmarkTest is AdvBase {
         }
         r.verifierColdGas = g0 - gasleft();
         assertTrue(callOk && outWord == 1, "cold verifier staticcall must succeed and return true");
-        assertLt(r.verifierColdGas, VERIFIER_CAP, "verifier must fit inside VERIFIER_GAS");
+        assertLt(
+            r.verifierColdGas + LIVE_COLD_ACCOUNT_MARGIN,
+            VERIFIER_CAP,
+            "verifier + live EIP-2929 cold-account margin must fit inside VERIFIER_GAS"
+        );
         r.verifierHeadroom = VERIFIER_CAP - r.verifierColdGas;
+        r.liveVerifierHeadroom = r.verifierHeadroom - LIVE_COLD_ACCOUNT_MARGIN;
         vm.revertToState(snap);
 
-        // (2) Measure cold full reg.revealAndFalsify for trancheBps = 0 and trancheBps = 1500 (worst-case SSTOREs).
+        // (2) Measure cold-storage full reg.revealAndFalsify for trancheBps = 0 and trancheBps = 1500.
         r.revealExecTranche0 = _measureRevealCold(v, extraCold, claim, proof, 0, REVEAL_TX_BUDGET);
         (r.revealExecTrancheMax, r.intrinsicGas) =
             _measureRevealColdWithTxBudget(v, extraCold, claim, proof, 1500);
         r.totalTxTrancheMax = r.intrinsicGas + r.revealExecTrancheMax;
-        assertLt(r.totalTxTrancheMax, REVEAL_TX_BUDGET, "full tx must fit inside 500_000 gas");
+        assertLt(
+            r.totalTxTrancheMax + LIVE_COLD_ACCOUNT_MARGIN,
+            REVEAL_TX_BUDGET,
+            "full tx + live EIP-2929 cold-account margin must fit inside 500_000 gas"
+        );
         r.txHeadroom500k = REVEAL_TX_BUDGET - r.totalTxTrancheMax;
+        r.liveTxHeadroom500k = r.txHeadroom500k - LIVE_COLD_ACCOUNT_MARGIN;
 
         console2.log("=== Gas Benchmark:", label, "===");
-        console2.log("  verifier.isFalsified (cold)        ", r.verifierColdGas);
-        console2.log("  VERIFIER_GAS (300k) headroom       ", r.verifierHeadroom);
+        console2.log("  verifier.isFalsified (cold-slot)   ", r.verifierColdGas);
+        console2.log("  VERIFIER_GAS headroom (raw / live) ", r.verifierHeadroom, r.liveVerifierHeadroom);
         console2.log("  revealAndFalsify exec (tranche 0)  ", r.revealExecTranche0);
         console2.log("  revealAndFalsify exec (tranche 15%)", r.revealExecTrancheMax);
         console2.log("  reveal tx intrinsic calldata gas   ", r.intrinsicGas);
         console2.log("  reveal total tx gas (tranche 15%)  ", r.totalTxTrancheMax);
-        console2.log("  500k tx budget headroom            ", r.txHeadroom500k);
+        console2.log("  500k tx headroom (raw / live -5k)  ", r.txHeadroom500k, r.liveTxHeadroom500k);
     }
 
     function _measureRevealCold(
@@ -501,8 +624,8 @@ contract RegistryVerifierGasBenchmarkTest is AdvBase {
         vm.revertToState(snap);
     }
 
-    /// @dev Measures cold `revealAndFalsify` at worst-case `trancheBps = 1500` AND verifies it succeeds both under a
-    ///      500_000 call gas limit and under a real 500_000 transaction gas limit (`500_000 - intrinsic`).
+    /// @dev Measures cold `revealAndFalsify` at worst-case `trancheBps = 1500` AND verifies it succeeds under both
+    ///      a 500_000 call gas limit and a conservative live 500_000 tx budget (`500_000 - intrinsic - 5_000`).
     function _measureRevealColdWithTxBudget(
         address v,
         address extraCold,
@@ -534,13 +657,14 @@ contract RegistryVerifierGasBenchmarkTest is AdvBase {
         assertState(id, IPopperRegistry.BondState.FALSIFIED);
         vm.revertToState(snapReveal);
 
-        // Also verify inside real 500_000 transaction gas limit (intrinsic gas deducted up front).
+        // Also verify inside real 500_000 transaction gas limit minus intrinsic AND live EIP-2929 cold-account margin.
         vm.cool(address(reg));
         vm.cool(v);
         if (extraCold != address(0)) vm.cool(extraCold);
         vm.prank(hunter);
-        (ok,) = address(reg).call{gas: REVEAL_TX_BUDGET - intrinsic}(revealCalldata);
-        assertTrue(ok, "reveal must succeed inside 500_000 transaction gas limit");
+        (ok,) =
+            address(reg).call{gas: REVEAL_TX_BUDGET - intrinsic - LIVE_COLD_ACCOUNT_MARGIN}(revealCalldata);
+        assertTrue(ok, "reveal must succeed inside 500_000 live transaction gas limit");
         assertState(id, IPopperRegistry.BondState.FALSIFIED);
 
         vm.revertToState(snap);
