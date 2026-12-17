@@ -45,11 +45,15 @@ import {SafeCalls} from "../src/libraries/SafeCalls.sol";
 ///          fitting inside `VERIFIER_GAS`, if a vault holds >8 compact active bonds or >=2 bonds with max 2048B
 ///          `claimParams` (2 × 2048B bonds OOG a 300k verifier frame), any shortfall smaller than the omitted tail
 ///          cannot be proved in a single reveal.
-///        - Commit-maturity balance-padding residual: during `COMMIT_MATURITY` (10 min), anyone watching the mempool
-///          or commit event can donate vault shares (or force-send ETH) to `registry` to temporarily restore solvency
-///          before reveal; defending capital must remain donated (or be lost to the registry) to prevent slashing.
-///          Consequently, this verifier guarantees detection of large/catastrophic shortfalls exceeding the omitted
-///          tail plus any defending donation capital, not arbitrarily small 1-wei deficits on crowded vaults.
+///        - Commit-maturity balance-padding residual: during `COMMIT_MATURITY` (10 min), a defender watching the
+///          mempool or `ChallengeCommitted` event can defeat a frozen witness without donating or restoring solvency
+///          by creating a new liability outside the hunter's committed proof: calling `createBond` on the same `vault`
+///          with `shortfall + 1` shares (Share mode; recoverable via `initiateUnbond`/`settle` after `unbondingPeriod`),
+///          or posting `commitChallenge{value: shortfall + 1}` from a fresh burner on a self-owned dummy bond (ETH
+///          mode; refundable via `resolveCommit`/`withdrawEth`). This raises `registry`'s balance above the frozen
+///          witness's `totalLiabilities` so reveal reverts `NotFalsified()` at only temporary capital-lockup + gas
+///          cost. Consequently, this verifier guarantees detection of large/catastrophic shortfalls exceeding the
+///          omitted tail plus defending liquidity, not arbitrary small deficits on crowded vaults.
 ///        - ETH-mode commit-deposit floor: on a dogfood bond hosted by the *same* `PopperRegistry`, a commit's
 ///          `commitHash` depends on `proof`, so `proof` cannot reference the revealing commit itself; the hunter's own
 ///          `commitDepositWei` sits in `registry.balance` during `isFalsified`, so an ETH shortfall must exceed the

@@ -1110,8 +1110,9 @@ function isSplittableLogError(err) {
   if (!(err instanceof RpcError)) return false;
   if (err.kind === 'size') return true;
   if (err.kind !== 'rpc') return false;
-  if (err.code === -32005) return true;
   const msg = String(err.message || '').toLowerCase();
+  if (/(rate\s*limit|too many requests|compute units|throughput|quota)/.test(msg)) return false;
+  if (err.code === -32005) return true;
   return /(more than \d+ results|query returned more than|exceed|too many|log response size|block range|max range|range is too large|limit exceeded|response size exceeded|payload too large)/.test(
     msg,
   );

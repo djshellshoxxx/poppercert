@@ -1798,9 +1798,10 @@ contract RegistrySolvencyFalsifierTest is Test {
     ) internal {
         uint256 used = _measureColdVerifier(claim, proof, true);
         console2.log(label, used);
-        // `forge coverage` disables the optimizer (inflating verifier > 5 KB and registry > 13 KB, adding ~25-35%
-        // gas overhead); enforce tight near-ceiling assertions strictly on optimized builds (4,764 B verifier).
-        if (!nearCeiling || (address(verifier).code.length <= 5_000 && address(reg).code.length <= 13_000)) {
+        // `forge coverage` disables the optimizer (inflating verifier > 5 KB and registry > 22 KB, adding ~25-35%
+        // gas overhead); enforce tight near-ceiling assertions strictly on optimized builds (4,764 B verifier,
+        // 21,361 B PopperRegistry).
+        if (!nearCeiling || (address(verifier).code.length <= 5_000 && address(reg).code.length <= 22_000)) {
             assertLt(used + LIVE_COLD_ACCOUNT_MARGIN, VERIFIER_CAP, label);
         }
     }
