@@ -20,15 +20,6 @@ import {IFalsifier} from "../interfaces/IFalsifier.sol";
 contract SignedReleaseFalsifier is IFalsifier {
     bytes32 public constant SIGN_DOMAIN = keccak256("POPPER/SignedRelease/v1");
 
-    struct Proof {
-        string name;
-        string version;
-        bytes32 signedHash;
-        bytes sig;
-        bytes32 expectedHash;
-        bytes32[] merkleProof;
-    }
-
     /// @notice Digest the release key signs when publishing a build.
     function signDigest(string memory name, string memory version, bytes32 signedHash)
         public
@@ -56,13 +47,20 @@ contract SignedReleaseFalsifier is IFalsifier {
     function isFalsified(bytes calldata claimParams, bytes calldata proof) external pure returns (bool) {
         (address releaseKey, bytes32 root) = abi.decode(claimParams, (address, bytes32));
         if (releaseKey == address(0)) return false;
-        Proof memory p = abi.decode(proof, (Proof));
-        if (p.signedHash == p.expectedHash) return false;
+        (
+            string memory name,
+            string memory version,
+            bytes32 signedHash,
+            bytes memory sig,
+            bytes32 expectedHash,
+            bytes32[] memory merkleProof
+        ) = abi.decode(proof, (string, string, bytes32, bytes, bytes32, bytes32[]));
+        if (signedHash == expectedHash) return false;
 
         (address signer, ECDSA.RecoverError err,) =
-            ECDSA.tryRecover(signDigest(p.name, p.version, p.signedHash), p.sig);
+            ECDSA.tryRecover(signDigest(name, version, signedHash), sig);
         if (err != ECDSA.RecoverError.NoError || signer != releaseKey) return false;
 
-        return MerkleProof.verify(p.merkleProof, root, leafOf(p.name, p.version, p.expectedHash));
+        return MerkleProof.verify(merkleProof, root, leafOf(name, version, expectedHash));
     }
 }

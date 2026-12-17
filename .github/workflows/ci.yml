@@ -31,7 +31,7 @@ jobs:
           node-version: 22
       - uses: foundry-rs/foundry-toolchain@82dee4ba654bd2146511f85f0d013af94670c4de # v1.4.0
         with:
-          version: stable
+          version: v1.5.1
       - name: Install pinned dependencies (lockfile integrity)
         run: npm ci --ignore-scripts
       - name: Format check
@@ -58,7 +58,7 @@ jobs:
           node-version: 22
       - uses: foundry-rs/foundry-toolchain@82dee4ba654bd2146511f85f0d013af94670c4de # v1.4.0
         with:
-          version: stable
+          version: v1.5.1
       - run: npm ci --ignore-scripts
       - name: Deep fuzz + invariant campaign (profile.ci)
         env:
@@ -80,7 +80,7 @@ jobs:
           python-version: "3.12"
       - uses: foundry-rs/foundry-toolchain@82dee4ba654bd2146511f85f0d013af94670c4de # v1.4.0
         with:
-          version: stable
+          version: v1.5.1
       - run: npm ci --ignore-scripts
       - name: "Slither (fails on high or medium; reviewed findings are in docs/SECURITY-REVIEW.md)"
         run: |

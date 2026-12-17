@@ -44,6 +44,8 @@ never equal the whole position.
 
 | # | Severity | Finding | Fix |
 |---|---|---|---|
+| F2 | Low | `SignedReleaseFalsifier` decoded the proof as one struct (extra leading offset word) while its NatSpec and the design doc specify flat `abi.encode(name, version, signedHash, sig, expectedHash, merkleProof)`. A hunter tool following the docs would have produced an undecodable proof for a bond that could then never be falsified. | Decode the flat tuple exactly as documented; tests build the proof the documented way. |
+| F3 | Info | Client form used an inline `onsubmit` handler, which its own CSP (`script-src 'self'`) blocks. | Handler attached from `app.js`. |
 | F1 | Low | `isChallenged` used `now < challengeDeadline` while a reveal is valid through `now == deadline`, so the last valid second showed "not challenged". | Inclusive `<=`; design doc section 6 updated; regression test. |
 
 ## 3. Slither triage (0.11.6, `--exclude-informational --exclude-low`)
@@ -78,4 +80,5 @@ Eight raw results, all reviewed and accepted; CI excludes exactly these detector
   their params; the client shows the verifier tier but cannot judge the claim text.
 - `FEE_SINK`, commit-deposit bounds and chain(s) are deployment-time choices; counsel review before any fiat off-ramp
   (SPEC 5.8). Not an engineering decision.
+- `NoSuchBond` is declared in `IPopperRegistry` but unused (a missing bond surfaces as `NotSlashable` or `WrongState`); left in place to keep the interface stable.
 - Zero-knowledge verifier adapters (RISC Zero, SP1) and zkTLS adapters are Phase 2 and not in this repository.

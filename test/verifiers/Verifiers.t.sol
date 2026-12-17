@@ -124,10 +124,7 @@ contract SignedReleaseTest is Test {
         (uint8 vv, bytes32 r, bytes32 s) = vm.sign(key, f.signDigest(n, v, signedHash));
         bytes32[] memory mp = new bytes32[](1);
         mp[0] = leafB;
-        return
-            abi.encode(
-                SignedReleaseFalsifier.Proof(n, v, signedHash, abi.encodePacked(r, s, vv), expected, mp)
-            );
+        return abi.encode(n, v, signedHash, abi.encodePacked(r, s, vv), expected, mp);
     }
 
     function test_contradictingRelease_falsifies() public view {
@@ -153,8 +150,7 @@ contract SignedReleaseTest is Test {
         // A hunter cannot pass an internal node off as a leaf thanks to double hashing.
         bytes32[] memory mp = new bytes32[](0);
         (uint8 vv, bytes32 r, bytes32 s) = vm.sign(pk, f.signDigest("a", "b", BAD));
-        bytes memory proof =
-            abi.encode(SignedReleaseFalsifier.Proof("a", "b", BAD, abi.encodePacked(r, s, vv), root, mp));
+        bytes memory proof = abi.encode("a", "b", BAD, abi.encodePacked(r, s, vv), root, mp);
         assertFalse(f.isFalsified(abi.encode(relKey, root), proof));
     }
 

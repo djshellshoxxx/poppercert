@@ -103,6 +103,10 @@ async function init() {
   $('rpc').value = localStorage.getItem(LS.rpc) ?? '';
   $('registry').value = localStorage.getItem(LS.registry) ?? '';
   $('decimals').value = localStorage.getItem(LS.decimals) ?? '6';
+  $('controls').addEventListener('submit', (e) => {
+    e.preventDefault();
+    refresh();
+  });
   $('go').addEventListener('click', refresh);
   window.addEventListener('hashchange', refresh);
   if ($('rpc').value && $('registry').value) refresh();
