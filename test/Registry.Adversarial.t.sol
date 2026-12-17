@@ -94,7 +94,7 @@ contract RegistryAdversarialTest is Base {
     }
 
     function test_hostileVault_cannotBlockFalsification() public {
-        (HostileVault hv,uint256 id) = _hostileBond();
+        (HostileVault hv, uint256 id) = _hostileBond();
         hv.setMode(HostileVault.Mode.BURN_GAS);
         // G2: falsification performs no vault call at all
         falsify(id, hunter, PROOF, SALT);
@@ -103,8 +103,12 @@ contract RegistryAdversarialTest is Base {
     }
 
     function test_hostileVault_cannotTrapClaimantAtSettle() public {
-        HostileVault.Mode[4] memory modes =
-            [HostileVault.Mode.REVERT, HostileVault.Mode.BURN_GAS, HostileVault.Mode.BOMB, HostileVault.Mode.SHORT];
+        HostileVault.Mode[4] memory modes = [
+            HostileVault.Mode.REVERT,
+            HostileVault.Mode.BURN_GAS,
+            HostileVault.Mode.BOMB,
+            HostileVault.Mode.SHORT
+        ];
         for (uint256 i; i < modes.length; i++) {
             (HostileVault hv, uint256 id) = _hostileBond();
             vm.prank(claimant);
@@ -163,7 +167,10 @@ contract RegistryAdversarialTest is Base {
     }
 
     // ---------------- reentrancy ----------------
-    function _reentrantBond(bytes memory payload) internal returns (ReentrantVault rv, bool ok, bytes memory ret) {
+    function _reentrantBond(bytes memory payload)
+        internal
+        returns (ReentrantVault rv, bool ok, bytes memory ret)
+    {
         rv = new ReentrantVault(usd);
         rv.arm(address(reg), payload);
         IPopperRegistry.CreateParams memory p = params(P);

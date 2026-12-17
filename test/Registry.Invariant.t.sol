@@ -323,7 +323,8 @@ contract RegistryInvariantTest is StdInvariant, Test {
         uint256[] memory ids = h.bondList();
         for (uint256 i; i < ids.length; i++) {
             IPopperRegistry.Bond memory b = reg.getBond(ids[i]);
-            if (b.state == IPopperRegistry.BondState.ACTIVE || b.state == IPopperRegistry.BondState.UNBONDING) {
+            if (b.state == IPopperRegistry.BondState.ACTIVE || b.state == IPopperRegistry.BondState.UNBONDING)
+            {
                 uint256 value = vault.convertToAssets(b.shares);
                 // rounding: floor on every deposit/fee conversion costs at most a few wei of asset units
                 assertGe(value + 1000, b.principalAssets, "principal under-collateralised");

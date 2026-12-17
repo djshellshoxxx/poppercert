@@ -11,13 +11,19 @@ import {MockERC20} from "./MockERC20.sol";
 contract MockVault is SimpleERC20 {
     event Deposit(address indexed sender, address indexed owner, uint256 assets, uint256 shares);
     event Withdraw(
-        address indexed sender, address indexed receiver, address indexed owner, uint256 assets, uint256 shares
+        address indexed sender,
+        address indexed receiver,
+        address indexed owner,
+        uint256 assets,
+        uint256 shares
     );
 
     MockERC20 public immutable underlying;
     uint256 private immutable _virtualShares;
 
-    constructor(MockERC20 asset_, uint8 offset_) SimpleERC20("Mock Vault", "mVAULT", asset_.decimals() + offset_) {
+    constructor(MockERC20 asset_, uint8 offset_)
+        SimpleERC20("Mock Vault", "mVAULT", asset_.decimals() + offset_)
+    {
         underlying = asset_;
         _virtualShares = 10 ** uint256(offset_);
     }

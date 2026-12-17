@@ -17,7 +17,13 @@ contract FeeToken is MockERC20 {
 
 /// @dev TEST ONLY. Vault whose views can be switched into hostile behaviour after bond creation.
 contract HostileVault is MockVault {
-    enum Mode {OK, REVERT, BURN_GAS, BOMB, SHORT}
+    enum Mode {
+        OK,
+        REVERT,
+        BURN_GAS,
+        BOMB,
+        SHORT
+    }
 
     Mode public mode;
 

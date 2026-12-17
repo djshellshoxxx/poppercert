@@ -168,7 +168,9 @@ contract RegistryUnitTest is Base {
         assertApproxEqAbs(feeValue, 10_000 * ONE, 3 * ONE);
         // new principal did not itself count as yield
         reg.skimYield(id);
-        assertApproxEqAbs(vault.convertToAssets(reg.shareCredits(address(vault), sink)), 10_000 * ONE, 3 * ONE);
+        assertApproxEqAbs(
+            vault.convertToAssets(reg.shareCredits(address(vault), sink)), 10_000 * ONE, 3 * ONE
+        );
     }
 
     // ---------------- skim / harvest ----------------
@@ -391,7 +393,9 @@ contract RegistryUnitTest is Base {
         vm.prank(hunter);
         vm.expectRevert(IPopperRegistry.NotFalsified.selector);
         reg.revealAndFalsify(id, bad, SALT);
-        assertEq(reg.getCommit(hunter, reg.commitHashOf(id, hunter, keccak256(bad), SALT)).committedAt != 0, true);
+        assertEq(
+            reg.getCommit(hunter, reg.commitHashOf(id, hunter, keccak256(bad), SALT)).committedAt != 0, true
+        );
         assertEq(uint8(reg.getBond(id).state), uint8(IPopperRegistry.BondState.ACTIVE));
     }
 
@@ -461,8 +465,8 @@ contract RegistryUnitTest is Base {
         uint256 sinkBefore = reg.shareCredits(address(vault), sink);
         falsify(id, hunter, PROOF, SALT);
         address r = reg.BURN_ADDRESS();
-        uint256 out = (reg.shareCredits(address(vault), sink) - sinkBefore) + reg.shareCredits(address(vault), hunter)
-            + reg.shareCredits(address(vault), r);
+        uint256 out = (reg.shareCredits(address(vault), sink) - sinkBefore)
+            + reg.shareCredits(address(vault), hunter) + reg.shareCredits(address(vault), r);
         assertEq(out, s, "every share accounted for");
         assertGe(reg.shareCredits(address(vault), hunter), s - s * 300 / 10_000 - s * tranche / 10_000);
     }
@@ -678,7 +682,9 @@ contract RegistryUnitTest is Base {
         IPopperRegistry.CreateParams memory p = params(P);
         p.vault = IERC4626(address(uv));
         createBond(p);
-        assertEq(usd.allowance(address(reg), address(uv)), 0, "allowance cleared even if the vault pulled less");
+        assertEq(
+            usd.allowance(address(reg), address(uv)), 0, "allowance cleared even if the vault pulled less"
+        );
     }
 }
 

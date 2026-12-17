@@ -10,11 +10,24 @@ import {OnChainInvariantFalsifier} from "../../src/verifiers/OnChainInvariantFal
 
 contract Counter {
     uint256 public n = 5;
-    function set(uint256 v) external { n = v; }
-    function boom() external pure returns (uint256) { revert("x"); }
-    function two() external pure returns (uint256, uint256) { return (1, 2); }
+
+    function set(uint256 v) external {
+        n = v;
+    }
+
+    function boom() external pure returns (uint256) {
+        revert("x");
+    }
+
+    function two() external pure returns (uint256, uint256) {
+        return (1, 2);
+    }
     function none() external pure {}
-    function burn() external view returns (uint256) { while (gasleft() > 0) {} return 0; }
+
+    function burn() external view returns (uint256) {
+        while (gasleft() > 0) {}
+        return 0;
+    }
 }
 
 contract CanaryTest is Test {
@@ -111,7 +124,10 @@ contract SignedReleaseTest is Test {
         (uint8 vv, bytes32 r, bytes32 s) = vm.sign(key, f.signDigest(n, v, signedHash));
         bytes32[] memory mp = new bytes32[](1);
         mp[0] = leafB;
-        return abi.encode(SignedReleaseFalsifier.Proof(n, v, signedHash, abi.encodePacked(r, s, vv), expected, mp));
+        return
+            abi.encode(
+                SignedReleaseFalsifier.Proof(n, v, signedHash, abi.encodePacked(r, s, vv), expected, mp)
+            );
     }
 
     function test_contradictingRelease_falsifies() public view {
@@ -128,7 +144,9 @@ contract SignedReleaseTest is Test {
 
     function test_leafNotInManifest_doesNotFalsify() public view {
         // claim expectedHash that the manifest never committed to
-        assertFalse(f.isFalsified(abi.encode(relKey, root), proofFor("app", "1.0.0", BAD, keccak256("lie"), pk)));
+        assertFalse(
+            f.isFalsified(abi.encode(relKey, root), proofFor("app", "1.0.0", BAD, keccak256("lie"), pk))
+        );
     }
 
     function test_innerNodeAsLeaf_doesNotFalsify() public view {

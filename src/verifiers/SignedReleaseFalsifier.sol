@@ -30,13 +30,26 @@ contract SignedReleaseFalsifier is IFalsifier {
     }
 
     /// @notice Digest the release key signs when publishing a build.
-    function signDigest(string memory name, string memory version, bytes32 signedHash) public pure returns (bytes32) {
-        return keccak256(abi.encode(SIGN_DOMAIN, keccak256(bytes(name)), keccak256(bytes(version)), signedHash));
+    function signDigest(string memory name, string memory version, bytes32 signedHash)
+        public
+        pure
+        returns (bytes32)
+    {
+        return
+            keccak256(abi.encode(SIGN_DOMAIN, keccak256(bytes(name)), keccak256(bytes(version)), signedHash));
     }
 
     /// @notice Merkle leaf for a manifest entry.
-    function leafOf(string memory name, string memory version, bytes32 expectedHash) public pure returns (bytes32) {
-        return keccak256(bytes.concat(keccak256(abi.encode(keccak256(bytes(name)), keccak256(bytes(version)), expectedHash))));
+    function leafOf(string memory name, string memory version, bytes32 expectedHash)
+        public
+        pure
+        returns (bytes32)
+    {
+        return keccak256(
+            bytes.concat(
+                keccak256(abi.encode(keccak256(bytes(name)), keccak256(bytes(version)), expectedHash))
+            )
+        );
     }
 
     /// @inheritdoc IFalsifier
