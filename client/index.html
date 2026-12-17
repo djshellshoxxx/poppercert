@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src https: http://localhost:* http://127.0.0.1:*; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+  <title>Popper: Standing Falsification Bonds</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <header>
+    <h1>Popper</h1>
+    <p>Standing Falsification Bonds. Read-only, zero backend: your browser talks straight to the RPC you give it.</p>
+  </header>
+  <main>
+    <form id="controls">
+      <label>RPC URL <input id="rpc" placeholder="https://your-rpc.example" autocomplete="off" spellcheck="false"></label>
+      <label>Registry address <input id="registry" placeholder="0x..." autocomplete="off" spellcheck="false"></label>
+      <label>Collateral decimals <input id="decimals" type="number" min="0" max="36" value="6"></label>
+      <button id="go" type="button">Load</button>
+    </form>
+    <p id="status" role="status"></p>
+    <div id="out"></div>
+  </main>
+  <footer>
+    <p>Deep link a single bond for a badge: <code>#/bond/&lt;id&gt;</code>. Not insurance, not advice. Verify verifier codehashes yourself.</p>
+  </footer>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

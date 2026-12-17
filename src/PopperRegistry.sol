@@ -66,7 +66,10 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
 
     constructor(address feeSink, uint256 minCommitDeposit, uint256 maxCommitDeposit) {
         if (feeSink == address(0)) revert ZeroAddress();
-        if (minCommitDeposit == 0 || maxCommitDeposit < minCommitDeposit || maxCommitDeposit > type(uint96).max) {
+        if (
+            minCommitDeposit == 0 || maxCommitDeposit < minCommitDeposit
+                || maxCommitDeposit > type(uint96).max
+        ) {
             revert CommitDepositOutOfRange();
         }
         FEE_SINK = feeSink;
@@ -167,9 +170,8 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
         if (!_skim(bondId, b)) revert VaultCallFailed();
 
         IERC4626 vault = b.vault;
-        (bool ok, uint256 reserved) = _vaultUint(
-            address(vault), abi.encodeCall(IERC4626.previewWithdraw, (b.principalAssets))
-        );
+        (bool ok, uint256 reserved) =
+            _vaultUint(address(vault), abi.encodeCall(IERC4626.previewWithdraw, (b.principalAssets)));
         if (!ok) revert VaultCallFailed();
         uint256 s = b.shares;
         if (s <= reserved) revert NothingToHarvest();
@@ -236,7 +238,8 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
 
         bytes32 key = _commitKey(msg.sender, commitHash);
         if (_commits[key].committedAt != 0) revert CommitExists();
-        _commits[key] = Commit({bondId: bondId, deposit: uint96(msg.value), committedAt: uint40(block.timestamp)});
+        _commits[key] =
+            Commit({bondId: bondId, deposit: uint96(msg.value), committedAt: uint40(block.timestamp)});
 
         uint40 deadline = uint40(block.timestamp) + COMMIT_MATURITY + REVEAL_WINDOW;
         if (deadline > b.challengeDeadline) b.challengeDeadline = deadline;
@@ -272,9 +275,8 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
     function _requireFalsified(Bond storage b, bytes calldata proof) private view {
         address verifier = address(b.verifier);
         if (verifier.codehash != b.verifierCodehash) revert VerifierCodeChanged();
-        (bool ok, bool falsified) = SafeCalls.staticBool(
-            verifier, abi.encodeCall(IFalsifier.isFalsified, (b.claimParams, proof)), 0
-        );
+        (bool ok, bool falsified) =
+            SafeCalls.staticBool(verifier, abi.encodeCall(IFalsifier.isFalsified, (b.claimParams, proof)), 0);
         if (!ok) revert VerifierCallFailed();
         if (!falsified) revert NotFalsified();
     }
@@ -424,7 +426,8 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
     function isChallenged(uint256 bondId) external view returns (bool) {
         Bond storage b = _bonds[bondId];
         BondState st = b.state;
-        return (st == BondState.ACTIVE || st == BondState.UNBONDING) && block.timestamp < b.challengeDeadline;
+        // Inclusive: the reveal window's last second is still a live challenge (matches revealAndFalsify/resolveCommit).
+        return (st == BondState.ACTIVE || st == BondState.UNBONDING) && block.timestamp <= b.challengeDeadline;
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -436,7 +439,9 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
         view
         returns (bytes32)
     {
-        return keccak256(abi.encode(COMMIT_DOMAIN, block.chainid, address(this), bondId, hunter, proofHash, salt));
+        return keccak256(
+            abi.encode(COMMIT_DOMAIN, block.chainid, address(this), bondId, hunter, proofHash, salt)
+        );
     }
 
     function _commitKey(address hunter, bytes32 commitHash) private pure returns (bytes32) {

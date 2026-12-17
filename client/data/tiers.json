@@ -1,0 +1,10 @@
+{
+  "_comment": "Client-side data, not gatekeeping. Regenerate with scripts/gen-tiers.sh. Unknown codehashes render as UNVERIFIED.",
+  "verifiers": [
+    {"name": "CanaryPreimageFalsifier", "codehash": "0xb7c5f208b71b6605a16d973a1e0776746eb355bb22324c267b1c35add5864d2b", "note": "Canonical Phase-1 verifier from this repo (src/verifiers)"},
+    {"name": "KeyCompromiseFalsifier", "codehash": "0xed6b582f885ab8fdeadd8d98308c4788fb226dcfb6bbe55660d9e437f01940cd", "note": "Canonical Phase-1 verifier from this repo (src/verifiers)"},
+    {"name": "SignedReleaseFalsifier", "codehash": "0x75bbb5495b128f71c29caa939d7dde7b2bf8ed0892b849adfc7a60edce97062e", "note": "Canonical Phase-1 verifier from this repo (src/verifiers)"},
+    {"name": "OnChainInvariantFalsifier", "codehash": "0x9213721c6605b58630f7906a25a0a63a9434f6895a4f39bdea58aa77dadc20d4", "note": "Canonical Phase-1 verifier from this repo (src/verifiers)"}
+  ],
+  "vaults": []
+}
