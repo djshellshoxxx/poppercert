@@ -18,7 +18,7 @@ import {SafeCalls} from "./libraries/SafeCalls.sol";
 ///         does not stop). Honest bonds earn yield (10% skimmed to FEE_SINK) and accrue Survival Capital-Seconds.
 /// @dev No owner, proxy, pause, setter, allowlist, or oracle. Only `FEE_SINK` and the commit-deposit bounds are
 ///      fixed at deployment (immutables); everything else is a constant. Design: see
-///      docs/superpowers/specs/2026-12-16-popper-core-design.md (decision ids D1..D22 are referenced below).
+///      docs/superpowers/specs/2026-12-16-popper-core-design.md (decision ids D1..D23 are referenced below).
 ///      Falsification and settlement make NO token/vault transfer: they only write ledger credits (design 4c),
 ///      recipients pull. Author: Popper protocol contributors. Licence: MIT.
 contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
@@ -259,7 +259,7 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
     /// @dev Step 1 of 2. `commitHash` must equal {commitHashOf}(bondId, msg.sender, proofDigest, salt) with
     ///      `proofDigest = keccak256(abi.encodePacked(salt, proof))` (salt is a fixed 32 bytes, so the packing is
     ///      unambiguous). Compute it OFFLINE and never send the proof to an RPC (eth_call) before the reveal. Two
-    ///      bindings, each stopping a different thief (D8):
+    ///      bindings, each stopping a different thief (D8, D23):
     ///      - the hunter address stops a copied COMMITMENT: a commit hash made for another address can never be
     ///        revealed by you;
     ///      - the salt-blinded digest stops a standing PRE-commit made without the proof: for a Canary claim
@@ -557,11 +557,11 @@ contract PopperRegistry is IPopperRegistry, ReentrancyGuard {
     }
 
     /// @dev Rate-capped high-water-mark yield skim (D4, D21). Recognised yield `y = min(cur - base, cap)` where
-    ///      `cap = base * MAX_YIELD_BPS_PER_YEAR * (now - lastSkimAt) / (BPS * YEAR)`. Charges 10% of `y` in shares
-    ///      (floor) and sets the mark to `base + y - fee`, so each unit of yield is charged once however often this
-    ///      runs and any excess above the cap carries over to later calls. Returns false (changing nothing) when a
-    ///      vault view fails. Every stored amount is <= MAX_AMOUNT, so nothing here can overflow or revert except
-    ///      the gas-floor check in {SafeCalls}.
+    ///      `cap = base * MAX_YIELD_BPS_PER_YEAR * min(now - lastSkimAt, MAX_SKIM_ELAPSED) / (BPS * YEAR)`. Charges 10%
+    ///      of `y` in shares (floor) and sets the mark to `base + y - fee`, so each unit of yield is charged once
+    ///      however often this runs and any excess above the cap carries over to later calls. Returns false (changing
+    ///      nothing) when a vault view fails or `newBase > MAX_AMOUNT`. Every stored amount is <= MAX_AMOUNT, so
+    ///      nothing here can overflow or revert except the gas-floor check in {SafeCalls}.
     function _skim(uint256 bondId, Bond storage b) private returns (bool) {
         address vault = address(b.vault);
         uint256 s = b.shares;

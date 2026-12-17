@@ -17,17 +17,22 @@ Capital-Seconds*. There is no owner, proxy, pause switch, allowlist, oracle, gov
 
 | Path | What |
 |---|---|
-| `src/PopperRegistry.sol` | the singleton registry (the only stateful contract) |
+| `src/PopperRegistry.sol` | the singleton registry (the only stateful contract in v1 core) |
 | `src/falsifiers/` | phase-1 verifiers: `CanaryPreimage`, `KeyCompromise`, `SignedRelease`, `OnChainInvariant` |
 | `src/libraries/` | `SafeCalls` (gas-bounded strict STATICCALL), `StrictSig`, `MerkleLib` |
-| `test/` | unit, boundary, adversarial, fuzz and invariant suites; dependency-free mocks |
+| `extensions/` | isolated second-order primitives (`PopperTrustGate`, `HuntPool`), outside `src/` v1 audit scope |
+| `test/` | unit, boundary, adversarial, fuzz, invariant, deploy, verifier gas benchmark, and stress suites |
+| `test-realvault/` | real OpenZeppelin 5.6.1 ERC-4626 compatibility suite (`FOUNDRY_PROFILE=realvault`, Cancun) |
+| `test-extensions/` | unit, adversarial, and fuzz suites for `extensions/` (`FOUNDRY_PROFILE=extensions`, Shanghai) |
 | `script/Deploy.s.sol` | deploy with env-supplied operational values, dry-run first; `script/SeedLocal.s.sol` seeds a local anvil |
+| `tools/verify-deployment.mjs` | reproducible deployment and immutability verifier (exact bytecode, zero proxy slots, opcode scan, constants) |
 | `client/` | static, zero-backend, read-only browser client (no build step, no third-party code) |
-| `docs/SPEC.md` | the original brief (cleaned; truncated at section 7 as received) |
+| `docs/SPEC.md` | the original brief (cleaned; recovered remainder of section 7 and sections 8-9 appended) |
 | `docs/superpowers/specs/` | the design: decisions D1-D23, deviations V1-V15, normative accounting, release gates |
 | `docs/research/` | paraphrased reading notes on the papers behind the hardest risks (no copies of the papers) |
 | `docs/threat-model.md` | assets, adversaries, threats, mitigations, residual risk |
 | `docs/review-2.md` | second adversarial review: lenses, findings, verdicts, status (AI-assisted, not an audit) |
+| `docs/audit-prep.md` | audit-prep package: scope, bytecode sizes, coverage, gas benchmarks, Slither triage, diagrams |
 | `docs/deployment-checklist.md` | per-chain checks the tests do not cover, to run before a deployment |
 | `NOTES.md` | working notes and pitfalls |
 
@@ -38,9 +43,12 @@ Foundry (pinned in CI to v1.5.1), Solidity 0.8.28, `evm_version = shanghai`.
 ```bash
 npm ci --ignore-scripts --no-audit --no-fund   # OpenZeppelin 5.6.1 (interfaces, SafeERC20, Math, ReentrancyGuard)
 forge build --sizes                            # PopperRegistry must stay under 24,576 bytes
-forge test                                     # default profile
+forge test                                     # default profile (unit, adversarial, fuzz, invariant, deploy, stress, benchmarks)
 FOUNDRY_PROFILE=ci forge test                  # deep fuzz/invariant campaign (what CI runs on main and nightly)
-(cd client && node --test test/*.test.js)      # client unit tests, zero dependencies
+FOUNDRY_PROFILE=realvault forge test           # real OpenZeppelin ERC-4626 compatibility suite (Cancun)
+FOUNDRY_PROFILE=extensions forge test          # isolated second-order primitives (PopperTrustGate, HuntPool)
+node --test tools/verify-deployment.test.mjs   # deployment/immutability verifier tests (uses local anvil)
+(cd client && CI_REQUIRE_BUILD=1 node --test test/*.test.js)  # client unit & contract-drift tests, zero dependencies
 ```
 
 ## Deploy (dry run first)
@@ -51,26 +59,35 @@ Every operational value is required and never defaulted; the fee sink and deposi
 export FEE_SINK=0x...            # verify it twice
 export MIN_COMMIT_DEPOSIT=...    # wei, per chain
 export MAX_COMMIT_DEPOSIT=...    # wei, per chain
+export EXPECTED_CHAIN_ID=...     # optional guard: reverts if RPC chain id mismatches
 forge script script/Deploy.s.sol --rpc-url "$RPC_URL"                         # simulation only
 forge script script/Deploy.s.sol --rpc-url "$RPC_URL" --account <keystore> --broadcast   # real
 ```
 
-After `--broadcast`, read the code back from the chain and compare it with the value the script printed, **before**
-pinning anything:
+After `--broadcast`, verify the deployed bytecode, immutables, constants, zero proxy/delegation slots, and absence of
+forbidden opcodes against your fresh local `forge build` across two independent RPC endpoints **before** pinning
+anything:
 
 ```bash
 REG=0x...                                  # the registry address the script printed
+node tools/verify-deployment.mjs \
+  --rpc "$RPC_URL" --rpc2 "$RPC_URL_2" \
+  --registry "$REG" --chain "$EXPECTED_CHAIN_ID" \
+  --fee-sink "$FEE_SINK" --min-deposit "$MIN_COMMIT_DEPOSIT" --max-deposit "$MAX_COMMIT_DEPOSIT" \
+  --strict
 cast codehash "$REG" --rpc-url "$RPC_URL"   # must equal the printed registry codehash
 ```
 
-The script's own post-deploy self-check only re-reads the values it was given, so this step is the real check. Then
-pin the registry codehash with its `chainId` and address in `client/tiers.json` (`client/tools/pin-registry.mjs`
-prints the entry), and run the per-chain checks in [docs/deployment-checklist.md](docs/deployment-checklist.md).
+The script's own post-deploy self-check only re-reads the values it was given, so the verification step above is the
+real check. Then pin the registry codehash with its `chainId` and address in `client/tiers.json`
+(`client/tools/pin-registry.mjs` prints the entry), and run the per-chain checks in
+[docs/deployment-checklist.md](docs/deployment-checklist.md).
 
-`DEPLOY_SALT` (optional) deploys through the standard CREATE2 factory; use a non-zero value (a zero value was treated
-as unset, that is plain CREATE, when this was written). The registry's CREATE2 address is reproducible across chains
-only for identical `(FEE_SINK, MIN_COMMIT_DEPOSIT, MAX_COMMIT_DEPOSIT)`, because they are constructor arguments; only
-the four verifiers (no constructor arguments) share an address across chains.
+`DEPLOY_SALT` (optional) selects the standard CREATE2 factory by **presence**, not value (an explicit
+`DEPLOY_SALT=0x0000000000000000000000000000000000000000000000000000000000000000` deploys via CREATE2; leaving
+`DEPLOY_SALT` unset uses plain CREATE). The registry's CREATE2 address is reproducible across chains only for identical
+`(FEE_SINK, MIN_COMMIT_DEPOSIT, MAX_COMMIT_DEPOSIT)`, because they are constructor arguments; only the four verifiers
+(no constructor arguments) share an address across chains.
 
 ## What the protocol does and does not promise
 

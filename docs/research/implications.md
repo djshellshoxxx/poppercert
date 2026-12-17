@@ -1,10 +1,13 @@
 # Implications of the research notes for Popper: proposed amendments, SPEC corrections, open questions
 
 Status: proposal for the owner, written 2026-12-16 from the ten notes files in this folder (`01` to `10`, indexed in
-[`README.md`](README.md)). Nothing here is implemented. Contract facts come from `src/PopperRegistry.sol` as it stood
-on 2026-12-16; design references (D1..D23, V1..V15, G1..G6, CR-n, ZA-n) are in
-`docs/superpowers/specs/2026-12-16-popper-core-design.md`; "SPEC n" is `docs/SPEC.md`. "Popper inference" marks
-reasoning that no source states. Items I could not verify are marked "unverified" and are not to be cited as fact.
+[`README.md`](README.md)). Several adopted items have since been implemented on `nodata/eager-albattani-nf1c86`:
+A5/A6 (`Registry.Sequencer.t.sol`, `Registry.Thesis.t.sol`), A8 local Shanghai Groth16 benchmarks
+(`Registry.VerifierGasBenchmark.t.sol`), A10-A12 (`client/`), and A18(2) (`extensions/HuntPool.sol`). Contract facts
+come from `src/PopperRegistry.sol`; design references (D1..D23, V1..V15, G1..G6, CR-n, ZA-n) are in
+`docs/superpowers/specs/2026-12-16-popper-core-design.md`; "SPEC n" is `docs/SPEC.md` (recovered sections 7-9 now
+appended). "Popper inference" marks reasoning that no source states. Items I could not verify are marked "unverified"
+and are not to be cited as fact.
 
 Update after the second adversarial review ([`../review-2.md`](../review-2.md)): the commit scheme changed (design D23,
 the proof is blinded inside the commitment), so A5 (i), A21, S11 and the Q5 and A10 arithmetic were corrected, Q12 was

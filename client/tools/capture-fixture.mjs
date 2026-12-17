@@ -2,7 +2,7 @@
 // capture-fixture.mjs - re-capture test/fixtures/getbond-anvil.json from a FRESH local anvil run of
 // script/SeedLocal.s.sol. Never hand-edit the fixture: contract changes are picked up by re-running this.
 //
-//   export PATH=/root/.foundry/bin:$PATH; forge build; node client/tools/capture-fixture.mjs
+//   export PATH="$HOME/.foundry/bin:$PATH"; forge build; node client/tools/capture-fixture.mjs
 //
 // For every seeded bond it stores the raw eth_call return data of getBond(id) and an independent decode made by
 // `cast call` (the tuple signature is built from the Foundry artifact, not from client/js/registry-abi.js). For the

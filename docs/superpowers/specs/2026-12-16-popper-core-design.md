@@ -46,9 +46,12 @@ Anti-goals (failure even if it "works")
 - Dependencies pinned: OpenZeppelin Contracts `5.6.1` (npm lockfile integrity), forge-std `v1.12.0` (vendored, test
   only). No other dependency in `src/`.
 - Contract bytecode < 24,576 bytes (EIP-170); that limit is the only size gate in CI. The original target of < 20 KB
-  was missed: the runtime is about 21.4 KB (21,360 B before D23; run `forge build --sizes` for the current figure).
+  was missed: the runtime is 21,361 B (3,215 B margin; run `forge build --sizes` for the current figure).
 - Every external call out of the registry is classified (section 6) and bounded.
-- The brief was truncated in section 7 (cold-start); nothing in this design depends on it.
+- The remainder of SPEC sections 7-9 was later recovered and appended verbatim to `docs/SPEC.md` (`d7ace27`); where
+  SPEC sections 8-9 use earlier blueprint names or mechanisms (`finalizeUnbond` vs `settle`, `SignedContradictionFalsifier`
+  vs `SignedReleaseFalsifier`, event-scanning / tx-sending frontend vs read-only `eth_call` client), this design doc
+  continues to govern (see V1-V15 and G6).
 
 ## 4. Approaches considered (key forks)
 
@@ -141,7 +144,8 @@ Per bond: `shares` (vault shares held for this bond), `principalAssets` (sum of 
 `baselineAssets` (fee high-water mark, asset units), `lastSkimAt`, `scdAccum` (asset-seconds), plus timestamps. Every
 stored amount is `<= MAX_AMOUNT = 2^128-1` (reverts `AmountTooLarge`), so no product below can overflow.
 
-- **Deposit** (create/topUp), `a` assets: require `vault.asset() == bond.asset`; pull `a` (balance-diff must equal `a`:
+- **Deposit** (create/topUp), `a` assets: require `vault.asset() == bond.asset` and `address(asset) != address(vault)`
+  (`AssetIsVault`); pull `a` (balance-diff must equal `a`:
   no fee-on-transfer assets); approve vault exactly `a`; `minted = vault.deposit(a, this)`; `received` = measured
   share delta; require `minted == received`, `received > 0`, `received >= minShares`; clear approval;
   `v = convertToAssets(received)`; require `v + a/100 + 1 >= a`; `shares += received; principalAssets += v;
@@ -151,18 +155,18 @@ stored amount is `<= MAX_AMOUNT = 2^128-1` (reverts `AmountTooLarge`), so no pro
   lastSkimAt, 90d) / (10000 * 365d))`; `feeAssets = y * 1000 / 10000`; `feeShares = convertToShares(feeAssets)`; if
   `0 < feeShares < shares`: `shares -= feeShares; shareCredits[vault][FEE_SINK] += feeShares; baselineAssets = base + y
   - feeAssets; lastSkimAt = now`. `now - lastSkimAt` is clamped to `MAX_SKIM_ELAPSED` (90 days) before the cap is
-  computed. A view failure returns false and changes nothing. `lastSkimAt` only moves when a fee is actually
-  charged, so allowance keeps accruing while there is no yield, up to the 90 day clamp. Consequence (review 2 ACC-2):
-  yield accrued in one gap above `10000bps * min(gap, 90d) / year` of the mark (24.66 % for a gap of 90 days or
-  more) is deferred, and what is still unrecognised at `settle` is forgone; so someone must call `skimYield` at
-  least every ~90 days per bond, and nothing on-chain pays the caller.
+  computed. A view failure (or `newBase > MAX_AMOUNT`) returns false and changes nothing. `lastSkimAt` only moves when
+  a fee is actually charged, so allowance keeps accruing while there is no yield, up to the 90 day clamp. Consequence
+  (review 2 ACC-2): yield accrued in one gap above `10000bps * min(gap, 90d) / year` of the mark (24.66 % for a gap of
+  90 days or more) is deferred, and what is still unrecognised at `settle` is forgone; so someone must call `skimYield`
+  at least every ~90 days per bond, and nothing on-chain pays the caller.
 - **Harvest** (claimant, ACTIVE): skim; `recognised = baseline - principal` (must be > 0); `reserved =
   previewWithdraw(principal)` (must be < shares); `h = min(convertToShares(recognised), shares - reserved)`;
   `shares -= h; baseline -= min(baseline, convertToAssets(h))`; credit `h` to claimant. Unrecognised excess stays in
   the bond and still owes its fee. All of these are priced at the price seen inside the call, so after a transient
   spike the remaining shares cover `principalAssets` only at that price (D21, two-leg bound).
-- **Settle**: tolerant final skim (one capped call, D21), then `shareCredits[vault][claimant] += shares; shares = 0`;
-  state WITHDRAWN.
+- **Settle**: tolerant final skim (up to two capped `VAULT_VIEW_GAS` calls when yield > 0: `convertToAssets` and
+  `convertToShares`, D21), then `shareCredits[vault][claimant] += shares; shares = 0`; state WITHDRAWN.
 - **Falsify**: no vault call. See D11.
 - **Solvency invariants.** Per share token `V`: `V.balanceOf(registry) >= sum(bond.shares on V) +
   sum(shareCredits[V][*])` (`>=` because direct donations are possible and ignored). ETH: `address(this).balance >=
@@ -247,9 +251,9 @@ Claim-design notes (review 2 V3, V5, V6; verified against `src/falsifiers/` and 
 domain word in a signed digest is the *hash* of the tag string, so a digest built from the literal string does not
 match and a signature over it falsifies nothing. Merkle nodes are sorted pairs: a manifest root built positionally
 (`left ++ right`) is not reproduced by the verifier unless every pair happens to be ordered. **Canary:** the preimage
-must be 1..1024 bytes; a longer secret (a PEM or armored PGP key, a seed file) or an empty one can never be proven,
-and `validateClaim` cannot see the length, so the lint shows valid. Hash a large file first and bond a secret that
-fits. **SignedRelease:** use one leaf per `(nameHash, versionHash)` and a distinct `nameHash` per artifact or
+must be 1..1024 bytes; `validateClaim` rejects `bytes32(0)` and `keccak256("")` (empty preimage), but cannot see the
+length of the secret behind a hash, so a longer secret (a PEM or armored PGP key, a seed file) still lints valid yet
+can never be proven. Hash a large file first and bond a secret that fits. **SignedRelease:** use one leaf per `(nameHash, versionHash)` and a distinct `nameHash` per artifact or
 platform. The signed digest has no artifact binding, so if a manifest holds several leaves with different
 `expectedHash` under one `(nameHash, versionHash)`, the key's own legitimate signature on one artifact falsifies the
 claim through another leaf. Only the root is on chain: publish the manifest at the bond's `uri`, otherwise a genuine
@@ -275,9 +279,12 @@ local; the client never reads event logs and never fetches or renders `uri` (it 
 badge links to the local client, never a hosted one. Insider-provable and flip-contestable verifiers carry a visible
 warning (section 9).
 
-Recommended hunter-side behaviour that `client/` did **not** implement when review 2 was written (it is advice, not a
-feature; check `client/README.md` for the current state): the `from = registry` verifier probe (D13, T3) and a warning
-when `unbondReadyAt - now` is less than the forced-inclusion delay plus margin (A11, T13).
+Client features added post-review-2 (see `client/README.md`): A10 hunter net payout now + tranche deterrence cost, A11
+unbonding-proximity warning (`UNBONDING_SOON` flag when `unbondReadyAt - now <= forcedInclusionSeconds + 1h`, default
+24h) + forced-inclusion guidance, A12 claim classes (`A`–`D`) and `needsPublicData`, and SPEC 8.2 local JSON commitment
+backup + public `getCommit` status lookup + `resolveCommit` command generator. Automatic RPC probing of custom verifiers
+(`from = registry`, D13/T3) remains deliberately not implemented (the hunt panel prints a local-fork `cast call` snippet
+for manual use).
 
 Hunt panel (D23). At the review 2 base commit the panel (`client/js/views.js`) said the two steps exist "so that a
 mempool observer cannot steal the proof" and computed `keccak256(proof)`. Under D23 it must compute `proofDigest =
@@ -295,37 +302,44 @@ vector). The only network exposure of the real values is the reveal transaction 
 ## 11. Test plan
 
 - Unit: every function and every revert; boundary timing (reveal at `committedAt + MATURITY` and at the deadline,
-  settle at `unbondReadyAt`, `unbondReadyAt + 1`, `holdUntil`, `holdUntil + 1`); verifier negative-vector matrix.
+  settle at `unbondReadyAt`, `unbondReadyAt + 1`, `holdUntil`, `holdUntil + 1`); verifier negative-vector matrix;
+  `script/Deploy.s.sol` CREATE/CREATE2 and guard suite (`test/Deploy.t.sol`).
 - Fuzz: accounting math (skim/harvest/deposit with random yield, drawdown and time), commit-hash binding.
 - Stateful invariants: share solvency per token; ETH-ledger solvency; per-call fee property; SCD ghost bound
   (`scd(t) <= sum principal_i * dt_i`, frozen after unbond/falsify); terminal-state finality; claimant can always
   settle (liveness) against a hostile vault.
-- Adversarial mocks: reentrant vault/asset, spoof-then-revert vault, gas-burn vault, returndata-bomb vault and
+- Adversarial mocks & stress: reentrant vault/asset, spoof-then-revert vault, gas-burn vault, returndata-bomb vault and
   verifier, fee-on-transfer asset, deposit-fee vault, rebasing and taxed share tokens, share-inflating vault, `deposit`
-  lying about its return, caller-dependent verifier, standing-commit claimant vs hunter race.
+  lying about its return, caller-dependent verifier, standing-commit claimant vs hunter race; multi-vault/60-hunter/10-year
+  stress (`test/Registry.Stress.t.sol`), real OZ 5.6.1 ERC-4626 compatibility (`test-realvault/`), and cold-state
+  Phase-1 + BN254 Groth16 gas benchmarks (`test/Registry.VerifierGasBenchmark.t.sol`).
 - Required regression (review 2 C1/V1): a thief that pre-commits without holding the proof must never win, for every
   hash derivable from public data (including the old unblinded `keccak256(proof)`), alongside the post-reveal thief
   that wins only with a delay of at least `COMMIT_MATURITY`.
 - Simulation: share-price drawdown and donation spikes against the rate cap.
-- CI: see `.github/workflows/ci.yml` for the current steps (format check, build with a 24,576 B size gate, tests, client
-  unit tests). There is no gas-report step. Static analysis is run where available and its output
-  is reviewed by hand; this repo makes no "tool-clean" claim. GitHub Actions are pinned by tag today; commit-SHA pins
-  are to be added where the SHAs can be fetched (ZA-10).
+- CI: see `.github/workflows/ci.yml` for the current steps (format check across `src`, `test`, `script`, `test-realvault`,
+  `extensions`, `test-extensions`; build with 24,576 B EIP-170 size gates; ABI & verifier codehash drift checks; client
+  tests with `CI_REQUIRE_BUILD=1`; `tools/verify-deployment.test.mjs`; `extensions` profile tests; `default`/`ci`
+  Foundry suites; `realvault` suite; and pinned Slither static analysis). See `docs/audit-prep.md` for Slither triage
+  and coverage. GitHub Actions are pinned by tag today; commit-SHA pins are to be added where SHAs can be fetched (ZA-10).
 
 ## 11b. Release gates (ZA-6)
 
 Nothing is deployable with real value until: two independent human audits of the final bytecode; at least 10^6
 invariant runs per property on the final revision; a public testnet bounty; a reproducible build (pinned compiler,
-`bytecode_hash = none`, verifiable on an explorer); and a dogfood bond whose claim is the registry's own solvency.
+`bytecode_hash = none`, verifiable via `tools/verify-deployment.mjs --strict` and on an explorer); and a dogfood bond
+whose claim is the registry's own solvency.
 Three constants/parameters must be *decided with evidence before deploy* because they cannot change afterwards:
 `REVEAL_WINDOW` against the target chain's forced-inclusion delay (rule: `>= F + COMMIT_MATURITY + margin`; OP Stack
 about 12 h and Arbitrum up to about 24 h per documentation summaries to be re-verified against the live contracts, so
 24 h is about 2x slack on OP Stack and thin on Arbitrum; per-chain bytecode may differ by this one constant; a claimant-
-chosen window is rejected); `VERIFIER_GAS` headroom (measure the intended phase-2 verifier on the target chain; if less
-than about 20% headroom under 300k, raise before deploy, knowing a higher cap raises the minimum gas a revealing hunter
-must supply); and `FEE_SINK` as a plain address or a splitter (a splitter must accept both share pushes and ETH, since
-the sink cannot be changed; counsel item). Research basis: `docs/research/implications.md` A7, A8, A9. Per-chain
-checks that no test covers are listed in [`docs/deployment-checklist.md`](../../deployment-checklist.md).
+chosen window is rejected); `VERIFIER_GAS` headroom (local Shanghai benchmarks in
+`test/Registry.VerifierGasBenchmark.t.sol` confirm 4-pair BN254 Groth16 verifiers with 1–5 public inputs fit in
+193k–222k gas — 73k–102k live headroom under 300k, >24% margin — assuming compact 32-byte `claimParams`; still measure
+precompile pricing on the exact target L2 before deploy); and `FEE_SINK` as a plain address or a splitter (a splitter
+must accept both share pushes and ETH, since the sink cannot be changed; counsel item). Research basis:
+`docs/research/implications.md` A7, A8, A9. Per-chain checks that no test covers are listed in
+[`docs/deployment-checklist.md`](../../deployment-checklist.md).
 **Unfixable after deploy** (so reviewed hardest): fee constants, `FEE_SINK`, deposit bounds, the commit-reveal timing,
 the accounting rules in section 7, and anything in a verifier. There is deliberately no on-chain TVL cap. Sweep
 functions are covered by a deploy-script dry run, and sanctions screening of `FEE_SINK` is a counsel item (section 12).
@@ -353,8 +367,8 @@ functions are covered by a deploy-script dry run, and sanctions screening of `FE
   `harvestYield` is not gated by `isChallenged`, and the ~90 day `skimYield` duty are documented in D21; tuning the
   constants is Q12.
 - **Commit delayed past `unbondReadyAt` (A5 ii):** gets no holdback (D16); `settle` can run and the late commit refunds.
-  Recommended hunter rule (A11; not implemented in `client/` when this was written, so hunters apply it by hand):
-  commit at least the forced-inclusion delay plus margin before `unbondReadyAt`.
+  Client now raises `UNBONDING_SOON` (A11) when `unbondReadyAt - now` is within the forced-inclusion margin (default
+  24h, configurable via `forcedInclusionSeconds` in `tiers.json`); hunters must still submit commits before that window.
 - **Forced L1 reveal leaks the proof (A5 iii):** forced inclusion is safe for a *commit* (only a hash is exposed) and
   unsafe for a *reveal* (the proof is public calldata for the whole delay).
 - **Reveal races (A5 iv), free option (A5 v), visible commits (A5 vi):** races between independent hunters are decided
@@ -376,11 +390,14 @@ functions are covered by a deploy-script dry run, and sanctions screening of `FE
 
 ## 12. Open items for the owner
 
-1. Truncated SPEC section 7: send the rest if the launch wedge should drive the first verifier.
+1. *(Closed in `d7ace27`)* Recovered SPEC sections 7-9 have been appended to `docs/SPEC.md`; confirm whether the launch
+   wedge should remain the four Phase-1 verifiers or expand before mainnet.
 2. **Q1 target chain(s)** and whether the bytecode is identical across chains. This fixes `REVEAL_WINDOW` (section 11b)
    and the commit-deposit bounds per chain.
-3. **Q2 phase-2 scope:** must on-chain proof verifiers (Groth16, RISC Zero) run under the current core? If yes, measure
-   `VERIFIER_GAS` headroom before deploy; if no, say openly that phase 2 would be a new registry (which resets SCD).
+3. **Q2 phase-2 scope:** must on-chain proof verifiers (Groth16, RISC Zero) run under the current core? Local Shanghai
+   benchmarks (`test/Registry.VerifierGasBenchmark.t.sol`) confirm 4-pair BN254 Groth16 verifiers (1-5 public inputs)
+   fit under `VERIFIER_GAS = 300_000` with 73k-102k live headroom (>24%) assuming compact 32-byte `claimParams`; confirm
+   target-L2 precompile pricing before deploy or state that phase 2 would use a new registry (which resets SCD).
 4. **Q3 `FEE_SINK`:** plain address or splitter; counsel review before routing fees to a personal off-ramp (SPEC 5.8).
    Not an engineering decision.
 5. **Q4 launch wedge framing:** Canary, KeyCompromise and SignedRelease are insider-provable (section 9). Do you accept

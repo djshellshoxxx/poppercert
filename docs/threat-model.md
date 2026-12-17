@@ -54,7 +54,7 @@ Severity is the residual after the stated mitigation. "Core" means in `PopperReg
 | T10 | **Liveness trap**: hostile contracts block `settle` or brick the registry; a hostile share token blocks share extraction | Falsify and settle write ledger credits only; pull payments; tolerant final skim; no loops over user data; no external call in commit, reveal, unbond, resolve | Low for `settle` and the registry: the ledger credit is always written. A reverting `FEE_SINK` or receiver blocks only its own pull. A vault whose share token reverts, taxes or rebases on transfer blocks `withdrawShares` and `sweepFees` for every credit holder of that vault, `FEE_SINK` and hunters included (the exact-balance check, D22); the credits stay recorded and are withdrawable again if the token behaves (review 2 I-4; vault risk, T2). `sweepFees` and `withdrawShares` forward all remaining gas to the share token: keepers cap gas per call and sweep only vetted vaults (T2, review 2 I-5) |
 | T11 | **Sequencer or L1 censorship / delay** of a reveal | Reveal window is 24h; on a rollup a forced L1 path exists | **Medium, depends on the chain.** `REVEAL_WINDOW` must be sized against the forced-inclusion delay (A7, Q1); a forced *reveal* publishes the proof as calldata for the whole delay, a forced *commit* does not. Per-chain checks: [deployment-checklist.md](deployment-checklist.md) |
 | T12 | **Ordering-authority proof theft** *(A5(i); modelled by the ordering-authority tests in `test/Registry.Sequencer.t.sol`)*: whoever orders transactions sees a reveal in plaintext, commits with their own address, withholds the hunter's reveal for at least `COMMIT_MATURITY` (10 minutes), then reveals first (first valid reveal wins, D3) | None in the core against this actor: any commit-reveal scheme whose proof is public at reveal time has this property, and a longer window does not help. D8 and D23 mean this is the only route for a thief that does not already hold the proof, because nobody can pre-commit to a proof they do not hold | **Medium for centralised sequencers.** Hunters on chains with a centralised sequencer should treat their payout as dependent on it. Before D23 (review 2 C1/V1, high) Canary needed no ordering power at all: a standing pre-commit built from the public `claimParams` word won with zero delay. A state-only verifier has no proof to steal: any mature commit wins (T5) |
-| T13 | **Commit delayed past `unbondReadyAt`** gets no holdback (D16), so `settle` can run and the late commit refunds | Recommended rule (A11, a proposal; NOT implemented in `client/` when review 2 was written, so hunters apply it by hand): commit at least the forced-inclusion delay plus margin before `unbondReadyAt` | Low, documented; rated assuming hunters follow the rule by hand |
+| T13 | **Commit delayed past `unbondReadyAt`** gets no holdback (D16), so `settle` can run and the late commit refunds | Client implements the A11 unbonding-proximity warning (`UNBONDING_SOON` flag in list, detail, and badge when `unbondReadyAt - now <= forcedInclusionSeconds + 1h`, defaulting to 24h) and forced-inclusion guidance in the Hunt panel; hunters must still submit commits before the forced-inclusion window | Low, mitigated by client warning and documented |
 | T14 | **Reveal races** between independent hunters | First valid reveal wins; later reveals revert `NotSlashable` (no state change, no deposit lost) | Low. Decided by ordering authority and priority fee |
 | T15 | **Reentrancy through ETH or token callbacks** | `ReentrancyGuard` on every state-changing function; effects before interactions in pulls | Low. Views are unguarded: integrators must not read registry views inside a vault or asset callback they trigger (read-only reentrancy) |
 | T16 | **Accounting overflow or rounding drift** | `uint128` ceiling on every stored amount, `mulDiv`, floors favour the claimant on fees and the hunter on payout dust; solvency and per-call fee properties are tested | Low |
@@ -94,8 +94,10 @@ forge relative to the bounty, and not creatable by the hunter or vendor through 
 1. `REVEAL_WINDOW` against the target chain's forced-inclusion delay (A7, Q1). OP Stack is documented at about 12h and
    Arbitrum up to about 24h (from documentation summaries; re-verify against the live contracts). Per-chain bytecode may
    differ by this one constant.
-2. `VERIFIER_GAS` headroom for any phase-2 proof verifier (A8, Q2). Measure before deploy; raising the cap raises the
-   minimum gas a revealing hunter must supply.
+2. `VERIFIER_GAS` headroom for any phase-2 proof verifier (A8, Q2). Local Shanghai benchmarks
+   (`test/Registry.VerifierGasBenchmark.t.sol`) confirm 4-pair BN254 Groth16 verifiers (1-5 public inputs) use
+   193k-222k gas (78k-107k headroom under 300k; >25% margin) with compact 32-byte `claimParams`; still re-verify
+   precompile pricing on the target L2 before deploy.
 3. `FEE_SINK` plain address versus splitter (A9, Q3), with counsel.
 4. Commit-deposit bounds per chain.
 5. Per-chain behaviour that no test covers (gas accounting, `SELFDESTRUCT`, EIP-7702, block timestamps, `ecrecover`,
@@ -104,8 +106,11 @@ forge relative to the bounty, and not creatable by the hunter or vendor through 
 
 ## 6. Out of scope here
 
-Wrapper contracts (co-underwriting, canary pools, assurance pools), phase-2 verifiers (zkTLS, zkVM, AI weights,
-optimistic claims), and physical-goods claims. Design checklists for them are in the research implications (A15 to A19).
+Core audit scope is strictly `src/` and `client/`. Isolated second-order reference primitives (`PopperTrustGate`,
+`HuntPool`) live under `extensions/` (`FOUNDRY_PROFILE=extensions`) with their own threat notes in
+`extensions/README.md`. Co-underwriting pools, canary pools, phase-2 verifiers (zkTLS, zkVM, AI weights, optimistic
+claims), and physical-goods claims remain out of scope for v1; design checklists are in `docs/research/implications.md`
+(A15 to A19).
 
 ## 7. Second adversarial review (AI-assisted, not an independent audit)
 

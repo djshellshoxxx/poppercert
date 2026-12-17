@@ -1,10 +1,11 @@
 # Deployment checklist: per-chain checks the tests do not cover
 
 Status: pre-deployment, AI-assisted, not an audit. Written after the second adversarial review
-([review-2.md](review-2.md), GAP-2). **Every unit, fuzz and invariant test in this repo runs on Foundry's local EVM
-configured as Shanghai. Nothing in the repo has been run on a fork or a testnet of any target chain** (there is no fork
-test). The checks below are therefore open until someone performs them on the chain being deployed to, and each one
-should be recorded (chain id, date, tool versions, result) before the registry is pinned in `client/tiers.json`.
+([review-2.md](review-2.md), GAP-2). **The default and `extensions` suites run on Foundry's local EVM configured as
+Shanghai, and `[profile.realvault]` runs on local Cancun against OpenZeppelin 5.6.1 ERC-4626 vaults. Nothing in the
+repo has been run on a live fork or a testnet of any target chain** (there is no fork test). The checks below are
+therefore open until someone performs them on the chain being deployed to, and each one should be recorded (chain id,
+date, tool versions, result) before the registry is pinned in `client/tiers.json`.
 
 The registry is immutable, and several of its constants cannot change after deployment (design sections 11b and 12).
 Run these on a testnet or fork of the exact target chain first.
@@ -12,8 +13,9 @@ Run these on a testnet or fork of the exact target chain first.
 ## 0. Before anything
 
 - [ ] Toolchain matches the pins: Solidity 0.8.28, `evm_version = shanghai`, Foundry v1.5.1, OpenZeppelin 5.6.1,
-  `bytecode_hash = none` (`foundry.toml`). Rebuild from a clean checkout and compare the built runtime bytecode with
-  what is deployed (the registry's runtime embeds its constructor immutables, so mask or recompute them).
+  `bytecode_hash = none` (`foundry.toml`). Rebuild from a clean checkout and run
+  `node tools/verify-deployment.mjs --strict` against two independent RPCs to verify exact runtime bytecode
+  (immutable-reference aware), zero proxy/delegation slots, zero forbidden opcodes, and all on-chain constants.
 - [ ] All release gates in the design (section 11b) are met or knowingly waived by the owner. This checklist does not
   replace them.
 
@@ -41,11 +43,15 @@ Run these on a testnet or fork of the exact target chain first.
 
 - [ ] **The 63/64 rule and the gas floor, on this chain's gas schedule.** `SafeCalls` requires `gasleft() >=
   cap * 64 / 63 + 10,000` before every capped call: about 315k for the verifier (cap 300k) and about 518k for each
-  vault view (cap 500k). L2s that charge an L1 data component or report `gasleft()` differently (OP Stack, Arbitrum
-  and others) can move these numbers. Check on a fork or testnet:
+  vault view (cap 500k). Because `_skim` executes up to **two** capped vault views when yield is positive
+  (`convertToAssets` and `convertToShares`), worst-case hostile `settle` / `skimYield` callers should supply > 1.05M
+  gas. L2s that charge an L1 data component or report `gasleft()` differently (OP Stack, Arbitrum and others) can move
+  these numbers. Check on a fork or testnet:
   - [ ] a reveal with a verifier that uses its whole 300k cap succeeds at a **500,000** gas limit (the review measured
-    about 465k in total with cold storage on a mainnet-like schedule, review 2 C2) and fails closed below what it
-    needs (empty-data out-of-gas, no state change); a limit just above the floor but below the need also fails closed;
+    about 465k in total with cold storage on a mainnet-like schedule, review 2 C2; see also
+    `test/Registry.VerifierGasBenchmark.t.sol` for worst-case Phase-1 and BN254 Groth16 benchmarks) and fails closed
+    below what it needs (empty-data out-of-gas, no state change); a limit just above the floor but below the need also
+    fails closed;
   - [ ] `createBond`, `topUp`, `skimYield`, `harvestYield` and `settle` succeed through the wallet or script you will
     use. Gas estimators may not see the floor, so set explicit gas limits (the local seeding script does).
 - [ ] **Real-vault gas against `VAULT_VIEW_GAS` (500,000).** For each vault the client will vet, measure `asset()`,
@@ -53,10 +59,11 @@ Run these on a testnet or fork of the exact target chain first.
   margin. A vault view that exceeds the cap makes `skimYield`, `harvestYield` and `topUp` revert, and makes the tolerant
   final skim in `settle` skip the fee. `deposit`, share `balanceOf` and share `transfer` are **not** capped: they get
   all remaining gas (T2, T10), so a keeper calling `sweepFees` must cap its own gas.
-- [ ] **A real ERC-4626 vault, not a mock** (review 2 GAP-1). All repo vaults are mocks. The critic round ran
-  OpenZeppelin's ERC-4626 (offsets 0 and 6, built for Cancun, outside the repo) with no bug found, but no repo test
-  does this. Run the lifecycle (create, top up, skim, harvest, unbond, settle, withdraw, slash) against the real
-  vault on a fork, including a share token with transfer hooks or rounding.
+- [ ] **Target-chain production ERC-4626 vaults on a fork** (review 2 GAP-1). OpenZeppelin 5.6.1 `ERC4626` vaults
+  (offsets 0 and 6, standard and USDT-like assets) are now tested in-repo under `test-realvault/`
+  (`FOUNDRY_PROFILE=realvault forge test`). Before production deployment, run the same lifecycle (create, top up, skim,
+  harvest, unbond, settle, withdraw, slash) on a fork of the target chain against the specific production vaults to be
+  vetted (e.g., sUSDS, Aave vaults, wstETH wrappers), including any share transfer hooks or rounding edge cases.
 
 ## 3. Time
 
@@ -97,16 +104,20 @@ Run these on a testnet or fork of the exact target chain first.
 
 ## 6. Deployment and pinning
 
-- [ ] Dry run first (no `--broadcast`), then broadcast with a keystore or hardware wallet, never a private key in the
-  environment.
-- [ ] **Read the code back.** `cast codehash $REG --rpc-url $RPC_URL` must equal the codehash the script printed. The
-  script's own self-check only re-reads the values it was given.
-- [ ] If `DEPLOY_SALT` is used, it must be non-zero (a zero value was treated as unset, which is plain CREATE, when this
-  was written). The registry's CREATE2 address is reproducible across chains only for identical
-  `(FEE_SINK, MIN_COMMIT_DEPOSIT, MAX_COMMIT_DEPOSIT)`; the four verifiers, which have no constructor arguments, share
-  an address across chains.
+- [ ] Dry run first (no `--broadcast`) with `EXPECTED_CHAIN_ID` set, then broadcast with a keystore or hardware wallet,
+  never a private key in the environment.
+- [ ] **Verify deployed bytecode and immutability.** Run `node tools/verify-deployment.mjs --rpc "$RPC_URL" --rpc2
+  "$RPC_URL_2" --registry "$REG" --chain "$EXPECTED_CHAIN_ID" --fee-sink "$FEE_SINK" --min-deposit
+  "$MIN_COMMIT_DEPOSIT" --max-deposit "$MAX_COMMIT_DEPOSIT" --verifiers ... --strict` and cross-check
+  `cast codehash $REG --rpc-url $RPC_URL` against the value printed by `Deploy.s.sol`. The script's own self-check
+  only re-reads the values it was given.
+- [ ] `DEPLOY_SALT` (optional) selects CREATE2 by **presence** (`vm.envExists("DEPLOY_SALT")`), so an explicit
+  `DEPLOY_SALT=0x00..00` deploys via CREATE2 while leaving it unset uses plain CREATE. The registry's CREATE2 address
+  is reproducible across chains only for identical `(FEE_SINK, MIN_COMMIT_DEPOSIT, MAX_COMMIT_DEPOSIT)`; the four
+  verifiers, which have no constructor arguments, share an address across chains.
 - [ ] **Pin the registry** with its chain id, address and codehash in `client/tiers.json`
-  (`node client/tools/pin-registry.mjs --rpc ... --registry 0x... --chain <id>`; use two independent endpoints).
+  (`node client/tools/pin-registry.mjs --rpc ... --rpc2 ... --registry 0x... --chain <id>`; two independent endpoints
+  required for a green verdict).
 - [ ] **Pin the verifiers' codehashes** and confirm they match the table the client ships
   (`node client/tools/verifier-codehashes.mjs --check` after a clean `forge build`). A changed verifier gets a new
   codehash and is shown as unvetted.

@@ -69,7 +69,7 @@ jobs:
           ~/.foundry/bin/forge --version
 
       - name: Format check
-        run: forge fmt --check src test script test-realvault
+        run: forge fmt --check src test script test-realvault extensions test-extensions
 
       - name: Build and size gate
         run: |
@@ -87,6 +87,25 @@ jobs:
           node client/tools/gen-abi.mjs --check
           node client/tools/verifier-codehashes.mjs --check
           (cd client && CI_REQUIRE_BUILD=1 node --test test/*.test.js)
+
+      # Reproducible deployment & immutability verifier (SPEC 9.3): verifies artifacts, opcode scan, proxy slots,
+      # and live Anvil SeedLocal + adversarial RPC mutations.
+      - name: Deployment immutability verifier tests (anvil + artifacts)
+        run: node --test tools/verify-deployment.test.mjs
+
+      # Isolated second-order primitives (extensions/): kept outside src/ v1 audit scope, built on Shanghai.
+      - name: Extensions build, size gate, and tests (extensions profile, shanghai)
+        env:
+          FOUNDRY_PROFILE: extensions
+        run: |
+          set -euo pipefail
+          forge build --sizes | tee build-extensions.log
+          for c in PopperTrustGate HuntPool; do
+            size=$(grep -E "^\| ${c} " build-extensions.log | awk -F'|' '{gsub(/[ ,]/,"",$3); print $3}')
+            echo "${c} runtime bytes: ${size}"
+            test -n "$size" && [ "$size" -lt "$MAX_RUNTIME_BYTES" ]
+          done
+          forge test
 
       - name: Test (parallel; default profile; pull requests only, main runs the deep profile instead)
         if: github.event_name == 'pull_request'
@@ -107,6 +126,57 @@ jobs:
         env:
           FOUNDRY_PROFILE: realvault
         run: forge test
+
+  static-analysis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Cache npm, solc, and Foundry binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.npm
+            ~/.svm
+            ~/.foundry/bin
+          key: slither-deps-${{ env.FOUNDRY_VERSION }}-${{ hashFiles('package-lock.json', 'foundry.toml') }}
+
+      - name: Install Foundry if not cached (pinned, sha256-verified)
+        run: |
+          set -euo pipefail
+          if [ ! -x ~/.foundry/bin/forge ]; then
+            mkdir -p ~/.foundry/bin
+            f="foundry_${FOUNDRY_VERSION}_linux_amd64.tar.gz"
+            curl -fsSL -o "$f" "https://github.com/foundry-rs/foundry/releases/download/${FOUNDRY_VERSION}/${f}"
+            echo "${FOUNDRY_SHA256}  ${f}" | sha256sum -c -
+            tar -xzf "$f" -C ~/.foundry/bin
+          fi
+          echo "$HOME/.foundry/bin" >> "$GITHUB_PATH"
+
+      - name: Install JS dependencies and pinned Slither
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          python3 -m pip install --quiet slither-analyzer==0.11.6
+
+      # Triaged core exclusions documented in docs/audit-prep.md (private _deposit balance-diff inside nonReentrant,
+      # read-only view reentrancy residual T15, and == 0 guards). Extensions must pass with zero exclusions.
+      - name: Slither scan (src/ and extensions/)
+        run: |
+          set -euo pipefail
+          slither . \
+            --filter-paths "test|test-realvault|script|lib|node_modules|extensions|test-extensions" \
+            --exclude-dependencies \
+            --exclude reentrancy-balance,reentrancy-no-eth,incorrect-equality \
+            --fail-medium
+          FOUNDRY_PROFILE=extensions slither . \
+            --foundry-out-directory out-extensions \
+            --filter-paths "lib/|node_modules/|test/|test-extensions/|src/|script/" \
+            --exclude-dependencies \
+            --fail-medium
 
   client:
     runs-on: ubuntu-latest
