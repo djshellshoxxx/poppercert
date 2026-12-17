@@ -31,6 +31,9 @@ const REGISTRY_FUNCTIONS = [
   'FEE_SINK',
   'MIN_COMMIT_DEPOSIT',
   'MAX_COMMIT_DEPOSIT',
+  'SLASH_FEE_BPS',
+  'YIELD_FEE_BPS',
+  'MAX_TRANCHE_BPS',
 ];
 const REGISTRY_EVENTS = []; // the client reads state with eth_call only; no log scanning
 const VAULT_FUNCTIONS = ['asset'];

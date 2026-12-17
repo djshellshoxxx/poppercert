@@ -180,6 +180,18 @@ const SCENARIOS = [
       ['UNVETTED', 'UNVETTED_VAULT'],
     ],
   },
+  {
+    name: 'unbonding bond within 24h proximity threshold raises UNBONDING_SOON (amber)',
+    tiers: TIERS,
+    mutate: (v) => {
+      const now = v.metrics.now;
+      v.bond = { ...v.bond, state: STATE.UNBONDING, unbondReadyAt: now + 3600n * 12n, holdUntil: 0n };
+      v.metrics = { ...v.metrics, state: 'UNBONDING', unbondCountdown: 3600n * 12n, slashableUntil: now + 3600n * 12n, settleReady: false };
+    },
+    chips: [
+      ['UNBONDING SOON', 'UNBONDING_SOON'],
+    ],
+  },
 ];
 
 test('L3: every flag chip of the bond list and detail has the level the shared FLAGS table gives its flag', async () => {
@@ -263,7 +275,7 @@ test('L3: no flag chip in views.js and no severity mapping in badge.js carries a
   const badge = readFileSync(new URL('../js/badge.js', import.meta.url), 'utf8');
   // chips with a LITERAL red / amber / info level are allowed only for things that are not assess flags
   const literal = [...views.matchAll(/\bchip\(\s*'([^']+)'\s*,\s*'(red|amber|info)'\s*\)/g)].map((m) => m[1]);
-  const notFlags = ['BROKEN', 'ERROR', 'NO CHECKSUM - compare every character with your wallet', 'MISMATCH', 'CHECK FAILED'];
+  const notFlags = ['BROKEN', 'ERROR', 'NO CHECKSUM - compare every character with your wallet', 'MISMATCH', 'CHECK FAILED', 'RPC DISAGREE'];
   assert.deepEqual(literal.filter((t) => !notFlags.includes(t)), [], 'a flag chip must be built with flagChip(code, text)');
   assert.ok(!/\b1000n\b/.test(views) && !/\b1000n\b/.test(badge), 'the 10% drawdown threshold lives in assess.js only');
   assert.match(badge, /import \{[^}]*\bBADGE_LEVEL\b[^}]*\bseverityOf\b[^}]*\} from '\.\/assess\.js'/, 'the badge maps severities with the shared helpers');

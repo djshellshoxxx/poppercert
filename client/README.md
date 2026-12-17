@@ -7,7 +7,7 @@ traffic is JSON-RPC reads to the URLs you type in, plus one same-origin fetch of
 The client **never sends a transaction** and has no wallet code. The "How to hunt" panel computes the blinded proof
 digest and the commitment hash **locally** (your proof and salt are never sent to an RPC) and prints `cast send`
 commands; you sign with your own tools. It never reads event logs and never follows or
-renders a bond's `uri` (that field exists only in the `BondCreated` event, not in storage); `specHash` is displayed
+renders a bond's `uri` (that field exists only in the `BondMetadata` event, not in storage); `specHash` is displayed
 as one more field and bonds are never grouped by it.
 
 ## Run it
@@ -68,7 +68,8 @@ the browser can detect that, so the connection verdict is **amber "single source
    is amber "not fully cross-checked" at best, never green);
 3. registry-level data is cross-checked **at connect time**, so it also covers `#/hunt`, where no bond page is ever
    loaded: chain id, registry runtime code, `bondCount`, `COMMIT_MATURITY`, `REVEAL_WINDOW`, `FEE_SINK`,
-   `MIN_COMMIT_DEPOSIT`, `MAX_COMMIT_DEPOSIT` and the full bond-state hash of the **last bond** (if there is one).
+   `MIN_COMMIT_DEPOSIT`, `MAX_COMMIT_DEPOSIT`, `SLASH_FEE_BPS`, `YIELD_FEE_BPS`, `MAX_TRANCHE_BPS` and the full
+   bond-state hash of the **last bond** (if there is one).
    Any difference is red. **Only an answer can be a lie**: a read that *failed* with a transport or RPC error on either
    endpoint (timeout, HTTP error, malformed envelope, a node-side error such as "rate limited" or "header not found";
    everything except an EVM revert) says nothing about the chain, so that value is amber "could not cross-check ...
@@ -254,16 +255,34 @@ commands is local: **the proof and the salt are never sent to an RPC**, and the 
   an RPC would let whoever reads its logs pre-commit under their own address and race your reveal. `commitHashOf` takes
   a digest, so this checks exactly the same formula, registry address and chain id (`MATCH` or `MISMATCH`, and on a
   mismatch the page says not to commit).
+* **Local commitment backup (JSON, SPEC 8.2)**: clicking **Download commitment backup (JSON)** triggers a purely local
+  `Blob` download (zero network traffic) containing the chain id, registry, bond id, hunter, `proofHex`, `salt`,
+  `proofDigest`, `commitHash`, and a `KEEP SECRET UNTIL REVEAL` warning.
+* **Check existing on-chain commit (SPEC 8.2)**: accepts only `hunter` and `commitHash` (never proof or salt), queries
+  `getCommit(hunter, commitHash)` across every active RPC endpoint (requiring two-endpoint agreement and rejecting
+  disagreements), classifies the exact contract phase (`NOT_FOUND`, `MATURING`, `REVEALABLE`, `REFUNDABLE`,
+  `FORFEITABLE`) against `PopperRegistry.revealAndFalsify` and `resolveCommit` boundaries, and prints the exact
+  `cast send ... "resolveCommit(uint256,address,bytes32)"` command whenever a commit is `REFUNDABLE` or `FORFEITABLE`.
+* **Forced-inclusion guidance (A11)**: L1 forced inclusion is safe for commits (hash only), unsafe for reveals (exposes
+  the proof in L1 calldata for the full forced-inclusion delay), and contract-wallet sender aliasing on forced paths is
+  unverified.
+* **Custom / unaudited verifier diagnostic**: prints a one-line read-only `cast call <verifier> "isFalsified(bytes,bytes)(bool)" ... --from <registry>` command to run against a **local fork** with a **dummy proof** only (never send a real proof to a third-party RPC; necessary-not-sufficient, since a hostile verifier can still branch on block state, gas, or specific proof bytes). The client itself never executes `isFalsified` against an RPC.
 
-### Recommended, not implemented
+### Bond detail economics & unbonding warnings (A10, A11, A12)
 
-The client does **not** lint a verifier with an `eth_call` whose `from` is a chosen address (for example to see whether
-the verifier behaves differently for the registry as caller), and it does **not** warn about unbonding proximity (the
-threat-model T13 / A11 rule: a commit delayed past `unbondReadyAt` gets no holdback, so commit at least the
-forced-inclusion delay plus a margin before it). Both are *recommended, not implemented*: hunters apply them by hand.
-If you run the verifier probe yourself, use `from = registry` (the address the verifier is actually called from), not
-`from = verifier`. The client's only verifier checks are the ones listed above (code hash against `js/phase1.js` and
-`tiers.json`, `validateClaim`, and the pinned-codehash comparison for the invariant target).
+* **Hunter net payout now (A10)**: for `ACTIVE` and `UNBONDING` bonds with a readable vault value, the detail page
+  computes exact floor arithmetic mirroring `PopperRegistry._slash` (`fee = live * SLASH_FEE_BPS / 10000`,
+  `tranche = live * trancheBps / 10000`, `hunter = live - fee - tranche`, rounding dust favouring the hunter), labelled
+  "before gas and vault exit haircut", with the sink-fee and burned-tranche breakdown. When `trancheBps > 0`, it notes
+  the deterrence trade-off (the burned tranche raises self-slash cost while lowering hunter net share and raising the
+  bond depth needed to offer hunters the same net payout).
+* **Unbonding proximity warning (`UNBONDING_SOON`, A11 / T13)**: raised as an amber flag (list chip, detail banner, and
+  embeddable badge, all driven by `assess.js` `FLAGS`) when an `UNBONDING` bond is not yet settle-ready and its
+  remaining time to `unbondReadyAt` is within the warning window (`24h` by default, or `forcedInclusionSeconds + 1h`
+  when the pinned registry entry in `tiers.json` sets `forcedInclusionSeconds`). Under D16, a commit delayed past
+  `unbondReadyAt` gets no holdback so `settle()` can run before a late commit lands.
+* **Unbonding-length tier note (A12)**: informational note on bond detail distinguishing short static-claim unbonding
+  periods (`< 30 days`) from extended periods (`>= 30 days`, recommended for dynamic or expensive-check claims).
 
 ## The four Phase-1 verifiers
 
@@ -272,12 +291,12 @@ The shipped `tiers.json` lists them with deterministic runtime codehashes comput
 None is audited. For each of them the client calls `validateClaim(claimParams)` on the verifier (an `eth_call`) and
 decodes the claim for display (the `claimKind` field of the `tiers.json` entry chooses the decoder):
 
-| Verifier | `claimKind` | Claim decoded | Risk |
-|---|---|---|---|
-| `CanaryPreimageFalsifier` | `canary` | hash | INSIDER-PROVABLE |
-| `KeyCompromiseFalsifier` | `keyCompromise` | key, tag | INSIDER-PROVABLE |
-| `SignedReleaseFalsifier` | `signedRelease` | release key, manifest root | INSIDER-PROVABLE |
-| `OnChainInvariantFalsifier` | `onChainInvariant` | target, target codehash, selector, op, bound | FLIP-CONTESTABLE (spot predicate) |
+| Verifier | `claimKind` | `claimClass` | `needsPublicData` | Claim decoded | Risk |
+|---|---|---|---|---|---|
+| `CanaryPreimageFalsifier` | `canary` | `A` | `false` | hash | INSIDER-PROVABLE |
+| `KeyCompromiseFalsifier` | `keyCompromise` | `A` | `false` | key, tag | INSIDER-PROVABLE |
+| `SignedReleaseFalsifier` | `signedRelease` | `A` | `true` | release key, manifest root | INSIDER-PROVABLE |
+| `OnChainInvariantFalsifier` | `onChainInvariant` | `A` | `false` | target, target codehash, selector, op, bound | FLIP-CONTESTABLE (spot predicate) |
 
 **INSIDER-PROVABLE** means whoever holds the secret or key, including the claimant through a burner address, can
 falsify the bond; self-slashing costs the protocol fee and the burned tranche, so it is a commitment device with a
@@ -295,9 +314,9 @@ oracle), which includes the claimant, and then the bond is insider-provable in p
 self-slash). The client cannot know who controls the target, so it does **not** set `INSIDER-PROVABLE` for that
 verifier by itself; it prints the sentence under `FLIP-CONTESTABLE` and tells you to read who can move the value.
 
-The same four codehashes (with their claim kind and risk class) are also **hardcoded in the client**, in the generated
-`js/phase1.js`, so that nothing in the host-controlled `tiers.json` can take their flags or claim checks away (see the
-trust model). Regenerate or verify both after a contract change:
+The same four codehashes (with their claim kind, claim class, `needsPublicData`, and risk class) are also **hardcoded
+in the client**, in the generated `js/phase1.js`, so that nothing in the host-controlled `tiers.json` can take their
+flags or claim checks away (see the trust model). Regenerate or verify both after a contract change:
 
 ```sh
 forge build
@@ -315,11 +334,12 @@ file makes everything show as UNKNOWN):
   "version": 1,
   "registries": [
     { "name": "PopperRegistry v1 (Base)", "codehash": "0x<keccak256 of runtime code>", "chainId": 8453,
-      "address": "0x<deployment>", "source": "https://...", "audited": false }
+      "address": "0x<deployment>", "source": "https://...", "audited": false, "forcedInclusionSeconds": 43200 }
   ],
   "verifiers": [
     { "name": "CanaryPreimageFalsifier", "codehash": "0x...", "source": "...", "audited": false,
-      "tier": "free-text label", "insiderProvable": true, "flipContestable": false, "claimKind": "canary" }
+      "tier": "free-text label", "insiderProvable": true, "flipContestable": false, "claimKind": "canary",
+      "claimClass": "A", "needsPublicData": false }
   ],
   "vaults": [
     { "name": "Some ERC-4626 vault", "chainId": 8453, "address": "0x...", "source": "https://...", "audited": false }
@@ -330,10 +350,13 @@ file makes everything show as UNKNOWN):
 }
 ```
 
-* `registries[]`: `chainId` and `address` are **required** (entries without them are ignored with a warning).
-* `verifiers[]`: `tier`, `insiderProvable`, `flipContestable` and `claimKind` (`canary`, `keyCompromise`,
-  `signedRelease`, `onChainInvariant`) are optional. The flags can only add to the hardcoded risk class: of the four
-  Phase-1 codehashes (their `claimKind` is not even consulted) or, for any other verifier, of its `claimKind`.
+* `registries[]`: `chainId` and `address` are **required** (entries without them are ignored with a warning). Optional
+  `forcedInclusionSeconds` (positive integer, seconds) configures the chain's L1 forced-inclusion delay so
+  `UNBONDING_SOON` warns at `forcedInclusionSeconds + 3600s` (default `86400s` = 24h when omitted).
+* `verifiers[]`: `tier`, `insiderProvable`, `flipContestable`, `claimKind` (`canary`, `keyCompromise`,
+  `signedRelease`, `onChainInvariant`), `claimClass` (`A`, `B`, `C`, `D`) and `needsPublicData` (boolean) are optional.
+  The flags can only add to the hardcoded risk class and metadata of the four Phase-1 codehashes (their `claimKind` is
+  not even consulted) or, for any other verifier, of its `claimKind`.
 * `vaults[]` match by `(chainId, address)`.
 * `rpcs[]` is an optional allow-list of RPC **origins**. An RPC on it counts as trusted for a green verdict even when it
   arrives in a link (the file's host vouches for it, exactly as for the pinned registry). When it is non-empty, any RPC

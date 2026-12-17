@@ -279,7 +279,16 @@ async function renderRoute() {
     return;
   }
   const route = parseRoute();
-  const ctx = { reader: state.sources, info: state.info, settings: state.settings, tiers: state.tiers, regAssess: state.regAssess };
+  const ctx = {
+    reader: state.sources,
+    info: state.info,
+    settings: state.settings,
+    tiers: state.tiers,
+    regAssess: state.regAssess,
+    onDisagreement: () => {
+      if (conn === state.connSeq) renderStatus();
+    },
+  };
   const nav = el('nav', { 'aria-label': 'Sections' }, navLink('Bonds', '#/'), ' | ', navLink('How to hunt', '#/hunt'));
   const page = el('div', { class: 'route' }); // detached until complete
   setChildren(main, nav, renderListSkeleton()); // synchronous, before any await

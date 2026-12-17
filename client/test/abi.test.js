@@ -173,6 +173,9 @@ const SELECTOR_GOLDENS = {
   'FEE_SINK()': '0x12bb5fd4',
   'MIN_COMMIT_DEPOSIT()': '0xbcc51290', // cast sig
   'MAX_COMMIT_DEPOSIT()': '0x936d2ec1', // cast sig
+  'SLASH_FEE_BPS()': '0xac3e00b4', // cast sig
+  'YIELD_FEE_BPS()': '0xe4c940cd', // cast sig
+  'MAX_TRANCHE_BPS()': '0x0f720a18', // cast sig
   'asset()': '0x38d52e0f',
   'decimals()': '0x313ce567',
   'symbol()': '0x95d89b41',

@@ -13,14 +13,15 @@ const here = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(here, '..', '..');
 
 /**
- * name: contract name; claimKind: how the client decodes claimParams (js/claims.js); insiderProvable / flipContestable:
- * design section 9; label: tier label shown next to the on-chain address and codehash.
+ * name: contract name; claimKind: how the client decodes claimParams (js/claims.js); claimClass / needsPublicData:
+ * research amendment A12; insiderProvable / flipContestable: design section 9; label: tier label shown next to the
+ * on-chain address and codehash.
  */
 export const PHASE1_VERIFIERS = [
-  { name: 'CanaryPreimageFalsifier', claimKind: 'canary', insiderProvable: true, flipContestable: false, label: 'Phase 1: warrant canary (secret preimage)' },
-  { name: 'KeyCompromiseFalsifier', claimKind: 'keyCompromise', insiderProvable: true, flipContestable: false, label: 'Phase 1: key never signs (key compromise)' },
-  { name: 'SignedReleaseFalsifier', claimKind: 'signedRelease', insiderProvable: true, flipContestable: false, label: 'Phase 1: signed releases match the manifest' },
-  { name: 'OnChainInvariantFalsifier', claimKind: 'onChainInvariant', insiderProvable: false, flipContestable: true, label: 'Phase 1: current-block spot predicate (flash-loan / donation manipulable)' },
+  { name: 'CanaryPreimageFalsifier', claimKind: 'canary', claimClass: 'A', needsPublicData: false, insiderProvable: true, flipContestable: false, label: 'Phase 1: warrant canary (secret preimage)' },
+  { name: 'KeyCompromiseFalsifier', claimKind: 'keyCompromise', claimClass: 'A', needsPublicData: false, insiderProvable: true, flipContestable: false, label: 'Phase 1: key never signs (key compromise)' },
+  { name: 'SignedReleaseFalsifier', claimKind: 'signedRelease', claimClass: 'A', needsPublicData: true, insiderProvable: true, flipContestable: false, label: 'Phase 1: signed releases match the manifest' },
+  { name: 'OnChainInvariantFalsifier', claimKind: 'onChainInvariant', claimClass: 'A', needsPublicData: false, insiderProvable: false, flipContestable: true, label: 'Phase 1: current-block spot predicate (flash-loan / donation manipulable)' },
 ];
 
 export function artifactPath(name, root = REPO_ROOT) {

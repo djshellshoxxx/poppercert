@@ -81,6 +81,7 @@ export class RegistryReader {
     this.registry = registry.toLowerCase();
     this.tag = 'latest';
     this.block = null;
+    this.registryCode = null;
     this._codes = new Map();
     this._tokens = new Map();
   }
@@ -131,11 +132,19 @@ export class RegistryReader {
       else if (!(e instanceof RpcError && e.kind === 'revert')) throw e; // a revert just means "not a registry"
     }
     const registryCode = await this.codeInfo(this.registry);
-    const [count, maturity, window_, sink, minDep, maxDep] = await this._many(
-      ['bondCount', 'COMMIT_MATURITY', 'REVEAL_WINDOW', 'FEE_SINK', 'MIN_COMMIT_DEPOSIT', 'MAX_COMMIT_DEPOSIT'].map((n) => ({ to: this.registry, fn: fnOf(REGISTRY_ABI, n) })),
+    this.registryCode = registryCode;
+    const [count, maturity, window_, sink, minDep, maxDep, slashFee, yieldFee, maxTranche] = await this._many(
+      [
+        'bondCount', 'COMMIT_MATURITY', 'REVEAL_WINDOW', 'FEE_SINK', 'MIN_COMMIT_DEPOSIT', 'MAX_COMMIT_DEPOSIT',
+        'SLASH_FEE_BPS', 'YIELD_FEE_BPS', 'MAX_TRANCHE_BPS',
+      ].map((n) => ({ to: this.registry, fn: fnOf(REGISTRY_ABI, n) })),
     );
     // Constants whose read failed with a transport / RPC error (not a revert): unknown, so a cross-check cannot compare them.
-    const unreadable = Object.entries({ bondCount: count, commitMaturity: maturity, revealWindow: window_, feeSink: sink, minCommitDeposit: minDep, maxCommitDeposit: maxDep })
+    const unreadable = Object.entries({
+      bondCount: count, commitMaturity: maturity, revealWindow: window_, feeSink: sink,
+      minCommitDeposit: minDep, maxCommitDeposit: maxDep,
+      slashFeeBps: slashFee, yieldFeeBps: yieldFee, maxTrancheBps: maxTranche,
+    })
       .filter(([, r]) => !r.ok && r.transient)
       .map(([k]) => k);
     return {
@@ -152,6 +161,9 @@ export class RegistryReader {
       feeSink: sink.ok ? sink.value[0] : null,
       minCommitDeposit: minDep.ok ? minDep.value[0] : null,
       maxCommitDeposit: maxDep.ok ? maxDep.value[0] : null,
+      slashFeeBps: slashFee.ok ? slashFee.value[0] : null,
+      yieldFeeBps: yieldFee.ok ? yieldFee.value[0] : null,
+      maxTrancheBps: maxTranche.ok ? maxTranche.value[0] : null,
     };
   }
 
@@ -349,6 +361,16 @@ export class RegistryReader {
   async commitHashOnChain(bondId, hunter, proofDigest, salt) {
     const fn = fnOf(REGISTRY_ABI, 'commitHashOf');
     const data = await this.rpc.ethCall(this.registry, encodeCall(fn, [bondId, hunter, proofDigest, salt]), this.tag);
+    return decodeOutputs(fn, data)[0];
+  }
+
+  /**
+   * registry.getCommit(hunter, commitHash) -> { bondId, deposit, committedAt }.
+   * Reads only public on-chain commit records; proof and salt are never arguments.
+   */
+  async getCommit(hunter, commitHash) {
+    const fn = fnOf(REGISTRY_ABI, 'getCommit');
+    const data = await this.rpc.ethCall(this.registry, encodeCall(fn, [hunter, commitHash]), this.tag);
     return decodeOutputs(fn, data)[0];
   }
 }

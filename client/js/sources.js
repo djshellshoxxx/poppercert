@@ -17,6 +17,8 @@
 // against a value included, are red. Licence: MIT.
 
 import { describeFailure, BlockMismatchError, isTransientError } from './registry.js';
+import { RpcError } from './rpc.js';
+import { AbiError } from './abi.js';
 import { MSG } from './tiers.js';
 import { keccak256 } from './keccak.js';
 import { bytesToHex, utf8ToBytes } from './bytes.js';
@@ -135,13 +137,19 @@ export function infoDigest(info) {
     feeSink: info.feeSink,
     minCommitDeposit: info.minCommitDeposit,
     maxCommitDeposit: info.maxCommitDeposit,
+    slashFeeBps: info.slashFeeBps ?? null,
+    yieldFeeBps: info.yieldFeeBps ?? null,
+    maxTrancheBps: info.maxTrancheBps ?? null,
     lastBond: info.lastBond ? { id: info.lastBond.id, stateHash: info.lastBond.stateHash } : null,
   };
   return bytesToHex(keccak256(utf8ToBytes(canon(o))));
 }
 
 /** The registry-level values every pair of endpoints must agree on at the pinned block (code is handled separately). */
-const CONSTANT_KEYS = ['chainId', 'bondCount', 'commitMaturity', 'revealWindow', 'feeSink', 'minCommitDeposit', 'maxCommitDeposit'];
+const CONSTANT_KEYS = [
+  'chainId', 'bondCount', 'commitMaturity', 'revealWindow', 'feeSink', 'minCommitDeposit', 'maxCommitDeposit',
+  'slashFeeBps', 'yieldFeeBps', 'maxTrancheBps',
+];
 
 function differing(a, b, keys) {
   return keys.filter((k) => canon(a[k]) !== canon(b[k]));
@@ -172,6 +180,9 @@ export class Sources {
   }
   get block() {
     return this.primary.block;
+  }
+  get registryCode() {
+    return this.primary.registryCode;
   }
 
   _red(code, text, detail = {}) {
@@ -343,15 +354,59 @@ export class Sources {
     return primary;
   }
 
-  /** registry.commitHashOf from every active endpoint; they must agree. */
-  async commitHashOnChain(...args) {
-    const all = await Promise.all(this.active.map((r) => r.commitHashOnChain(...args)));
-    if (all.some((h) => h !== all[0])) {
-      const text = 'The two RPC endpoints returned different commit hashes.';
-      this._red('COMMIT_DISAGREE', text);
+  /**
+   * Call a single-result read on every active endpoint and require exact agreement (H3):
+   * - refuses if the session is already RED;
+   * - uses Promise.allSettled so a deterministic revert or AbiError on one endpoint against a value on another
+   *   is flagged RED SourceDisagreement (not silently downgraded to a plain error);
+   * - rethrows transient transport/RPC errors (or unexpected non-answer errors) without turning the session RED.
+   */
+  async _agreeCall(call, code, text) {
+    if (this.agreement.level === 'red') throw new SourceDisagreement(this.agreement.text, this.agreement);
+    const settled = await Promise.allSettled(this.active.map(call));
+    const isDeterministicAnswerError = (e) => (e instanceof RpcError && e.kind === 'revert') || e instanceof AbiError;
+    const nonAnswer = settled.find((r) => r.status === 'rejected' && !isDeterministicAnswerError(r.reason));
+    if (nonAnswer) throw nonAnswer.reason;
+    const ok = settled.filter((r) => r.status === 'fulfilled');
+    const bad = settled.filter((r) => r.status === 'rejected');
+    if (ok.length === 0) {
+      // Every active endpoint rejected deterministically: if one reverted and another returned undecodable ABI, they still disagree.
+      const hasRevert = bad.some((r) => r.reason instanceof RpcError && r.reason.kind === 'revert');
+      const hasAbi = bad.some((r) => r.reason instanceof AbiError);
+      if (hasRevert && hasAbi) {
+        this._red(code, text);
+        throw new SourceDisagreement(text, this.agreement);
+      }
+      throw bad[0].reason;
+    }
+    if (bad.length > 0) {
+      this._red(code, text);
       throw new SourceDisagreement(text, this.agreement);
     }
-    return all[0];
+    const first = canon(ok[0].value);
+    if (ok.some((r) => canon(r.value) !== first)) {
+      this._red(code, text);
+      throw new SourceDisagreement(text, this.agreement);
+    }
+    return ok[0].value;
+  }
+
+  /** registry.commitHashOf from every active endpoint; they must agree. */
+  async commitHashOnChain(...args) {
+    return this._agreeCall(
+      (r) => r.commitHashOnChain(...args),
+      'COMMIT_DISAGREE',
+      'The two RPC endpoints returned different commit hashes.',
+    );
+  }
+
+  /** registry.getCommit(hunter, commitHash) from every active endpoint; they must agree. */
+  async getCommit(hunter, commitHash) {
+    return this._agreeCall(
+      (r) => r.getCommit(hunter, commitHash),
+      'COMMIT_RECORD_DISAGREE',
+      'The two RPC endpoints returned different commit records.',
+    );
   }
 }
 
@@ -454,10 +509,12 @@ export function assessConnection(p) {
   return { level, reasons, headline: connectionHeadline(level, reasons), age };
 }
 
-/** Host (and port) of an RPC URL, for "same host" and short display. */
+/** Host (and port) of an RPC URL, for "same host" and short display. Normalises trailing DNS dots (M1). */
 export function hostKey(url) {
   try {
-    return new URL(url).host.toLowerCase();
+    const u = new URL(url);
+    const hostname = u.hostname.toLowerCase().replace(/\.+$/, '');
+    return u.port ? hostname + ':' + u.port : hostname;
   } catch (_) {
     return sanitizeText(String(url), 40);
   }

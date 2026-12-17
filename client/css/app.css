@@ -97,6 +97,7 @@ table.fields th { width: 16rem; background: var(--panel); }
 pre { background: var(--panel); border: 1px solid var(--line); padding: .5rem; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 code { font-family: ui-monospace, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
 .hunt { border-top: 2px solid var(--line); padding-top: .5rem; }
+.commit-check, .verifier-probe { border-top: 1px solid var(--line); margin-top: 1rem; padding-top: .5rem; }
 footer { margin-top: 2rem; font-size: .85rem; }
 
 /* badge page: tiny, transparent, embeddable */

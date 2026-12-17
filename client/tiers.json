@@ -11,7 +11,9 @@
       "tier": "Phase 1: warrant canary (secret preimage)",
       "insiderProvable": true,
       "flipContestable": false,
-      "claimKind": "canary"
+      "claimKind": "canary",
+      "claimClass": "A",
+      "needsPublicData": false
     },
     {
       "name": "KeyCompromiseFalsifier",
@@ -21,7 +23,9 @@
       "tier": "Phase 1: key never signs (key compromise)",
       "insiderProvable": true,
       "flipContestable": false,
-      "claimKind": "keyCompromise"
+      "claimKind": "keyCompromise",
+      "claimClass": "A",
+      "needsPublicData": false
     },
     {
       "name": "SignedReleaseFalsifier",
@@ -31,7 +35,9 @@
       "tier": "Phase 1: signed releases match the manifest",
       "insiderProvable": true,
       "flipContestable": false,
-      "claimKind": "signedRelease"
+      "claimKind": "signedRelease",
+      "claimClass": "A",
+      "needsPublicData": true
     },
     {
       "name": "OnChainInvariantFalsifier",
@@ -41,7 +47,9 @@
       "tier": "Phase 1: current-block spot predicate (flash-loan / donation manipulable)",
       "insiderProvable": false,
       "flipContestable": true,
-      "claimKind": "onChainInvariant"
+      "claimKind": "onChainInvariant",
+      "claimClass": "A",
+      "needsPublicData": false
     }
   ],
   "vaults": [],

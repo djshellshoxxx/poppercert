@@ -2,8 +2,8 @@
 // Pure; every flag carries a severity ('red' | 'amber' | 'info') and exact text. Licence: MIT.
 
 import { MSG, classifyRegistry, classifyVerifier, classifyVault, effectiveRisk } from './tiers.js';
-import { shortHex, formatRatio } from './format.js';
-import { STATE } from './metrics.js';
+import { shortHex, formatRatio, formatDuration } from './format.js';
+import { STATE, unbondingProximity, unbondWarnThreshold } from './metrics.js';
 
 const deepFreeze = (o) => Object.freeze(Object.fromEntries(Object.entries(o).map(([k, v]) => [k, Object.freeze(v)])));
 
@@ -45,6 +45,7 @@ export const FLAGS = deepFreeze({
   FLIP_CONTESTABLE: { level: 'amber', badge: 'FLIP-CONTESTABLE' },
   // activity
   CHALLENGED: { level: 'info', badge: 'CHALLENGED' },
+  UNBONDING_SOON: { level: 'amber', badge: 'UNBONDING SOON' },
   // the two RPC endpoints could not be compared on every part of this bond (a read failed on one of them: not a lie, so amber)
   PARTIAL_CROSS_CHECK: { level: 'amber', badge: 'NOT FULLY CROSS-CHECKED' },
 });
@@ -99,8 +100,9 @@ export function assessRegistry(tiers, reg) {
  * @param {object} tiers parsed tiers
  * @param {bigint} chainId
  * @param {object} view {bond, verifierCode, vaultCode, metrics, claim?}
+ * @param {{forcedInclusionSeconds?: bigint|number|null}} [opts]
  */
-export function assessBond(tiers, chainId, view) {
+export function assessBond(tiers, chainId, view, opts = {}) {
   const { bond, verifierCode, vaultCode, metrics } = view;
   const flags = [];
   let verifier = { known: false, entry: null };
@@ -161,6 +163,18 @@ export function assessBond(tiers, chainId, view) {
     flags.push(flag('DRAWDOWN', `DRAWDOWN: live slashable value is ${pct} below nominal principal`, drawdownLevel(metrics.drawdownBps)));
   }
   if (view.challenged) flags.push(flag('CHALLENGED', 'CHALLENGED: a hunter commit is inside its reveal window'));
+  const threshold = unbondWarnThreshold(opts && opts.forcedInclusionSeconds);
+  if (bond.state === STATE.UNBONDING && !metrics.settleReady) {
+    const prox = typeof metrics.now === 'bigint'
+      ? unbondingProximity(bond, metrics.now, threshold)
+      : (typeof metrics.unbondCountdown === 'bigint'
+        ? { soon: metrics.unbondCountdown <= threshold, remainingSeconds: metrics.unbondCountdown, thresholdSeconds: threshold }
+        : { soon: false, remainingSeconds: 0n, thresholdSeconds: threshold });
+    if (prox.soon) {
+      const rem = prox.remainingSeconds > 0n ? `${formatDuration(prox.remainingSeconds)} left` : 'timelock reached (0s left)';
+      flags.push(flag('UNBONDING_SOON', `UNBONDING SOON (${rem}, within ${formatDuration(prox.thresholdSeconds)} warning window): a commit delayed past unbondReadyAt gets NO holdback under D16, so settle() can run before a late commit lands. Submit commits early (and via L1 forced inclusion if needed).`));
+    }
+  }
   if (view.tokenProblem) flags.push(flag('TOKEN_METADATA', view.tokenProblem));
   // Parts that a second endpoint could not read (transport / RPC error) were NOT compared: amber, never green, retried on the next load.
   if (Array.isArray(view.unchecked) && view.unchecked.length) {

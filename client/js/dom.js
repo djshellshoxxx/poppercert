@@ -93,3 +93,18 @@ export function banners(flags) {
 function label(level) {
   return level === 'red' ? 'DANGER:' : level === 'amber' ? 'WARNING:' : 'Note:';
 }
+
+/** Trigger a local JSON file download via a Blob URL. Zero network traffic. */
+export function downloadJson(filename, data) {
+  const json = JSON.stringify(data, null, 2) + '\n';
+  const blob = new Blob([json], { type: 'application/json' });
+  const href = URL.createObjectURL(blob);
+  const a = el('a', {});
+  a.setAttribute('href', href);
+  a.setAttribute('download', filename);
+  if (document.body && typeof document.body.appendChild === 'function') document.body.appendChild(a);
+  if (typeof a.click === 'function') a.click();
+  if (typeof a.remove === 'function') a.remove();
+  const t = setTimeout(() => URL.revokeObjectURL(href), 60_000);
+  if (t && typeof t.unref === 'function') t.unref();
+}
