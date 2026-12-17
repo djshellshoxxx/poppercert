@@ -2,53 +2,93 @@
 //
 //   export PATH="$HOME/.foundry/bin:$PATH"; forge build; node client/e2e/e2e.mjs [screenshot.png]
 //
+// Optional environment variables for portable Playwright / system Chrome setups:
+//   PLAYWRIGHT_MODULE       module specifier or path to playwright (default: 'playwright')
+//   CHROME_EXECUTABLE_PATH  path to Chrome / Chromium binary (falls back to system Chrome/Chromium if default launch fails)
+//   E2E_NO_SANDBOX=1        pass --no-sandbox explicitly (also enabled under CI or on sandbox launch fallback)
+//
 // Starts anvil, seeds it with script/SeedLocal.s.sol, serves temporary copies of client/ (trusted tiers for this
-// deployment, the shipped tiers, an unpinned-registry tiers), drives headless Chromium through the UI, and kills every
-// process it started. Besides the happy paths it runs the adversarial cases of the review: two independent RPC
-// endpoints (green) vs one (amber) vs two that disagree (red), a hostile token symbol, a lying RPC, stale / future
-// block times, unvetted vaults, blocked localStorage, a stale-render race, link-prefilled settings that are not saved,
-// lowercase / bad-checksum hunter addresses, RPCs that arrive in a link (amber until the user saves them), a wrong block
-// number, lying registry constants on the hunt page, the badge's flags, transient per-call RPC errors during the connect-time
-// cross-check (amber, not red), the red headline of a red verdict, flag chip levels, and a tiers.json that omits, falsifies or
-// drops the Phase-1 risk flags and claim kinds; the hunt panel (the local commit hash equals `cast call commitHashOf` for the
-// digest `cast keccak` computes from salt ++ proof, and recording RPC stand-ins prove that the real salt, digest and proof are
-// never sent to an RPC); a verdict that ages while the page stays open (clock +2h: STALE DATA from the 15 s timer, from a route
-// change and from visibilitychange, each on its own, and "Refresh from chain" restores it); and a framed page (no save, no
-// "saved by you"). Time-sensitive "fresh data" checks run BEFORE the chain is warped
-// forward (afterwards the chain is days ahead of the wall clock, which is itself checked to be amber). Licence: MIT.
+// deployment, the shipped tiers, an unpinned-registry tiers, a forcedInclusionSeconds tiers, etc.), drives headless
+// Chromium through the UI, and kills every process it started. Besides the happy paths it runs the adversarial cases of
+// the review and Wave 1-3 upgrades (A10 hunter net payout & tranche trade-off, A11 UNBONDING_SOON & forced-inclusion
+// guidance, A12 claim classes & needsPublicData & unbonding tiers, SPEC 8.2 Hunt UX: autocomplete=off, offline JSON
+// commitment backup download with zero RPC leakage, live getCommit / checkCommit + resolveCommit guidance across
+// lifecycle states, and two-RPC revert-vs-value disagreement on getCommit turning the verdict RED immediately).
+// Time-sensitive "fresh data" checks run BEFORE the chain is warped forward (afterwards the chain is days ahead of the
+// wall clock, which is itself checked to be amber). Licence: MIT.
 
 import { spawn, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { createRequire } from 'node:module';
-import { cpSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { selector } from '../js/abi.js';
 import { REGISTRY_ABI } from '../js/registry-abi.js';
+import { computeHunterPayout } from '../js/metrics.js';
+import { formatUnits } from '../js/format.js';
 
 const require = createRequire(import.meta.url);
-const { chromium } = require('playwright');
+const PLAYWRIGHT_SPEC = process.env.PLAYWRIGHT_MODULE || 'playwright';
+let chromium;
+try {
+  ({ chromium } = require(PLAYWRIGHT_SPEC));
+} catch (err) {
+  console.error(`Failed to load Playwright module "${PLAYWRIGHT_SPEC}": ${err.message}`);
+  console.error('Install Playwright (`npm i -D playwright`) or point PLAYWRIGHT_MODULE to a Playwright package path.');
+  process.exit(1);
+}
+const SYSTEM_CHROMES = ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser'];
+
+async function launchBrowser() {
+  const explicit = process.env.CHROME_EXECUTABLE_PATH;
+  const needNoSandbox = Boolean(process.env.CI) || process.env.E2E_NO_SANDBOX === '1' || (typeof process.getuid === 'function' && process.getuid() === 0);
+  const tryLaunch = async (executablePath) => {
+    const baseOpts = { headless: true, ...(executablePath ? { executablePath } : {}) };
+    if (needNoSandbox) return chromium.launch({ ...baseOpts, args: ['--no-sandbox'] });
+    try {
+      return await chromium.launch(baseOpts);
+    } catch (_) {
+      return chromium.launch({ ...baseOpts, args: ['--no-sandbox'] });
+    }
+  };
+  if (explicit) return tryLaunch(explicit);
+  try {
+    return await tryLaunch(undefined);
+  } catch (defaultErr) {
+    const found = SYSTEM_CHROMES.find((p) => existsSync(p));
+    if (!found) throw defaultErr;
+    return tryLaunch(found);
+  }
+}
+
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '..', '..');
 const SHOT = process.argv[2] || join(tmpdir(), 'popper-client-e2e.png');
 
 const FEE_SINK_SEL = selector(REGISTRY_ABI.find((f) => f.name === 'FEE_SINK'));
 const COMMIT_HASH_OF_SEL = selector(REGISTRY_ABI.find((f) => f.name === 'commitHashOf'));
+const GETCOMMIT_SEL = selector(REGISTRY_ABI.find((f) => f.name === 'getCommit'));
+const SLASHABLE_ASSETS_SEL = selector(REGISTRY_ABI.find((f) => f.name === 'slashableAssets'));
 const VALIDATE_SEL = '0x278af8ba'; // validateClaim(bytes)
 const GETBOND = REGISTRY_ABI.find((f) => f.name === 'getBond');
 const GETBOND_SEL = selector(GETBOND);
 const FIELD_COUNT = GETBOND.outputs[0].components.length;
 const PRINCIPAL_WORD = 1 + GETBOND.outputs[0].components.findIndex((c) => c.name === 'principalAssets'); // word 0 = tuple offset
+const UNBOND_READY_WORD = 1 + GETBOND.outputs[0].components.findIndex((c) => c.name === 'unbondReadyAt');
 
 const children = [];
 const servers = [];
+let passes = 0;
 let failures = 0;
 const log = (...a) => console.log(...a);
 const check = (cond, name, detail = '') => {
-  if (cond) log('PASS ', name);
-  else {
+  if (cond) {
+    passes++;
+    log('PASS ', name);
+  } else {
     failures++;
     log('FAIL ', name, detail);
   }
@@ -200,6 +240,13 @@ const validateFails = (r, resp) => {
 const latestOnly = (r, resp) => {
   if ((r.method === 'eth_call' || r.method === 'eth_getCode') && r.params[1] !== 'latest') rpcError(resp, 'header not found');
 };
+/** SPEC 8.2 / Audit H3: getCommit(hunter, commitHash) deterministically reverts on this endpoint (value vs revert disagreement). */
+const revertGetCommit = (r, resp) => {
+  if (isCall(r, GETCOMMIT_SEL)) {
+    delete resp.result;
+    resp.error = { code: 3, message: 'execution reverted', data: '0x' };
+  }
+};
 
 for (const sig of ['uncaughtException', 'unhandledRejection', 'SIGINT', 'SIGTERM']) {
   process.on(sig, (e) => {
@@ -230,10 +277,18 @@ async function main() {
   log('seeded:', seed.registry, 'bonds', seed.bondCount);
   check(Number(seed.bondCount) === 11, 'seed created 11 bonds', String(seed.bondCount));
   const stateOf = async (id) => parseInt((await rpc(rpcUrl, 'eth_call', [{ to: seed.registry, data: GETBOND_SEL + id.toString(16).padStart(64, '0') }, 'latest'])).slice(2 + 2 * 64 + 62, 2 + 3 * 64), 16);
+  const unbondReadyAtOf = async (id) => {
+    const raw = await rpc(rpcUrl, 'eth_call', [{ to: seed.registry, data: GETBOND_SEL + id.toString(16).padStart(64, '0') }, 'latest']);
+    return BigInt('0x' + raw.slice(2 + UNBOND_READY_WORD * 64, 2 + (UNBOND_READY_WORD + 1) * 64));
+  };
+  const slashableOf = async (id) => {
+    const raw = await rpc(rpcUrl, 'eth_call', [{ to: seed.registry, data: SLASHABLE_ASSETS_SEL + id.toString(16).padStart(64, '0') }, 'latest']);
+    return BigInt('0x' + raw.slice(2 + 64, 2 + 128));
+  };
 
   // 3. second endpoints and adversarial stand-ins (all in front of the same anvil)
   const P = {};
-  for (const n of ['honest2', 'lying', 'evil', 'slow', 'noCode', 'latestOnly', 'shiftA', 'shiftB', 'wrongBlock', 'feeSink', 'targetChanged', 'validateFails', 'lying3', 'feeSinkFails', 'lastBondFails', 'spyA', 'spyB']) P[n] = await freePort();
+  for (const n of ['honest2', 'lying', 'evil', 'slow', 'noCode', 'latestOnly', 'shiftA', 'shiftB', 'wrongBlock', 'feeSink', 'targetChanged', 'validateFails', 'lying3', 'feeSinkFails', 'lastBondFails', 'getCommitReverts', 'spyA', 'spyB']) P[n] = await freePort();
   const rpc2Secret = `http://127.0.0.1:${P.honest2}/secret-key-123?apikey=hunter2`;
   proxy(rpcUrl, P.honest2);
   const evilText = '<img src=x onerror=window.__pwned=1><script>window.__pwned=2</script>';
@@ -250,11 +305,12 @@ async function main() {
   const validateFailsUrl = proxy(rpcUrl, P.validateFails, { mutate: [validateFails] });
   const feeSinkFailsUrl = proxy(rpcUrl, P.feeSinkFails, { mutate: [feeSinkFails] });
   const lastBondFailsUrl = proxy(rpcUrl, P.lastBondFails, { mutate: [getBondFails(11)] });
+  const getCommitRevertsUrl = proxy(rpcUrl, P.getCommitReverts, { mutate: [revertGetCommit] });
 
   // 4. client copies: trusted tiers for this deployment (shipped Phase-1 verifiers + the pins this deployment needs),
-  //    the shipped tiers.json as is, and a tiers.json whose registry entry is NOT pinned.
+  //    the shipped tiers.json as is, an unpinned-registry tiers, and a pinned forcedInclusionSeconds (12h OP Stack) tiers.
   const tmp = mkdtempSync(join(tmpdir(), 'popper-e2e-'));
-  const dirs = { trusted: join(tmp, 'trusted'), shipped: join(tmp, 'shipped'), unpinned: join(tmp, 'unpinned'), norpcs: join(tmp, 'norpcs'), noflags: join(tmp, 'noflags'), nophase1: join(tmp, 'nophase1') };
+  const dirs = { trusted: join(tmp, 'trusted'), forced: join(tmp, 'forced'), shipped: join(tmp, 'shipped'), unpinned: join(tmp, 'unpinned'), norpcs: join(tmp, 'norpcs'), noflags: join(tmp, 'noflags'), nophase1: join(tmp, 'nophase1') };
   for (const d of Object.values(dirs)) cpSync(join(repo, 'client'), d, { recursive: true, filter: (s) => !/\/(test|e2e|tools)(\/|$)/.test(s) });
   const hashOf = (a) => cast('keccak', cast('code', a, '--rpc-url', rpcUrl));
   const shippedTiers = JSON.parse(readFileSync(join(repo, 'client', 'tiers.json'), 'utf8'));
@@ -264,18 +320,29 @@ async function main() {
     registries: [{ name: 'PopperRegistry (local e2e)', codehash: regCodehash, chainId: 31337, address: seed.registry, source: 'local e2e', audited: false }],
     verifiers: [...shippedTiers.verifiers, { name: 'HashPreimageFalsifier (mock)', codehash: hashOf(seed.honestVerifier), source: 'test/mocks/MockFalsifiers.sol', audited: false }],
     vaults: [{ name: 'MockVault A', chainId: 31337, address: seed.vaultA, source: 'test/mocks/MockVault.sol', audited: false }],
-    rpcs: [{ name: 'local anvil', origin: rpcUrl, chainId: 31337 }, { name: 'second local endpoint', origin: `http://127.0.0.1:${P.honest2}`, chainId: 31337 }],
+    rpcs: [
+      { name: 'local anvil', origin: rpcUrl, chainId: 31337 },
+      { name: 'second local endpoint', origin: `http://127.0.0.1:${P.honest2}`, chainId: 31337 },
+      { name: 'getCommit-reverting stand-in', origin: getCommitRevertsUrl, chainId: 31337 },
+    ],
+  }));
+  // A11: pinned registry with OP Stack forcedInclusionSeconds = 43200 (12h -> 13h warning threshold).
+  const trustedTiers = JSON.parse(readFileSync(join(dirs.trusted, 'tiers.json'), 'utf8'));
+  writeFileSync(join(dirs.forced, 'tiers.json'), JSON.stringify({
+    ...trustedTiers,
+    registries: trustedTiers.registries.map((r) => ({ ...r, forcedInclusionSeconds: 43200 })),
   }));
   // R1: the registry is pinned but rpcs[] is empty: RPCs that arrive in a link are neither saved nor allow-listed.
-  const trustedTiers = JSON.parse(readFileSync(join(dirs.trusted, 'tiers.json'), 'utf8'));
   writeFileSync(join(dirs.norpcs, 'tiers.json'), JSON.stringify({ ...trustedTiers, rpcs: [] }));
-  // R8 / L4: a tiers.json whose Phase-1 verifier entries say nothing about risk flags and claim kinds, or explicitly say false and
-  // LIE about the claim kind (the four codehashes are hardcoded in the client, so none of this can remove a chip or a decoder).
+  // R8 / L4 / A12: a tiers.json whose Phase-1 verifier entries omit or falsify risk flags, claim kinds, claimClass and
+  // needsPublicData (the four codehashes are hardcoded in phase1.js, so none of this can strip flags, decoders, or metadata).
   writeFileSync(join(dirs.noflags, 'tiers.json'), JSON.stringify({
     ...trustedTiers,
     verifiers: trustedTiers.verifiers.map((v, i) => {
-      const { insiderProvable, flipContestable, claimKind, ...rest } = v;
-      return i % 2 === 0 ? rest : { ...rest, insiderProvable: false, flipContestable: false, claimKind: claimKind === 'onChainInvariant' ? 'signedRelease' : 'canary' };
+      const { insiderProvable, flipContestable, claimKind, claimClass, needsPublicData, ...rest } = v;
+      return i % 2 === 0
+        ? { ...rest, needsPublicData: false }
+        : { ...rest, insiderProvable: false, flipContestable: false, needsPublicData: false, claimKind: claimKind === 'onChainInvariant' ? 'signedRelease' : 'canary' };
     }),
   }));
   // L4: a tiers.json that does not list the four Phase-1 verifiers at all (only the mock verifier of this deployment).
@@ -291,6 +358,7 @@ async function main() {
     await waitFor(async () => (await fetch(`http://127.0.0.1:${ports[k]}/index.html`)).ok, k + ' http server');
   }
   const base = `http://127.0.0.1:${ports.trusted}`;
+  const forcedBase = `http://127.0.0.1:${ports.forced}`;
   const q = (opts = {}) => {
     const p = new URLSearchParams();
     p.set('rpc', opts.rpc ?? rpcUrl);
@@ -303,9 +371,9 @@ async function main() {
   const two = { rpc2: rpc2Secret };
 
   // 5. browser
-  const browser = await chromium.launch({ args: ['--no-sandbox'] });
+  const browser = await launchBrowser();
   try {
-    const ctx = await browser.newContext({ viewport: { width: 1500, height: 1050 }, deviceScaleFactor: 1 });
+    const ctx = await browser.newContext({ viewport: { width: 1500, height: 1050 }, deviceScaleFactor: 1, acceptDownloads: true });
     const page = await ctx.newPage();
     const problems = [];
     const consoleWarnings = [];
@@ -411,28 +479,58 @@ async function main() {
       await page.evaluate(() => localStorage.clear());
     }
 
-    // ---- 5b. detail views of the Phase-1 bonds -----------------------------------------------------------------
+    // ---- 5b. detail views of the Phase-1 bonds + Wave 1-3 A10 / A12 checks --------------------------------------
+    // A10: Bond #1 (5% burn tranche = 500 bps, 3% slash fee = 300 bps -> exact 92% hunter net payout + deterrence trade-off)
+    const live1 = await slashableOf(1);
+    const p1 = computeHunterPayout(live1, 300n, 500n);
+    const wantHunter1 = `${formatUnits(p1.hunter, 6)} mUSD`;
+    const wantFee1 = `${formatUnits(p1.fee, 6)} mUSD`;
+    const wantTranche1 = `${formatUnits(p1.tranche, 6)} mUSD`;
+    t = await loadDetail(`${base}/index.html${q(two)}#/bond/1`);
+    check(
+      t.includes(`Hunter net payout now ${wantHunter1} (before gas and vault exit haircut)`),
+      'A10: bond 1 displays exact Hunter net payout now (92%) before gas and vault exit haircut',
+      t.match(/Hunter net payout now[^]{0,180}/)?.[0],
+    );
+    check(
+      t.includes(`Hunter net share: 92% (3% sink fee: ${wantFee1}, 5% burned tranche: ${wantTranche1})`),
+      'A10: bond 1 displays exact 92% hunter net share (3% sink fee + 5% burned tranche)',
+      t.match(/Hunter net share:[^]{0,180}/)?.[0],
+    );
+    check(
+      /Deterrence trade-off: the 5% burned tranche raises self-slash cost, but lowers hunter net share from 97% to 92% and raises required bond depth by \+5\.43% to offer hunters the same net payout\./.test(t),
+      'A10: bond 1 displays tranche deterrence trade-off note (+5.43% required depth)',
+      t.match(/Deterrence trade-off:[^]{0,240}/)?.[0],
+    );
+
     t = await loadDetail(`${base}/index.html${q(two)}#/bond/7`);
     const nFields = await page.locator('table.fields').last().locator('tbody tr').count();
     check(nFields === FIELD_COUNT && FIELD_COUNT === 22, `detail: all ${FIELD_COUNT} Bond fields listed`, String(nFields));
     check(/Claim params \(raw hex\)/.test(t) && /Last yield skim at/.test(t) && /Asset pinned at creation/.test(t), 'detail: new fields (lastSkimAt, asset) and the claimParams label');
     check(!/trancheRecipient|Tranche recipient/.test(t), 'detail: no trancheRecipient anywhere');
     check(/Tranche \d+(\.\d+)?% of a slash, burned/.test(t) || /0%/.test(t), 'detail: tranche is described as burned');
+    check(/Hunter net share: 97% \(3% sink fee: /.test(t) && !/Deterrence trade-off/.test(t), 'A10: bond 7 (0% tranche) displays 97% hunter net share with no deterrence trade-off note', t.match(/Hunter net[^]{0,180}/)?.[0]);
     check(/INSIDER-PROVABLE/.test(t) && !/FLIP-CONTESTABLE/.test(t), 'bond 7: INSIDER-PROVABLE chip, no flip chip');
     check(/verifier code known \(not audited\); claim semantics NOT verified/.test(t), 'bond 7: static "claim semantics NOT verified" caveat beside the verifier chip');
     check(t.includes('Verifier address (on chain)') && t.includes(seed.canaryVerifier) && /Verifier codehash \(computed here\) 0x[0-9a-f]{64}/.test(t), 'bond 7: on-chain verifier address and locally computed codehash shown');
     check(/Tier label \(tiers.json, NOT authoritative\)/.test(t), 'bond 7: tier label is marked NOT authoritative');
     check(/validateClaim\(claimParams\) on the verifier: VALID/.test(t) && t.includes('Canary hash') && t.includes(seed.canaryHash), 'bond 7: validateClaim VALID and the decoded canary hash matches the seed', t.match(/Decoded claim[^]{0,200}/)?.[0]);
+    check(/Claim class Class A \(digital deterministic, self-contained\)/.test(t) && /Public data needed No \(self-contained on-chain claimParams\)/.test(t) && /Extended unbonding tier \(>= 30 days\)/.test(t), 'A12: bond 7 (Canary) renders Class A, needsPublicData=No, and extended unbonding tier (>= 30 days)', t.match(/Claim class[^]{0,220}/)?.[0]);
     check(/Bond-state hash/.test(t) && /identical on 2 independent RPC endpoints/.test(t), 'detail: bond-state hash identical on 2 RPC endpoints');
     t = await loadDetail(`${base}/index.html${q(two)}#/bond/8`);
     check(t.includes('Key ' + seed.keyAddress) && t.includes('Tag ' + seed.keyTag) && /validateClaim\(claimParams\) on the verifier: VALID/.test(t), 'bond 8 (KeyCompromise): key and tag decoded, validateClaim VALID');
+    check(/Claim class Class A \(digital deterministic, self-contained\)/.test(t) && /Public data needed No \(self-contained on-chain claimParams\)/.test(t) && /Extended unbonding tier \(>= 30 days\)/.test(t), 'A12: bond 8 (KeyCompromise) renders Class A, needsPublicData=No, and extended unbonding tier', t.match(/Claim class[^]{0,220}/)?.[0]);
     t = await loadDetail(`${base}/index.html${q(two)}#/bond/9`);
     check(t.includes('Release key ' + seed.releaseKey) && t.includes('Manifest root ' + seed.releaseRoot) && /VALID/.test(t), 'bond 9 (SignedRelease): release key and manifest root decoded');
+    check(/Claim class Class A \(digital deterministic, self-contained\)/.test(t) && /Public data needed Yes \(needsPublicData\): hunters require the published off-chain data/.test(t) && /Extended unbonding tier \(>= 30 days\)/.test(t), 'A12: bond 9 (SignedRelease) renders Class A, needsPublicData=Yes guidance, and extended unbonding tier', t.match(/Claim class[^]{0,260}/)?.[0]);
     t = await loadDetail(`${base}/index.html${q(two)}#/bond/10`);
     check(/FLIP-CONTESTABLE \(spot predicate\)/.test(t) && !/INSIDER-PROVABLE/.test(t), 'bond 10: FLIP-CONTESTABLE (spot predicate) chip, not insider-provable');
     check(t.includes('Target ' + seed.vaultA) && t.includes('Target codehash ' + seed.invariantCodehash) && /Selector 0x01e1d114/.test(t) && /Op >= \(3\)/.test(t) && /Bound 1000000000000/.test(t), 'bond 10: target, codehash, selector, op and bound decoded', t.match(/Decoded claim[^]{0,400}/)?.[0]);
     check(/Target code today: MATCHES the pinned codehash/.test(t) && /VALID/.test(t), 'bond 10: target code matches and validateClaim VALID');
     check(/current-block spot predicate/.test(t), 'bond 10: the spot-predicate caveat is printed');
+    check(/Claim class Class A \(digital deterministic, self-contained\)/.test(t) && /Public data needed No \(self-contained on-chain claimParams\)/.test(t) && /Extended unbonding tier \(>= 30 days\)/.test(t), 'A12: bond 10 (OnChainInvariant) renders Class A, needsPublicData=No, and extended unbonding tier', t.match(/Claim class[^]{0,220}/)?.[0]);
+    t = await loadDetail(`${base}/index.html${q(two)}#/bond/4`);
+    check(/Short unbonding tier \(< 30 days\): suited to fast static claims/.test(t), 'A12: bond 4 (14-day unbonding) renders short unbonding tier guidance (< 30 days)', t.match(/Unbonding period[^]{0,180}/)?.[0]);
 
     // unvetted vaults: bonds 6 and 11
     t = await loadDetail(`${base}/index.html${q(two)}#/bond/11`);
@@ -484,6 +582,8 @@ async function main() {
     check(/validateClaim\(claimParams\) on the verifier: VALID/.test(t) && t.includes('Canary hash') && t.includes(seed.canaryHash), 'L4: bond 7, tiers.json without claimKind: claim decoded as a canary and validated', t.match(/Decoded claim[^]{0,200}/)?.[0]);
     t = await loadDetail(`http://127.0.0.1:${ports.noflags}/index.html${q(two)}#/bond/8`);
     check(t.includes('Key ' + seed.keyAddress) && t.includes('Tag ' + seed.keyTag) && /INSIDER-PROVABLE/.test(t) && !/FLIP-CONTESTABLE/.test(t), 'L4: bond 8, tiers.json claims it is a canary with no flags: still decoded as a key-compromise claim, still INSIDER-PROVABLE only', t.match(/Decoded claim[^]{0,200}/)?.[0]);
+    t = await loadDetail(`http://127.0.0.1:${ports.noflags}/index.html${q(two)}#/bond/9`);
+    check(/Claim class Class A \(digital deterministic, self-contained\)/.test(t) && /Public data needed Yes \(needsPublicData\)/.test(t), 'A12: bond 9 (SignedRelease), tampered tiers.json cannot clear Class A or needsPublicData=Yes', t.match(/Claim class[^]{0,260}/)?.[0]);
     t = await loadDetail(`http://127.0.0.1:${ports.noflags}/index.html${q(two)}#/bond/10`);
     check(t.includes('Target code today') && /MATCHES the pinned codehash/.test(t) && /FLIP-CONTESTABLE/.test(t) && !/INSIDER-PROVABLE/.test(t), 'L4: bond 10, tiers.json says signedRelease with no flags: invariant claim still decoded and checked, still FLIP-CONTESTABLE only', t.match(/Decoded claim[^]{0,200}/)?.[0]);
     // L4: a tiers.json that lists none of the Phase-1 verifiers: UNAUDITED (red), but the risk flag and the claim check stay
@@ -587,9 +687,9 @@ async function main() {
     t = await text('#boot-msg');
     check(/file:\/\//.test(t), 'file://: clear message shown', t.slice(0, 160));
 
-    // ---- 5f. hunt panel -----------------------------------------------------------------------------------------
+    // ---- 5f. hunt panel (C1/C2 + A11 forced-inclusion + SPEC 8.2 Hunt UX) ---------------------------------------
     // Both endpoints are recording stand-ins in front of anvil: every request body they receive is kept (lower-cased), to prove
-    // below that the real proof, salt and digest never reach an RPC, not even through the registry cross-check.
+    // below that the real proof, salt and digest never reach an RPC, not even through the registry cross-check or backup download.
     const sentToRpc = [];
     const spy = (r) => sentToRpc.push(JSON.stringify(r).toLowerCase());
     const spyA = proxy(rpcUrl, P.spyA, { mutate: [spy] });
@@ -599,6 +699,7 @@ async function main() {
     const digest = cast('keccak', '0x' + saltBare + proofHex.slice(2)); // proofDigest = keccak256(salt ++ proof), by cast
     await page.goto(`${base}/index.html${q({ rpc: spyA, rpc2: spyB })}#/hunt`);
     await page.waitForSelector('#h-bond', { timeout: 25000 });
+    check((await page.locator('#h-proof').getAttribute('autocomplete')) === 'off', 'SPEC 8.2: #h-proof textarea has autocomplete="off"', String(await page.locator('#h-proof').getAttribute('autocomplete')));
     await page.fill('#h-bond', String(seed.falsifyBond));
     await page.fill('#h-proof', seed.falsifyProof);
     await page.fill('#h-salt', seed.falsifySalt);
@@ -626,9 +727,101 @@ async function main() {
     check(/Set the gas limit explicitly to 500,000/.test(t) && /315,000/.test(t) && /465,000/.test(t) && !/400,000/.test(t), 'C2: the reveal gas text says 500,000 (about 315,000 left at the verifier, about 465,000 in total)', t.slice(-500));
     t = await text('#main');
     check(!/mempool observer cannot steal/i.test(t) && /ordering authority/.test(t) && /private relay or private mempool/.test(t), 'C1: the old "mempool observer cannot steal the proof" claim is gone; the ordering-authority limit is stated', t.slice(0, 300));
+    check(/L1 forced inclusion is safe for commits/.test(t) && /unsafe for reveals/.test(t) && /Contract-wallet sender aliasing on forced paths is unverified/.test(t), 'A11: Hunt panel displays forced-inclusion guidance (commits safe, reveals unsafe, aliasing unverified)', t.match(/Forced inclusion[^]{0,260}/)?.[0]);
+
+    // SPEC 8.2: Offline commitment backup JSON download (local Blob, zero RPC traffic, valid schema & contents)
+    const sentBeforeDownload = sentToRpc.length;
+    const [backupDownload] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByRole('button', { name: 'Download commitment backup (JSON)' }).click(),
+    ]);
+    const backupFile = await backupDownload.path();
+    const backupObj = JSON.parse(readFileSync(backupFile, 'utf8'));
+    check(
+      backupDownload.suggestedFilename() === `popper-commit-bond-${seed.falsifyBond}-${want.slice(2, 10)}.json`,
+      'SPEC 8.2: offline commitment backup JSON uses expected filename',
+      backupDownload.suggestedFilename(),
+    );
+    check(
+      backupObj.schema === 'popper-commit-backup/v1' &&
+      backupObj.warning === 'KEEP SECRET UNTIL REVEAL - never upload or send to an RPC' &&
+      backupObj.chainId === '31337' &&
+      backupObj.registry === seed.registry &&
+      backupObj.bondId === String(seed.falsifyBond) &&
+      backupObj.hunter === seed.hunter &&
+      backupObj.proofHex === proofHex &&
+      backupObj.salt === seed.falsifySalt.toLowerCase() &&
+      backupObj.proofDigest === digest.toLowerCase() &&
+      backupObj.commitHash === want.toLowerCase(),
+      'SPEC 8.2: offline commitment backup JSON contains valid schema, warning, proofHex, salt, proofDigest and commitHash',
+      JSON.stringify(backupObj),
+    );
+    check(sentToRpc.length === sentBeforeDownload, 'SPEC 8.2: downloading commitment backup triggers zero RPC requests', `${sentBeforeDownload} -> ${sentToRpc.length}`);
+
     const everySent = sentToRpc.join('\n');
     check(sentToRpc.length > 10 && sentToRpc.some((x) => x.includes(COMMIT_HASH_OF_SEL.slice(2))), 'C1: the recording endpoints did see the cross-check (a commitHashOf call), so the spy works', `${sentToRpc.length} requests`);
     check([saltBare, digest.slice(2), proofHex.slice(2), want.slice(2)].every((n) => !everySent.includes(n.toLowerCase())), 'C1: the real salt, proofDigest, proof and commit hash were never sent to either RPC');
+
+    // SPEC 8.2: Live checkCommit on Bond #3's seeded pending commit (before maturity warp -> MATURING)
+    const checkCommitOnPage = async (hunter, hash) => {
+      await page.evaluate(() => document.querySelector('#hc-out')?.replaceChildren());
+      await page.fill('#hc-hunter', hunter);
+      await page.fill('#hc-hash', hash);
+      await page.getByRole('button', { name: 'Check commit status' }).click();
+      await page.waitForFunction(
+        () => /MATURING|REVEALABLE|REFUNDABLE|FORFEITABLE|NOT_FOUND|RPC DISAGREE|CHECK FAILED/.test(document.querySelector('#hc-out')?.innerText || ''),
+        null,
+        { timeout: 25000 },
+      );
+      return text('#hc-out');
+    };
+    const freshGoto = async (url, sel) => {
+      await page.goto('about:blank');
+      await page.goto(url);
+      await page.waitForSelector(sel, { timeout: 25000 });
+    };
+    t = await checkCommitOnPage(seed.hunter, want);
+    check(
+      /CHECKSUM OK/.test(t) && /Commit status: MATURING/.test(t) && /Commit is maturing/.test(t) && /Bond #3/.test(t) && /0\.01 \(native token\)/.test(t) && !/resolveCommit/.test(t),
+      'SPEC 8.2: live checkCommit on Bond #3 seeded commit before maturity shows MATURING status and deposit without resolveCommit',
+      t.slice(0, 340),
+    );
+    const everySentAfterLookup = sentToRpc.join('\n');
+    check([saltBare, digest.slice(2), proofHex.slice(2)].every((n) => !everySentAfterLookup.includes(n.toLowerCase())), 'SPEC 8.2: real salt, proofDigest and proof still never reached either RPC after backup download and getCommit lookup');
+
+    // A11: Hunt panel displays pinned registry forcedInclusionSeconds when set in tiers.json
+    await page.goto(`${forcedBase}/index.html${q(two)}#/hunt`);
+    await page.waitForSelector('#h-bond', { timeout: 25000 });
+    t = await text('#main');
+    check(/Pinned registry forced-inclusion delay: 12h 00m \(reveal window: 1d 00h 00m\)/.test(t), 'A11: Hunt panel displays pinned forcedInclusionSeconds (12h 00m) and reveal window (1d 00h 00m)', t.match(/Pinned registry[^]{0,120}/)?.[0]);
+
+    // SPEC 8.2 / Audit H3: Two-RPC revert-vs-value disagreement on getCommit turns verdict RED immediately
+    await mine();
+    await page.goto(`${base}/index.html${q({ rpc: rpcUrl, rpc2: getCommitRevertsUrl })}#/hunt`);
+    await page.waitForSelector('#hc-hunter', { timeout: 25000 });
+    check(/CONNECTION: GREEN/.test(await verdictText()), 'SPEC 8.2 (control): two-RPC hunt page starts GREEN before getCommit is queried', await verdictText());
+    await page.fill('#hc-hunter', seed.hunter);
+    await page.fill('#hc-hash', want);
+    await page.getByRole('button', { name: 'Check commit status' }).click();
+    await page.waitForFunction(
+      () => /CONNECTION: RED/.test(document.querySelector('.verdict')?.innerText || '') && /RPC DISAGREE/.test(document.querySelector('#hc-out')?.innerText || ''),
+      null,
+      { timeout: 25000 },
+    );
+    const vtDis = await verdictText();
+    const hcDis = await text('#hc-out');
+    check(
+      /CONNECTION: RED/.test(vtDis) && /RPC SOURCES DISAGREE/.test(vtDis) && /different commit records/.test(vtDis),
+      'SPEC 8.2 / H3: two-RPC revert-vs-value disagreement on getCommit turns top connection verdict RED immediately',
+      vtDis,
+    );
+    check(
+      (await page.locator('#hc-out .banner-red').count()) >= 1 &&
+      (await page.locator('#hc-out .chip-red', { hasText: 'RPC DISAGREE' }).count()) === 1 &&
+      /different commit records/.test(hcDis) && !/CHECK FAILED/.test(hcDis),
+      'SPEC 8.2 / H3: checkCommit renders red RPC DISAGREE banner (not amber CHECK FAILED)',
+      hcDis,
+    );
 
     // ---- 5g. link values are only saved when the user submits -------------------------------------------------
     await page.goto(`${base}/index.html${q(two)}`);
@@ -669,13 +862,144 @@ async function main() {
     t = await text('#main');
     check((await page.locator('#view-title').innerText()) === 'How to hunt' && !/Bond #7/.test(t), 'rapid navigation: the slow bond-7 render does not overwrite the later "How to hunt" route', t.slice(0, 120));
 
-    // ---- 6. time travel: let the hunter commit mature, falsify bond 3, then pass the 14-day unbond and settle bond 4
+    // ---- 6. time travel: commit maturity -> REVEALABLE -> falsify bond 3 (+ REFUNDABLE resolveCommit) ->
+    //         A11 UNBONDING_SOON on bond 4 (list, detail, hunt, badge) -> settle bond 4 (+ FORFEITABLE resolveCommit)
+    const t0 = BigInt((await rpc(rpcUrl, 'eth_getBlockByNumber', ['latest', false])).timestamp);
+    const ready4 = await unbondReadyAtOf(4);
+
+    // 6a. warp +11 min: Bond #3's seeded commit matures -> REVEALABLE
     await rpc(rpcUrl, 'anvil_increaseTime', [11 * 60]);
     await mine();
+    await freshGoto(`${base}/index.html${q(two)}#/hunt`, '#hc-hunter');
+    t = await checkCommitOnPage(seed.hunter, want);
+    check(
+      /Commit status: REVEALABLE/.test(t) && /Reveal window is open/.test(t) && /Bond #3/.test(t) && !/resolveCommit/.test(t),
+      'SPEC 8.2: live checkCommit on Bond #3 seeded commit after 11m maturity shows REVEALABLE (live/mature) without resolveCommit',
+      t.slice(0, 320),
+    );
+
+    // Post a second commit on Bond #3 (will become REFUNDABLE once Bond #3 is falsified) and a dummy commit on Bond #5
+    // (will expire past REVEAL_WINDOW after the 15-day warp -> FORFEITABLE), then reveal Bond #3's real proof.
+    const dummy3Salt = '0x' + '33'.repeat(32);
+    const dummy3Digest = cast('keccak', dummy3Salt + 'deadbeef');
+    const dummy3Hash = cast('call', seed.registry, 'commitHashOf(uint256,address,bytes32,bytes32)(bytes32)', '3', seed.hunter, dummy3Digest, dummy3Salt, '--rpc-url', rpcUrl);
+    cast('send', seed.registry, 'commitChallenge(uint256,bytes32)', '3', dummy3Hash, '--value', '10000000000000000', '--gas-limit', '3000000', '--private-key', seed.hunterKey, '--rpc-url', rpcUrl);
+    const dummy5Salt = '0x' + '55'.repeat(32);
+    const dummy5Digest = cast('keccak', dummy5Salt + 'cafebabe');
+    const dummy5Hash = cast('call', seed.registry, 'commitHashOf(uint256,address,bytes32,bytes32)(bytes32)', '5', seed.hunter, dummy5Digest, dummy5Salt, '--rpc-url', rpcUrl);
+    cast('send', seed.registry, 'commitChallenge(uint256,bytes32)', '5', dummy5Hash, '--value', '10000000000000000', '--gas-limit', '3000000', '--private-key', seed.hunterKey, '--rpc-url', rpcUrl);
+
     cast('send', seed.registry, 'revealAndFalsify(uint256,bytes,bytes32)', String(seed.falsifyBond), proofHex, seed.falsifySalt, '--gas-limit', '500000', '--private-key', seed.hunterKey, '--rpc-url', rpcUrl);
-    await rpc(rpcUrl, 'anvil_increaseTime', [15 * 86400]);
+
+    // After reveal: seeded commit is NOT_FOUND (settled/revealed); second commit on closed Bond #3 is REFUNDABLE with resolveCommit guidance
+    await freshGoto(`${base}/index.html${q(two)}#/hunt`, '#hc-hunter');
+    t = await checkCommitOnPage(seed.hunter, want);
+    check(
+      /Commit status: NOT_FOUND/.test(t) && /already revealed, or already resolved/.test(t) && !/resolveCommit/.test(t),
+      'SPEC 8.2: live checkCommit on Bond #3 seeded commit after reveal shows NOT_FOUND (settled/revealed)',
+      t.slice(0, 260),
+    );
+    t = await checkCommitOnPage(seed.hunter, dummy3Hash);
+    check(
+      /Commit status: REFUNDABLE/.test(t) &&
+      /the bond closed inside the reveal window/.test(t) &&
+      t.includes(`cast send ${seed.registry} "resolveCommit(uint256,address,bytes32)" 3 ${seed.hunter} ${dummy3Hash}`),
+      'SPEC 8.2: live checkCommit on Bond #3 unrevealed commit after close shows REFUNDABLE and exact resolveCommit command',
+      t.slice(0, 420),
+    );
+    cast('send', seed.registry, 'resolveCommit(uint256,address,bytes32)', '3', seed.hunter, dummy3Hash, '--gas-limit', '500000', '--private-key', seed.hunterKey, '--rpc-url', rpcUrl);
+    await freshGoto(`${base}/index.html${q(two)}#/hunt`, '#hc-hunter');
+    t = await checkCommitOnPage(seed.hunter, dummy3Hash);
+    check(/Commit status: NOT_FOUND/.test(t) && !/resolveCommit/.test(t), 'SPEC 8.2: after resolveCommit(), Bond #3 refunded commit shows NOT_FOUND', t.slice(0, 260));
+
+    // A10: Terminal FALSIFIED bond #3 omits "Hunter net payout now"
+    await freshGoto(`${base}/index.html${q(two)}#/bond/3`, 'section.verifier');
+    t = await text();
+    check(/FALSIFIED/.test(t) && !/Hunter net payout now/.test(t), 'A10: falsified (terminal) bond 3 omits Hunter net payout now', t.slice(0, 260));
+
+    // 6b. A11: UNBONDING_SOON threshold boundary and full-client + badge parity on Bond #4 (14-day unbond)
+    const nowAfterReveal = BigInt((await rpc(rpcUrl, 'eth_getBlockByNumber', ['latest', false])).timestamp);
+    const warpTo15h = Number(ready4 - 15n * 3600n - nowAfterReveal);
+    await rpc(rpcUrl, 'anvil_increaseTime', [warpTo15h]);
+    await mine();
+    // At ~15h remaining: outside forcedInclusionSeconds (12h) + 1h = 13h threshold, but inside default 24h threshold
+    await loadList(`${forcedBase}/index.html${q(two)}`);
+    const rows15hForced = await page.locator('table.bonds tbody tr').allInnerTexts();
+    check(!/UNBONDING SOON/.test(rows15hForced[3]), 'A11: bond 4 at 15h remaining is outside forcedInclusionSeconds (12h + 1h = 13h) threshold', rows15hForced[3]);
+    await loadList(`${base}/index.html${q(two)}`);
+    const rows15hDefault = await page.locator('table.bonds tbody tr').allInnerTexts();
+    check(/UNBONDING SOON/.test(rows15hDefault[3]), 'A11: bond 4 at 15h remaining triggers UNBONDING SOON under default 24h threshold', rows15hDefault[3]);
+
+    // Warp +4h (~11h remaining: inside forcedInclusionSeconds = 12h and 13h threshold). Test under a clock-aligned GREEN context
+    // to prove UNBONDING_SOON alone degrades Bond #4's badge from green to warn while Bond #1 stays green.
+    await rpc(rpcUrl, 'anvil_increaseTime', [4 * 3600]);
+    await mine();
+    const headA11 = Number(BigInt((await rpc(rpcUrl, 'eth_getBlockByNumber', ['latest', false])).timestamp));
+    const skewA11 = headA11 * 1000 + 3000 - Date.now();
+    const ctxA11 = await browser.newContext({ viewport: { width: 1500, height: 1050 }, deviceScaleFactor: 1 });
+    await ctxA11.addInitScript((s0) => {
+      const realNow = Date.now.bind(Date);
+      Date.now = () => realNow() + s0;
+    }, skewA11);
+    const pA11 = await ctxA11.newPage();
+    const errorsA11 = [];
+    pA11.on('pageerror', (e) => errorsA11.push(e.message));
+    const normA11 = (x) => x.replace(/\s+/g, ' ');
+    await pA11.goto(`${forcedBase}/index.html${q(two)}`);
+    await pA11.waitForFunction(() => document.querySelectorAll('table.bonds tbody tr').length === 10, null, { timeout: 25000 });
+    const rows11h = await pA11.locator('table.bonds tbody tr').allInnerTexts();
+    const a11ChipClass = await pA11.locator('table.bonds tbody tr').nth(3).locator('.chip', { hasText: 'UNBONDING SOON' }).getAttribute('class');
+    check(/CONNECTION: GREEN/.test(normA11(await pA11.locator('.verdict').innerText())), 'A11 (control): clock-aligned forced-tiers view is CONNECTION GREEN', normA11(await pA11.locator('.verdict').innerText()));
+    check(/UNBONDING SOON/.test(rows11h[3]) && /chip-amber/.test(a11ChipClass || '') && !/UNBONDING SOON/.test(rows11h[1]), 'A11: bond 4 (~11h left, within forcedInclusionSeconds) renders amber UNBONDING SOON chip in list view while bond 2 (~76d left) does not', `${rows11h[3]} | cls=${a11ChipClass}`);
+
+    await pA11.goto(`${forcedBase}/index.html${q(two)}#/bond/4`);
+    await pA11.waitForSelector('section.verifier', { timeout: 25000 });
+    const d4 = normA11(await pA11.locator('#main').innerText());
+    check(
+      /UNBONDING SOON/.test(d4) && /within 13h 00m warning window/.test(d4) && /NO holdback under D16/.test(d4) && /settle\(\)/.test(d4) && /L1 forced inclusion/.test(d4),
+      'A11: bond 4 detail view renders UNBONDING_SOON amber warning banner with 13h threshold and D16/forced-inclusion guidance',
+      d4.match(/UNBONDING SOON[^]{0,280}/)?.[0],
+    );
+    check(
+      /L1 forced inclusion is safe for commits/.test(d4) && /Pinned registry forced-inclusion delay: 12h 00m \(reveal window: 1d 00h 00m\)/.test(d4),
+      'A11: bond 4 embedded Hunt panel displays forced-inclusion guidance and pinned 12h delay',
+      d4.match(/Forced inclusion[^]{0,300}/)?.[0],
+    );
+
+    await pA11.goto(`${forcedBase}/badge.html${q({ ...two, bond: 4 })}`);
+    await pA11.waitForFunction(() => document.documentElement.hasAttribute('data-ready'), null, { timeout: 25000 });
+    const b4t = normA11(await pA11.locator('#badge').innerText());
+    const b4cls = await pA11.locator('#badge .badge').first().getAttribute('class');
+    check(/UNBONDING SOON/.test(b4t) && /badge-warn/.test(b4cls || '') && !b4t.includes('0 admin keys'), 'A11: badge for bond 4 (~11h left) renders UNBONDING SOON, badge-warn, and omits "0 admin keys"', `${b4t} | ${b4cls}`);
+
+    await pA11.goto(`${forcedBase}/badge.html${q({ ...two, bond: 1 })}`);
+    await pA11.waitForFunction(() => document.documentElement.hasAttribute('data-ready'), null, { timeout: 25000 });
+    const b1t = normA11(await pA11.locator('#badge').innerText());
+    const b1cls = await pA11.locator('#badge .badge').first().getAttribute('class');
+    check(/badge-ok/.test(b1cls || '') && /registry: 0 admin keys/.test(b1t), 'A11 (control): badge for bond 1 on same GREEN clock remains badge-ok with "0 admin keys"', `${b1t} | ${b1cls}`);
+    check(errorsA11.length === 0, 'A11: no page errors during UNBONDING_SOON checks', errorsA11.join('|'));
+    await ctxA11.close();
+
+    // 6c. Finish warp to t0 + 15d + 11m, settle bond 4 -> WITHDRAWN, and verify FORFEITABLE commit + resolveCommit on bond 5
+    const nowA11 = BigInt((await rpc(rpcUrl, 'eth_getBlockByNumber', ['latest', false])).timestamp);
+    const remainTo15d = Number(t0 + 15n * 86400n + 11n * 60n - nowA11);
+    if (remainTo15d > 0) await rpc(rpcUrl, 'anvil_increaseTime', [remainTo15d]);
     await mine();
     cast('send', seed.registry, 'settle(uint256)', String(seed.settleBond), '--gas-limit', '3000000', '--private-key', seed.hunterKey, '--rpc-url', rpcUrl);
+    await freshGoto(`${base}/index.html${q(two)}#/hunt`, '#hc-hunter');
+    t = await checkCommitOnPage(seed.hunter, dummy5Hash);
+    check(
+      /Commit status: FORFEITABLE/.test(t) &&
+      /Reveal window closed/.test(t) &&
+      t.includes(`cast send ${seed.registry} "resolveCommit(uint256,address,bytes32)" 5 ${seed.hunter} ${dummy5Hash}`),
+      'SPEC 8.2: live checkCommit on expired Bond #5 commit shows FORFEITABLE and exact resolveCommit command',
+      t.slice(0, 420),
+    );
+    cast('send', seed.registry, 'resolveCommit(uint256,address,bytes32)', '5', seed.hunter, dummy5Hash, '--gas-limit', '500000', '--private-key', seed.hunterKey, '--rpc-url', rpcUrl);
+    await freshGoto(`${base}/index.html${q(two)}#/hunt`, '#hc-hunter');
+    t = await checkCommitOnPage(seed.hunter, dummy5Hash);
+    check(/Commit status: NOT_FOUND/.test(t) && !/resolveCommit/.test(t), 'SPEC 8.2: after resolveCommit(), expired Bond #5 commit shows NOT_FOUND', t.slice(0, 260));
+
     const states = [];
     for (let i = 1; i <= 6; i++) states.push(await stateOf(i));
     log('raw bond states after warps (bonds 1-6):', states.join(','));
@@ -857,6 +1181,6 @@ main()
   })
   .finally(() => {
     stopAll();
-    log(failures === 0 ? 'E2E: ALL PASSED' : `E2E: ${failures} FAILURE(S)`);
+    log(failures === 0 ? `E2E: ALL PASSED (${passes} passed, 0 failed)` : `E2E: ${failures} FAILURE(S) (${passes} passed, ${failures} failed)`);
     setTimeout(() => process.exit(failures ? 1 : 0), 300);
   });
