@@ -34,6 +34,7 @@ contract RegistrySmokeTest is Base {
     /// @dev Regression for the SPEC 4.4 flaw: repeated permissionless skim must charge each unit of yield once.
     function test_skim_isIdempotentAndChargesTenPercentOnce() public {
         uint256 id = createBond(PRINCIPAL);
+        skip(365 days); // rate cap (100%/yr) is not binding after a year
         vault.simulateYield(100_000 * ONE); // +10%
         reg.skimYield(id);
         uint256 afterFirst = reg.shareCredits(address(vault), sink);
@@ -49,6 +50,7 @@ contract RegistrySmokeTest is Base {
 
     function test_harvest_paysClaimantAndKeepsPrincipalCovered() public {
         uint256 id = createBond(PRINCIPAL);
+        skip(365 days);
         vault.simulateYield(50_000 * ONE);
         vm.prank(claimant);
         uint256 h = reg.harvestYield(id);
@@ -79,7 +81,7 @@ contract RegistrySmokeTest is Base {
     function test_falsify_copiedProofByOtherAddressFails() public {
         uint256 id = createBond(PRINCIPAL);
         bytes32 salt = bytes32(uint256(7));
-        bytes32 h = reg.commitHashOf(id, hunter, keccak256(PROOF), salt);
+        bytes32 h = reg.commitHashOf(id, hunter, digestOf(PROOF, salt), salt);
         vm.prank(hunter);
         reg.commitChallenge{value: 0.01 ether}(id, h);
         skip(reg.COMMIT_MATURITY());
@@ -92,7 +94,7 @@ contract RegistrySmokeTest is Base {
     function test_reveal_beforeMaturityReverts() public {
         uint256 id = createBond(PRINCIPAL);
         bytes32 salt = bytes32(uint256(7));
-        bytes32 h = reg.commitHashOf(id, hunter, keccak256(PROOF), salt);
+        bytes32 h = reg.commitHashOf(id, hunter, digestOf(PROOF, salt), salt);
         vm.prank(hunter);
         reg.commitChallenge{value: 0.01 ether}(id, h);
         vm.prank(hunter);
@@ -102,6 +104,7 @@ contract RegistrySmokeTest is Base {
 
     function test_unbond_thenSettle_paysClaimantAllMinusYieldFee() public {
         uint256 id = createBond(PRINCIPAL);
+        skip(365 days);
         vault.simulateYield(100_000 * ONE);
         vm.prank(claimant);
         reg.initiateUnbond(id);
@@ -109,7 +112,10 @@ contract RegistrySmokeTest is Base {
         vm.expectRevert(IPopperRegistry.NotYetWithdrawable.selector);
         reg.settle(id);
 
-        skip(14 days);
+        skip(14 days); // exactly unbondReadyAt: still a reveal-valid instant, settle must wait one more second
+        vm.expectRevert(IPopperRegistry.NotYetWithdrawable.selector);
+        reg.settle(id);
+        skip(1);
         reg.settle(id);
         IPopperRegistry.Bond memory b = reg.getBond(id);
         assertEq(uint8(b.state), uint8(IPopperRegistry.BondState.WITHDRAWN));
@@ -128,7 +134,7 @@ contract RegistrySmokeTest is Base {
         assertEq(uint8(reg.getBond(id).state), uint8(IPopperRegistry.BondState.FALSIFIED));
     }
 
-    function test_unrevealedCommit_forfeitsSplit() public {
+    function test_unrevealedCommit_isBurned() public {
         uint256 id = createBond(PRINCIPAL);
         bytes32 h = bytes32(uint256(0xdead));
         vm.prank(other);
@@ -137,7 +143,8 @@ contract RegistrySmokeTest is Base {
         reg.resolveCommit(id, other, h);
         skip(reg.COMMIT_MATURITY() + reg.REVEAL_WINDOW() + 1);
         reg.resolveCommit(id, other, h);
-        assertEq(reg.ethCredits(claimant), 0.005 ether);
-        assertEq(reg.ethCredits(sink), 0.005 ether);
+        assertEq(reg.ethCredits(reg.BURN_ADDRESS()), 0.01 ether);
+        assertEq(reg.ethCredits(claimant), 0);
+        assertEq(reg.ethCredits(sink), 0);
     }
 }

@@ -28,8 +28,7 @@ interface IPopperRegistry {
         bytes32 specHash; // hash of the human-readable claim text (anchor for clients)
         string uri; // emitted only, never stored
         uint40 unbondingPeriod; // seconds, in [MIN_UNBONDING, MAX_UNBONDING]
-        uint16 trancheBps; // share of a slash sent to trancheRecipient, <= MAX_TRANCHE_BPS
-        address trancheRecipient; // address(0) with trancheBps > 0 means burn
+        uint16 trancheBps; // share of a slash that is permanently burned, <= MAX_TRANCHE_BPS
         uint96 commitDepositWei; // native-token deposit hunters must post per commit
         uint256 assets; // initial principal in vault.asset() units
         uint256 minShares; // slippage floor for the initial deposit
@@ -45,15 +44,17 @@ interface IPopperRegistry {
         uint40 challengeDeadline; // latest commit reveal deadline (informational CHALLENGED flag)
         uint40 scdCheckpoint;
         uint40 closedAt; // 0 while open
+        uint40 lastSkimAt;
         uint16 trancheBps;
         IERC4626 vault;
         IFalsifier verifier;
-        address trancheRecipient;
+        address asset; // vault.asset() pinned at creation; SCD/principal are denominated in it
         uint96 commitDepositWei;
         bytes32 verifierCodehash;
         bytes32 specHash;
         uint256 shares; // vault shares held for this bond
-        uint256 principalAssets; // sum of deposited assets (nominal principal watermark)
+        // sum of realised deposit values (convertToAssets of shares received, D22); events carry the claimed assets
+        uint256 principalAssets;
         uint256 baselineAssets; // fee high-water mark in asset units (design D4)
         uint256 scdAccum; // asset-unit-seconds accrued while ACTIVE
         bytes claimParams;
@@ -78,8 +79,8 @@ interface IPopperRegistry {
         bytes32 specHash,
         uint40 unbondingPeriod,
         uint16 trancheBps,
-        address trancheRecipient,
         uint96 commitDepositWei,
+        address asset,
         uint256 assets,
         uint256 shares
     );
@@ -101,9 +102,8 @@ interface IPopperRegistry {
     );
     event BondWithdrawn(uint256 indexed bondId, uint256 claimantShares);
     event CommitRefunded(uint256 indexed bondId, address indexed hunter, bytes32 commitHash, uint96 deposit);
-    event CommitForfeited(
-        uint256 indexed bondId, address indexed hunter, bytes32 commitHash, uint96 toClaimant, uint96 toSink
-    );
+    /// @dev Forfeited deposits are burned (credited to the dead address): nobody profits from griefing.
+    event CommitForfeited(uint256 indexed bondId, address indexed hunter, bytes32 commitHash, uint96 burned);
     event SharesWithdrawn(address indexed vault, address indexed account, address to, uint256 amount);
     event EthWithdrawn(address indexed account, address to, uint256 amount);
 
@@ -119,10 +119,14 @@ interface IPopperRegistry {
     error TrancheOutOfRange();
     error CommitDepositOutOfRange();
     error AssetIsVault();
+    error AssetMismatch();
     error AssetTransferMismatch();
+    error ShareAccountingMismatch();
+    error AmountTooLarge();
+    error DepositLossTooHigh();
+    error DelegatedVerifier();
     error SlippageExceeded();
     error VaultCallFailed();
-    error NoSuchBond();
     error WrongState();
     error NotClaimant();
     error NothingToHarvest();
@@ -150,13 +154,17 @@ interface IPopperRegistry {
     function harvestYield(uint256 bondId) external returns (uint256 shares);
     function initiateUnbond(uint256 bondId) external;
     function settle(uint256 bondId) external;
+    /// @notice Step 1 of 2: post `commitHash` = {commitHashOf}(bondId, msg.sender, proofDigest, salt) with the bond's
+    ///         exact deposit, where `proofDigest = keccak256(abi.encodePacked(salt, proof))`.
     function commitChallenge(uint256 bondId, bytes32 commitHash) external payable;
+    /// @notice Step 2 of 2 (after COMMIT_MATURITY, inside REVEAL_WINDOW): reveal `proof` and `salt`. The registry
+    ///         recomputes `keccak256(abi.encodePacked(salt, proof))`, so a commit can only be revealed with the
+    ///         proof it was built from.
     function revealAndFalsify(uint256 bondId, bytes calldata proof, bytes32 salt) external;
     function resolveCommit(uint256 bondId, address hunter, bytes32 commitHash) external;
     function withdrawShares(address vault, address to, uint256 amount) external;
     function withdrawEth(address to, uint256 amount) external;
     function sweepFees(address vault) external;
-    function sweepEth() external;
 
     /*//////////////////////////////////////////////////////////////
                                    VIEWS
@@ -165,7 +173,14 @@ interface IPopperRegistry {
     function bondCount() external view returns (uint256);
     function getBond(uint256 bondId) external view returns (Bond memory);
     function getCommit(address hunter, bytes32 commitHash) external view returns (Commit memory);
-    function commitHashOf(uint256 bondId, address hunter, bytes32 proofHash, bytes32 salt)
+    /// @notice The commitment a hunter posts with {commitChallenge}: a domain-separated hash of the chain id, this
+    ///         registry, `bondId`, the `hunter` address, `proofDigest` and `salt`.
+    /// @dev `proofDigest` MUST be `keccak256(abi.encodePacked(salt, proof))` (salt is a fixed 32 bytes, so the
+    ///      packing is unambiguous), the salt-blinded digest {revealAndFalsify} recomputes from its calldata. The
+    ///      hunter binding stops a copied commitment; the blinding stops a standing pre-commit made without the proof
+    ///      (a plain `keccak256(proof)` is the public `claimParams` word for a Canary claim). Compute it OFFLINE
+    ///      and never send the proof to an RPC (eth_call) before the reveal.
+    function commitHashOf(uint256 bondId, address hunter, bytes32 proofDigest, bytes32 salt)
         external
         view
         returns (bytes32);

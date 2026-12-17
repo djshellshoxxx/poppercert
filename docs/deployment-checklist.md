@@ -1,0 +1,132 @@
+# Deployment checklist: per-chain checks the tests do not cover
+
+Status: pre-deployment, AI-assisted, not an audit. Written after the second adversarial review
+([review-2.md](review-2.md), GAP-2). **The default and `extensions` suites run on Foundry's local EVM configured as
+Shanghai, and `[profile.realvault]` runs on local Cancun against OpenZeppelin 5.6.1 ERC-4626 vaults. Nothing in the
+repo has been run on a live fork or a testnet of any target chain** (there is no fork test). The checks below are
+therefore open until someone performs them on the chain being deployed to, and each one should be recorded (chain id,
+date, tool versions, result) before the registry is pinned in `client/tiers.json`.
+
+The registry is immutable, and several of its constants cannot change after deployment (design sections 11b and 12).
+Run these on a testnet or fork of the exact target chain first.
+
+## 0. Before anything
+
+- [ ] Toolchain matches the pins: Solidity 0.8.28, `evm_version = shanghai`, Foundry v1.5.1, OpenZeppelin 5.6.1,
+  `bytecode_hash = none` (`foundry.toml`). Rebuild from a clean checkout and run
+  `node tools/verify-deployment.mjs --strict` against two independent RPCs to verify exact runtime bytecode
+  (immutable-reference aware), zero proxy/delegation slots, zero forbidden opcodes, and all on-chain constants.
+- [ ] All release gates in the design (section 11b) are met or knowingly waived by the owner. This checklist does not
+  replace them.
+
+## 1. Opcode and precompile support
+
+- [ ] **`PUSH0` (Shanghai).** The registry is compiled for Shanghai, and its runtime and init code contain `PUSH0`. A
+  chain without Shanghai fails closed at deployment (invalid opcode), but check before spending time. Note that
+  `foundry.toml` says the bytecode "runs on any EVM L2"; read that as "on any chain that has Shanghai". The bytecode
+  does not use `MCOPY` or transient storage.
+- [ ] **`ecrecover` on the target chain** (the `KeyCompromise` and `SignedRelease` verifiers depend on precompile
+  `0x01`). Some zk rollups implement or price precompiles differently. Run both verifiers on the target chain with a
+  known-good signature and a known-bad one, and read the gas used: both must fit inside `VERIFIER_GAS` (300,000) with
+  room to spare.
+- [ ] **`SELFDESTRUCT` and EIP-6780.** Find out whether the chain implements EIP-6780 (Cancun semantics: code is
+  deleted only in the creating transaction). If it does not, a verifier that can self-destruct and be recreated at the
+  same address with other code makes its bond unfalsifiable: reveals revert `VerifierCodeChanged` and hunters are
+  refunded (T4). The four phase-1 verifiers have no `SELFDESTRUCT`; a claimant-chosen verifier may. Decide how the
+  client and the claim display label such verifiers on this chain.
+- [ ] **EIP-7702.** Find out whether the chain has activated it. The registry rejects verifier code that starts with
+  the `0xef0100` delegation designator at creation and re-checks the verifier's `extcodehash` at commit, reveal and
+  resolve (D13, T4), which is only meaningful where delegation exists. Where it does not exist, confirm nothing else
+  depends on it.
+
+## 2. Gas accounting
+
+- [ ] **The 63/64 rule and the gas floor, on this chain's gas schedule.** `SafeCalls` requires `gasleft() >=
+  cap * 64 / 63 + 10,000` before every capped call: about 315k for the verifier (cap 300k) and about 518k for each
+  vault view (cap 500k). Because `_skim` executes up to **two** capped vault views when yield is positive
+  (`convertToAssets` and `convertToShares`), worst-case hostile `settle` / `skimYield` callers should supply > 1.05M
+  gas. L2s that charge an L1 data component or report `gasleft()` differently (OP Stack, Arbitrum and others) can move
+  these numbers. Check on a fork or testnet:
+  - [ ] a reveal with a verifier that uses its whole 300k cap succeeds at a **500,000** gas limit (the review measured
+    about 465k in total with cold storage on a mainnet-like schedule, review 2 C2; see also
+    `test/Registry.VerifierGasBenchmark.t.sol` for worst-case Phase-1 and BN254 Groth16 benchmarks) and fails closed
+    below what it needs (empty-data out-of-gas, no state change); a limit just above the floor but below the need also
+    fails closed;
+  - [ ] `createBond`, `topUp`, `skimYield`, `harvestYield` and `settle` succeed through the wallet or script you will
+    use. Gas estimators may not see the floor, so set explicit gas limits (the local seeding script does).
+- [ ] **Real-vault gas against `VAULT_VIEW_GAS` (500,000).** For each vault the client will vet, measure `asset()`,
+  `convertToAssets`, `convertToShares` and `previewWithdraw` at realistic state size and compare with 500,000, with
+  margin. A vault view that exceeds the cap makes `skimYield`, `harvestYield` and `topUp` revert, and makes the tolerant
+  final skim in `settle` skip the fee. `deposit`, share `balanceOf` and share `transfer` are **not** capped: they get
+  all remaining gas (T2, T10), so a keeper calling `sweepFees` must cap its own gas.
+- [ ] **Target-chain production ERC-4626 vaults on a fork** (review 2 GAP-1). OpenZeppelin 5.6.1 `ERC4626` vaults
+  (offsets 0 and 6, standard and USDT-like assets) are now tested in-repo under `test-realvault/`
+  (`FOUNDRY_PROFILE=realvault forge test`). Before production deployment, run the same lifecycle (create, top up, skim,
+  harvest, unbond, settle, withdraw, slash) on a fork of the target chain against the specific production vaults to be
+  vetted (e.g., sUSDS, Aave vaults, wstETH wrappers), including any share transfer hooks or rounding edge cases.
+
+## 3. Time
+
+- [ ] **Block timestamp behaviour.** Maturity (10 minutes), the reveal window (24 hours), unbonding and the skim
+  allowance all use `block.timestamp`. Find out how the chain sets it (sequencer-controlled? bounded drift from L1?
+  can it lag?). A sequencer that can set timestamps shifts every deadline.
+- [ ] **Equal timestamps in consecutive blocks vs the strict `>`.** `settle` needs `now > unbondReadyAt` and
+  `now > holdUntil`; `resolveCommit` burns only when `now > deadline`; a reveal is valid through the deadline
+  inclusive. On a chain whose consecutive blocks can share a timestamp, a keeper's `settle` or `resolveCommit` in the
+  block after the boundary can revert harmlessly and must simply be retried; a client that computes readiness from the
+  latest block's timestamp can be one block early. Confirm whether this chain can do it and say so in the keeper
+  notes.
+
+## 4. Inclusion and the reveal window
+
+- [ ] **Forced-inclusion delay F against `REVEAL_WINDOW` (24 hours).** Rule: `REVEAL_WINDOW >= F + COMMIT_MATURITY +
+  margin` (design 11b, A7). The figures in the notes (OP Stack about 12 hours, Arbitrum up to about 24 hours) come
+  from documentation summaries and **must be re-verified against the live contracts**. The constant cannot change
+  after deployment; per-chain bytecode may differ by this one value.
+- [ ] **Sender aliasing on forced paths** for contract-wallet hunters (A5(vii)) is unverified; test it on the chain
+  before documenting a forced-reveal procedure. A forced *reveal* publishes the proof as calldata for the whole delay
+  (A5(iii)); a forced *commit* does not.
+- [ ] **Who orders transactions.** On a single-sequencer chain, an ordering authority that can withhold a reveal for 10
+  minutes can steal it (T12); state that in anything hunters read for this chain.
+
+## 5. Economic parameters
+
+- [ ] **Commit-deposit bounds in native-token wei.** The deposit is the chain's native token (D6). `MIN_COMMIT_DEPOSIT`
+  and `MAX_COMMIT_DEPOSIT` are immutable and per chain; set them for that chain's token and price.
+- [ ] **`FEE_SINK`** (Q3): verify the address twice and out of band; it is immutable. If it is a contract, it must be
+  able to hold the vault share tokens that `sweepFees` pushes to it, and to call `withdrawEth` itself if it ever acts
+  as a hunter (ETH credits are pulled by the credit holder). Run `sweepFees` and, if relevant, `withdrawEth` against
+  it on a testnet. The deploy script needs `ALLOW_CONTRACT_SINK=1` for a contract sink. Counsel decides the legal
+  side.
+- [ ] **Skim constants** (`MAX_SKIM_ELAPSED`, `MAX_YIELD_BPS_PER_YEAR`): the owner decision in design section 12, Q12,
+  made before deployment, with the vault's manipulation resistance in mind (D21, T8).
+- [ ] **Tranche cap and unbonding floor** (Q5, Q6) confirmed.
+
+## 6. Deployment and pinning
+
+- [ ] Dry run first (no `--broadcast`) with `EXPECTED_CHAIN_ID` set, then broadcast with a keystore or hardware wallet,
+  never a private key in the environment.
+- [ ] **Verify deployed bytecode and immutability.** Run `node tools/verify-deployment.mjs --rpc "$RPC_URL" --rpc2
+  "$RPC_URL_2" --registry "$REG" --chain "$EXPECTED_CHAIN_ID" --fee-sink "$FEE_SINK" --min-deposit
+  "$MIN_COMMIT_DEPOSIT" --max-deposit "$MAX_COMMIT_DEPOSIT" --verifiers ... --strict` and cross-check
+  `cast codehash $REG --rpc-url $RPC_URL` against the value printed by `Deploy.s.sol`. The script's own self-check
+  only re-reads the values it was given.
+- [ ] `DEPLOY_SALT` (optional) selects CREATE2 by **presence** (`vm.envExists("DEPLOY_SALT")`), so an explicit
+  `DEPLOY_SALT=0x00..00` deploys via CREATE2 while leaving it unset uses plain CREATE. The registry's CREATE2 address
+  is reproducible across chains only for identical `(FEE_SINK, MIN_COMMIT_DEPOSIT, MAX_COMMIT_DEPOSIT)`; the four
+  verifiers, which have no constructor arguments, share an address across chains.
+- [ ] **Pin the registry** with its chain id, address and codehash in `client/tiers.json`
+  (`node client/tools/pin-registry.mjs --rpc ... --rpc2 ... --registry 0x... --chain <id>`; two independent endpoints
+  required for a green verdict).
+- [ ] **Pin the verifiers' codehashes** and confirm they match the table the client ships
+  (`node client/tools/verifier-codehashes.mjs --check` after a clean `forge build`). A changed verifier gets a new
+  codehash and is shown as unvetted.
+- [ ] Verify the source on the chain's explorer with the pinned compiler settings.
+- [ ] Open the client against the new chain with two independent RPC endpoints and check that the connection verdict
+  is green only for the pinned registry.
+
+## 7. After deployment
+
+- [ ] Run the dogfood bond (design 11b) and a full hunter dry run on the live chain with small values: commit, wait
+  `COMMIT_MATURITY`, reveal at the documented 500,000 gas limit, withdraw, `settle`.
+- [ ] Record the per-chain results above next to the pinned registry entry.

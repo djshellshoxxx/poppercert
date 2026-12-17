@@ -8,8 +8,17 @@ pragma solidity 0.8.28;
 ///      memory-safe. A STATICCALL cannot modify state anywhere in its call tree.
 ///      Author: Popper protocol contributors. Licence: MIT.
 library SafeCalls {
+    /// @dev Thrown when the caller did not supply enough gas to give the callee its full cap. Guarantees that a
+    ///      callee failure is attributable to the callee (it had the whole cap) and never to a starved caller.
+    error InsufficientGas();
+
+    /// @dev Headroom for the surrounding bookkeeping after the call returns.
+    uint256 internal constant GAS_MARGIN = 10_000;
+
     /// @notice STATICCALL `target` with `data`; succeed only if it returns exactly 32 bytes.
-    /// @param gasCap Maximum gas to forward; 0 forwards all but 1/64 of remaining gas.
+    /// @dev Reverts with {InsufficientGas} unless `gasleft()` covers `gasCap` under the EIP-150 63/64 rule, so the
+    ///      callee always receives exactly `gasCap` (no hunter-controlled starvation false positives).
+    /// @param gasCap Gas forwarded to the callee. Must be non-zero.
     /// @return ok true iff the call succeeded and returned exactly one 32-byte word.
     /// @return word The returned word (0 when `ok` is false).
     function staticWord(address target, bytes memory data, uint256 gasCap)
@@ -17,7 +26,8 @@ library SafeCalls {
         view
         returns (bool ok, uint256 word)
     {
-        uint256 g = gasCap == 0 ? gasleft() : gasCap;
+        uint256 g = gasCap;
+        if (g == 0 || gasleft() < (g * 64) / 63 + GAS_MARGIN) revert InsufficientGas();
         assembly ("memory-safe") {
             ok := staticcall(g, target, add(data, 0x20), mload(data), 0x00, 0x20)
             if iszero(eq(returndatasize(), 0x20)) { ok := 0 }

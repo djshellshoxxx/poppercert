@@ -1,0 +1,105 @@
+# Popper: Standing Falsification Bonds
+
+An immutable, zero-admin EVM registry. A **claimant** locks ERC-4626 vault shares behind a deterministic on-chain
+verifier (`IFalsifier`). Anyone who can produce a proof the claim is false takes the bond, using a two-step
+commit-reveal. The commitment binds the hunter's address and a salted digest of the proof, so a copied commitment is
+useless and nobody can pre-commit to a proof they do not hold; it does not stop an ordering authority that can hold
+back a reveal for the 10-minute maturity, and a state-only verifier is front-runnable by any mature commit (threat
+model T5, T12). Bonds that survive earn yield (10% skimmed to a hardcoded `FEE_SINK`) and accrue *Survival
+Capital-Seconds*. There is no owner, proxy, pause switch, allowlist, oracle, governance token or upgrade path.
+
+> **Status: pre-audit, not deployed.** Reviews so far are AI-assisted (adversarial multi-agent review plus
+> tests); they are not an independent audit and not a guarantee of security. Do not put real value in it before the
+> release gates in [the design](docs/superpowers/specs/2026-12-16-popper-core-design.md) (section 11b) are met. A second
+> adversarial review (also AI-assisted) is summarised in [docs/review-2.md](docs/review-2.md).
+
+## Layout
+
+| Path | What |
+|---|---|
+| `src/PopperRegistry.sol` | the singleton registry (the only stateful contract in v1 core) |
+| `src/falsifiers/` | phase-1 verifiers: `CanaryPreimage`, `KeyCompromise`, `SignedRelease`, `OnChainInvariant` |
+| `src/libraries/` | `SafeCalls` (gas-bounded strict STATICCALL), `StrictSig`, `MerkleLib` |
+| `extensions/` | isolated second-order primitives (`PopperTrustGate`, `HuntPool`), outside `src/` v1 audit scope |
+| `test/` | unit, boundary, adversarial, fuzz, invariant, deploy, verifier gas benchmark, and stress suites |
+| `test-realvault/` | real OpenZeppelin 5.6.1 ERC-4626 compatibility suite (`FOUNDRY_PROFILE=realvault`, Cancun) |
+| `test-extensions/` | unit, adversarial, and fuzz suites for `extensions/` (`FOUNDRY_PROFILE=extensions`, Shanghai) |
+| `script/Deploy.s.sol` | deploy with env-supplied operational values, dry-run first; `script/SeedLocal.s.sol` seeds a local anvil |
+| `tools/verify-deployment.mjs` | reproducible deployment and immutability verifier (exact bytecode, zero proxy slots, opcode scan, constants) |
+| `client/` | static, zero-backend, read-only browser client (no build step, no third-party code) |
+| `docs/SPEC.md` | the original brief (cleaned; recovered remainder of section 7 and sections 8-9 appended) |
+| `docs/superpowers/specs/` | the design: decisions D1-D23, deviations V1-V15, normative accounting, release gates |
+| `docs/research/` | paraphrased reading notes on the papers behind the hardest risks (no copies of the papers) |
+| `docs/threat-model.md` | assets, adversaries, threats, mitigations, residual risk |
+| `docs/review-2.md` | second adversarial review: lenses, findings, verdicts, status (AI-assisted, not an audit) |
+| `docs/audit-prep.md` | audit-prep package: scope, bytecode sizes, coverage, gas benchmarks, Slither triage, diagrams |
+| `docs/deployment-checklist.md` | per-chain checks the tests do not cover, to run before a deployment |
+| `NOTES.md` | working notes and pitfalls |
+
+## Build and test
+
+Foundry (pinned in CI to v1.5.1), Solidity 0.8.28, `evm_version = shanghai`.
+
+```bash
+npm ci --ignore-scripts --no-audit --no-fund   # OpenZeppelin 5.6.1 (interfaces, SafeERC20, Math, ReentrancyGuard)
+forge build --sizes                            # PopperRegistry must stay under 24,576 bytes
+forge test                                     # default profile (unit, adversarial, fuzz, invariant, deploy, stress, benchmarks)
+FOUNDRY_PROFILE=ci forge test                  # deep fuzz/invariant campaign (what CI runs on main and nightly)
+FOUNDRY_PROFILE=realvault forge test           # real OpenZeppelin ERC-4626 compatibility suite (Cancun)
+FOUNDRY_PROFILE=extensions forge test          # isolated second-order primitives (PopperTrustGate, HuntPool)
+node --test tools/verify-deployment.test.mjs   # deployment/immutability verifier tests (uses local anvil)
+(cd client && CI_REQUIRE_BUILD=1 node --test test/*.test.js)  # client unit & contract-drift tests, zero dependencies
+```
+
+## Deploy (dry run first)
+
+Every operational value is required and never defaulted; the fee sink and deposit bounds are **immutable forever**.
+
+```bash
+export FEE_SINK=0x...            # verify it twice
+export MIN_COMMIT_DEPOSIT=...    # wei, per chain
+export MAX_COMMIT_DEPOSIT=...    # wei, per chain
+export EXPECTED_CHAIN_ID=...     # optional guard: reverts if RPC chain id mismatches
+forge script script/Deploy.s.sol --rpc-url "$RPC_URL"                         # simulation only
+forge script script/Deploy.s.sol --rpc-url "$RPC_URL" --account <keystore> --broadcast   # real
+```
+
+After `--broadcast`, verify the deployed bytecode, immutables, constants, zero proxy/delegation slots, and absence of
+forbidden opcodes against your fresh local `forge build` across two independent RPC endpoints **before** pinning
+anything:
+
+```bash
+REG=0x...                                  # the registry address the script printed
+node tools/verify-deployment.mjs \
+  --rpc "$RPC_URL" --rpc2 "$RPC_URL_2" \
+  --registry "$REG" --chain "$EXPECTED_CHAIN_ID" \
+  --fee-sink "$FEE_SINK" --min-deposit "$MIN_COMMIT_DEPOSIT" --max-deposit "$MAX_COMMIT_DEPOSIT" \
+  --strict
+cast codehash "$REG" --rpc-url "$RPC_URL"   # must equal the printed registry codehash
+```
+
+The script's own post-deploy self-check only re-reads the values it was given, so the verification step above is the
+real check. Then pin the registry codehash with its `chainId` and address in `client/tiers.json`
+(`client/tools/pin-registry.mjs` prints the entry), and run the per-chain checks in
+[docs/deployment-checklist.md](docs/deployment-checklist.md).
+
+`DEPLOY_SALT` (optional) selects the standard CREATE2 factory by **presence**, not value (an explicit
+`DEPLOY_SALT=0x0000000000000000000000000000000000000000000000000000000000000000` deploys via CREATE2; leaving
+`DEPLOY_SALT` unset uses plain CREATE). The registry's CREATE2 address is reproducible across chains only for identical
+`(FEE_SINK, MIN_COMMIT_DEPOSIT, MAX_COMMIT_DEPOSIT)`, because they are constructor arguments; only the four verifiers
+(no constructor arguments) share an address across chains.
+
+## What the protocol does and does not promise
+
+- **Does:** guarantee that a valid proof against the immutable verifier takes the whole bond (less the 3% sink fee and a
+  burn tranche of at most 15%) in a ledger-final way; that no participant or contract logic can block, steal or delay a
+  valid falsification (inclusion still depends on the host chain and, on a rollup, its sequencer, and an ordering
+  authority that sees a reveal can front-run it: threat model T11, T12; a state-only verifier is front-runnable by any
+  mature commit: T5); that a hostile vault or verifier cannot block `settle()` (the ledger credit is always written) or
+  brick the registry, although the credited shares' realisable value depends on the vault's share token, which can
+  trap them (T2, T10); and that nobody holds an admin key.
+- **Does not:** make a claim *true*, make a verifier *good*, make a vault *solvent*, or make a bond *deep enough*. A
+  bond is a public, priced commitment. Claims whose proof only the claimant (or a key/preimage holder) can produce are
+  **insider-provable**: slashing yourself costs about 3% plus the burn tranche, so those bonds measure commitment, not
+  market-tested safety. An `OnChainInvariant` bond on a target the claimant controls or influences is insider-provable
+  in practice too (threat model T1). The client labels each case. Read [the threat model](docs/threat-model.md) before relying on one.

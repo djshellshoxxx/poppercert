@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <!-- index.html: entry page of the read-only Popper registry client (bond list, detail, how to hunt). Licence: MIT. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' https: http://localhost:* http://127.0.0.1:*; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Popper registry client (read-only)</title>
+  <link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header>
+    <h1>Popper registry client</h1>
+    <p class="muted">Read-only. Static page, no backend, no accounts, no transactions. It talks only to the JSON-RPC URL you enter.</p>
+  </header>
+  <div id="boot-msg" class="banner banner-amber" role="status">Loading... If this message stays, your browser did not start the page script. Modules do not run from file:// URLs; serve this folder over HTTP (see README.md).</div>
+  <details open>
+    <summary>Connection settings</summary>
+    <div id="settings-host"></div>
+  </details>
+  <section aria-labelledby="status-title">
+    <h2 id="status-title">Connection and trust status</h2>
+    <div id="status" aria-live="polite"></div>
+    <p><button type="button" id="refresh">Refresh from chain</button></p>
+  </section>
+  <main id="main" tabindex="-1"></main>
+  <footer class="muted">
+    <p>MIT licence. Trust lists come from tiers.json hosted with this page; bytecode hashes are computed in your browser. See README.md for the trust model: the RPC is trusted for data, so use your own node for anything that matters.</p>
+  </footer>
+  <script src="js/boot.js"></script>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

@@ -2,8 +2,9 @@
 
 > **Source of truth for product intent.** Supplied by the project owner. Reproduced here (formatting cleaned,
 > duplicated formula renderings collapsed) so every contributor and review agent works from the same text.
-> The paste was **truncated inside section 7**; the remainder is not available. Engineering decisions and
-> deliberate deviations from this brief are recorded in
+> The first paste was **truncated inside section 7**; the owner later recovered and supplied the remainder
+> (rest of section 7, sections 8 and 9, and the closing instruction), appended here in the same cleaned formatting.
+> Engineering decisions and deliberate deviations from this brief are recorded in
 > [`docs/superpowers/specs/2026-12-16-popper-core-design.md`](superpowers/specs/2026-12-16-popper-core-design.md).
 
 Context: This document is a complete conceptual, economic, adversarial, and architectural specification for an
@@ -264,6 +265,9 @@ Eight critical failure modes to architect around before any mainnet deployment.
   capped at $500-$2,000 equivalent), where
   `commitHash = keccak256(abi.encodePacked(bondId, hunterAddress, proofHash, salt))`. Hashing `hunterAddress` in makes
   copying the commitment useless.
+  > *[Superseded in the build: the commit hash is domain-separated and binds `chainid`, the registry and a salt-blinded
+  > `proofDigest = keccak256(abi.encodePacked(salt, proof))` instead of `proofHash`; see design decisions D8 and D23
+  > and deviation V15. The original sentence is kept as supplied.]*
 - **Delay and reveal:** after a minimum commit maturity (10-50 blocks, so the commit is final and cannot be re-orged
   cheaply), the Hunter calls `revealAndFalsify(bondId, proof, salt)` within a bounded reveal window (e.g. 24 hours).
   The contract verifies the hash, runs `IFalsifier(bond.verifier).isFalsified(bond.claimParams, proof)`, refunds the
@@ -359,6 +363,137 @@ Permissionless wrapper layers can emerge without modifying a byte of the core:
 ## 7. Cold-Start Bootstrapping Strategy ("The First 10 Bonds")
 
 An immutable protocol requires zero ongoing maintenance after product-market fit, so all leverage sits in the initial
-launch wedge. Do not launch with vague physical-world claims (FDA supplements, food purity
+launch wedge. Do not launch with vague physical-world claims (FDA supplements, food purity or consumer manufacturing) on day one.
+Those domains require physical-world lab adapters, legal edge-case wrangling, and buyers who do not yet know how to
+verify an on-chain proof.
 
-**[TRUNCATED IN SOURCE: the original brief ends mid-sentence here.]**
+Instead, Phase 1 must target high-paranoia, crypto-native digital niches where both Claimants and Hunters already live
+on-chain, already distrust traditional auditors, and can verify falsification proofs with pure math:
+
+1. Open-Source Privacy Tools, Wallets & Extensions (Reproducible Build Bonds):
+   - Hardware wallet firmware, non-custodial crypto wallets, Tor/VPN clients, and privacy-focused browser extensions
+     face constant user paranoia ("Did the latest release sneak in telemetry or a backdoor?").
+   - A developer bonds $25k-$250k behind a strict release-manifest verifier: if any signed release binary fails to match
+     the reproducible build hash or triggers a committed canary, the bond slashes instantly.
+2. DeFi Vaults, Bridges & Custodial Exchanges (Live Invariant & Solvency Bonds):
+   - Protocols currently spend $100k-$500k on point-in-time PDF audits that are obsolete after the next upgrade.
+   - Bonding $500k-$5M behind deterministic on-chain invariants (e.g., "No unannounced proxy implementation change,"
+     "Total liabilities never exceed verified reserves," or "Withdrawal queue never halts past X blocks") gives users a
+     continuous, yield-earning alternative to audit theater.
+3. Provocative "Dogfood" & Viral Challenge Bonds (Generating Hunter Gravity):
+   - To ignite the Hunter network immediately, seed the protocol with 3-5 high-visibility, controversial bonds at
+     launch, including a self-funded bond on the protocol's own canonical verifier/client release hashes, plus open
+     challenges targeting verifiable AI model-integrity or cryptographic canary claims.
+   - Pair the launch with a dead-simple, open-source Hunter Watcher CLI that streams `BondCreated` and
+     `UnbondingStarted` events from public RPCs straight to security researchers' terminals. Once automated bots and
+     independent researchers are watching the canonical contract address, every new Claimant gets instant adversarial
+     coverage, locking in the Schelling point before a zero-fee fork can ever gain traction.
+
+Zero-Touch Distribution Loop:
+
+- Provide a copy-pasteable, client-side verification badge (pure static JS/SVG querying a public RPC, zero central API)
+  that projects embed in their `README.md`, release pages, and landing pages.
+- Every badge links back to the canonical static explorer (hosted simultaneously on IPFS, GitHub Pages, and a Tor
+  `.onion` mirror), turning every bonded project's user base into organic distribution for the protocol.
+
+## 8. Actionable Engineering Specification for Claude
+
+Use the following blueprint to design, implement, and test the protocol cleanly from first principles. Prioritize
+minimalism, immutability, and zero external runtime dependencies.
+
+### 8.1 Core Smart-Contract Architecture (Solidity `^0.8.24`)
+
+Design the following modular contracts with zero upgradeability, zero admin/owner roles, zero pause switches, and zero
+mutable fee parameters:
+
+1. `PopperRegistry.sol` (Core Financial & State Machine):
+   - Immutable Deployment Constants:
+     - `address public immutable FEE_SINK;`
+     - `uint16 public constant YIELD_FEE_BPS = 1000;` (10% of yield only)
+     - `uint16 public constant SLASH_FEE_BPS = 300;` (3% of slashed principal)
+     - `uint64 public constant MIN_UNBOND_DELAY = 14 days;`
+     - `uint32 public constant COMMIT_MATURITY_BLOCKS = 20;` (configurable per target L2 finality)
+     - `uint64 public constant REVEAL_WINDOW = 24 hours;`
+   - Core Data Structures:
+     - `Bond`: `claimant`, `vault` (ERC-4626), `verifier` (`IFalsifier`), `verifierCodeHash` (`extcodehash` snapshotted
+       at creation), `claimParamsHash`, `principalAssets`, `shares`, `burnBps` (optional claimant-chosen burn/victim-pool
+       slash tranche), `unbondDelay`, `unbondRequestedAt`, `lastScdUpdate`, `accumulatedScd`, `state` (`ACTIVE`,
+       `UNBONDING`, `FALSIFIED`, `WITHDRAWN`).
+     - `ChallengeCommit`: `hunter`, `commitHash`, `depositAmount`, `committedBlock`, `committedAt`, `resolved`.
+   - Architectural Trade-Off to Evaluate: Explicitly compare and recommend between:
+     - Option A (Singleton Registry): All ERC-4626 shares held inside `PopperRegistry` with per-bond share accounting
+       (lower deployment gas, simpler indexing, higher freeze blast radius if a centralized stablecoin blacklists the
+       contract).
+     - Option B (EIP-1167 Minimal Clone Vaults): Each bond deploys a minimal escrow clone holding its own ERC-4626
+       shares, controlled strictly by `PopperRegistry` logic (isolates blacklisting blast radius per bond at a slight
+       gas overhead).
+   - Concurrent Commit Queue: Support multiple concurrent `ChallengeCommit` entries per bond so a malicious Claimant
+     cannot DoS a real Hunter by submitting a bogus commit first. The first valid reveal that passes `isFalsified()`
+     atomically transitions the bond to `FALSIFIED`, pays the winning Hunter (minus `SLASH_FEE_BPS` and any configured
+     `burnBps`), refunds non-malicious pending commits, and closes the bond.
+   - Unbonding Guard: `finalizeUnbond(bondId)` MUST revert if `block.timestamp` is less than
+     `unbondRequestedAt + unbondDelay` OR if any unexpired, unresolved `ChallengeCommit` exists on that bond.
+   - Permissionless Yield Skimming: Expose `skimYield(bondId)` so anyone (or the Claimant during top-up/harvest) can
+     crystallize accrued ERC-4626 yield, routing 90% of yield shares to the Claimant's claimable balance (or compounding
+     into principal if requested) and 10% directly to `FEE_SINK`.
+2. Phase-1 Reference `IFalsifier` Contracts (Stateless, Purely Deterministic):
+   - `CanaryPreimageFalsifier.sol`: `claimParams` encodes `bytes32 canaryHash`. `isFalsified()` returns `true` iff
+     `keccak256(proof) == canaryHash`. Zero external dependencies; ideal for key-hygiene, anti-leak, and
+     operational-security bonds.
+   - `SignedContradictionFalsifier.sol`: `claimParams` encodes `(address releaseSigner, bytes32 allowedManifestRoot)`.
+     `isFalsified()` verifies an ECDSA signature from `releaseSigner` over a release payload whose hash is not in the
+     committed manifest, proving the vendor signed an unauthorized or backdoored binary without needing a zkVM.
+   - `ZkVmVerifierAdapter.sol`: Thin stateless adapter wrapping a pinned, immutable RISC Zero (`IRiscZeroVerifier`) or
+     SP1 Groth16 verifier with a hardcoded `bytes32 imageId` / `vkey` inside `claimParams`, enabling reproducible-build,
+     EVM state-invariant (Steel), and Phase-2 zkTLS proof verification.
+
+### 8.2 Zero-Backend Static Client & Indexer Specification
+
+Design the frontend as a 100% static, self-contained bundle (no backend database, no proprietary API, no analytics,
+compatible with IPFS, GitHub Pages, and Tor):
+
+- Direct Event Indexing: Reconstruct active bonds, Survival Capital-Days (SCD), unbonding alerts, and challenge queues
+  directly from `PopperRegistry` logs via user-configurable RPC endpoints.
+- Verifier Trust Categorization: Match each bond's snapshotted `verifierCodeHash` against a local, auditable manifest of
+  canonical audited verifiers. Flag any unknown `extcodehash` with a prominent warning (`UNAUDITED VERIFIER — INSPECT
+  SOURCE BEFORE TRUSTING`) to neutralize fake-verifier theater.
+- Local Commit-Reveal Workflow: Generate cryptographic salts locally in-browser (with downloadable JSON backup), compute
+  `commitHash`, submit the commit transaction, track block maturity locally, and execute the reveal transaction
+  automatically once mature.
+
+## 9. Formal Verification, Threat Testing & Pre-Launch Checklist
+
+Because the protocol has zero admin keys and zero upgrade paths, a deployed contract bug is permanent. Before any
+mainnet L2 deployment, Claude must generate and pass the following verification suite:
+
+1. Foundry Unit, Fuzz & Stateful Invariant Tests:
+   - Solvency Invariant: Across arbitrary sequences of deposits, yield accruals, vault drawdowns, skims, top-ups, and
+     slashes, `sum(bond.shares)` MUST always be less than or equal to `vault.balanceOf(escrow)`, and `skimYield()` MUST
+     NEVER reduce any bond's `principalAssets`.
+   - Rounding Direction Audit: Verify that every `convertToAssets`, `convertToShares`, and `previewWithdraw` call
+     rounds against the withdrawing/skimming party so zero wei can be leaked via dust loops.
+   - ERC-4626 Adversarial Tests: Simulate first-depositor inflation/donation attacks, vault share-price drawdowns (loss
+     events where `currentAssets` is less than `principalAssets`), and non-standard/fee-on-transfer tokens (which must
+     revert cleanly).
+   - MEV & Griefing Resistance Tests: Verify that copying another hunter's `commitHash` fails at reveal, that a Claimant
+     submitting a dummy commit cannot block a valid Hunter's concurrent commit, and that expired unrevealed commits
+     forfeit their anti-griefing deposit.
+   - Timelock & State Transition Tests: Prove no state transition can exit `FALSIFIED` or `WITHDRAWN`, and that
+     `UNBONDING` halts SCD accrual immediately while keeping 100% of principal slashable until the exact final second.
+2. Static Analysis & Symbolic Execution:
+   - Run Slither, Mythril, and Echidna/Halmos invariant campaigns targeting reentrancy, integer overflow/underflow in
+     SCD integration (`principal * deltaTime`), and unchecked low-level calls to untrusted `IFalsifier` contracts
+     (enforce bounded gas or revert-safe handling where needed so a malicious verifier cannot brick `finalizeUnbond` or
+     grief other bonds).
+3. Deterministic Deployment & Immutability Proof:
+   - Deploy via `CREATE2` on target L2s (e.g., Arbitrum One and Base) for identical canonical addresses.
+   - Verify full source on Sourcify and Blockscout, and publish a reproducible verification script confirming zero
+     proxy slots, zero owner storage, and exact bytecode match with the audited commit.
+
+### Immediate Next Step for Claude
+
+Start by designing the complete Solidity architecture for `PopperRegistry.sol` (resolving the Singleton vs. EIP-1167
+per-bond escrow trade-off), `IFalsifier.sol`, and the first two zero-dependency Phase-1 verifiers
+(`CanaryPreimageFalsifier.sol` and `SignedContradictionFalsifier.sol`), accompanied by a Foundry invariant test plan
+covering every threat vector in Section 5.
+

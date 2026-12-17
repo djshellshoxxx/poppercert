@@ -1,9 +1,15 @@
 node_modules/
 out/
 cache/
+out-realvault/
+cache-realvault/
+out-extensions/
+cache-extensions/
+.worktrees/
 broadcast/
 .env
 *.log
 coverage/
 lcov.info
 .DS_Store
+.claude/

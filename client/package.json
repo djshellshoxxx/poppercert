@@ -1,0 +1,10 @@
+{
+  "name": "popper-client",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Static, zero-dependency, read-only client for the Popper registry. No build step; this file only marks the .js files as ES modules for node --test.",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
+}

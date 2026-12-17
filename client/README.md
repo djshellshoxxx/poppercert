@@ -1,0 +1,502 @@
+# Popper registry client
+
+A static, read-only browser client for the Popper registry (Standing Falsification Bonds). Plain ES modules, one
+HTML page, one CSS file. **No build step, no bundler, no npm or CDN dependency, no backend.** The only network
+traffic is JSON-RPC reads to the URLs you type in, plus one same-origin fetch of `tiers.json`.
+
+The client **never sends a transaction** and has no wallet code. The "How to hunt" panel computes the blinded proof
+digest and the commitment hash **locally** (your proof and salt are never sent to an RPC) and prints `cast send`
+commands; you sign with your own tools. It never reads event logs and never follows or
+renders a bond's `uri` (that field exists only in the `BondMetadata` event, not in storage); `specHash` is displayed
+as one more field and bonds are never grouped by it.
+
+## Run it
+
+Any static host works (`python3 -m http.server`, GitHub Pages, an IPFS gateway, nginx, Tor onion service).
+
+```sh
+python3 -m http.server 8080 --directory client
+# open http://localhost:8080/
+```
+
+It cannot run from `file://` (browsers block ES modules there); the page says so and tells you what to do.
+
+## Point it at a deployment
+
+Fill in the form and press **Connect and save**:
+
+| Field | Meaning |
+|---|---|
+| JSON-RPC URL | `https://...` (or `http://localhost:...` / `http://127.0.0.1:...` for a local node) |
+| Second JSON-RPC URL | optional, but **required for a green verdict**: an independent provider (see "Two RPC endpoints") |
+| Registry address | the `PopperRegistry` deployment. A mixed-case address must carry a valid EIP-55 checksum or it is rejected (the error never prints a "corrected" address: the checksum of mistyped digits is a valid checksum for the wrong address) |
+| Expected chain ID | the RPC must report exactly this chain; a mismatch shows a red banner and loads nothing |
+
+Settings are kept in `localStorage` only. If the browser blocks storage (a `SecurityError` on merely touching
+`localStorage` is common with blocked site data or sandboxed frames) the client falls back to memory for this tab and
+says so; it never fails to start because of it.
+
+You can also pass settings in the URL, for example
+`index.html?rpc=https://rpc.example&rpc2=https://other.example&registry=0x...&chain=8453#/bond/3`. Settings that
+arrive via a URL are used for that visit but are **never saved automatically** (a crafted link must not poison your
+saved settings) and **never silently pre-filled**: each value taken from a link is marked "from link, not yet saved"
+until you press **Connect and save**. The page always shows which RPC hosts, registry and chain are in use. RPC URLs
+are displayed as origin only (`https://host/...`): provider URLs routinely carry the API key in the path or query, so
+those are never shown anywhere on the page or in the badge.
+
+**RPCs that arrive in a link cap the verdict at amber.** Whoever wrote a link chose its RPC endpoints; two attacker-run
+endpoints that return identical fabricated data would otherwise look like "2 independent RPC endpoints agree". An RPC
+is *trusted* only when you saved it (it is one of the URLs in your saved settings, compared as a whole URL) or when it
+is allow-listed in `tiers.json` `rpcs[]`. Anything else shows `RPCs come from the link: not verified by you; save them
+or add them to tiers.json rpcs[] to trust` and the verdict can be at most amber. Press **Connect and save** to make the
+endpoints yours (the same view is then green); they are never saved for you, and your saved settings do not vouch for
+other RPCs that arrive in a link.
+
+Views: bond list (`#/`, 10 per page, loaded lazily per page), bond detail (`#/bond/<id>`, every field of the 22-field
+`Bond` struct, `claimParams` as inert hex plus a decoded form for the four Phase-1 verifiers), How to hunt
+(`#/hunt`).
+
+### Two RPC endpoints (why a single one is never green)
+
+A hostile or buggy RPC can answer a perfectly clean-looking view of a known registry. Against one endpoint nothing in
+the browser can detect that, so the connection verdict is **amber "single source"** with one endpoint. With two:
+
+1. both heads are probed; if they differ by more than 12 blocks the verdict is red (one is stale or lying);
+2. both are pinned to the **same block** (the lower head). An endpoint must return exactly the block number that was
+   asked for (anything else, for example "number 0x3, no hash" for a request for block 5, is red); block **numbers**,
+   block **hashes** and timestamps are compared, and a block hash is required from **both** endpoints (a missing hash
+   is amber "not fully cross-checked" at best, never green);
+3. registry-level data is cross-checked **at connect time**, so it also covers `#/hunt`, where no bond page is ever
+   loaded: chain id, registry runtime code, `bondCount`, `COMMIT_MATURITY`, `REVEAL_WINDOW`, `FEE_SINK`,
+   `MIN_COMMIT_DEPOSIT`, `MAX_COMMIT_DEPOSIT`, `SLASH_FEE_BPS`, `YIELD_FEE_BPS`, `MAX_TRANCHE_BPS` and the full
+   bond-state hash of the **last bond** (if there is one).
+   Any difference is red. **Only an answer can be a lie**: a read that *failed* with a transport or RPC error on either
+   endpoint (timeout, HTTP error, malformed envelope, a node-side error such as "rate limited" or "header not found";
+   everything except an EVM revert) says nothing about the chain, so that value is amber "could not cross-check ...
+   retry", never red. This covers the registry code fetch, each registry constant, and every read of the last bond (the
+   bond struct, `survivalCapitalSeconds`, `slashableAssets`, `isChallenged`, the verifier and vault code fetches, the
+   vault's `asset()` and the token's `decimals()` / `symbol()`). An answer that differs is still red, a revert on one
+   endpoint against a value on the other included, and a part that could not be read never hides a difference in a part
+   that was compared. The status line says what was compared: "headers, registry code and registry constants agree, and
+   so does the last bond (#N); bond data is checked per bond when opened" (the last bond is not claimed when part of it
+   could not be read). Per bond, when you open it, the two bond-state hashes must still be identical (point 4);
+4. every other bond is fetched from both when it is opened and compared by a keccak "bond-state hash" over all
+   decoded fields, vault values, code hashes and token info; any difference is red `SOURCES DISAGREE` and **nothing
+   from either endpoint is shown**. The comparison is per part (bond struct, survival capital, slashable assets,
+   challenged flag, verifier code, vault code, token info, claim check). A part that **differs** is red; a part one
+   endpoint merely **failed to read** (timeout, HTTP error, node-side error, anything except an EVM revert) is amber
+   `NOT CROSS-CHECKED` with the parts named, is **not cached**, and is read again the next time the bond (or the list
+   page) is loaded. A transient failure can never turn a real disagreement green: parts that were read on both
+   endpoints are still compared and a difference in them is red regardless of what failed elsewhere;
+5. if the second endpoint merely fails, the client degrades to amber single source and says why;
+6. `bondCount()` that could not be read because of a transport or RPC error is amber `BOND COUNT UNAVAILABLE ... retry`
+   (beside the amber verdict, never a red banner). Red `NOT A REGISTRY` is reserved for a definitive answer: the
+   address has code but `bondCount()` reverted, so it is not (this) registry. The code fetch and the count are separate
+   reads and a failure of the first is `CODE UNAVAILABLE`, not `NO CODE`.
+
+Put the two endpoints on different providers (or your own node plus one provider). Two URLs on the same host are
+flagged: that is one source, not two.
+
+### Connection verdict
+
+The status box starts with `CONNECTION: GREEN | AMBER | RED`. Green only when **all** of: two agreeing endpoints on
+different hosts with nothing missing from the cross-check, **both endpoints saved by you or allow-listed in
+`tiers.json` `rpcs[]`** (never merely taken from a link), a registry recognised by a **pinned** `tiers.json` entry,
+block-pinned reads, data fresher than five minutes, no `rpcs[]` allow-list violation and no `tiers.json` warning. Everything else is amber or red, with the
+reasons listed in one fixed order (`CONNECTION_REASON_ORDER` in `js/sources.js`): chain mismatch; the registry (code
+unavailable, no code, or not recognised); whether the two endpoints agree (disagree, partly cross-checked, or single
+source); RPCs that came from a link; same host; RPC not on the `rpcs[]` allow-list; not pinned to a block; data age;
+`tiers.json` problem. That is the order of the banners, not an order of severity. The one-line **headline** next to
+`CONNECTION: RED` is the first *red* reason, so an amber reason that happens to be listed earlier (say "code unavailable")
+can never sit above the red one ("sources disagree") that makes the verdict red; for amber it is the first reason. The
+"Data as of" row shows block number, hash, timestamp and age; data older than five minutes is
+`STALE DATA` (amber), and a block time more than two minutes **ahead** of your clock is `AHEAD of your clock`
+(amber; either your clock is wrong or the chain's time is not real time, as on a local anvil that was time-warped).
+
+**The verdict ages while the page is open.** The page shows chain data pinned to one block and never updates by itself,
+so the verdict is **re-evaluated against your clock** (`js/status.js`) on a 15 second timer, whenever the tab becomes
+visible again (`visibilitychange`), and at the start of every route render (so navigating always re-checks). The status
+box is redrawn only when what it says changes (level, age level or reasons), otherwise only the age text is patched, so
+a screen reader is not read the same box every 15 seconds. When the data crosses five minutes the status turns amber
+`STALE DATA` and every list and bond page gets an amber banner "This view shows chain data as of block N (age). It
+does not update by itself: press Refresh from chain". The bond detail you are looking at stays consistent with the
+pinned block (nothing is refetched silently); **Refresh from chain** reconnects, re-pins and restores the verdict.
+Rendering the status stays a pure function of the connection state and `Date.now()`.
+
+### Embeddable badge
+
+`badge.html?rpc=...&rpc2=...&registry=0x...&chain=8453&bond=1` renders a short text badge plus a provenance line
+(`chain, registry, rpc host(s), block N, age`) and a link back to the bond in **this** client (a relative
+`index.html?...#/bond/N` link, never a hosted copy). It is deliberately conservative:
+
+* the only positive sentence is `registry: 0 admin keys (verifier/vault not covered)`. It appears only when the
+  registry code matches a **pinned** entry **and** the bond's verifier **and** its vault are both listed in
+  `tiers.json` **and** no warning or error flag of any kind is present **and** the connection verdict is green. It
+  never stands next to `TOKEN METADATA PROBLEM`, `VAULT VALUE UNKNOWN`, `DRAWDOWN`, `INSIDER-PROVABLE` and so on. It
+  says nothing about what the verifier or the vault will do;
+* the badge has **no severity table of its own**: `js/assess.js` exports `FLAGS`, the single table of every flag
+  (severity and badge wording), and both the full client and the badge read it. Every flag the client shows is written
+  into the badge text at the client's severity (red is `bad`, amber is `warn`, info is `ok`), including `CLAIM TARGET
+  CHANGED (bond can no longer be falsified)`, `CLAIM NOT DECODED` and `CLAIM NOT VALIDATED`; only `info` flags (audit
+  pending) are silent. The **chips** of the full client read the same table through the same function (`severityOf` in
+  `js/assess.js`; `views.js` has no severity literal for a flag chip, e.g. `CHALLENGED` is `info` in the page and in the
+  badge, and the 10% drawdown threshold lives in `assess.js` only). `test/badge.test.js` enumerates the table and scans
+  `assess.js` for flags that are not in it; `test/chips.test.js` renders the list and detail views and compares every
+  flag chip with the table and with the badge;
+* an unvetted vault (`UNVETTED VAULT`), a vault whose value cannot be read (`VAULT VALUE UNKNOWN`, red), token
+  metadata problems, missing or unreadable code, an unaudited verifier, a rejected claim, `INSIDER-PROVABLE` and
+  `FLIP-CONTESTABLE` verifiers and drawdowns are written into the text and never read as clean;
+* RPCs in the badge URL are chosen by whoever wrote the link: unless you saved them (the badge page shares your saved
+  settings) or `tiers.json` `rpcs[]` lists them, the badge is at most amber and says `RPC from link`;
+* for an unvetted vault the badge prints **no token symbol and no formatted amount**, only raw units and the short
+  asset address, because both come from the vault and the token;
+* one RPC endpoint is amber `single source`; stale data is amber; disagreeing endpoints are red and show nothing.
+
+## Trust model
+
+* The core contract has no admin, so the client's job is to tell you *which* contract and *which* verifier you are
+  looking at. For the registry, every bond's verifier and its vault, the client calls `eth_getCode`, computes
+  `keccak256` **itself** (`js/keccak.js`; it never trusts a hash from the RPC) and looks it up in `tiers.json`.
+* **`tiers.json` is non-authoritative.** It is hosted next to the page, so whoever hosts the page controls it. A tier
+  label is therefore never shown alone: the **on-chain verifier address and the locally computed codehash** are shown
+  beside every label, so you can check them against the verifier source yourself.
+* Registry: it is "known" only when `tiers.json` pins `chainId` **and** `address` **and** the codehash. An entry
+  without `chainId` or `address` is ignored (otherwise any deployment of the same bytecode would match, and a
+  registry's immutables, fee sink and deposit bounds, are part of that bytecode) with a visible warning on the page
+  and in the console. Unknown registry: red `UNKNOWN REGISTRY BYTECODE - NOT THE CANONICAL IMMUTABLE DEPLOYMENT`.
+* If the RPC did not return the code at all, the page says amber `CODE UNAVAILABLE ... retry` (the verdict headline
+  too, and no red banner); this is different from an address that genuinely has no code (red `NO CODE AT REGISTRY
+  ADDRESS`) and from code that no pinned entry matches (red `registry not recognised`).
+* Verifier code not in `tiers.json`: red `UNAUDITED VERIFIER - MAY BE UNFALSIFIABLE` (also red if there is no code at
+  the verifier address, or if the code hash differs from the `verifierCodehash` recorded in the bond).
+* The four Phase-1 verifiers are **hardcoded by runtime codehash** in the client (`js/phase1.js`, generated from the forge
+  build by `tools/verifier-codehashes.mjs --write` and verified by `--check`): their risk class (canary, keyCompromise and
+  signedRelease are INSIDER-PROVABLE, onChainInvariant is FLIP-CONTESTABLE) and their claim decoder / `validateClaim`
+  check come from that table, keyed by the codehash the client computed itself. `tiers.json` can only **add** information:
+  omitting `insiderProvable` / `flipContestable`, setting them to `false`, omitting or falsifying `claimKind`, or not
+  listing the verifier at all, never removes a chip, a flag or a claim check (an unlisted verifier is additionally red
+  `UNAUDITED VERIFIER`). For a verifier that is *not* one of the four (a fork you list yourself) the `claimKind` of its
+  entry still gives the default class and decoder (`RISK_DEFAULTS` in `js/tiers.js`), and the flags of the entry add to it.
+* Vault not in `tiers.json`: amber `UNVETTED VAULT`. The registry books `principalAssets` at the vault's own
+  `convertToAssets(shares received)`, so for a vault that lies the principal is **influenced by the claimant**; for an
+  unvetted vault the page says so, prints the asset address beside every amount (a token symbol is just a label chosen
+  by whoever deployed the token) and never trusts a symbol it has not allow-listed.
+* Token symbols are shown only if, after Unicode NFKC normalisation, they match `^[A-Za-z0-9._-]{1,12}$`; otherwise the
+  short asset address is shown and the raw answer appears only as an escaped, length-capped excerpt. The token is the
+  asset **pinned in the bond at creation** (`bond.asset`); a vault that now reports a different `asset()` is flagged.
+* **A verifier chip certifies code, never the claim.** Beside every chip the page prints "verifier code audited |
+  known (not audited); claim semantics NOT verified". A correct verifier can still be given a claim nobody can
+  falsify, or one that is false for reasons the verifier cannot see.
+* **What `tiers.json` can and cannot do.** The file is host-controlled. By design it can *reduce four warnings* by
+  listing what you vetted: listing a registry (pinned to chain, address and codehash) clears
+  `UNKNOWN_REGISTRY`; listing a verifier clears `UNAUDITED_VERIFIER`; `audited: true` clears
+  `VERIFIER_AUDIT_PENDING`; listing a vault clears `UNVETTED_VAULT`. That is what pinning is for, and it is why a tier
+  label is never shown without the on-chain address and the locally computed codehash. It can **never** remove the
+  hardcoded risk flags of the four Phase-1 verifiers (INSIDER-PROVABLE for canary, keyCompromise and signedRelease;
+  FLIP-CONTESTABLE for onChainInvariant) or their claim checks (`js/phase1.js`, keyed by the codehash the client computed
+  itself).
+* A `KNOWN` entry with `audited: false` is shown as KNOWN with "independent audit: pending", never as AUDITED.
+  Nothing in this repository is audited yet.
+* Other flags: live slashable value below principal (`DRAWDOWN`, amber, red from 10%), vault view reverting, token
+  `decimals()` / `symbol()` problems (amounts fall back to raw units; decimals above 77 are refused), `CHALLENGED`.
+* All error text that comes from the RPC or from a revert (revert strings, custom-error names) is passed through the
+  same sanitiser as every other external string: control and line-break characters, bidi and zero-width characters,
+  invisible fillers (Hangul, Braille blank), exotic spaces, combining marks and tag characters are removed or
+  escaped, and the result is cut by code point (never in the middle of a surrogate pair) to 120 characters.
+
+**What this does not protect against.** With one RPC, the RPC is trusted for *data*; with two, a lie has to be told
+identically by both. Two endpoints run by the same operator or behind the same backend still count as two. The
+bytecode check proves what the RPC *claims* is deployed. Use your own node for anything that matters.
+
+All times (days unbroken, unbonding countdown) use the **latest block's timestamp**, not your clock. All token
+amounts are `BigInt` with exact decimal string math; `Number` is never used for amounts.
+
+## Contract facts the pages state
+
+* Forfeited hunter deposits and the tranche (a share of a slash) are **burned** (credited to `0xdEaD`); there is no
+  tranche recipient and no admin who can redirect anything. The Bond struct has 22 fields, including `lastSkimAt` and
+  `asset`; `trancheRecipient` no longer exists.
+* A hunter commit must send exactly `commitDepositWei`. A reveal needs about 315,000 gas left at the verifier call
+  and a verifier that burns its whole 300,000 gas cap about 465,000 in total, so the panel says to set the gas limit
+  explicitly to **500,000** and the printed `cast` command carries `--gas-limit 500000` (one constant, `REVEAL_GAS` in
+  `js/views.js`, builds both the text and the command; an automatic estimate can fall short and the reveal then fails
+  with no state change).
+* `settle` needs `now > unbondReadyAt` **and** `now > holdUntil`, both strict: at exactly `unbondReadyAt` or at exactly
+  `holdUntil` it is **not** ready yet (`metrics.js` `settleReady`; `test/registry.test.js` pins the boundary at `==` and
+  at `+1`). A bond is slashable until its unbonding time T **and until `settle()` is actually called**: once T has
+  passed the bond is still falsifiable until someone settles it, and the page says "slashable until T and until
+  settle() is called", never "safe after T".
+* The commit hash is `keccak256(abi.encode(keccak256("POPPER/Commit/v1"), chainid, registry, bondId, hunter,
+  proofDigest, salt))` with `proofDigest = keccak256(salt ++ proof)` (the 32 salt bytes, then the raw proof bytes).
+  See "What the commit scheme stops, and what it does not" below.
+* Hunter addresses are bound into the commit hash. The hunt panel echoes the **checksummed** hunter address first and
+  warns in amber when the address you typed is all one case (no checksum, so a typo cannot be detected); a mixed-case
+  address with a bad EIP-55 checksum is rejected before any command is printed.
+
+## The hunt panel: what the commit scheme stops, and what it does not
+
+The panel computes `proofDigest = keccak256(salt ++ proof)` (the 32 salt bytes first, then the raw proof bytes) and
+`commitHash = keccak256(abi.encode(keccak256("POPPER/Commit/v1"), chainid, registry, bondId, hunter, proofDigest, salt))`
+in the page (`js/commit.js`, `proofDigestOf` and `commitHashLocal`), with the same formula as `commitHashOf` in the
+contract (known-answer vectors in `test/registry.test.js` were computed with `cast`). Everything up to the printed
+commands is local: **the proof and the salt are never sent to an RPC**, and the panel says so on the page.
+
+* **Stops**: *copied commitments* (the hunter address is inside the hash, so a commit made for another address can
+  never be revealed by you or for you) and *pre-commits by anyone who lacks the proof* (the digest cannot be computed
+  without the proof; this matters because for a canary claim `keccak256(proof)` is the public `claimParams` word, which
+  is why the digest is salted: `keccak256(salt ++ proof)`).
+* **Does not stop**: an **ordering authority** (block builder, sequencer, any node that sees your reveal before it is
+  included) can withhold your reveal for at least `COMMIT_MATURITY`, commit its own digest and reveal first. Reveal
+  through a private relay or private mempool where one is available, and promptly once maturity has passed. A verifier
+  that only reads state (`OnChainInvariantFalsifier`) can also be raced by any mature commit. The old sentence that the
+  salt means "a mempool observer cannot steal the proof" was not accurate and is gone.
+* **Cross-check button**: it asks the registry's `commitHashOf` about a **throwaway test vector** (a random salt and a
+  random proof, same chain, registry, bond and hunter), never about your real digest and salt: sending the real pair to
+  an RPC would let whoever reads its logs pre-commit under their own address and race your reveal. `commitHashOf` takes
+  a digest, so this checks exactly the same formula, registry address and chain id (`MATCH` or `MISMATCH`, and on a
+  mismatch the page says not to commit).
+* **Local commitment backup (JSON, SPEC 8.2)**: clicking **Download commitment backup (JSON)** triggers a purely local
+  `Blob` download (zero network traffic) containing the chain id, registry, bond id, hunter, `proofHex`, `salt`,
+  `proofDigest`, `commitHash`, and a `KEEP SECRET UNTIL REVEAL` warning.
+* **Check existing on-chain commit (SPEC 8.2)**: accepts only `hunter` and `commitHash` (never proof or salt), queries
+  `getCommit(hunter, commitHash)` across every active RPC endpoint (requiring two-endpoint agreement and rejecting
+  disagreements), classifies the exact contract phase (`NOT_FOUND`, `MATURING`, `REVEALABLE`, `REFUNDABLE`,
+  `FORFEITABLE`) against `PopperRegistry.revealAndFalsify` and `resolveCommit` boundaries, and prints the exact
+  `cast send ... "resolveCommit(uint256,address,bytes32)"` command whenever a commit is `REFUNDABLE` or `FORFEITABLE`.
+* **Forced-inclusion guidance (A11)**: L1 forced inclusion is safe for commits (hash only), unsafe for reveals (exposes
+  the proof in L1 calldata for the full forced-inclusion delay), and contract-wallet sender aliasing on forced paths is
+  unverified.
+* **Custom / unaudited verifier diagnostic**: prints a one-line read-only `cast call <verifier> "isFalsified(bytes,bytes)(bool)" ... --from <registry>` command to run against a **local fork** with a **dummy proof** only (never send a real proof to a third-party RPC; necessary-not-sufficient, since a hostile verifier can still branch on block state, gas, or specific proof bytes). The client itself never executes `isFalsified` against an RPC.
+
+### Bond detail economics & unbonding warnings (A10, A11, A12)
+
+* **Hunter net payout now (A10)**: for `ACTIVE` and `UNBONDING` bonds with a readable vault value, the detail page
+  computes exact floor arithmetic mirroring `PopperRegistry._slash` (`fee = live * SLASH_FEE_BPS / 10000`,
+  `tranche = live * trancheBps / 10000`, `hunter = live - fee - tranche`, rounding dust favouring the hunter), labelled
+  "before gas and vault exit haircut", with the sink-fee and burned-tranche breakdown. When `trancheBps > 0`, it notes
+  the deterrence trade-off (the burned tranche raises self-slash cost while lowering hunter net share and raising the
+  bond depth needed to offer hunters the same net payout).
+* **Unbonding proximity warning (`UNBONDING_SOON`, A11 / T13)**: raised as an amber flag (list chip, detail banner, and
+  embeddable badge, all driven by `assess.js` `FLAGS`) when an `UNBONDING` bond is not yet settle-ready and its
+  remaining time to `unbondReadyAt` is within the warning window (`24h` by default, or `forcedInclusionSeconds + 1h`
+  when the pinned registry entry in `tiers.json` sets `forcedInclusionSeconds`). Under D16, a commit delayed past
+  `unbondReadyAt` gets no holdback so `settle()` can run before a late commit lands.
+* **Unbonding-length tier note (A12)**: informational note on bond detail distinguishing short static-claim unbonding
+  periods (`< 30 days`) from extended periods (`>= 30 days`, recommended for dynamic or expensive-check claims).
+
+## The four Phase-1 verifiers
+
+The shipped `tiers.json` lists them with deterministic runtime codehashes computed from the forge `deployedBytecode`
+(they are stateless and have no immutables, so one codehash covers every deployment of the same compiled contract).
+None is audited. For each of them the client calls `validateClaim(claimParams)` on the verifier (an `eth_call`) and
+decodes the claim for display (the `claimKind` field of the `tiers.json` entry chooses the decoder):
+
+| Verifier | `claimKind` | `claimClass` | `needsPublicData` | Claim decoded | Risk |
+|---|---|---|---|---|---|
+| `CanaryPreimageFalsifier` | `canary` | `A` | `false` | hash | INSIDER-PROVABLE |
+| `KeyCompromiseFalsifier` | `keyCompromise` | `A` | `false` | key, tag | INSIDER-PROVABLE |
+| `SignedReleaseFalsifier` | `signedRelease` | `A` | `true` | release key, manifest root | INSIDER-PROVABLE |
+| `OnChainInvariantFalsifier` | `onChainInvariant` | `A` | `false` | target, target codehash, selector, op, bound | FLIP-CONTESTABLE (spot predicate) |
+
+**INSIDER-PROVABLE** means whoever holds the secret or key, including the claimant through a burner address, can
+falsify the bond; self-slashing costs the protocol fee and the burned tranche, so it is a commitment device with a
+public cost, not a market-priced guarantee. **FLIP-CONTESTABLE** (the on-chain invariant) is a current-block spot
+predicate: anyone who can move the target value for one block (flash loan, donation) can flip it, and it proves
+nothing about history. `validateClaim` reverting or returning false is shown as `REJECTED` (red): the bond may be
+impossible to falsify. For the invariant the client also compares the target's code today with the pinned codehash.
+
+Claim caveats the page prints beside the decoded claim (`claimCaveat` in `js/claims.js`): a **canary** preimage must be
+1..1024 bytes, so a longer secret can never be proven (hash a large file first and bond a hash-of-secret within 1024
+bytes); a **signedRelease** manifest has one leaf per `(nameHash, versionHash)`, so use a distinct `nameHash` per
+artifact and platform, and publish the manifest at the bond's `uri` (which only the creation event carries); an
+**onChainInvariant** target can be moved by whoever controls it (an owner-set gauge, an upgradeable proxy, a multisig
+oracle), which includes the claimant, and then the bond is insider-provable in practice (about a 10 minute
+self-slash). The client cannot know who controls the target, so it does **not** set `INSIDER-PROVABLE` for that
+verifier by itself; it prints the sentence under `FLIP-CONTESTABLE` and tells you to read who can move the value.
+
+The same four codehashes (with their claim kind, claim class, `needsPublicData`, and risk class) are also **hardcoded
+in the client**, in the generated `js/phase1.js`, so that nothing in the host-controlled `tiers.json` can take their
+flags or claim checks away (see the trust model). Regenerate or verify both after a contract change:
+
+```sh
+forge build
+node client/tools/verifier-codehashes.mjs --check    # exit 1 if tiers.json OR the hardcoded js/phase1.js differs from the build
+node client/tools/verifier-codehashes.mjs --write    # rewrite the four tiers.json entries (others untouched) and js/phase1.js
+```
+
+## Adding tiers
+
+Edit `tiers.json` and re-host the client. Keys starting with `_` are ignored. Schema (strictly validated; a broken
+file makes everything show as UNKNOWN):
+
+```json
+{
+  "version": 1,
+  "registries": [
+    { "name": "PopperRegistry v1 (Base)", "codehash": "0x<keccak256 of runtime code>", "chainId": 8453,
+      "address": "0x<deployment>", "source": "https://...", "audited": false, "forcedInclusionSeconds": 43200 }
+  ],
+  "verifiers": [
+    { "name": "CanaryPreimageFalsifier", "codehash": "0x...", "source": "...", "audited": false,
+      "tier": "free-text label", "insiderProvable": true, "flipContestable": false, "claimKind": "canary",
+      "claimClass": "A", "needsPublicData": false }
+  ],
+  "vaults": [
+    { "name": "Some ERC-4626 vault", "chainId": 8453, "address": "0x...", "source": "https://...", "audited": false }
+  ],
+  "rpcs": [
+    { "name": "my node", "origin": "https://rpc.example", "chainId": 8453 }
+  ]
+}
+```
+
+* `registries[]`: `chainId` and `address` are **required** (entries without them are ignored with a warning). Optional
+  `forcedInclusionSeconds` (positive integer, seconds) configures the chain's L1 forced-inclusion delay so
+  `UNBONDING_SOON` warns at `forcedInclusionSeconds + 3600s` (default `86400s` = 24h when omitted).
+* `verifiers[]`: `tier`, `insiderProvable`, `flipContestable`, `claimKind` (`canary`, `keyCompromise`,
+  `signedRelease`, `onChainInvariant`), `claimClass` (`A`, `B`, `C`, `D`) and `needsPublicData` (boolean) are optional.
+  The flags can only add to the hardcoded risk class and metadata of the four Phase-1 codehashes (their `claimKind` is
+  not even consulted) or, for any other verifier, of its `claimKind`.
+* `vaults[]` match by `(chainId, address)`.
+* `rpcs[]` is an optional allow-list of RPC **origins**. An RPC on it counts as trusted for a green verdict even when it
+  arrives in a link (the file's host vouches for it, exactly as for the pinned registry). When it is non-empty, any RPC
+  not on it is shown amber (and the verdict cannot be green), saved or not. Empty means "no restriction", but RPCs that
+  you did not save are then still amber ("RPCs come from the link").
+* Addresses follow EIP-55: a mixed-case address with a wrong checksum is a `tiers.json` error.
+
+### Pin your registry (what a deployer does)
+
+There is no canonical registry deployment in this repository: a registry's runtime code embeds its constructor
+immutables (fee sink, commit-deposit bounds), so every deployment has its own codehash, and the entry must pin the
+chain and the address too. After you have deployed **and audited** the registry:
+
+```sh
+node client/tools/pin-registry.mjs \
+  --rpc  https://your-first-endpoint.example \
+  --rpc2 https://an-independent-endpoint.example \
+  --registry 0xYourRegistry --chain 8453 \
+  --name "PopperRegistry v1 (Base)" --source https://link-to-the-audited-source
+```
+
+The tool uses the client's own `RpcClient`, `RegistryReader` and `keccak256`. It reads `eth_chainId` and the runtime
+code from both endpoints at the same block, refuses an address with no code, a chain that differs from `--chain`, or
+endpoints that disagree, and prints one JSON entry pinned to `chainId` + `address` + `codehash`:
+
+```json
+{ "name": "PopperRegistry v1 (Base)", "codehash": "0x...", "chainId": 8453, "address": "0xYourRegistry",
+  "source": "https://link-to-the-audited-source", "audited": false }
+```
+
+Paste it into the `registries` array of `client/tiers.json`, set `audited` only if it is true, and re-host. A
+single `--rpc` works but prints a warning: cross-check with
+`cast keccak $(cast code <registry> --rpc-url <your own node>)`. Add the vaults you have vetted to `vaults[]` the same
+way (`chainId`, `address`). Because `tiers.json` is part of the hosted content, changing a trust list changes the IPFS
+CID.
+
+## Host it
+
+* **GitHub Pages**: publish the contents of `client/` (or set the Pages source folder). No build.
+* **IPFS**: `ipfs add -r client` (or any pinning service) and open it through a gateway or your own node. Pin the
+  CID you audited; `tiers.json` is part of the content, so changing a trust list changes the CID. **Use a subdomain
+  gateway (`<cid>.ipfs.<gateway>`) or your own origin, not a path gateway (`<gateway>/ipfs/<cid>`):** all CIDs on a
+  path gateway share one origin and therefore one `localStorage`, so another page on the same gateway could read or
+  overwrite your saved settings (RPC URLs, registry, chain). Per-CID subdomain origins keep them separate.
+* **Tor / onion service**: serve the folder with any static server behind an onion service. The CSP allows
+  `https:` and `http://localhost`/`127.0.0.1` for RPC; point it at an RPC reachable from your Tor browser.
+* The page sets a strict Content-Security-Policy via `<meta>`: `default-src 'none'; script-src 'self';
+  style-src 'self'; connect-src 'self' https: http://localhost:* http://127.0.0.1:*; img-src 'self' data:;
+  base-uri 'none'; form-action 'none'`. `'self'` in `connect-src` is only for `tiers.json`. If you can set real
+  HTTP headers, add `frame-ancestors` and `X-Content-Type-Options: nosniff` as well (a meta tag cannot carry
+  `frame-ancestors`, so the page cannot forbid framing itself).
+* **If the page is framed** (`window.top !== window.self`; the check fails closed), the client treats the frame as
+  hostile: it does not save settings (the button says "Connect (not saved: this page is framed)"), does not read saved
+  settings, never shows the "saved by you" trust styling, shows a red `FRAMED` banner and an amber `FRAMED` flag. A
+  framing page cannot make its chosen RPCs look like yours. Open the client in its own tab.
+* Badges link to the local client by a relative URL. Do not host a copy at a "convenient" public URL and point badges
+  at it: the badge is only as trustworthy as the `tiers.json` of the client it links to.
+
+## Layout
+
+```
+index.html, badge.html        pages (CSP meta, no inline script or style)
+css/app.css                   light/dark via prefers-color-scheme
+tiers.json                    trust lists: Phase-1 verifiers shipped, registries / vaults / rpcs empty
+js/keccak.js                  pure-JS Keccak-256 (0x01 padding, not NIST SHA3)
+js/abi.js                     generic ABI encoder/decoder driven by ABI JSON; hostile-input safe; describeRevert
+js/registry-abi.js            GENERATED subset of the ABI (tools/gen-abi.mjs)
+js/rpc.js                     fetch JSON-RPC: timeout, size cap, shape and hex validation, batch with fallback
+js/registry.js                read-only registry access, local code hashing, token metadata, validateClaim
+js/sources.js                 two-endpoint cross-check (headers, constants, last bond), bond-state hash, data age, connection verdict
+js/tiers.js, assess.js        trust lists (pinning, hardcoded risk classes, rpcs[], RPC trust), matching; assess.js FLAGS = the one severity table
+js/phase1.js                  GENERATED: the four Phase-1 verifier codehashes, hardcoded (tools/verifier-codehashes.mjs --write / --check)
+js/claims.js                  claimParams decoders for the four Phase-1 verifiers
+js/metrics.js, format.js      days unbroken / countdown / drawdown; exact BigInt formatting; sanitiser
+js/display.js                 RPC URL redaction, amounts that always name their asset
+js/commit.js                  local proofDigestOf / commitHashLocal (mirror the contract), throwaway cross-check vector, hunt input parsing
+js/dom.js, views.js, app.js   DOM builder (text nodes only), views, controller
+js/status.js                  re-evaluation of the connection verdict (15 s timer, visibilitychange, every route render); registry-read flags
+js/config.js, address.js, bytes.js   settings (blocked-storage safe, anti-framing), EIP-55 addresses, hex helpers
+js/badge.js                   badge page logic
+tools/gen-abi.mjs             regenerate js/registry-abi.js from out/ (forge build first)
+tools/phase1.mjs              the four Phase-1 verifiers and their runtime codehash from forge output
+tools/verifier-codehashes.mjs print / check / write the Phase-1 tiers.json entries and the hardcoded js/phase1.js
+tools/pin-registry.mjs        print the pinned registry entry for a deployment, from an RPC
+tools/capture-fixture.mjs     regenerate test/fixtures/getbond-anvil.json from a fresh anvil + the seed script
+e2e/e2e.mjs                   end-to-end run against anvil + headless Chromium (test only)
+test/                         node --test suites and fixtures
+```
+
+Regenerate the ABI subset after a contract change: `forge build && node client/tools/gen-abi.mjs`
+(`--check` fails if the committed file is stale; a test runs it when `out/` exists). Regenerate the golden `getBond`
+fixture the same way, from a real node, never by hand: `forge build && node client/tools/capture-fixture.mjs`.
+
+## Security notes
+
+Everything that comes from the chain or the RPC (token symbol, hex, addresses, errors) reaches the page through
+`textContent` / text nodes only. There is no `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`,
+`eval` or `new Function` anywhere; `test/security.test.js` greps for them, for inline script/style, for transaction
+RPC methods, for hosted-URL constants and for the CSP. Links built from external data are allowed only for `https:`
+and `ipfs:` and get `rel="noopener noreferrer nofollow"`; nothing from the chain currently becomes a link, and the
+only other links are relative links into this client. Rendering is race-safe: every route render takes a token and
+builds into a detached node, so a slow earlier render can never overwrite a newer view.
+
+## Tests
+
+```sh
+cd client && npm test                      # = node --test test/*.test.js ; zero dependencies
+node --test client/test/*.test.js          # the same, from the repository root
+```
+
+Four tests compare the committed generated files and `tiers.json` with the forge build (`gen-abi`, `phase1-table`,
+`phase1-tiers`): they **skip** with "run forge build first" when `out/` is missing, so a fresh checkout still passes.
+Set `CI_REQUIRE_BUILD=1` in any job that runs after `forge build` and a missing `out/` makes them **fail** instead of
+skipping, so the drift checks cannot be silently skipped where they must run.
+
+**Node 22: pass a glob (or `npm test`), not a directory.** `node --test test/` makes Node 22 try to load `test` as a
+module and fail; the shell (or a quoted glob) must expand to the files. Node 20+ is required.
+
+End to end (needs Foundry, Python 3 and Playwright with Chromium, resolvable by `require('playwright')`, e.g. through
+`NODE_PATH`; starts and stops its own anvil and servers):
+
+```sh
+forge build
+node client/e2e/e2e.mjs [screenshot.png]
+```
+
+The run covers: two agreeing endpoints (green) vs one (amber) vs a lying endpoint (red), RPCs from a link (amber until
+saved, then green), a wrong block number and lying registry constants on `#/hunt`, the Phase-1 bonds with their
+decoded claims and `validateClaim` results, unvetted vaults, a hostile token symbol, unpinned and unknown registries,
+`CODE UNAVAILABLE`, the badge's claim and token flags, a `tiers.json` without risk flags, blocked `localStorage`,
+link-prefilled settings, rapid navigation, stale and future block times and the hunt panel's address checks, a red
+headline above an amber reason, transient per-call RPC errors during the connect-time cross-check (amber, never red), flag
+chip levels, and a `tiers.json` that omits, falsifies or drops the Phase-1 flags and claim kinds. It also checks that
+the hunt panel's commit hash equals `cast call commitHashOf` for the digest `cast keccak` computes from the salt and
+proof, that the real salt, digest and proof never reach an RPC, that the verdict turns amber `STALE DATA` by itself
+when the clock moves two hours (timer, `visibilitychange` and route change, each on its own) and that **Refresh from
+chain** restores it, and that a framed page saves nothing and shows no "saved by you".
+
+`script/SeedLocal.s.sol` seeds the local anvil used by the e2e run: eleven bonds, including one of each Phase-1 verifier
+against a mock vault, the theater verifier and the hostile-vault bonds. It is for local testing only and refuses to run
+on any chain other than 31337. Every registry call in it carries an explicit gas limit, because the registry refuses to
+call a vault unless the caller supplied enough gas for the vault's full cap and forge's script gas estimates are far
+below that floor.
