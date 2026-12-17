@@ -92,15 +92,17 @@ Run these on a testnet or fork of the exact target chain first.
 ## 5. Economic parameters
 
 - [ ] **Commit-deposit bounds in native-token wei.** The deposit is the chain's native token (D6). `MIN_COMMIT_DEPOSIT`
-  and `MAX_COMMIT_DEPOSIT` are immutable and per chain; set them for that chain's token and price.
-- [ ] **`FEE_SINK`** (Q3): verify the address twice and out of band; it is immutable. If it is a contract, it must be
-  able to hold the vault share tokens that `sweepFees` pushes to it, and to call `withdrawEth` itself if it ever acts
-  as a hunter (ETH credits are pulled by the credit holder). Run `sweepFees` and, if relevant, `withdrawEth` against
-  it on a testnet. The deploy script needs `ALLOW_CONTRACT_SINK=1` for a contract sink. Counsel decides the legal
-  side.
-- [ ] **Skim constants** (`MAX_SKIM_ELAPSED`, `MAX_YIELD_BPS_PER_YEAR`): the owner decision in design section 12, Q12,
-  made before deployment, with the vault's manipulation resistance in mind (D21, T8).
-- [ ] **Tranche cap and unbonding floor** (Q5, Q6) confirmed.
+  and `MAX_COMMIT_DEPOSIT` are immutable and per chain. Planned Base (OP Stack) v1 defaults: `0.005 ether` min,
+  `1 ether` max (Q1).
+- [ ] **`FEE_SINK`** (Q3, pre-mainnet gate — no real address hardcoded in-repo): deploy a dedicated Gnosis Safe
+  multisig (or minimal immutable splitter to Safe multisigs) on the target chain, verify the address twice and out of
+  band (it is immutable), and pass it via `FEE_SINK` with `ALLOW_CONTRACT_SINK=1`. Confirm it can hold vault share
+  tokens pushed by `sweepFees` (and pull `withdrawEth` if ever acting as a hunter) on Base Sepolia first. Complete
+  legal counsel review (SPEC §5.8) before mainnet fee routing.
+- [ ] **Skim constants** (`MAX_SKIM_ELAPSED = 90 days`, `MAX_YIELD_BPS_PER_YEAR = 10_000`): confirmed by owner (Q12)
+  for blue-chip, non-manipulable ERC-4626 vaults (D21, T8).
+- [ ] **Tranche cap and unbonding floor** (`MAX_TRANCHE_BPS = 1500`, `MIN_UNBONDING = 14 days`): confirmed by owner
+  (Q5, Q6).
 
 ## 6. Deployment and pinning
 

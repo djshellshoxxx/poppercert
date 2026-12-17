@@ -180,11 +180,14 @@ flowchart LR
 
 **Zero privileged / admin / owner / governance / pauser functions exist anywhere in `src/` or `extensions/`.**
 
-## 7. Open Pre-Deployment Owner Decisions
+## 7. Locked Owner Decisions & Remaining Pre-Mainnet Gates
 
-See `docs/superpowers/specs/2026-12-16-popper-core-design.md` section 12 for the full list (Q1–Q12), notably:
-- **Q1:** Target chain(s) and `REVEAL_WINDOW` sizing vs live forced-inclusion delay `F`.
-- **Q2:** Phase-2 ZK verifier support under `VERIFIER_GAS = 300_000` (local Shanghai benchmarks confirm >25% headroom for 4-pair BN254 Groth16 with 1–5 public inputs; verify target-L2 precompile gas).
-- **Q3:** Immutable `FEE_SINK` address (plain address vs splitter) and legal/counsel review (SPEC §5.8).
-- **Q5 / Q6 / Q12:** Confirm `MAX_TRANCHE_BPS` (1500), `MIN_UNBONDING` (14d), and skim rate-cap constants (`MAX_SKIM_ELAPSED = 90d`, `MAX_YIELD_BPS_PER_YEAR = 10000`).
-- **Release Gates (§11b):** Two independent human audits of final bytecode, >= 10^6 invariant runs on final revision, public testnet bounty, and per-chain execution of `docs/deployment-checklist.md`.
+See `docs/superpowers/specs/2026-12-16-popper-core-design.md` section 12 for full rationale (locked 2026-12-17):
+- **Q1 (Target chain & bounds — DECIDED):** Primary v1 launch on **Base (OP Stack)** (`REVEAL_WINDOW = 24 hours`, `MIN_COMMIT_DEPOSIT = 0.005 ether`, `MAX_COMMIT_DEPOSIT = 1 ether`); Arbitrum deferred to a separate `48 hours` deployment after live `SequencerInbox` check.
+- **Q2 (`VERIFIER_GAS` — DECIDED):** Keep `300_000`; Phase-2 ZK verifiers use compact 32-byte `claimParams`, with target-L2 precompile gas (`0x01`/`0x06`/`0x07`/`0x08`) checked pre-deploy.
+- **Q3 (`FEE_SINK` & legal counsel — DEFERRED TO PRE-MAINNET):** Planned Gnosis Safe multisig (or immutable splitter to Safes) passed at deploy time via `FEE_SINK` env var (`ALLOW_CONTRACT_SINK=1`); no real ETH address committed in-repo. Final multisig address and legal counsel review (SPEC §5.8) are pre-mainnet gates, not blockers for code freeze, testnet soak, or external audits.
+- **D1 / Q4 / Q5 / Q6 / Q7 / Q8 / Q10 / Q12 — DECIDED:** Single-claimant core; insider-provable framing accepted; keep `MAX_TRANCHE_BPS = 1500`, `MIN_UNBONDING = 14d`, `MAX_SKIM_ELAPSED = 90d`, `MAX_YIELD_BPS_PER_YEAR = 10000`; physical goods out of v1; `extensions/` as MIT public-good reference wrappers; `docs/SPEC.md` preserved as historical brief.
+- **Audit Scope (DECIDED):**
+  - **Wave 1:** `src/` (1,212 LOC) + `extensions/PopperTrustGate.sol` (184 LOC) + `script/Deploy.s.sol` + `tools/verify-deployment.mjs` + `client/`.
+  - **Wave 2:** `extensions/HuntPool.sol` + `extensions/HuntCommitEscrow.sol` (507 LOC) before promoting side-bounty pools for real value.
+- **Remaining Pre-Mainnet Gates (§11b):** Two independent human audits of final bytecode, `>= 10^6` invariant runs per property on the audit-freeze commit, public testnet soak + bounty (Base Sepolia), dogfood solvency bond, per-chain execution of `docs/deployment-checklist.md`, and Q3 multisig + legal counsel sign-off.
