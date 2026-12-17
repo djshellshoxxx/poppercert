@@ -1,6 +1,6 @@
 // e2e.mjs - end-to-end run of the real client against a local anvil node (TEST ONLY). Not part of `node --test`.
 //
-//   export PATH=/root/.foundry/bin:$PATH; forge build; node client/e2e/e2e.mjs [screenshot.png]
+//   export PATH="$HOME/.foundry/bin:$PATH"; forge build; node client/e2e/e2e.mjs [screenshot.png]
 //
 // Starts anvil, seeds it with script/SeedLocal.s.sol, serves temporary copies of client/ (trusted tiers for this
 // deployment, the shipped tiers, an unpinned-registry tiers), drives headless Chromium through the UI, and kills every
@@ -32,7 +32,7 @@ const require = createRequire(import.meta.url);
 const { chromium } = require('playwright');
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '..', '..');
-const SHOT = process.argv[2] || '/tmp/claude-0/s/088334262647/scratchpad/client-e2e.png';
+const SHOT = process.argv[2] || join(tmpdir(), 'popper-client-e2e.png');
 
 const FEE_SINK_SEL = selector(REGISTRY_ABI.find((f) => f.name === 'FEE_SINK'));
 const COMMIT_HASH_OF_SEL = selector(REGISTRY_ABI.find((f) => f.name === 'commitHashOf'));

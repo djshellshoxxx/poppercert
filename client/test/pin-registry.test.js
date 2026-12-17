@@ -51,3 +51,87 @@ test('parseArgs: known flags only, every flag needs a value', () => {
   assert.throws(() => parseArgs(['--rpc']), /missing value/);
   assert.throws(() => parseArgs(['rpc', 'x']), /unknown argument/);
 });
+
+test('readRegistryCode: rejects head skew > MAX_BLOCK_SKEW and pins to lower head within skew', async () => {
+  let n = 0;
+  await assert.rejects(
+    readRegistryCode(['https://a.example', 'https://b.example'], REG, () => fakeNode({ registryCode: CODE, latest: n++ ? 100n : 10n })),
+    /disagree about the chain head/,
+  );
+  n = 0;
+  const r = await readRegistryCode(['https://a.example', 'https://b.example'], REG, () => fakeNode({ registryCode: CODE, latest: n++ ? 17n : 5n }));
+  assert.equal(r.block, 5n);
+  assert.deepEqual(r.warnings, []);
+});
+
+test('readRegistryCode: block.hash and block.timestamp agreement; missing block hash emits warning', async () => {
+  let n = 0;
+  await assert.rejects(
+    readRegistryCode(['https://a.example', 'https://b.example'], REG, () => fakeNode({
+      registryCode: CODE,
+      hashOf: n++ ? () => '0x' + '22'.repeat(32) : () => '0x' + '11'.repeat(32),
+    })),
+    /different block hashes/,
+  );
+  n = 0;
+  await assert.rejects(
+    readRegistryCode(['https://a.example', 'https://b.example'], REG, () => fakeNode({
+      registryCode: CODE,
+      timestamp: n++ ? 999999 : 888888,
+    })),
+    /different block timestamps/,
+  );
+  // Missing block hash on one endpoint warns instead of failing
+  n = 0;
+  const r = await readRegistryCode(['https://a.example', 'https://b.example'], REG, () => fakeNode({
+    registryCode: CODE,
+    blockOf: n++
+      ? (num) => ({ number: '0x' + num.toString(16), timestamp: '0x100' })
+      : (num) => ({ number: '0x' + num.toString(16), hash: '0x' + '11'.repeat(32), timestamp: '0x100' }),
+  }));
+  assert.equal(r.blockHash, null);
+  assert.ok(r.warnings.some((w) => /no block hash/.test(w)));
+});
+
+test('readRegistryCode: requires bondCount() and FEE_SINK() to respond cleanly and agree across endpoints', async () => {
+  // Non-registry contract where bondCount() or FEE_SINK() reverts or fails
+  await assert.rejects(readRegistryCode(['https://a.example'], REG, mk({ revertCalls: ['bondCount'] })), /bondCount\(\)/);
+  await assert.rejects(readRegistryCode(['https://a.example'], REG, mk({ failCalls: ['bondCount'] })), /upstream timeout/);
+  await assert.rejects(readRegistryCode(['https://a.example'], REG, mk({ revertCalls: ['FEE_SINK'] })), /FEE_SINK\(\)/);
+  await assert.rejects(readRegistryCode(['https://a.example'], REG, mk({ failCalls: ['FEE_SINK'] })), /FEE_SINK\(\)/);
+  await assert.rejects(readRegistryCode(['https://a.example'], REG, mk({ consts: { feeSink: 0 } })), /FEE_SINK\(\)/);
+  // Disagreement across endpoints on bondCount() or FEE_SINK()
+  let n = 0;
+  await assert.rejects(
+    readRegistryCode(['https://a.example', 'https://b.example'], REG, () => fakeNode({ registryCode: CODE, consts: { bondCount: n++ ? 2 : 1 } })),
+    /disagree on bondCount\(\)/,
+  );
+  n = 0;
+  await assert.rejects(
+    readRegistryCode(['https://a.example', 'https://b.example'], REG, () => fakeNode({ registryCode: CODE, consts: { feeSink: n++ ? 8 : 7 } })),
+    /disagree on FEE_SINK\(\)/,
+  );
+});
+
+test('chainId > Number.MAX_SAFE_INTEGER is explicitly rejected in readRegistryCode and buildRegistryEntry', async () => {
+  const tooBig = BigInt(Number.MAX_SAFE_INTEGER) + 1n;
+  await assert.rejects(
+    readRegistryCode(['https://a.example'], REG, mk({ chainIdHex: '0x' + tooBig.toString(16) })),
+    /MAX_SAFE_INTEGER/,
+  );
+  assert.throws(
+    () => buildRegistryEntry({ chainId: tooBig, address: REG, codehash: '0x' + '11'.repeat(32) }),
+    /MAX_SAFE_INTEGER/,
+  );
+  assert.throws(
+    () => buildRegistryEntry({ chainId: 0n, address: REG, codehash: '0x' + '11'.repeat(32) }),
+    /MAX_SAFE_INTEGER/,
+  );
+});
+
+test('readRegistryCode: warns when --rpc and --rpc2 share the same hostKey', async () => {
+  const r = await readRegistryCode(['https://same.example/key1', 'https://SAME.EXAMPLE/key2'], REG, mk({}));
+  assert.equal(r.sources, 2);
+  assert.ok(r.warnings.some((w) => /same host/.test(w)));
+});
+
