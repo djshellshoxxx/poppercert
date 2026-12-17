@@ -53,3 +53,11 @@ evm_version = "cancun"
 test = "test-realvault"
 out = "out-realvault"
 cache_path = "cache-realvault"
+
+# Isolated second-order wrapper/extension primitives (SPEC section 6, design G5/D1). Kept outside src/ so the
+# v1 core audit scope and deployed bytecode remain minimal and untouched.
+[profile.extensions]
+src = "extensions"
+test = "test-extensions"
+out = "out-extensions"
+cache_path = "cache-extensions"

@@ -3,6 +3,9 @@ out/
 cache/
 out-realvault/
 cache-realvault/
+out-extensions/
+cache-extensions/
+.worktrees/
 broadcast/
 .env
 *.log
