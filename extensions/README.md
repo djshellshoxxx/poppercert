@@ -84,3 +84,18 @@ Stateless, immutable, zero-admin, zero-storage `IFalsifier` (`4,764 B` runtime, 
 - **Commit-maturity balance-padding residual:** during `COMMIT_MATURITY` (10 min), a defender watching `ChallengeCommitted` can create a new liability outside the hunter's frozen proof (`createBond` on the same vault or `commitChallenge` on a dummy bond) at temporary capital-lockup cost, raising balance above the witness's sum; the verifier guarantees detection of catastrophic shortfalls exceeding the omitted tail plus defending liquidity.
 - **ETH-mode commit-deposit floor:** on a dogfood bond hosted by the *same* `PopperRegistry`, the hunter's revealing deposit sits in `registry.balance` during `isFalsified` and cannot be included in its own pre-committed `proof`, so an ETH shortfall must exceed `commitDepositWei` (use `MIN_COMMIT_DEPOSIT`). Share solvency has no such floor.
 - **Vault assumptions:** `vault.balanceOf(registry)` is capped at `BALANCE_CALL_GAS = 50_000` (ample for standard ERC-4626 vaults, fails closed on heavier custom chains) and assumes the pinned vault does not unilaterally rebase down or confiscate shares.
+
+---
+
+### 4. `CoUnderwritingPool.sol` — Actuarial Co-Underwriting Pool (SPEC §6, Design §12 D1)
+
+Immutable, zero-admin, pull-based senior/junior co-underwriting pool targeting a single `(REGISTRY, VAULT, SPONSOR, MIN_FIRST_LOSS, MAX_UNDERWRITER_ASSETS, FUNDING_DEADLINE, TERM_SECONDS, TRANCHE_BPS, UNBONDING_PERIOD, COMMIT_DEPOSIT_WEI)` (`14,503 B` runtime, `570 LOC`).
+
+A sponsor posts first-loss collateral (`>= MIN_FIRST_LOSS`) plus an upfront premium in `VAULT.asset()`, while permissionless co-underwriters supply senior capital up to `MAX_UNDERWRITER_ASSETS`. Once funded, the sponsor launches a single bond on `REGISTRY` backing `sponsorFirstLoss + totalUnderwritten`. On settlement (`WITHDRAWN`), co-underwriters receive senior-first shares up to `min(returnedShares, min(initialBondShares, mulDiv(initialBondShares, totalUnderwritten, totalBondedAssets, Ceil)))` plus their pro-rata share of any surplus shares (`returnedShares > initialBondShares`), and 100% of `premiumAssets` pro-rata; the sponsor absorbs drawdowns and yield skim first. If the bond is `FALSIFIED`, bond shares are 0 and co-underwriters still claim 100% of `premiumAssets` pro-rata. If the sponsor does not launch before `FUNDING_DEADLINE`, anyone may call `cancelFunding()` so all depositors pull exact refunds.
+
+#### Lifecycle & Threat-Model Notes (`CoUnderwritingPool`)
+
+- **Permissionless exit liveness:** `initiateUnbond()` is callable by `SPONSOR` anytime in `BONDED`, or by **anyone** once `block.timestamp >= launchedAt + TERM_SECONDS`. `finalize()` accepts both `BONDED` and `UNBONDING` pool states so externally settled or falsified bonds never strand funds.
+- **Role isolation & pull payments:** `claimUnderwriter(to)` and `claimSponsor(to)` are separate `nonReentrant` CEI pull functions, so a sponsor who also underwrites claims both roles independently. If `totalUnderwritten == 0` at finalization, `sponsorPremiumRefund` returns `premiumAssets` to the sponsor.
+- **Token hygiene:** exact balance-diff verification on `ASSET` transfers (`_safeTransferFromExact` / `_safeTransferExact`) and share pulls (`_pullSharesFromRegistry`). Fee-on-transfer and rebasing tokens are unsupported.
+- **Static analysis:** 0 High, 0 Medium Slither findings under `FOUNDRY_PROFILE=extensions` with zero exclusions (remaining findings are Low/Info only: `reentrancy-benign`, `timestamp`, `cyclomatic-complexity`, `naming-convention`).

@@ -20,14 +20,14 @@ Capital-Seconds*. There is no owner, proxy, pause switch, allowlist, oracle, gov
 | `src/PopperRegistry.sol` | the singleton registry (the only stateful contract in v1 core) |
 | `src/falsifiers/` | phase-1 verifiers: `CanaryPreimage`, `KeyCompromise`, `SignedRelease`, `OnChainInvariant` |
 | `src/libraries/` | `SafeCalls` (gas-bounded strict STATICCALL), `StrictSig`, `MerkleLib` |
-| `extensions/` | isolated second-order primitives (`PopperTrustGate`, `HuntPool`/`HuntCommitEscrow`, `RegistrySolvencyFalsifier`), outside `src/` v1 bytecode |
+| `extensions/` | isolated second-order primitives (`PopperTrustGate`, `HuntPool`/`HuntCommitEscrow`, `CoUnderwritingPool`, `RegistrySolvencyFalsifier`), outside `src/` v1 bytecode |
 | `test/` | unit, boundary, adversarial, fuzz, invariant, deploy, verifier gas benchmark, and stress suites |
 | `test-realvault/` | real OpenZeppelin 5.6.1 ERC-4626 compatibility suite (`FOUNDRY_PROFILE=realvault`, Cancun) |
-| `test-extensions/` | unit, adversarial, and fuzz suites for `extensions/` (`FOUNDRY_PROFILE=extensions`, Shanghai) |
+| `test-extensions/` | unit, adversarial, fuzz, and stress suites for `extensions/` (`FOUNDRY_PROFILE=extensions`, Shanghai) |
 | `script/Deploy.s.sol` | deploy with env-supplied operational values, dry-run first; `script/SeedLocal.s.sol` seeds a local anvil |
 | `tools/verify-deployment.mjs` | reproducible deployment and immutability verifier (exact bytecode, zero proxy slots, opcode scan, constants) |
 | `tools/watch-bonds.mjs` | zero-dependency read-only Hunter Watcher CLI (SPEC §7.3: streams bond events, A10 payouts, A11 `UNBONDING_SOON`, 2-RPC checks) |
-| `client/` | static, zero-backend, read-only browser client (no build step, no third-party code) |
+| `client/` | static, zero-backend, read-only browser client (no build step, no third-party code; deployed to GitHub Pages via `.github/workflows/pages.yml`) |
 | `docs/SPEC.md` | the original brief (cleaned; recovered remainder of section 7 and sections 8-9 appended) |
 | `docs/superpowers/specs/` | the design: decisions D1-D23, deviations V1-V15, normative accounting, release gates |
 | `docs/research/` | paraphrased reading notes on the papers behind the hardest risks (no copies of the papers) |
@@ -48,7 +48,7 @@ forge build --sizes                            # PopperRegistry must stay under 
 forge test                                     # default profile (unit, adversarial, fuzz, invariant, deploy, stress, benchmarks)
 FOUNDRY_PROFILE=ci forge test                  # deep fuzz/invariant campaign (what CI runs on main and nightly)
 FOUNDRY_PROFILE=realvault forge test           # real OpenZeppelin ERC-4626 compatibility suite (Cancun)
-FOUNDRY_PROFILE=extensions forge test          # isolated primitives (PopperTrustGate, HuntPool, RegistrySolvencyFalsifier)
+FOUNDRY_PROFILE=extensions forge test          # isolated primitives (PopperTrustGate, HuntPool, CoUnderwritingPool, RegistrySolvencyFalsifier)
 node --test tools/verify-deployment.test.mjs   # deployment/immutability verifier tests (uses local anvil)
 node --test tools/watch-bonds.test.mjs         # Hunter Watcher CLI tests (uses local anvil)
 (cd client && CI_REQUIRE_BUILD=1 node --test test/*.test.js)  # client unit & contract-drift tests, zero dependencies

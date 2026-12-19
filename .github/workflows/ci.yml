@@ -2,7 +2,7 @@ name: ci
 
 # Fast per-push gate on one Linux job. Deep fuzz/invariant campaigns and the real-vault compatibility suite run on
 # main, nightly, and on demand.
-# Only first-party actions (checkout, cache). Foundry is installed from a pinned release tarball and verified by sha256.
+# Only first-party actions (checkout, cache), pinned by full commit SHA. Foundry is installed from a pinned release tarball and verified by sha256.
 on:
   push:
     branches: [main]
@@ -39,12 +39,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 1
 
       - name: Cache npm and solc downloads (dependencies, not build output)
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.npm
@@ -53,7 +53,7 @@ jobs:
 
       - name: Cache Foundry binaries
         id: foundry-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.foundry/bin
           key: foundry-${{ env.FOUNDRY_VERSION }}-${{ env.FOUNDRY_SHA256 }}
@@ -111,7 +111,7 @@ jobs:
         run: |
           set -euo pipefail
           forge build --sizes | tee build-extensions.log
-          for c in PopperTrustGate HuntPool HuntCommitEscrow RegistrySolvencyFalsifier; do
+          for c in PopperTrustGate HuntPool HuntCommitEscrow RegistrySolvencyFalsifier CoUnderwritingPool; do
             size=$(grep -E "^\| ${c} " build-extensions.log | awk -F'|' '{gsub(/[ ,]/,"",$3); print $3}')
             echo "${c} runtime bytes: ${size}"
             test -n "$size" && [ "$size" -lt "$MAX_RUNTIME_BYTES" ]
@@ -150,12 +150,12 @@ jobs:
           - RegistryInvariantTest
           - RegistryThesisInvariantTest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 1
 
       - name: Cache npm, solc, and Foundry binaries
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.npm
@@ -188,12 +188,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 1
 
       - name: Cache npm, solc, and Foundry binaries
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.npm
@@ -242,7 +242,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 1
       # No forge here, so the 4 tests that need out/ skip in this job. The contracts job runs the same tests with

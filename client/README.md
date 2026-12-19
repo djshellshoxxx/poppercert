@@ -151,6 +151,7 @@ Rendering the status stays a pure function of the connection state and `Date.now
 * for an unvetted vault the badge prints **no token symbol and no formatted amount**, only raw units and the short
   asset address, because both come from the vault and the token;
 * one RPC endpoint is amber `single source`; stale data is amber; disagreeing endpoints are red and show nothing.
+* the bond detail view includes a collapsed **Embed verification badge** panel generating copyable relative path, HTML `<iframe>` embed, and Markdown link snippets (with `<your-static-mirror>` and placeholder public RPCs `https://rpc.example.org` / `https://rpc.example.net` — your saved/active RPC URLs are never embedded because provider URLs may contain API keys).
 
 ## Trust model
 

@@ -22,8 +22,8 @@
 | Scope Tier | Files | Purpose |
 |---|---|---|
 | **In-Scope Core (`src/`)** | `src/PopperRegistry.sol` (615 LOC)<br>`src/interfaces/IPopperRegistry.sol` (193 LOC)<br>`src/interfaces/IFalsifier.sol` (16 LOC)<br>`src/libraries/SafeCalls.sol` (51 LOC)<br>`src/libraries/StrictSig.sol` (29 LOC)<br>`src/libraries/MerkleLib.sol` (33 LOC)<br>`src/falsifiers/CanaryPreimageFalsifier.sol` (44 LOC)<br>`src/falsifiers/KeyCompromiseFalsifier.sol` (49 LOC)<br>`src/falsifiers/SignedReleaseFalsifier.sol` (81 LOC)<br>`src/falsifiers/OnChainInvariantFalsifier.sol` (101 LOC) | Frozen v1 immutable core (1,212 LOC total). Target for primary human audits. |
-| **In-Scope Ops & Client** | `script/Deploy.s.sol` (86 LOC)<br>`tools/verify-deployment.mjs`<br>`tools/watch-bonds.mjs`<br>`client/js/*`, `client/tools/*`, `client/tiers.json` | Deterministic deployment, reproducible immutability verification (SPEC §9.3), read-only Hunter Watcher CLI (SPEC §7.3), and zero-backend static client (269 unit tests + 200 real Chrome E2E checks). |
-| **Isolated Extensions (`extensions/`)** | `extensions/PopperTrustGate.sol` (184 LOC)<br>`extensions/HuntPool.sol` (442 LOC)<br>`extensions/HuntCommitEscrow.sol` (65 LOC)<br>`extensions/RegistrySolvencyFalsifier.sol` (524 LOC) | Second-order permissionless primitives (SPEC §6, Research A18(2), Design §11b dogfood solvency verifier), compiled under `[profile.extensions]`. Strictly outside `src/` v1 core bytecode; Wave 1 includes `PopperTrustGate`, Wave 2 covers `HuntPool`/`HuntCommitEscrow`. |
+| **In-Scope Ops & Client** | `script/Deploy.s.sol` (86 LOC)<br>`tools/verify-deployment.mjs`<br>`tools/watch-bonds.mjs`<br>`client/js/*`, `client/tools/*`, `client/tiers.json` | Deterministic deployment, reproducible immutability verification (SPEC §9.3), read-only Hunter Watcher CLI (SPEC §7.3), and zero-backend static client (275 unit tests + 200 real Chrome E2E checks). |
+| **Isolated Extensions (`extensions/`)** | `extensions/PopperTrustGate.sol` (184 LOC)<br>`extensions/HuntPool.sol` (442 LOC)<br>`extensions/HuntCommitEscrow.sol` (65 LOC)<br>`extensions/RegistrySolvencyFalsifier.sol` (524 LOC)<br>`extensions/CoUnderwritingPool.sol` (570 LOC) | Second-order permissionless primitives (SPEC §6, Research A18(2), Design §11b dogfood solvency verifier, Design §12 D1 co-underwriting), compiled under `[profile.extensions]`. Strictly outside `src/` v1 core bytecode; Wave 1 includes `PopperTrustGate`, Wave 2 covers `HuntPool`/`HuntCommitEscrow`. |
 | **Out of Scope (Test/Dev Only)** | `test/`, `test-realvault/`, `test-extensions/`, `script/SeedLocal.s.sol`, `client/test/`, `client/e2e/`, `lib/forge-std/`, `node_modules/@openzeppelin/` | Test harnesses, vendored `forge-std v1.12.0`, and pinned OpenZeppelin `5.6.1`. |
 
 ### Pinned Toolchain & Build Instructions
@@ -62,6 +62,7 @@ FOUNDRY_PROFILE=ci forge test
 | `HuntCommitEscrow` | `extensions` | 2,701 | 24,576 | 21,875 | 3,068 |
 | `HuntPool` | `extensions` | 17,477 | 24,576 | 7,099 | 19,694 |
 | `RegistrySolvencyFalsifier` | `extensions` | 4,764 | 24,576 | 19,812 | 4,792 |
+| `CoUnderwritingPool` | `extensions` | 14,503 | 24,576 | 10,073 | 16,728 |
 
 All 5 core contracts (plus `RegistrySolvencyFalsifier`) contain **zero** `SELFDESTRUCT` (`0xff`), `DELEGATECALL`
 (`0xf4`), `CALLCODE` (`0xf2`), `CREATE` (`0xf0`), and `CREATE2` (`0xf5`) opcodes (verified statically by

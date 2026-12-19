@@ -377,8 +377,105 @@ export function renderDetail(ctx, view) {
     el('div', { class: 'table-wrap' }, el('table', { class: 'fields' }, el('caption', { text: 'Bond struct' }), el('tbody', {}, rows))),
   );
   if (view.errors.length) root.append(el('p', { class: 'muted', text: 'Partial read errors: ' + view.errors.join('; ') }));
+  root.append(renderBadgeEmbed(ctx, view.id));
   root.append(renderHunt(ctx, { bondId: view.id, deposit: b.commitDepositWei, verifier: b.verifier, claimParams: b.claimParams, view }));
   return root;
+}
+
+/* ------------------------------------------------------------------ badge embed (SPEC §7) */
+
+const BADGE_PLACEHOLDER_RPC = 'https://rpc.example.org';
+const BADGE_PLACEHOLDER_RPC2 = 'https://rpc.example.net';
+const BADGE_MIRROR_PLACEHOLDER = '<your-static-mirror>';
+
+function normalizePositiveUint(val, label) {
+  if (typeof val === 'bigint') {
+    if (val <= 0n) throw new RangeError('invalid ' + label);
+    return val.toString();
+  }
+  if (typeof val === 'number') {
+    if (!Number.isSafeInteger(val) || val <= 0) throw new RangeError('invalid ' + label);
+    return String(val);
+  }
+  if (typeof val === 'string' && /^[1-9][0-9]{0,76}$/.test(val)) return val;
+  throw new RangeError('invalid ' + label);
+}
+
+/**
+ * Pure: build portable, secret-free SPEC §7 verification badge embed snippets for a bond.
+ * Never embeds active/saved RPC URLs (which may carry API keys in path or query); always uses
+ * placeholder public endpoints (https://rpc.example.org and https://rpc.example.net) and a
+ * `<your-static-mirror>` origin placeholder. Throws TypeError for a non-address registry and
+ * RangeError for an invalid chainId or bondId.
+ */
+export function buildBadgeEmbed({ registry, chainId, bondId }) {
+  const reg = toChecksumAddress(registry);
+  const chain = normalizePositiveUint(chainId, 'chain id');
+  const id = normalizePositiveUint(bondId, 'bond id');
+  const p = new URLSearchParams();
+  p.set('registry', reg);
+  p.set('chain', chain);
+  p.set('bond', id);
+  p.set('rpc', BADGE_PLACEHOLDER_RPC);
+  p.set('rpc2', BADGE_PLACEHOLDER_RPC2);
+  const path = 'badge.html?' + p.toString();
+  const ep = new URLSearchParams();
+  ep.set('registry', reg);
+  ep.set('chain', chain);
+  ep.set('rpc', BADGE_PLACEHOLDER_RPC);
+  ep.set('rpc2', BADGE_PLACEHOLDER_RPC2);
+  const explorerPath = 'index.html?' + ep.toString() + '#/bond/' + id;
+  const badgeUrl = BADGE_MIRROR_PLACEHOLDER + '/' + path;
+  const explorerUrl = BADGE_MIRROR_PLACEHOLDER + '/' + explorerPath;
+  const iframe = `<iframe src="${badgeUrl}" title="Popper bond #${id} badge" width="640" height="72" loading="lazy" referrerpolicy="no-referrer" sandbox="allow-scripts allow-same-origin"></iframe>`;
+  const markdown = `[Verify Popper bond #${id}](${badgeUrl}) · [View in explorer](${explorerUrl})`;
+  return { path, iframe, markdown };
+}
+
+async function copySnippet(text, statusEl) {
+  const clip = globalThis.navigator && globalThis.navigator.clipboard;
+  if (!clip || typeof clip.writeText !== 'function') {
+    statusEl.textContent = 'Clipboard unavailable — select and copy manually.';
+    return;
+  }
+  try {
+    await clip.writeText(text);
+    statusEl.textContent = 'Copied.';
+  } catch (_) {
+    statusEl.textContent = 'Copy failed — select and copy manually.';
+  }
+}
+
+function renderBadgeEmbed(ctx, bondId) {
+  const details = el('details', { class: 'badge-embed' }, el('summary', { text: 'Embed verification badge' }));
+  const registry = ctx && ctx.settings ? ctx.settings.registry : null;
+  const chainId = ctx && ctx.info && ctx.info.chainId !== undefined ? ctx.info.chainId : ctx && ctx.settings ? ctx.settings.chainId : null;
+  let embed;
+  try {
+    embed = buildBadgeEmbed({ registry, chainId, bondId });
+  } catch (e) {
+    details.append(el('p', { class: 'muted', text: 'Badge embed snippet unavailable (' + (e && e.message ? e.message : 'invalid parameters') + ').' }));
+    return details;
+  }
+  const block = (label, snippet) => {
+    const status = el('span', { class: 'muted badge-copy-status', role: 'status', 'aria-live': 'polite' });
+    return el('div', { class: 'badge-embed-item' },
+      el('div', { class: 'badge-embed-label', text: label }),
+      el('pre', { class: 'mono wrap', text: snippet }),
+      el('div', { class: 'actions' },
+        el('button', { type: 'button', text: 'Copy', on: { click: () => copySnippet(snippet, status) } }),
+        status,
+      ),
+    );
+  };
+  details.append(
+    el('p', { class: 'muted', text: 'Your active RPC URLs are intentionally NOT included here (they may contain API keys). Replace the placeholder public RPC URLs (https://rpc.example.org and https://rpc.example.net) with two independent public endpoints, and replace <your-static-mirror> with your own static mirror origin (GitHub Pages, IPFS, or Tor .onion).' }),
+    el('p', { class: 'muted', text: 'GitHub READMEs do not render interactive HTML/SVG from badge.html inside <img>: use the HTML <iframe> embed on web pages or release pages, and use the Markdown links in READMEs. sandbox="allow-scripts allow-same-origin" lets badge.html load tiers.json from its own mirror origin; host it on a separate origin from any page that keeps sensitive saved browser state.' }),
+    block('Relative badge path', embed.path),
+    block('HTML iframe embed (web / release pages)', embed.iframe),
+    block('Markdown links (README.md)', embed.markdown),
+  );
+  return details;
 }
 
 /* ------------------------------------------------------------------ hunt */
