@@ -135,6 +135,8 @@ contract ThesisHandler is Test {
         uint256 n; // bonds
         uint8[] st;
         uint256[] sh;
+        uint256[] pr; // principalAssets
+        uint256[] ba; // baselineAssets
         uint256[13][2] sc; // share credits [vault][account]
         uint256[13] ec; // ETH credits
         uint256[2] bal; // registry balance of each share token
@@ -147,10 +149,14 @@ contract ThesisHandler is Test {
         s.n = reg.bondCount();
         s.st = new uint8[](s.n);
         s.sh = new uint256[](s.n);
+        s.pr = new uint256[](s.n);
+        s.ba = new uint256[](s.n);
         for (uint256 i; i < s.n; ++i) {
             IPopperRegistry.Bond memory b = reg.getBond(i + 1);
             s.st[i] = uint8(b.state);
             s.sh[i] = b.shares;
+            s.pr[i] = b.principalAssets;
+            s.ba[i] = b.baselineAssets;
         }
         address[2] memory vs = _vaults();
         for (uint256 k; k < 2; ++k) {
@@ -206,6 +212,8 @@ contract ThesisHandler is Test {
             IPopperRegistry.Bond memory b = reg.getBond(id);
             uint8 bst = id <= s.n ? s.st[id - 1] : 0;
             uint256 before_ = id <= s.n ? s.sh[id - 1] : 0;
+            uint256 beforePr = id <= s.n ? s.pr[id - 1] : 0;
+            uint256 beforeBa = id <= s.n ? s.ba[id - 1] : 0;
             uint8 ast = uint8(b.state);
             if (!_legal(bst, ast)) _fail("TH6: illegal bond state transition");
             if (bst >= ST_FALSIFIED && (before_ != b.shares || ast != bst)) {
@@ -214,7 +222,8 @@ contract ThesisHandler is Test {
             if (address(b.vault) != v) continue;
             f.dBonds += int256(b.shares) - int256(before_);
             bool moved = b.shares != before_ || ast != bst;
-            if (moved) f.changed = true;
+            // topUp runs _skim then _deposit; when received == feeShares, net b.shares is unchanged while principal/baseline move.
+            if (moved || b.principalAssets != beforePr || b.baselineAssets != beforeBa) f.changed = true;
             // harvest (shares leave a live bond) or settle (bond closes): the claimant may be credited
             if (moved && (b.shares < before_ || ast == ST_WITHDRAWN)) {
                 for (uint256 c; c < 3; ++c) {
