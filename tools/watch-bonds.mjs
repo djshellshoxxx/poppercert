@@ -52,6 +52,8 @@ export const DEFAULTS = Object.freeze({
   maxLogsPerChunk: 50_000,
   maxUriLength: 256,
   maxSeenEvents: 4_096,
+  maxTrackedUnbonding: 4_096,
+  unbondRefreshSlice: 50,
 });
 
 /** Expected PopperRegistry protocol constants checked on startup (src/PopperRegistry.sol). */
@@ -198,54 +200,9 @@ export class DisagreementError extends Error {
 
 /* ------------------------------------------------------------------ pure helpers & parsers */
 
-/** Decode IPv4-mapped IPv6 addresses (`::ffff:7f00:1`, `::ffff:127.0.0.1`, etc.) into dotted IPv4, or null. */
-function decodeIpv4MappedIpv6(bareIpv6) {
-  const hexMatch = /^(?:::ffff:|(?:0{1,4}:){5}ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(bareIpv6);
-  if (hexMatch) {
-    const hi = parseInt(hexMatch[1], 16);
-    const lo = parseInt(hexMatch[2], 16);
-    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-  }
-  const dotMatch = /^(?:::ffff:|(?:0{1,4}:){5}ffff:)(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(bareIpv6);
-  if (dotMatch) {
-    return dotMatch[1];
-  }
-  return null;
-}
-
-/**
- * Canonicalize an RPC URL hostname for same-operator / same-host detection:
- *  - lowercases and strips trailing DNS dots;
- *  - decodes IPv4-mapped IPv6 (`[::ffff:xxxx:yyyy]` / `[::ffff:a.b.c.d]`) to dotted IPv4;
- *  - collapses loopback aliases (`localhost`, `127.0.0.1`, `[::1]`, `[::ffff:7f00:1]`, `[::ffff:127.0.0.1]`)
- *    to canonical `127.0.0.1` (`isLoopback: true`).
- * For non-loopback hosts, port is intentionally omitted so `https://rpc.example.com` and
- * `https://rpc.example.com:8443` are treated as the same host/operator; distinct ports are permitted
- * ONLY on loopback (e.g. two local Anvil proxies).
- */
+/** Canonical host key of an RPC URL for same-operator / same-host detection (delegates to sources.js hostKey). */
 export function normalizedHostKey(url) {
-  try {
-    const u = new URL(String(url).trim());
-    const rawHost = u.hostname.toLowerCase().replace(/\.+$/, '');
-    const isBracketed = rawHost.startsWith('[') && rawHost.endsWith(']');
-    const bare = isBracketed ? rawHost.slice(1, -1) : rawHost;
-    const mappedV4 = isBracketed ? decodeIpv4MappedIpv6(bare) : null;
-    const canonical = mappedV4 || (isBracketed ? `[${bare}]` : bare);
-
-    const isLoopback =
-      canonical === 'localhost' ||
-      canonical === '127.0.0.1' ||
-      canonical === '[::1]' ||
-      canonical === '[0:0:0:0:0:0:0:1]';
-
-    if (isLoopback) {
-      const effectivePort = u.port || (u.protocol === 'https:' ? '443' : u.protocol === 'http:' ? '80' : '');
-      return effectivePort ? `127.0.0.1:${effectivePort}` : '127.0.0.1';
-    }
-    return canonical;
-  } catch (_) {
-    return hostKey(url);
-  }
+  return hostKey(url);
 }
 
 /**
@@ -1165,12 +1122,27 @@ async function fetchChunkLogs(clients, registryLower, chunk) {
  * down to single-block granularity when an RPC rejects it for log-count, response-size, or block-range limits.
  */
 async function fetchRangeLogs(clients, registryLower, fromBlock, toBlock, maxRange) {
-  const stack = [...splitBlockRanges(fromBlock, toBlock, maxRange)].reverse();
+  const start = typeof fromBlock === 'bigint' ? fromBlock : BigInt(fromBlock);
+  const end = typeof toBlock === 'bigint' ? toBlock : BigInt(toBlock);
+  const step = typeof maxRange === 'bigint' ? maxRange : BigInt(maxRange);
+  if (start < 0n) throw new RangeError('fromBlock must be >= 0');
+  if (end < 0n) throw new RangeError('toBlock must be >= 0');
+  if (step < 1n) throw new RangeError('maxRange must be >= 1');
+
+  const stack = []; // holds only bisected sub-chunks of the current top-level chunk
   const logs = [];
   let chunksScanned = 0;
+  let cursor = start;
 
-  while (stack.length > 0) {
-    const chunk = stack.pop();
+  while (stack.length > 0 || cursor <= end) {
+    let chunk;
+    if (stack.length > 0) {
+      chunk = stack.pop();
+    } else {
+      const hi = cursor + step - 1n < end ? cursor + step - 1n : end;
+      chunk = { fromBlock: cursor, toBlock: hi };
+      cursor = hi + 1n;
+    }
     try {
       const chunkLogs = await fetchChunkLogs(clients, registryLower, chunk);
       chunksScanned++;
@@ -1547,6 +1519,9 @@ export async function watchBonds(rawConfig, hooks = {}) {
     maxPolls = Infinity,
     maxReorgDepth = DEFAULTS.maxReorgDepth,
     maxSeenEvents = DEFAULTS.maxSeenEvents,
+    maxTrackedUnbonding = DEFAULTS.maxTrackedUnbonding,
+    unbondRefreshSlice = DEFAULTS.unbondRefreshSlice,
+    warn = (msg) => process.stderr.write(msg + '\n'),
   } = hooks;
 
   const clients = cfg.rpcs.map((u) => mkClient(u));
@@ -1600,6 +1575,21 @@ export async function watchBonds(rawConfig, hooks = {}) {
   // if a bond enters the A11 window on a later poll with no new log emitted, and prune once settled/expired.
   const trackedUnbonding = new Map(); // bondId -> { readyAt, holdUntil, alerted }
 
+  const evictTrackedUnbonding = () => {
+    let victimId = null;
+    let victimReadyAt = null;
+    for (const [id, meta] of trackedUnbonding.entries()) {
+      if (victimId === null || meta.readyAt < victimReadyAt) {
+        victimId = id;
+        victimReadyAt = meta.readyAt;
+      }
+    }
+    if (victimId !== null) {
+      trackedUnbonding.delete(victimId);
+      warn(`[WARN] trackedUnbonding exceeded cap (${maxTrackedUnbonding}); evicted bond=#${victimId} (readyAt=${victimReadyAt})`);
+    }
+  };
+
   const trackEvents = (events) => {
     for (const ev of events) {
       if (ev.event === 'UnbondingStarted') {
@@ -1609,11 +1599,16 @@ export async function watchBonds(rawConfig, hooks = {}) {
           continue;
         }
         const alreadyAlerted = Array.isArray(ev.alerts) && ev.alerts.includes('UNBONDING_SOON');
-        trackedUnbonding.set(ev.bondId, {
-          readyAt: ev.args.readyAt,
-          holdUntil: enr && enr.holdUntil !== undefined ? enr.holdUntil : 0n,
-          alerted: alreadyAlerted,
-        });
+        if (!trackedUnbonding.has(ev.bondId) && maxTrackedUnbonding > 0 && trackedUnbonding.size >= maxTrackedUnbonding) {
+          evictTrackedUnbonding();
+        }
+        if (maxTrackedUnbonding > 0) {
+          trackedUnbonding.set(ev.bondId, {
+            readyAt: ev.args.readyAt,
+            holdUntil: enr && enr.holdUntil !== undefined ? enr.holdUntil : 0n,
+            alerted: alreadyAlerted,
+          });
+        }
       } else if (ev.event === 'BondFalsified' || ev.event === 'BondWithdrawn') {
         trackedUnbonding.delete(ev.bondId);
       }
@@ -1761,54 +1756,58 @@ export async function watchBonds(rawConfig, hooks = {}) {
           }
         }
         if (candidates.length > 0) {
-          try {
-            const live = await fetchEnrichmentBatch(
-              clients,
-              cfg.registry,
-              candidates,
-              head,
-              startup.constants.SLASH_FEE_BPS,
-              cfg.forcedInclusionSeconds,
-            );
-            for (const bondId of candidates) {
-              const entry = live.get(bondId);
-              if (!entry) continue;
-              if (entry.enrichment.state !== 'UNBONDING' || entry.enrichment.settleReady) {
-                trackedUnbonding.delete(bondId);
-                continue;
+          const sliceSize = unbondRefreshSlice > 0 ? unbondRefreshSlice : DEFAULTS.unbondRefreshSlice;
+          for (let offset = 0; offset < candidates.length; offset += sliceSize) {
+            const slice = candidates.slice(offset, offset + sliceSize);
+            try {
+              const live = await fetchEnrichmentBatch(
+                clients,
+                cfg.registry,
+                slice,
+                head,
+                startup.constants.SLASH_FEE_BPS,
+                cfg.forcedInclusionSeconds,
+              );
+              for (const bondId of slice) {
+                const entry = live.get(bondId);
+                if (!entry) continue;
+                if (entry.enrichment.state !== 'UNBONDING' || entry.enrichment.settleReady) {
+                  trackedUnbonding.delete(bondId);
+                  continue;
+                }
+                const meta = trackedUnbonding.get(bondId);
+                if (meta) {
+                  meta.holdUntil = entry.enrichment.holdUntil ?? 0n;
+                }
+                if (meta && !meta.alerted && entry.alerts.includes('UNBONDING_SOON')) {
+                  meta.alerted = true;
+                  onRecord({
+                    type: 'alert',
+                    alert: 'UNBONDING_SOON',
+                    bondId,
+                    blockNumber: head.number,
+                    blockTimestamp: head.timestamp,
+                    unbondReadyAt: entry.enrichment.unbondReadyAt,
+                    unbondRemainingSeconds: entry.enrichment.unbondRemainingSeconds,
+                    unbondWarnWindowSeconds: entry.enrichment.unbondWarnWindowSeconds,
+                    hunterNetShares: entry.enrichment.hunterNetShares,
+                    hunterNetAssets: entry.enrichment.hunterNetAssets,
+                    trancheBps: entry.enrichment.trancheBps,
+                    verifierCodeMatch: entry.enrichment.verifierCodeMatch,
+                    alerts: [...entry.alerts],
+                    message: `Bond #${bondId} is within the A11 unbonding warning window (${entry.enrichment.unbondRemainingSeconds}s remaining)`,
+                  });
+                }
               }
-              const meta = trackedUnbonding.get(bondId);
-              if (meta) {
-                meta.holdUntil = entry.enrichment.holdUntil ?? 0n;
-              }
-              if (meta && !meta.alerted && entry.alerts.includes('UNBONDING_SOON')) {
-                meta.alerted = true;
-                onRecord({
-                  type: 'alert',
-                  alert: 'UNBONDING_SOON',
-                  bondId,
-                  blockNumber: head.number,
-                  blockTimestamp: head.timestamp,
-                  unbondReadyAt: entry.enrichment.unbondReadyAt,
-                  unbondRemainingSeconds: entry.enrichment.unbondRemainingSeconds,
-                  unbondWarnWindowSeconds: entry.enrichment.unbondWarnWindowSeconds,
-                  hunterNetShares: entry.enrichment.hunterNetShares,
-                  hunterNetAssets: entry.enrichment.hunterNetAssets,
-                  trancheBps: entry.enrichment.trancheBps,
-                  verifierCodeMatch: entry.enrichment.verifierCodeMatch,
-                  alerts: [...entry.alerts],
-                  message: `Bond #${bondId} is within the A11 unbonding warning window (${entry.enrichment.unbondRemainingSeconds}s remaining)`,
-                });
-              }
+            } catch (e) {
+              if (e instanceof DisagreementError) throw e;
+              onRecord({
+                type: 'error',
+                code: e instanceof RpcError ? 'RPC_ERROR' : 'POLL_ERROR',
+                transient: true,
+                message: sanitizeErrorMessage(e),
+              });
             }
-          } catch (e) {
-            if (e instanceof DisagreementError) throw e;
-            onRecord({
-              type: 'error',
-              code: e instanceof RpcError ? 'RPC_ERROR' : 'POLL_ERROR',
-              transient: true,
-              message: sanitizeErrorMessage(e),
-            });
           }
         }
       }
@@ -1916,6 +1915,7 @@ export async function main(argv, io = {}) {
       mkClient,
       onRecord: emit,
       signal: io.signal || ctl.signal,
+      warn: writeErr,
     });
     if (shutdownSignal) {
       const rec = { type: 'shutdown', reason: shutdownSignal };

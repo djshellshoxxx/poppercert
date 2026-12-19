@@ -1,7 +1,7 @@
 # Popper registry client
 
-A static, read-only browser client for the Popper registry (Standing Falsification Bonds). Plain ES modules, one
-HTML page, one CSS file. **No build step, no bundler, no npm or CDN dependency, no backend.** The only network
+A static, read-only browser client for the Popper registry (Standing Falsification Bonds). Plain ES modules, two
+HTML pages, one CSS file. **No build step, no bundler, no npm or CDN dependency, no backend.** The only network
 traffic is JSON-RPC reads to the URLs you type in, plus one same-origin fetch of `tiers.json`.
 
 The client **never sends a transaction** and has no wallet code. The "How to hunt" panel computes the blinded proof
@@ -396,7 +396,7 @@ CID.
 
 ## Host it
 
-* **GitHub Pages**: publish the contents of `client/` (or set the Pages source folder). No build.
+* **GitHub Pages**: deployed automatically by `.github/workflows/pages.yml` (least-privilege `build` and `deploy` jobs staging only the static runtime assets into `_site/`), or publish the contents of `client/` directly. No build.
 * **IPFS**: `ipfs add -r client` (or any pinning service) and open it through a gateway or your own node. Pin the
   CID you audited; `tiers.json` is part of the content, so changing a trust list changes the CID. **Use a subdomain
   gateway (`<cid>.ipfs.<gateway>`) or your own origin, not a path gateway (`<gateway>/ipfs/<cid>`):** all CIDs on a
@@ -437,6 +437,7 @@ js/commit.js                  local proofDigestOf / commitHashLocal (mirror the 
 js/dom.js, views.js, app.js   DOM builder (text nodes only), views, controller
 js/status.js                  re-evaluation of the connection verdict (15 s timer, visibilitychange, every route render); registry-read flags
 js/config.js, address.js, bytes.js   settings (blocked-storage safe, anti-framing), EIP-55 addresses, hex helpers
+js/boot.js                    classic script warning for file:// or blocked ES modules
 js/badge.js                   badge page logic
 tools/gen-abi.mjs             regenerate js/registry-abi.js from out/ (forge build first)
 tools/phase1.mjs              the four Phase-1 verifiers and their runtime codehash from forge output

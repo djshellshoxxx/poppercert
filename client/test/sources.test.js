@@ -2,9 +2,9 @@
 // (amber), data age, and the overall connection verdict (finding 4).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { RegistryReader, hashCode } from '../js/registry.js';
-import { RpcClient } from '../js/rpc.js';
-import { Sources, SourceDisagreement, MAX_BLOCK_SKEW, describeAge, assessConnection, viewDigest, infoDigest, hostKey, STALE_SECONDS, RPC_FROM_LINK_TEXT } from '../js/sources.js';
+import { RegistryReader, hashCode, BlockMismatchError } from '../js/registry.js';
+import { RpcClient, RpcError } from '../js/rpc.js';
+import { Sources, SourceDisagreement, MAX_BLOCK_SKEW, describeAge, assessConnection, viewDigest, infoDigest, hostKey, STALE_SECONDS, RPC_FROM_LINK_TEXT, compareViews } from '../js/sources.js';
 import { assessRegistry } from '../js/assess.js';
 import { parseTiers } from '../js/tiers.js';
 import { fakeNode, word, strWord, REG } from './helpers/fake-node.js';
@@ -168,7 +168,7 @@ test('state digests: stable, sensitive to every decoded field, blind to RPC erro
   assert.equal(infoDigest(a), infoDigest({ ...a }));
   assert.notEqual(infoDigest(a), infoDigest({ ...a, bondCount: 2n }));
   assert.equal(hashCode('0x60016000').size, 4);
-  assert.equal(hostKey('https://RPC.Example:8443/key'), 'rpc.example:8443');
+  assert.equal(hostKey('https://RPC.Example:8443/key'), 'rpc.example');
   assert.notEqual(hostKey('https://a.example'), hostKey('https://b.example'));
 });
 
@@ -366,7 +366,7 @@ test('R6: the agreement text says what was compared, and an empty registry has n
 test('R6: a second endpoint that cannot serve the last bond degrades to amber single source', async () => {
   const b = reader({ url: 'https://rpc-b.example', consts: { bondCount: 2 } });
   b.loadBonds = async () => {
-    throw new Error('offline');
+    throw new RpcError('network', 'offline');
   };
   const s = new Sources([reader({ url: 'https://rpc-a.example', consts: { bondCount: 2 } }), b]);
   const info = await s.connect();
@@ -375,14 +375,41 @@ test('R6: a second endpoint that cannot serve the last bond degrades to amber si
   assert.equal(info.sources, 1);
 });
 
-test('M1: hostKey normalises trailing DNS dots so rpc.example.com and rpc.example.com. cannot bypass SAME_HOST', () => {
+test('M1: hostKey normalises trailing DNS dots, omits non-loopback ports, decodes IPv4-mapped IPv6, and collapses loopback aliases', () => {
   assert.equal(hostKey('https://rpc.example.com/a'), 'rpc.example.com');
   assert.equal(hostKey('https://rpc.example.com./b'), 'rpc.example.com');
   assert.equal(hostKey('https://rpc.example.com/a'), hostKey('https://rpc.example.com./b'));
   assert.equal(hostKey('https://RPC.Example.COM.:8443/a'), hostKey('https://rpc.example.com:8443/b'));
+  assert.equal(hostKey('https://rpc.example.com/a'), hostKey('https://rpc.example.com:8443/b'));
   assert.equal(hostKey('https://rpc.example.com../a'), 'rpc.example.com');
-  assert.equal(hostKey('http://[::1]:8545/x'), '[::1]:8545');
-  assert.equal(hostKey('http://[::1]/x'), '[::1]');
-  assert.equal(hostKey('http://[2001:db8::1]:443/rpc'), '[2001:db8::1]:443');
+  assert.equal(hostKey('http://[::1]:8545/x'), '127.0.0.1:8545');
+  assert.equal(hostKey('http://[::1]/x'), '127.0.0.1:80');
+  assert.equal(hostKey('http://localhost:8545/x'), '127.0.0.1:8545');
+  assert.equal(hostKey('https://[::ffff:7f00:1]:8545/x'), '127.0.0.1:8545');
+  assert.equal(hostKey('https://[::ffff:192.0.2.1]:8443/x'), '192.0.2.1');
+  assert.equal(hostKey('http://[2001:db8::1]:443/rpc'), '[2001:db8::1]');
+});
+
+test('L7: connect() propagates BlockMismatchError from pinned[1] even when pinned[0] fails transiently, and does not degrade on non-transient lastBond error', async () => {
+  const a = reader({ url: 'https://rpc-a.example', latest: 5n });
+  const b = reader({ url: 'https://rpc-b.example', latest: 5n, blockOf: (n, tag) => (tag === 'latest' ? blockOnly(undefined)(n) : blockOnly(3n, { hash: false })(n)) });
+  a.connect = async () => {
+    throw new RpcError('network', 'primary hiccup');
+  };
+  await assert.rejects(new Sources([a, b]).connect(), (e) => e instanceof BlockMismatchError && e.returned === 3n);
+
+  const b2 = reader({ url: 'https://rpc-b.example', consts: { bondCount: 2 } });
+  b2.loadBonds = async () => {
+    throw new Error('non-transient programming error');
+  };
+  await assert.rejects(new Sources([reader({ url: 'https://rpc-a.example', consts: { bondCount: 2 } }), b2]).connect(), /non-transient/);
+});
+
+test('L8: compareViews distinguishes non-transient revert vs decode failures as SourceDisagreement', () => {
+  const base = { bond: null, scs: null, slashable: null, challenged: null, verifierCode: null, vaultCode: null, token: null, transient: [] };
+  const rev = { ...base, errorKinds: { slashableAssets: 'revert' } };
+  const dec = { ...base, errorKinds: { slashableAssets: 'decode' } };
+  assert.deepEqual(compareViews(rev, dec).differing, ['slashable']);
+  assert.deepEqual(compareViews(rev, { ...base, errorKinds: { slashableAssets: 'revert' } }).differing, []);
 });
 

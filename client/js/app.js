@@ -34,6 +34,7 @@ const state = {
   tiers: EMPTY_TIERS,
   tiersError: null,
   regAssess: null,
+  urlErrors: null, // preserved when saved settings auto-connect over invalid URL parameters
   connSeq: 0, // bumped by every (re)connect: invalidates everything in flight
   renderSeq: 0, // bumped at the top of every renderRoute (hashchange included): only the newest render may touch the page
 };
@@ -61,12 +62,28 @@ function buildForm() {
     ...fields,
     el('div', { class: 'actions' },
       el('button', { type: 'submit', text: FRAMED ? 'Connect (not saved: this page is framed)' : 'Connect and save' }),
-      el('button', { type: 'button', text: 'Forget saved settings', on: { click: () => { clearSaved(); setChildren(errors, el('p', { class: 'muted', text: 'Saved settings removed.' })); } } }),
+      el('button', {
+        type: 'button',
+        text: 'Forget saved settings',
+        ...(FRAMED ? { disabled: true } : {}),
+        on: {
+          click: () => {
+            if (FRAMED) return;
+            clearSaved();
+            setChildren(errors, el('p', { class: 'muted', text: 'Saved settings removed.' }));
+          },
+        },
+      }),
     ),
     errors,
   );
   if (FRAMED) form.prepend(el('div', { id: 'frame-warning', class: 'banner banner-red', role: 'alert', text: FRAMED_TEXT }));
   return { form, inputs, notes };
+}
+
+function urlErrorsBanner() {
+  if (!state.urlErrors || !state.urlErrors.length) return null;
+  return el('ul', { class: 'banner banner-red', role: 'alert' }, state.urlErrors.map((e) => el('li', { text: 'URL settings: ' + e })));
 }
 
 function submitForm(inputs, notes, errors) {
@@ -75,6 +92,7 @@ function submitForm(inputs, notes, errors) {
     setChildren(errors, el('ul', { class: 'banner banner-red' }, errs.map((e) => el('li', { text: e }))));
     return;
   }
+  state.urlErrors = null;
   setChildren(errors);
   for (const n of Object.values(notes)) setChildren(n);
   if (FRAMED) {
@@ -114,7 +132,8 @@ async function startConnect(settings, source) {
   state.sources = null;
   state.info = null;
   state.regAssess = null;
-  setChildren($('status'), el('p', { role: 'status', text: 'Connecting to ' + redactRpcUrl(settings.rpc) + (settings.rpc2 ? ' and ' + redactRpcUrl(settings.rpc2) : '') + ' ...' }));
+  const urlBanner = urlErrorsBanner();
+  setChildren($('status'), urlBanner, el('p', { role: 'status', text: 'Connecting to ' + redactRpcUrl(settings.rpc) + (settings.rpc2 ? ' and ' + redactRpcUrl(settings.rpc2) : '') + ' ...' }));
   setChildren($('main'));
   try {
     const readers = [new RegistryReader(new RpcClient(settings.rpc), settings.registry)];
@@ -129,7 +148,7 @@ async function startConnect(settings, source) {
     await renderRoute();
   } catch (e) {
     if (conn !== state.connSeq) return;
-    setChildren($('status'), el('div', { class: 'banner banner-red', role: 'alert' }, el('strong', { text: 'Could not connect: ' }), describeFailure(e)));
+    setChildren($('status'), urlErrorsBanner(), el('div', { class: 'banner banner-red', role: 'alert' }, el('strong', { text: 'Could not connect: ' }), describeFailure(e)));
   }
 }
 
@@ -210,6 +229,9 @@ function renderStatus() {
     kv('Settings source', srcNote),
   );
   const flags = [...regAssess.flags];
+  if (state.urlErrors && state.urlErrors.length) {
+    for (const e of state.urlErrors) flags.unshift({ level: 'red', code: 'URL_SETTINGS', text: 'URL settings: ' + e });
+  }
   if (mismatch) flags.unshift({ level: 'red', code: 'CHAIN_MISMATCH', text: 'CHAIN MISMATCH - the RPC reports chain ' + info.chainId + ' but you expected ' + settings.chainId + '. Nothing is loaded; fix the settings.' });
   flags.push(...registryReadFlags(info, regAssess)); // 'not a registry' (red) only for an ANSWER; a network / RPC error is amber "retry"
   if (FRAMED) flags.push({ level: 'amber', code: 'FRAMED', text: FRAMED_TEXT });
@@ -369,10 +391,12 @@ async function main() {
   const boot = $('boot-msg');
   if (boot) boot.remove();
   if (fromUrl && fromUrl.value) {
+    state.urlErrors = null;
     fillForm(inputs, notes, fromUrl.value, true);
     startConnect(fromUrl.value, 'url');
   } else {
-    if (fromUrl) setChildren($('status'), el('ul', { class: 'banner banner-red' }, fromUrl.errors.map((e) => el('li', { text: 'URL settings: ' + e }))));
+    state.urlErrors = fromUrl ? fromUrl.errors : null;
+    if (fromUrl) setChildren($('status'), urlErrorsBanner());
     if (saved) {
       fillForm(inputs, notes, saved, false);
       startConnect(saved, 'saved');

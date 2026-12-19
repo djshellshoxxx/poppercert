@@ -6,7 +6,7 @@ import {
   formatUnits, formatDays, formatDuration, formatNative, formatPercent, formatTimestamp, rawUnits,
   shortHex, sanitizeText,
 } from './format.js';
-import { toChecksumAddress, shortAddress, isAddress } from './address.js';
+import { toChecksumAddress, shortAddress, isAddress, parseAddress } from './address.js';
 import { REGISTRY_ABI } from './registry-abi.js';
 import { assessBond, severityOf, drawdownLevel } from './assess.js';
 import { effectiveRisk, effectiveClaimMeta, CLAIM_CLASS_LABELS } from './tiers.js';
@@ -388,29 +388,36 @@ const BADGE_PLACEHOLDER_RPC = 'https://rpc.example.org';
 const BADGE_PLACEHOLDER_RPC2 = 'https://rpc.example.net';
 const BADGE_MIRROR_PLACEHOLDER = '<your-static-mirror>';
 
-function normalizePositiveUint(val, label) {
+function normalizePositiveUint(val, label, max = null) {
+  let n;
   if (typeof val === 'bigint') {
     if (val <= 0n) throw new RangeError('invalid ' + label);
-    return val.toString();
-  }
-  if (typeof val === 'number') {
+    n = val;
+  } else if (typeof val === 'number') {
     if (!Number.isSafeInteger(val) || val <= 0) throw new RangeError('invalid ' + label);
-    return String(val);
+    n = BigInt(val);
+  } else if (typeof val === 'string' && /^[1-9][0-9]{0,76}$/.test(val)) {
+    n = BigInt(val);
+  } else {
+    throw new RangeError('invalid ' + label);
   }
-  if (typeof val === 'string' && /^[1-9][0-9]{0,76}$/.test(val)) return val;
-  throw new RangeError('invalid ' + label);
+  if (n.toString().length > 77) throw new RangeError('invalid ' + label);
+  if (max !== null && n >= max) throw new RangeError('invalid ' + label);
+  return n.toString();
 }
 
 /**
  * Pure: build portable, secret-free SPEC §7 verification badge embed snippets for a bond.
  * Never embeds active/saved RPC URLs (which may carry API keys in path or query); always uses
  * placeholder public endpoints (https://rpc.example.org and https://rpc.example.net) and a
- * `<your-static-mirror>` origin placeholder. Throws TypeError for a non-address registry and
- * RangeError for an invalid chainId or bondId.
+ * `<your-static-mirror>` origin placeholder. Throws TypeError for a non-address or bad-checksum
+ * registry and RangeError for an invalid chainId or bondId.
  */
 export function buildBadgeEmbed({ registry, chainId, bondId }) {
-  const reg = toChecksumAddress(registry);
-  const chain = normalizePositiveUint(chainId, 'chain id');
+  const pa = parseAddress(registry);
+  if (!pa.ok) throw new TypeError(pa.error);
+  const reg = pa.checksum;
+  const chain = normalizePositiveUint(chainId, 'chain id', 1n << 64n);
   const id = normalizePositiveUint(bondId, 'bond id');
   const p = new URLSearchParams();
   p.set('registry', reg);
@@ -427,7 +434,7 @@ export function buildBadgeEmbed({ registry, chainId, bondId }) {
   const explorerPath = 'index.html?' + ep.toString() + '#/bond/' + id;
   const badgeUrl = BADGE_MIRROR_PLACEHOLDER + '/' + path;
   const explorerUrl = BADGE_MIRROR_PLACEHOLDER + '/' + explorerPath;
-  const iframe = `<iframe src="${badgeUrl}" title="Popper bond #${id} badge" width="640" height="72" loading="lazy" referrerpolicy="no-referrer" sandbox="allow-scripts allow-same-origin"></iframe>`;
+  const iframe = `<iframe src="${badgeUrl}" title="Popper bond #${id} badge" width="640" height="96" loading="lazy" referrerpolicy="no-referrer" sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"></iframe>`;
   const markdown = `[Verify Popper bond #${id}](${badgeUrl}) · [View in explorer](${explorerUrl})`;
   return { path, iframe, markdown };
 }
@@ -470,7 +477,7 @@ function renderBadgeEmbed(ctx, bondId) {
   };
   details.append(
     el('p', { class: 'muted', text: 'Your active RPC URLs are intentionally NOT included here (they may contain API keys). Replace the placeholder public RPC URLs (https://rpc.example.org and https://rpc.example.net) with two independent public endpoints, and replace <your-static-mirror> with your own static mirror origin (GitHub Pages, IPFS, or Tor .onion).' }),
-    el('p', { class: 'muted', text: 'GitHub READMEs do not render interactive HTML/SVG from badge.html inside <img>: use the HTML <iframe> embed on web pages or release pages, and use the Markdown links in READMEs. sandbox="allow-scripts allow-same-origin" lets badge.html load tiers.json from its own mirror origin; host it on a separate origin from any page that keeps sensitive saved browser state.' }),
+    el('p', { class: 'muted', text: 'GitHub READMEs do not render interactive HTML/SVG from badge.html inside <img>: use the HTML <iframe> embed on web pages or release pages, and use the Markdown links in READMEs. sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox" isolates the badge in an opaque origin while keeping "open in this client" links working (GitHub Pages serves tiers.json with Access-Control-Allow-Origin: *); mirrors without CORS headers may need allow-same-origin only on a separate origin that holds no sensitive saved browser state.' }),
     block('Relative badge path', embed.path),
     block('HTML iframe embed (web / release pages)', embed.iframe),
     block('Markdown links (README.md)', embed.markdown),
@@ -568,7 +575,13 @@ export function renderHunt(ctx, preset = {}) {
           }
         }
       }
-      const dep = preset.deposit !== undefined ? ' --value ' + preset.deposit + ' (wei: exactly the bond\'s commitDepositWei)' : ' --value <exactly the bond\'s commitDepositWei>';
+      let presetBondId = null;
+      if (preset.bondId !== undefined && preset.bondId !== null && preset.bondId !== '') {
+        try { presetBondId = BigInt(preset.bondId); } catch (_) { presetBondId = null; }
+      }
+      const dep = preset.deposit !== undefined && presetBondId !== null && p.bondId === presetBondId
+        ? ' --value ' + preset.deposit + ' (wei: exactly the bond\'s commitDepositWei)'
+        : ' --value <exactly the bond\'s commitDepositWei>';
       lines.push(
         el('p', { class: 'muted', text: 'Step 1 - commit (with your own wallet or cast; this page never sends transactions):' }),
         el('pre', { class: 'mono', text: 'cast send ' + reg + ' "commitChallenge(uint256,bytes32)" ' + p.bondId + ' ' + local + dep + ' --rpc-url <rpc> --private-key <your key>' }),

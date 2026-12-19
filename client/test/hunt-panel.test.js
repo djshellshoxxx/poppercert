@@ -140,3 +140,16 @@ test('C2: the gas text is built from the same constant as the printed command, i
   assert.ok(!/400,000|400000/.test(src), 'no stale 400k floor anywhere in views.js');
   assert.ok(!/at least 400/.test(readFileSync(new URL('../README.md', import.meta.url), 'utf8')), 'nor in the README');
 });
+
+test('L3: renderHunt uses preset.deposit only when entered bondId matches preset.bondId', async () => {
+  await withFakeDom(async () => {
+    const { root, out } = await panel({});
+    const bondInput = findAll(root, (n) => n.attrs.id === 'h-bond')[0];
+    bondInput.value = '4'; // differs from preset.bondId === 3n
+    fire(findAll(root, (n) => n.tag === 'form')[0], 'submit');
+    await new Promise((r) => setTimeout(r, 0));
+    const t = textOf(out);
+    assert.ok(!t.includes('10000000000000000'), 'must not print preset deposit for a different bond');
+    assert.match(t, /--value <exactly the bond's commitDepositWei>/);
+  });
+});

@@ -34,7 +34,7 @@ import { isHex, isHexN, hexToBytes, bytesToHex, bytesToBigint, bigintToBytes } f
 import { toChecksumAddress, parseAddress, ZERO_ADDRESS } from '../client/js/address.js';
 import { parseChainId } from '../client/js/config.js';
 import { MAX_BLOCK_SKEW, hostKey } from '../client/js/sources.js';
-import { sanitizeText } from '../client/js/format.js';
+import { sanitizeText, sanitizeLine } from '../client/js/format.js';
 import { PHASE1_VERIFIERS, artifactPath, REPO_ROOT } from '../client/tools/phase1.mjs';
 
 export const ZERO_WORD = '0x' + '0'.repeat(64);
@@ -119,15 +119,24 @@ const PHASE1_NAMES = new Set(PHASE1_VERIFIERS.map((v) => v.name));
 
 /* ------------------------------------------------------------------ pure helpers & parsers */
 
-/** Host (with trailing DNS dots stripped) and port of an RPC URL, for same-host detection. */
+const ANSI_ESCAPE_RE = /\x1b\][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|\x1b[PX^_][^\x1b\x9c]*(?:\x1b\\|\x9c)|[\x90\x98\x9d\x9e\x9f][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
+
+function sanitizeStderr(raw, maxLen = 300) {
+  return sanitizeLine(String(raw ?? '').replace(ANSI_ESCAPE_RE, ''), maxLen);
+}
+
+function redactUnknownToken(token) {
+  const s = typeof token === 'string' ? token : String(token ?? '');
+  const eq = s.indexOf('=');
+  const head = eq >= 0 ? s.slice(0, eq) : s;
+  if (head.includes('://')) return '<redacted-url>';
+  if (head.includes('/') && head.length > 20) return '<redacted>';
+  return sanitizeStderr(head, 80);
+}
+
+/** Canonical host key of an RPC URL for same-host detection (delegates to client/js/sources.js hostKey). */
 export function normalizedHostKey(url) {
-  try {
-    const u = new URL(url);
-    const host = u.hostname.toLowerCase().replace(/\.+$/, '');
-    return u.port ? `${host}:${u.port}` : host;
-  } catch (_) {
-    return hostKey(url);
-  }
+  return hostKey(url);
 }
 
 /** Parse a non-negative integer (decimal or 0x hex) to BigInt. Throws on malformed input. */
@@ -201,14 +210,14 @@ export function parseArgs(argv) {
       out.help = true;
       continue;
     }
-    if (!a.startsWith('--')) throw new Error('unknown argument: ' + a);
+    if (!a.startsWith('--')) throw new Error('unknown argument: ' + redactUnknownToken(a));
     const key = a.slice(2);
     if (boolFlags.has(key)) {
       out[key] = true;
       continue;
     }
-    if (!valueFlags.has(key)) throw new Error('unknown argument: ' + a);
-    if (i + 1 >= argv.length) throw new Error('missing value for ' + a);
+    if (!valueFlags.has(key)) throw new Error('unknown argument: ' + redactUnknownToken(a));
+    if (i + 1 >= argv.length) throw new Error('missing value for ' + redactUnknownToken(a));
     const val = argv[++i];
     if (key === 'verifiers') {
       for (const entry of parseVerifiersArg(val)) {
@@ -1467,7 +1476,7 @@ async function main(argv) {
   try {
     args = parseArgs(argv);
   } catch (e) {
-    console.error('error: ' + e.message + '\n' + USAGE);
+    console.error('error: ' + sanitizeStderr(e && e.message ? e.message : String(e)) + '\n' + USAGE);
     return 2;
   }
   if (args.help) {
@@ -1493,7 +1502,7 @@ async function main(argv) {
       strict: args.strict,
     });
   } catch (e) {
-    console.error('error: ' + sanitizeText(e && e.message ? e.message : String(e), 300));
+    console.error('error: ' + sanitizeStderr(e && e.message ? e.message : String(e), 300));
     return 2;
   }
   if (args.json) {
@@ -1508,7 +1517,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   main(process.argv.slice(2)).then(
     (code) => void (process.exitCode = code),
     (e) => {
-      console.error('error: ' + (e && e.message ? e.message : String(e)));
+      console.error('error: ' + sanitizeStderr(e && e.message ? e.message : String(e), 300));
       process.exitCode = 1;
     },
   );

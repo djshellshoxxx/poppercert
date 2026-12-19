@@ -261,3 +261,17 @@ test('describeRevert: attacker revert text cannot forge lines, flip direction or
   // custom error names go through the same sanitiser
   assert.equal(describeRevert('0x12345678', [{ type: 'error', name: 'Evil\nName', inputs: [] }, { type: 'error', name: 'X', inputs: [] }]), 'reverted with unknown error 0x12345678');
 });
+
+test('L9: rejects forbidden tuple field names and checks fixed-size array bounds before allocating', () => {
+  for (const name of ['__proto__', 'constructor', 'prototype']) {
+    assert.throws(
+      () => parseType({ type: 'tuple', components: [{ name, type: 'uint256' }] }),
+      (e) => e instanceof AbiError && e.code === 'TYPE',
+      name,
+    );
+  }
+  assert.throws(
+    () => decode([{ type: 'uint256[65536]' }], '0x' + '00'.repeat(32)),
+    (e) => e instanceof AbiError && e.code === 'LENGTH',
+  );
+});

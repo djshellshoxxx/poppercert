@@ -65,6 +65,7 @@ export function sourceLine(s) {
   const bits = ['chain ' + s.chainId, 'registry ' + shortAddress(toChecksumAddress(s.registry)), 'rpc ' + s.hosts.map((h) => sanitizeText(h, 60)).join(' + '), 'block ' + s.block + ', ' + s.conn.age.text];
   if (s.conn.reasons.some((r) => r.text.startsWith('SINGLE SOURCE'))) bits.push('single source');
   if (s.conn.reasons.some(isLinkReason)) bits.push('rpc from link, not verified by you');
+  if (s.tiersError) bits.push(sanitizeText(s.tiersError, 120));
   return bits.join(SEP);
 }
 
@@ -179,7 +180,7 @@ async function run() {
   const link = localBondLink(value, bondId);
   const hosts = [rpcHostLabel(value.rpc), ...(value.rpc2 ? [rpcHostLabel(value.rpc2)] : [])];
   try {
-    const tiers = (await loadTiers('tiers.json')).tiers;
+    const { tiers, error: tiersError } = await loadTiers('tiers.json');
     const readers = [new RegistryReader(new RpcClient(value.rpc), value.registry)];
     if (value.rpc2) readers.push(new RegistryReader(new RpcClient(value.rpc2), value.registry));
     const sources = new Sources(readers);
@@ -191,10 +192,10 @@ async function run() {
     const savedUrls = saved ? [saved.rpc, saved.rpc2].filter(Boolean) : [];
     const rpcClass = [value.rpc, value.rpc2].filter(Boolean).map((u) => ({ url: rpcHostLabel(u), ...classifyRpcTrust(tiers, u, info.chainId, savedUrls) }));
     const conn = assessConnection({
-      info, settings: value, regAssess, rpcClass, nowSeconds: nowSecondsOf(Date.now()), tiersProblem: tiers.warnings.length > 0,
+      info, settings: value, regAssess, rpcClass, nowSeconds: nowSecondsOf(Date.now()), tiersProblem: !!tiersError || tiers.warnings.length > 0,
       sameHost: !!value.rpc2 && hostKey(value.rpc) === hostKey(value.rpc2),
     });
-    const source = { conn, hosts, chainId: info.chainId, registry: value.registry, block: info.block.number };
+    const source = { conn, hosts, chainId: info.chainId, registry: value.registry, block: info.block.number, ...(tiersError ? { tiersError } : {}) };
     if (info.agreement.level === 'red') return show('badge: RPC SOURCES DISAGREE - nothing is shown', 'bad', sourceLine(source), link, bondId);
     const view = await loadBadgeView(sources, tiers, info.chainId, bondId);
     const b = badgeFor({ regAssess, view, bondId, source });

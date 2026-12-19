@@ -25,6 +25,15 @@ export const DEFAULTS = Object.freeze({
 const LOOPBACK = new Set(['localhost', '127.0.0.1']);
 const QUANTITY = /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,63})$/;
 
+/** True only for well-formed ABI-encoded Error(string) or Panic(uint256) revert payloads. */
+function hasStandardRevertData(data) {
+  if (data === null) return false;
+  const d = data.toLowerCase();
+  if (d.startsWith('0x08c379a0')) return d.length >= 138 && (d.length - 10) % 64 === 0;
+  if (d.startsWith('0x4e487b71')) return d.length === 74;
+  return false;
+}
+
 /** Validate a user-supplied RPC URL. https always; http only for loopback; no embedded credentials. */
 export function validateRpcUrl(input) {
   let u;
@@ -128,7 +137,7 @@ export class RpcClient {
       return new TextDecoder('utf-8').decode(buf);
     }
     const text = await res.text();
-    if (text.length > this.maxBytes) throw new RpcError('size', 'RPC response too large');
+    if (new TextEncoder().encode(text).length > this.maxBytes) throw new RpcError('size', 'RPC response too large');
     return text;
   }
 
@@ -142,7 +151,9 @@ export class RpcClient {
       const code = Number.isSafeInteger(e.code) ? e.code : null;
       const msg = sanitizeText(typeof e.message === 'string' ? e.message : 'unknown error', 200);
       const data = typeof e.data === 'string' && isHex(e.data) && e.data.length <= 2 + 2 * 65536 ? e.data : null;
-      const reverted = code === 3 || (data !== null && data.length >= 10) || /revert/i.test(msg);
+      const reverted = code === 3
+        || (code === -32000 && /execution reverted|VM Exception while processing transaction: revert/i.test(msg))
+        || hasStandardRevertData(data);
       throw new RpcError(reverted ? 'revert' : 'rpc', msg, { code, data });
     }
     if (!('result' in obj)) throw new RpcError('shape', 'RPC response has neither result nor error');
@@ -178,7 +189,10 @@ export class RpcClient {
         if (!Array.isArray(resp) || resp.length > calls.length) throw new RpcError('shape', 'RPC did not answer the batch with an array');
         const byId = new Map();
         for (const r of resp) {
-          if (r && typeof r === 'object' && !byId.has(r.id)) byId.set(r.id, r);
+          if (r && typeof r === 'object') {
+            if (byId.has(r.id)) throw new RpcError('shape', 'duplicate id in batch response');
+            byId.set(r.id, r);
+          }
         }
         return ids.map((id) => {
           const r = byId.get(id);

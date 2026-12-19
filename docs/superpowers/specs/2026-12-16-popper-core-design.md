@@ -244,8 +244,8 @@ Normative encodings (everything else reverts, which the core reads as *not falsi
 |---|---|---|---|
 | `CanaryPreimageFalsifier` | `abi.encode(bytes32 canaryHash)` (32 B) | raw preimage bytes, length 1..1024 | `keccak256(preimage) == canaryHash` |
 | `KeyCompromiseFalsifier` | `abi.encode(address key, bytes32 tag)` (64 B), `key != 0` | 65-byte signature `r,s,v` | `ecrecover(digest, v, r, s) == key` with `v in {27,28}`, `s <= secp256k1n/2` (low-s), recovered address non-zero, `digest = keccak256(abi.encode(keccak256("POPPER/KeyCompromise/v1"), key, tag))` (the domain word is the *hash* of the tag string; deliberately chain-independent: a key compromise is universal, so one signature falsifies the claim on every chain) |
-| `SignedReleaseFalsifier` | `abi.encode(address releaseKey, bytes32 manifestRoot)` (64 B), `releaseKey != 0` | `abi.encode(bytes32 nameHash, bytes32 versionHash, bytes32 signedHash, bytes32 expectedHash, bytes sig, bytes32[] merkleProof)`, `merkleProof.length <= 32` | `releaseKey` signed (low-s, 65 B) `keccak256(abi.encode(keccak256("POPPER/Release/v1"), nameHash, versionHash, signedHash))`; `leaf = keccak256(0x00 ++ abi.encode(nameHash, versionHash, expectedHash))` verifies against `manifestRoot` with inner nodes `keccak256(0x01 ++ min(a,b) ++ max(a,b))` (sorted pair by unsigned value, no direction bits; an empty proof means `manifestRoot == leaf`); and `signedHash != expectedHash` |
-| `OnChainInvariantFalsifier` | `abi.encode(address target, bytes32 targetCodehash, bytes callData, uint8 op, uint256 bound)`; `op` in 0..5 (`< <= > >= == !=`); `target.codehash == targetCodehash` | ignored | the gas-capped `staticcall(target, callData)` returns exactly 32 bytes `v` and `!(v op bound)`; revert or malformed return is *not falsified*; hash of the encoded params must match `claimParams` (no re-encoding ambiguity) |
+| `SignedReleaseFalsifier` | `abi.encode(address releaseKey, bytes32 manifestRoot)` (64 B), `releaseKey != 0` (clean word), `manifestRoot != 0` | canonical `abi.encode(bytes32 nameHash, bytes32 versionHash, bytes32 signedHash, bytes32 expectedHash, bytes sig, bytes32[] merkleProof)` (re-encoding must match `proof` byte-for-byte; rejects trailing bytes, aliased offsets, non-minimal padding), `merkleProof.length <= 32` | `releaseKey` signed (low-s, 65 B) `keccak256(abi.encode(keccak256("POPPER/Release/v1"), nameHash, versionHash, signedHash))`; `leaf = keccak256(0x00 ++ abi.encode(nameHash, versionHash, expectedHash))` verifies against `manifestRoot` with inner nodes `keccak256(0x01 ++ min(a,b) ++ max(a,b))` (sorted pair by unsigned value, no direction bits; an empty proof means `manifestRoot == leaf`); and `signedHash != expectedHash` |
+| `OnChainInvariantFalsifier` | canonical `abi.encode(address target, bytes32 targetCodehash, bytes callData, uint8 op, uint256 bound)` with `target != 0`, `targetCodehash != 0`, `4 <= callData.length <= 512`, `op` in 0..5 (`< <= > >= == !=`), and `target.codehash == targetCodehash` | ignored | hand-parsed non-reverting canonical check (clean address/op words, `callData` offset `0xa0`, zero padding, no trailing bytes; shared by `isFalsified` and `validateClaim`); the gas-capped `staticcall(target, callData)` returns exactly 32 bytes `v` and `!(v op bound)`; revert or malformed return is *not falsified* |
 
 Claim-design notes (review 2 V3, V5, V6; verified against `src/falsifiers/` and `src/libraries/MerkleLib.sol`). The
 domain word in a signed digest is the *hash* of the tag string, so a digest built from the literal string does not
@@ -321,7 +321,9 @@ vector). The only network exposure of the real values is the reveal transaction 
   `extensions`, `test-extensions`; build with 24,576 B EIP-170 size gates; ABI & verifier codehash drift checks; client
   tests with `CI_REQUIRE_BUILD=1`; `tools/verify-deployment.test.mjs`; `extensions` profile tests; `default`/`ci`
   Foundry suites; `realvault` suite; and pinned Slither static analysis). See `docs/audit-prep.md` for Slither triage
-  and coverage. GitHub Actions are pinned by tag today; commit-SHA pins are to be added where SHAs can be fetched (ZA-10).
+  and coverage. All GitHub Actions are pinned to full 40-char commit SHAs in `.github/workflows/ci.yml` and
+  `.github/workflows/pages.yml` (ZA-10). Mythril, Echidna, and Halmos are deferred / not run in CI; current automated
+  verification uses Foundry unit/fuzz/invariant suites plus Slither 0.11.6.
 
 ## 11b. Release gates (ZA-6)
 
@@ -369,6 +371,10 @@ functions are covered by a deploy-script dry run, and sanctions screening of `FE
 - **Commit delayed past `unbondReadyAt` (A5 ii):** gets no holdback (D16); `settle` can run and the late commit refunds.
   Client now raises `UNBONDING_SOON` (A11) when `unbondReadyAt - now` is within the forced-inclusion margin (default
   24h, configurable via `forcedInclusionSeconds` in `tiers.json`); hunters must still submit commits before that window.
+- **Exact `unbondReadyAt` 1-second boundary (Low, frozen `src/PopperRegistry.sol:287`):** `commitChallenge` checks
+  `block.timestamp < b.unbondReadyAt` while `settle` (`src/PopperRegistry.sol:240`) checks `<=`; a commit landing at
+  exact `unbondReadyAt` does not extend `holdUntil`, and its ETH deposit is refunded via `resolveCommit` once `settle`
+  closes the bond.
 - **Forced L1 reveal leaks the proof (A5 iii):** forced inclusion is safe for a *commit* (only a hash is exposed) and
   unsafe for a *reveal* (the proof is public calldata for the whole delay).
 - **Reveal races (A5 iv), free option (A5 v), visible commits (A5 vi):** races between independent hunters are decided
@@ -416,19 +422,21 @@ deploying with real value.
    and adversarial verification syndicates live in external wrappers (`extensions/`).
 7. **Q5 & Q6 economic floors — DECIDED:** Keep `MAX_TRANCHE_BPS = 1500` (15%) and `MIN_UNBONDING = 14 days`.
 8. **Q7 & Q8 scope & wrappers — DECIDED:** Physical goods remain out of v1; `extensions/` (`PopperTrustGate`,
-   `HuntPool`, `HuntCommitEscrow`) are published as MIT, zero-admin public-good reference wrappers.
+   `HuntPool`, `HuntCommitEscrow`, `RegistrySolvencyFalsifier`, `CoUnderwritingPool`) are published as MIT, zero-admin
+   public-good reference wrappers.
 9. **Q9 referee documents — DEFERRED (non-blocking):** Luu et al. 2015, EigenLayer/EIGEN whitepapers, and Hydra
    ePrint 2017/1090 keep explicit caveats in `docs/research/` until supplied by the owner.
 10. **Q10 publication — DECIDED:** Keep `docs/SPEC.md` untouched as the historical brief; this design document is the
-    normative v1 specification with explicit deviations V1–V14.
+    normative v1 specification with explicit deviations V1–V15.
 11. **Q11 secondary research sources — DEFERRED (non-blocking):** UMA, Kleros, Hats, Sky/Aave vaults, FATF COSI, and
     OECD CARF notes are not required to block engineering or audits.
 12. **External audits & scope — DECIDED; EXECUTION OPEN (pre-mainnet):** All in-repo reviews are AI-assisted prep
     ([`docs/review-2.md`](../../review-2.md), [`docs/audit-prep.md`](../../audit-prep.md)), not independent human audits.
     - **Audit Wave 1:** `src/` (1,212 LOC) + `extensions/PopperTrustGate.sol` (184 LOC) + `script/Deploy.s.sol` +
       `tools/verify-deployment.mjs` + `client/`.
-    - **Audit Wave 2:** `extensions/HuntPool.sol` + `extensions/HuntCommitEscrow.sol` (507 LOC) before promoting
-      side-bounty pools for real value.
+    - **Audit Wave 2:** `extensions/HuntPool.sol` + `extensions/HuntCommitEscrow.sol` (507 LOC) +
+      `extensions/RegistrySolvencyFalsifier.sol` (524 LOC) + `extensions/CoUnderwritingPool.sol` before promoting those
+      extensions for real value.
 13. **Q12 skim constants — DECIDED:** Keep `MAX_SKIM_ELAPSED = 90 days` and `MAX_YIELD_BPS_PER_YEAR = 10_000` (zero
     core bytecode change; matches blue-chip ERC-4626 vaults with ~90-day keeper cadence).
 14. **Research-note fidelity — UNVERIFIED (non-blocking):** Notes in `docs/research/` remain paraphrased summaries with

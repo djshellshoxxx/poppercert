@@ -48,7 +48,7 @@ forge build --sizes                            # PopperRegistry must stay under 
 forge test                                     # default profile (unit, adversarial, fuzz, invariant, deploy, stress, benchmarks)
 FOUNDRY_PROFILE=ci forge test                  # deep fuzz/invariant campaign (what CI runs on main and nightly)
 FOUNDRY_PROFILE=realvault forge test           # real OpenZeppelin ERC-4626 compatibility suite (Cancun)
-FOUNDRY_PROFILE=extensions forge test          # isolated primitives (PopperTrustGate, HuntPool, CoUnderwritingPool, RegistrySolvencyFalsifier)
+FOUNDRY_PROFILE=extensions forge test          # isolated primitives (PopperTrustGate, HuntPool, HuntCommitEscrow, CoUnderwritingPool, RegistrySolvencyFalsifier)
 node --test tools/verify-deployment.test.mjs   # deployment/immutability verifier tests (uses local anvil)
 node --test tools/watch-bonds.test.mjs         # Hunter Watcher CLI tests (uses local anvil)
 (cd client && CI_REQUIRE_BUILD=1 node --test test/*.test.js)  # client unit & contract-drift tests, zero dependencies

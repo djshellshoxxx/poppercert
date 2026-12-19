@@ -383,6 +383,7 @@ contract CoUnderwritingPoolTest is Test {
     uint40 internal constant UNBONDING = 14 days;
     uint96 internal constant DEPOSIT = 0.01 ether;
     bytes internal constant PROOF = "co-uw-black-swan";
+    bytes32 internal constant SPEC_HASH = keccak256("spec");
 
     function setUp() public {
         reg = new PopperRegistry(sink, 0.001 ether, 1 ether);
@@ -398,19 +399,39 @@ contract CoUnderwritingPoolTest is Test {
                                 HELPERS
     //////////////////////////////////////////////////////////////*/
 
+    function _baseConfig() internal view returns (CoUnderwritingPool.PoolConfig memory) {
+        return CoUnderwritingPool.PoolConfig({
+            registry: reg,
+            vault: IERC4626(address(vault)),
+            sponsor: sponsor,
+            verifier: IFalsifier(address(verifier)),
+            claimParamsHash: keccak256(abi.encode(keccak256(PROOF))),
+            specHash: SPEC_HASH,
+            minFirstLoss: MIN_FIRST_LOSS,
+            maxUnderwriterAssets: MAX_UW,
+            minPremium: 0,
+            fundingDeadline: uint40(block.timestamp) + FUNDING_WINDOW,
+            termSeconds: TERM,
+            trancheBps: TRANCHE_BPS,
+            unbondingPeriod: UNBONDING,
+            commitDepositWei: DEPOSIT
+        });
+    }
+
+    function _poolWith(IPopperRegistry registry_, IERC4626 vault_, uint256 minFirstLoss_, uint256 maxUw_)
+        internal
+        returns (CoUnderwritingPool)
+    {
+        CoUnderwritingPool.PoolConfig memory cfg = _baseConfig();
+        cfg.registry = registry_;
+        cfg.vault = vault_;
+        cfg.minFirstLoss = minFirstLoss_;
+        cfg.maxUnderwriterAssets = maxUw_;
+        return new CoUnderwritingPool(cfg);
+    }
+
     function _defaultPool() internal returns (CoUnderwritingPool) {
-        return new CoUnderwritingPool(
-            reg,
-            IERC4626(address(vault)),
-            sponsor,
-            MIN_FIRST_LOSS,
-            MAX_UW,
-            uint40(block.timestamp) + FUNDING_WINDOW,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
-        );
+        return new CoUnderwritingPool(_baseConfig());
     }
 
     function _fundSponsor(CoUnderwritingPool pool, MockERC20 token, uint256 firstLoss, uint256 premium)
@@ -434,7 +455,7 @@ contract CoUnderwritingPoolTest is Test {
     function _launch(CoUnderwritingPool pool) internal returns (uint256 id) {
         vm.prank(sponsor);
         id = pool.launchBond(
-            IFalsifier(address(verifier)), abi.encode(keccak256(PROOF)), keccak256("spec"), "ipfs://spec", 0
+            IFalsifier(address(verifier)), abi.encode(keccak256(PROOF)), SPEC_HASH, "ipfs://spec", 0
         );
     }
 
@@ -453,270 +474,124 @@ contract CoUnderwritingPoolTest is Test {
     //////////////////////////////////////////////////////////////*/
 
     function test_constructor_validation() public {
+        CoUnderwritingPool.PoolConfig memory cfg;
         uint40 dl = uint40(block.timestamp) + FUNDING_WINDOW;
 
         // Zero addresses
+        cfg = _baseConfig();
+        cfg.registry = IPopperRegistry(address(0));
         vm.expectRevert(CoUnderwritingPool.ZeroAddress.selector);
-        new CoUnderwritingPool(
-            IPopperRegistry(address(0)),
-            IERC4626(address(vault)),
-            sponsor,
-            MIN_FIRST_LOSS,
-            MAX_UW,
-            dl,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
-        );
+        new CoUnderwritingPool(cfg);
 
+        cfg = _baseConfig();
+        cfg.vault = IERC4626(address(0));
         vm.expectRevert(CoUnderwritingPool.ZeroAddress.selector);
-        new CoUnderwritingPool(
-            reg,
-            IERC4626(address(0)),
-            sponsor,
-            MIN_FIRST_LOSS,
-            MAX_UW,
-            dl,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
-        );
+        new CoUnderwritingPool(cfg);
 
+        cfg = _baseConfig();
+        cfg.sponsor = address(0);
         vm.expectRevert(CoUnderwritingPool.ZeroAddress.selector);
-        new CoUnderwritingPool(
-            reg,
-            IERC4626(address(vault)),
-            address(0),
-            MIN_FIRST_LOSS,
-            MAX_UW,
-            dl,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
-        );
+        new CoUnderwritingPool(cfg);
 
         // Not a contract
+        cfg = _baseConfig();
+        cfg.registry = IPopperRegistry(attacker);
         vm.expectRevert(CoUnderwritingPool.NotAContract.selector);
-        new CoUnderwritingPool(
-            IPopperRegistry(attacker),
-            IERC4626(address(vault)),
-            sponsor,
-            MIN_FIRST_LOSS,
-            MAX_UW,
-            dl,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
-        );
+        new CoUnderwritingPool(cfg);
 
+        cfg = _baseConfig();
+        cfg.vault = IERC4626(attacker);
         vm.expectRevert(CoUnderwritingPool.NotAContract.selector);
-        new CoUnderwritingPool(
-            reg,
-            IERC4626(attacker),
-            sponsor,
-            MIN_FIRST_LOSS,
-            MAX_UW,
-            dl,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
-        );
+        new CoUnderwritingPool(cfg);
 
         // Vault asset validation
         ZeroAssetVault zv = new ZeroAssetVault();
+        cfg = _baseConfig();
+        cfg.vault = IERC4626(address(zv));
         vm.expectRevert(CoUnderwritingPool.ZeroAddress.selector);
-        new CoUnderwritingPool(
-            reg,
-            IERC4626(address(zv)),
-            sponsor,
-            MIN_FIRST_LOSS,
-            MAX_UW,
-            dl,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
-        );
+        new CoUnderwritingPool(cfg);
 
         SelfAssetVault sv = new SelfAssetVault();
+        cfg = _baseConfig();
+        cfg.vault = IERC4626(address(sv));
         vm.expectRevert(CoUnderwritingPool.AssetIsVault.selector);
-        new CoUnderwritingPool(
-            reg,
-            IERC4626(address(sv)),
-            sponsor,
-            MIN_FIRST_LOSS,
-            MAX_UW,
-            dl,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
-        );
+        new CoUnderwritingPool(cfg);
 
         EoaAssetVault ev = new EoaAssetVault(attacker);
+        cfg = _baseConfig();
+        cfg.vault = IERC4626(address(ev));
         vm.expectRevert(CoUnderwritingPool.NotAContract.selector);
-        new CoUnderwritingPool(
-            reg,
-            IERC4626(address(ev)),
-            sponsor,
-            MIN_FIRST_LOSS,
-            MAX_UW,
-            dl,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
-        );
+        new CoUnderwritingPool(cfg);
 
         // Amount bounds
+        cfg = _baseConfig();
+        cfg.minFirstLoss = 0;
         vm.expectRevert(CoUnderwritingPool.ZeroAmount.selector);
-        new CoUnderwritingPool(
-            reg, IERC4626(address(vault)), sponsor, 0, MAX_UW, dl, TERM, TRANCHE_BPS, UNBONDING, DEPOSIT
-        );
+        new CoUnderwritingPool(cfg);
 
+        cfg = _baseConfig();
+        cfg.maxUnderwriterAssets = 0;
         vm.expectRevert(CoUnderwritingPool.ZeroAmount.selector);
-        new CoUnderwritingPool(
-            reg,
-            IERC4626(address(vault)),
-            sponsor,
-            MIN_FIRST_LOSS,
-            0,
-            dl,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
-        );
+        new CoUnderwritingPool(cfg);
 
         uint256 overMax = uint256(type(uint128).max) + 1;
+        cfg = _baseConfig();
+        cfg.minFirstLoss = overMax;
         vm.expectRevert(CoUnderwritingPool.AmountTooLarge.selector);
-        new CoUnderwritingPool(
-            reg, IERC4626(address(vault)), sponsor, overMax, MAX_UW, dl, TERM, TRANCHE_BPS, UNBONDING, DEPOSIT
-        );
+        new CoUnderwritingPool(cfg);
 
+        cfg = _baseConfig();
+        cfg.maxUnderwriterAssets = overMax;
         vm.expectRevert(CoUnderwritingPool.AmountTooLarge.selector);
-        new CoUnderwritingPool(
-            reg,
-            IERC4626(address(vault)),
-            sponsor,
-            MIN_FIRST_LOSS,
-            overMax,
-            dl,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
-        );
+        new CoUnderwritingPool(cfg);
 
+        cfg = _baseConfig();
+        cfg.minPremium = overMax;
         vm.expectRevert(CoUnderwritingPool.AmountTooLarge.selector);
-        new CoUnderwritingPool(
-            reg,
-            IERC4626(address(vault)),
-            sponsor,
-            type(uint128).max,
-            1,
-            dl,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
-        );
+        new CoUnderwritingPool(cfg);
+
+        cfg = _baseConfig();
+        cfg.minFirstLoss = type(uint128).max;
+        cfg.maxUnderwriterAssets = 1;
+        vm.expectRevert(CoUnderwritingPool.AmountTooLarge.selector);
+        new CoUnderwritingPool(cfg);
 
         // Timing validation
+        cfg = _baseConfig();
+        cfg.fundingDeadline = uint40(block.timestamp);
         vm.expectRevert(CoUnderwritingPool.InvalidDeadline.selector);
-        new CoUnderwritingPool(
-            reg,
-            IERC4626(address(vault)),
-            sponsor,
-            MIN_FIRST_LOSS,
-            MAX_UW,
-            uint40(block.timestamp),
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
-        );
+        new CoUnderwritingPool(cfg);
 
+        cfg = _baseConfig();
+        cfg.termSeconds = 0;
         vm.expectRevert(CoUnderwritingPool.InvalidTerm.selector);
-        new CoUnderwritingPool(
-            reg,
-            IERC4626(address(vault)),
-            sponsor,
-            MIN_FIRST_LOSS,
-            MAX_UW,
-            dl,
-            0,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
-        );
+        new CoUnderwritingPool(cfg);
 
         // Registry bounds validation
+        cfg = _baseConfig();
+        cfg.trancheBps = 1501;
         vm.expectRevert(CoUnderwritingPool.TrancheOutOfRange.selector);
-        new CoUnderwritingPool(
-            reg, IERC4626(address(vault)), sponsor, MIN_FIRST_LOSS, MAX_UW, dl, TERM, 1501, UNBONDING, DEPOSIT
-        );
+        new CoUnderwritingPool(cfg);
 
+        cfg = _baseConfig();
+        cfg.unbondingPeriod = 14 days - 1;
         vm.expectRevert(CoUnderwritingPool.UnbondingPeriodOutOfRange.selector);
-        new CoUnderwritingPool(
-            reg,
-            IERC4626(address(vault)),
-            sponsor,
-            MIN_FIRST_LOSS,
-            MAX_UW,
-            dl,
-            TERM,
-            TRANCHE_BPS,
-            14 days - 1,
-            DEPOSIT
-        );
+        new CoUnderwritingPool(cfg);
 
+        cfg = _baseConfig();
+        cfg.unbondingPeriod = 365 days + 1;
         vm.expectRevert(CoUnderwritingPool.UnbondingPeriodOutOfRange.selector);
-        new CoUnderwritingPool(
-            reg,
-            IERC4626(address(vault)),
-            sponsor,
-            MIN_FIRST_LOSS,
-            MAX_UW,
-            dl,
-            TERM,
-            TRANCHE_BPS,
-            365 days + 1,
-            DEPOSIT
-        );
+        new CoUnderwritingPool(cfg);
 
+        cfg = _baseConfig();
+        cfg.commitDepositWei = 0.001 ether - 1;
         vm.expectRevert(CoUnderwritingPool.CommitDepositOutOfRange.selector);
-        new CoUnderwritingPool(
-            reg,
-            IERC4626(address(vault)),
-            sponsor,
-            MIN_FIRST_LOSS,
-            MAX_UW,
-            dl,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            0.001 ether - 1
-        );
+        new CoUnderwritingPool(cfg);
 
+        cfg = _baseConfig();
+        cfg.commitDepositWei = 1 ether + 1;
         vm.expectRevert(CoUnderwritingPool.CommitDepositOutOfRange.selector);
-        new CoUnderwritingPool(
-            reg,
-            IERC4626(address(vault)),
-            sponsor,
-            MIN_FIRST_LOSS,
-            MAX_UW,
-            dl,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            1 ether + 1
-        );
+        new CoUnderwritingPool(cfg);
 
         // Valid deployment stores all immutables accurately
         CoUnderwritingPool pool = _defaultPool();
@@ -724,14 +599,43 @@ contract CoUnderwritingPoolTest is Test {
         assertEq(address(pool.VAULT()), address(vault));
         assertEq(address(pool.ASSET()), address(usd));
         assertEq(pool.SPONSOR(), sponsor);
+        assertEq(address(pool.VERIFIER()), address(verifier));
+        assertEq(pool.CLAIM_PARAMS_HASH(), keccak256(abi.encode(keccak256(PROOF))));
+        assertEq(pool.SPEC_HASH(), SPEC_HASH);
         assertEq(pool.MIN_FIRST_LOSS(), MIN_FIRST_LOSS);
         assertEq(pool.MAX_UNDERWRITER_ASSETS(), MAX_UW);
+        assertEq(pool.MIN_PREMIUM(), 0);
         assertEq(pool.FUNDING_DEADLINE(), dl);
         assertEq(pool.TERM_SECONDS(), TERM);
         assertEq(pool.TRANCHE_BPS(), TRANCHE_BPS);
         assertEq(pool.UNBONDING_PERIOD(), UNBONDING);
         assertEq(pool.COMMIT_DEPOSIT_WEI(), DEPOSIT);
         assertEq(uint256(pool.state()), uint256(CoUnderwritingPool.PoolState.FUNDING));
+    }
+
+    function test_constructor_revertsOnInvalidVerifierOrTermTooLong() public {
+        CoUnderwritingPool.PoolConfig memory cfg = _baseConfig();
+        cfg.verifier = IFalsifier(address(0));
+        vm.expectRevert(CoUnderwritingPool.ZeroAddress.selector);
+        new CoUnderwritingPool(cfg);
+
+        cfg = _baseConfig();
+        cfg.verifier = IFalsifier(attacker);
+        vm.expectRevert(CoUnderwritingPool.NotAContract.selector);
+        new CoUnderwritingPool(cfg);
+
+        cfg = _baseConfig();
+        cfg.termSeconds = 3650 days + 1;
+        vm.expectRevert(CoUnderwritingPool.InvalidTerm.selector);
+        new CoUnderwritingPool(cfg);
+
+        // Exact boundary values succeed.
+        cfg = _baseConfig();
+        cfg.termSeconds = 3650 days;
+        cfg.minPremium = type(uint128).max;
+        CoUnderwritingPool pool = new CoUnderwritingPool(cfg);
+        assertEq(pool.TERM_SECONDS(), pool.MAX_TERM_SECONDS());
+        assertEq(pool.MIN_PREMIUM(), type(uint128).max);
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -881,18 +785,8 @@ contract CoUnderwritingPoolTest is Test {
 
     function test_surplusShares_sharedProRataAboveInitialBondShares() public {
         AdjustableRegistry adj = new AdjustableRegistry(vault, usd);
-        CoUnderwritingPool pool = new CoUnderwritingPool(
-            IPopperRegistry(address(adj)),
-            IERC4626(address(vault)),
-            sponsor,
-            MIN_FIRST_LOSS,
-            MAX_UW,
-            uint40(block.timestamp) + FUNDING_WINDOW,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
-        );
+        CoUnderwritingPool pool =
+            _poolWith(IPopperRegistry(address(adj)), IERC4626(address(vault)), MIN_FIRST_LOSS, MAX_UW);
 
         _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
         _underwrite(pool, usd, uw1, MAX_UW);
@@ -919,18 +813,8 @@ contract CoUnderwritingPoolTest is Test {
 
     function test_drawdown20Pct_absorbedFirstBySponsor() public {
         AdjustableRegistry adj = new AdjustableRegistry(vault, usd);
-        CoUnderwritingPool pool = new CoUnderwritingPool(
-            IPopperRegistry(address(adj)),
-            IERC4626(address(vault)),
-            sponsor,
-            MIN_FIRST_LOSS, // 30% first-loss
-            MAX_UW, // 70% senior
-            uint40(block.timestamp) + FUNDING_WINDOW,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
-        );
+        CoUnderwritingPool pool =
+            _poolWith(IPopperRegistry(address(adj)), IERC4626(address(vault)), MIN_FIRST_LOSS, MAX_UW);
 
         _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
         _underwrite(pool, usd, uw1, 30_000 * ONE);
@@ -969,18 +853,8 @@ contract CoUnderwritingPoolTest is Test {
 
     function test_catastrophicDrawdown_exceedsFirstLossSponsorGetsZero() public {
         AdjustableRegistry adj = new AdjustableRegistry(vault, usd);
-        CoUnderwritingPool pool = new CoUnderwritingPool(
-            IPopperRegistry(address(adj)),
-            IERC4626(address(vault)),
-            sponsor,
-            MIN_FIRST_LOSS, // 30% first-loss
-            MAX_UW, // 70% senior
-            uint40(block.timestamp) + FUNDING_WINDOW,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
-        );
+        CoUnderwritingPool pool =
+            _poolWith(IPopperRegistry(address(adj)), IERC4626(address(vault)), MIN_FIRST_LOSS, MAX_UW);
 
         _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
         _underwrite(pool, usd, uw1, 20_000 * ONE);
@@ -1018,18 +892,8 @@ contract CoUnderwritingPoolTest is Test {
 
     function test_zeroReturnedShares_underwritersStillGetPremium() public {
         AdjustableRegistry adj = new AdjustableRegistry(vault, usd);
-        CoUnderwritingPool pool = new CoUnderwritingPool(
-            IPopperRegistry(address(adj)),
-            IERC4626(address(vault)),
-            sponsor,
-            MIN_FIRST_LOSS,
-            MAX_UW,
-            uint40(block.timestamp) + FUNDING_WINDOW,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
-        );
+        CoUnderwritingPool pool =
+            _poolWith(IPopperRegistry(address(adj)), IERC4626(address(vault)), MIN_FIRST_LOSS, MAX_UW);
 
         _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
         _underwrite(pool, usd, uw1, MAX_UW);
@@ -1437,40 +1301,67 @@ contract CoUnderwritingPoolTest is Test {
         AdjustableRegistry adj = new AdjustableRegistry(vault, usd);
         adj.setZeroSharesOnCreate(true);
 
-        CoUnderwritingPool pool = new CoUnderwritingPool(
-            IPopperRegistry(address(adj)),
-            IERC4626(address(vault)),
-            sponsor,
-            MIN_FIRST_LOSS,
-            MAX_UW,
-            uint40(block.timestamp) + FUNDING_WINDOW,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
-        );
+        CoUnderwritingPool pool =
+            _poolWith(IPopperRegistry(address(adj)), IERC4626(address(vault)), MIN_FIRST_LOSS, MAX_UW);
 
         _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
         vm.prank(sponsor);
         vm.expectRevert(CoUnderwritingPool.ZeroShares.selector);
         pool.launchBond(
-            IFalsifier(address(verifier)), abi.encode(keccak256(PROOF)), keccak256("spec"), "ipfs://spec", 0
+            IFalsifier(address(verifier)), abi.encode(keccak256(PROOF)), SPEC_HASH, "ipfs://spec", 0
         );
     }
 
-    function test_sponsorExceedingMaxAmountWithFirstLoss_reverts() public {
-        CoUnderwritingPool pool = new CoUnderwritingPool(
-            reg,
-            IERC4626(address(vault)),
-            sponsor,
-            100,
-            uint256(type(uint128).max) - 100,
-            uint40(block.timestamp) + FUNDING_WINDOW,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
+    function test_launchBond_revertsOnUncommittedVerifierClaimOrSpec() public {
+        CoUnderwritingPool pool = _defaultPool();
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
+
+        HashPreimageFalsifier otherVerifier = new HashPreimageFalsifier();
+        bytes memory committedClaim = abi.encode(keccak256(PROOF));
+        bytes memory wrongClaim = abi.encode(keccak256("other-proof"));
+
+        vm.prank(sponsor);
+        vm.expectRevert(CoUnderwritingPool.VerifierMismatch.selector);
+        pool.launchBond(IFalsifier(address(otherVerifier)), committedClaim, SPEC_HASH, "ipfs://spec", 0);
+
+        vm.prank(sponsor);
+        vm.expectRevert(CoUnderwritingPool.ClaimParamsMismatch.selector);
+        pool.launchBond(IFalsifier(address(verifier)), wrongClaim, SPEC_HASH, "ipfs://spec", 0);
+
+        vm.prank(sponsor);
+        vm.expectRevert(CoUnderwritingPool.SpecHashMismatch.selector);
+        pool.launchBond(
+            IFalsifier(address(verifier)), committedClaim, keccak256("wrong-spec"), "ipfs://spec", 0
         );
+
+        // Exact committed identity succeeds.
+        uint256 id = _launch(pool);
+        assertEq(pool.bondId(), id);
+        assertEq(uint256(pool.state()), uint256(CoUnderwritingPool.PoolState.BONDED));
+    }
+
+    function test_launchBond_revertsOnInsufficientPremium() public {
+        CoUnderwritingPool.PoolConfig memory cfg = _baseConfig();
+        cfg.minPremium = PREMIUM;
+        CoUnderwritingPool pool = new CoUnderwritingPool(cfg);
+
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM - 1);
+        vm.prank(sponsor);
+        vm.expectRevert(CoUnderwritingPool.InsufficientPremium.selector);
+        pool.launchBond(
+            IFalsifier(address(verifier)), abi.encode(keccak256(PROOF)), SPEC_HASH, "ipfs://spec", 0
+        );
+
+        // Top up the remaining 1 wei of premium -> launch succeeds.
+        _fundSponsor(pool, usd, 0, 1);
+        uint256 id = _launch(pool);
+        assertEq(pool.bondId(), id);
+        assertEq(uint256(pool.state()), uint256(CoUnderwritingPool.PoolState.BONDED));
+    }
+
+    function test_sponsorExceedingMaxAmountWithFirstLoss_reverts() public {
+        CoUnderwritingPool pool =
+            _poolWith(reg, IERC4626(address(vault)), 100, uint256(type(uint128).max) - 100);
 
         // Sponsor funds 500 first-loss (above min 100).
         _fundSponsor(pool, usd, 500, 0);
@@ -1494,18 +1385,7 @@ contract CoUnderwritingPoolTest is Test {
         AdvVault taxVault = new AdvVault(address(taxAsset), 6, 3);
         taxAsset.setTaxBps(100); // 1% transfer tax
 
-        CoUnderwritingPool pool = new CoUnderwritingPool(
-            reg,
-            IERC4626(address(taxVault)),
-            sponsor,
-            MIN_FIRST_LOSS,
-            MAX_UW,
-            uint40(block.timestamp) + FUNDING_WINDOW,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
-        );
+        CoUnderwritingPool pool = _poolWith(reg, IERC4626(address(taxVault)), MIN_FIRST_LOSS, MAX_UW);
 
         taxAsset.mint(sponsor, MIN_FIRST_LOSS);
         vm.startPrank(sponsor);
@@ -1526,18 +1406,7 @@ contract CoUnderwritingPoolTest is Test {
         UsdtLike usdt = new UsdtLike();
         UsdtVault uVault = new UsdtVault(usdt);
 
-        CoUnderwritingPool pool = new CoUnderwritingPool(
-            reg,
-            IERC4626(address(uVault)),
-            sponsor,
-            MIN_FIRST_LOSS,
-            MAX_UW,
-            uint40(block.timestamp) + FUNDING_WINDOW,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
-        );
+        CoUnderwritingPool pool = _poolWith(reg, IERC4626(address(uVault)), MIN_FIRST_LOSS, MAX_UW);
 
         usdt.mint(sponsor, MIN_FIRST_LOSS + PREMIUM);
         vm.startPrank(sponsor);
@@ -1571,18 +1440,7 @@ contract CoUnderwritingPoolTest is Test {
         ReentrantAsset rAsset = new ReentrantAsset();
         SimpleAssetVault rVault = new SimpleAssetVault(rAsset);
 
-        CoUnderwritingPool pool = new CoUnderwritingPool(
-            reg,
-            IERC4626(address(rVault)),
-            sponsor,
-            MIN_FIRST_LOSS,
-            MAX_UW,
-            uint40(block.timestamp) + FUNDING_WINDOW,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
-        );
+        CoUnderwritingPool pool = _poolWith(reg, IERC4626(address(rVault)), MIN_FIRST_LOSS, MAX_UW);
 
         rAsset.mint(sponsor, MIN_FIRST_LOSS + PREMIUM);
         rAsset.mint(uw1, 10_000 * ONE);
@@ -1612,18 +1470,7 @@ contract CoUnderwritingPoolTest is Test {
 
         // Vault share transfer reentrancy hook during settled claim.
         ReentrantPoolShareVault rv = new ReentrantPoolShareVault(usd, 3);
-        CoUnderwritingPool pool2 = new CoUnderwritingPool(
-            reg,
-            IERC4626(address(rv)),
-            sponsor,
-            MIN_FIRST_LOSS,
-            MAX_UW,
-            uint40(block.timestamp) + FUNDING_WINDOW,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
-        );
+        CoUnderwritingPool pool2 = _poolWith(reg, IERC4626(address(rv)), MIN_FIRST_LOSS, MAX_UW);
         _fundSponsor(pool2, usd, MIN_FIRST_LOSS, PREMIUM);
         _underwrite(pool2, usd, uw2, 20_000 * ONE);
         _launch(pool2);
@@ -1662,18 +1509,8 @@ contract CoUnderwritingPoolTest is Test {
 
         uint256 totalUw = stake1 + stake2 + stake3;
         AdjustableRegistry adj = new AdjustableRegistry(vault, usd);
-        CoUnderwritingPool pool = new CoUnderwritingPool(
-            IPopperRegistry(address(adj)),
-            IERC4626(address(vault)),
-            sponsor,
-            firstLoss,
-            totalUw,
-            uint40(block.timestamp) + FUNDING_WINDOW,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
-        );
+        CoUnderwritingPool pool =
+            _poolWith(IPopperRegistry(address(adj)), IERC4626(address(vault)), firstLoss, totalUw);
 
         _fundSponsor(pool, usd, firstLoss, premium);
         _underwrite(pool, usd, uw1, stake1);
@@ -1741,18 +1578,8 @@ contract CoUnderwritingPoolTest is Test {
         uint256 maxUw = 500_000 * ONE;
 
         AdjustableRegistry adj = new AdjustableRegistry(vault, usd);
-        CoUnderwritingPool pool = new CoUnderwritingPool(
-            IPopperRegistry(address(adj)),
-            IERC4626(address(vault)),
-            sponsor,
-            firstLoss,
-            maxUw,
-            uint40(block.timestamp) + FUNDING_WINDOW,
-            TERM,
-            TRANCHE_BPS,
-            UNBONDING,
-            DEPOSIT
-        );
+        CoUnderwritingPool pool =
+            _poolWith(IPopperRegistry(address(adj)), IERC4626(address(vault)), firstLoss, maxUw);
 
         _fundSponsor(pool, usd, firstLoss, premium);
 

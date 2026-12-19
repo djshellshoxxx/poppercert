@@ -67,7 +67,7 @@ test('buildBadgeEmbed returns exact relative path, iframe, and markdown link wit
     + '&rpc2=https%3A%2F%2Frpc.example.net'
     + '#/bond/42';
   const expectedIframe =
-    `<iframe src="<your-static-mirror>/${expectedPath}" title="Popper bond #42 badge" width="640" height="72" loading="lazy" referrerpolicy="no-referrer" sandbox="allow-scripts allow-same-origin"></iframe>`;
+    `<iframe src="<your-static-mirror>/${expectedPath}" title="Popper bond #42 badge" width="640" height="96" loading="lazy" referrerpolicy="no-referrer" sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"></iframe>`;
   const expectedMarkdown =
     `[Verify Popper bond #42](<your-static-mirror>/${expectedPath}) · [View in explorer](<your-static-mirror>/${expectedExplorerPath})`;
 
@@ -81,6 +81,16 @@ test('buildBadgeEmbed accepts decimal string and positive safe integer ids, and 
   const fromStr = buildBadgeEmbed({ registry: REG_CHECK, chainId: '1', bondId: '3' });
   const fromNum = buildBadgeEmbed({ registry: REG_CHECK, chainId: 1, bondId: 3 });
   assert.deepEqual(fromStr, fromNum);
+
+  // Bad mixed-case EIP-55 checksum must throw TypeError instead of silently re-checksumming
+  const flipped = REG_CHECK.slice(0, 2) + (REG_CHECK[2] === REG_CHECK[2].toUpperCase() ? REG_CHECK[2].toLowerCase() : REG_CHECK[2].toUpperCase()) + REG_CHECK.slice(3);
+  assert.notEqual(flipped, REG_CHECK);
+  assert.throws(() => buildBadgeEmbed({ registry: flipped, chainId: 1n, bondId: 1n }), TypeError);
+
+  // Boundary checks on bigint caps: chainId < 2^64, bondId <= 77 digits
+  assert.doesNotThrow(() => buildBadgeEmbed({ registry: REG_CHECK, chainId: (1n << 64n) - 1n, bondId: 10n ** 77n - 1n }));
+  assert.throws(() => buildBadgeEmbed({ registry: REG_CHECK, chainId: 1n << 64n, bondId: 1n }), RangeError);
+  assert.throws(() => buildBadgeEmbed({ registry: REG_CHECK, chainId: 1n, bondId: 10n ** 77n }), RangeError);
 
   for (const bad of ['', 'not-an-address', '0x1234', null, undefined, 42]) {
     assert.throws(() => buildBadgeEmbed({ registry: bad, chainId: 1n, bondId: 1n }), TypeError);

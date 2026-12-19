@@ -41,7 +41,7 @@ import {
 } from './watch-bonds.mjs';
 import { RpcClient, RpcError } from '../client/js/rpc.js';
 import { REGISTRY_ABI } from '../client/js/registry-abi.js';
-import { encode, encodeCall, selector, topic0 } from '../client/js/abi.js';
+import { AbiError, encode, encodeCall, selector, topic0 } from '../client/js/abi.js';
 import { PHASE1_BY_CODEHASH } from '../client/js/phase1.js';
 import { STATE } from '../client/js/metrics.js';
 import { toChecksumAddress } from '../client/js/address.js';
@@ -1407,6 +1407,139 @@ test('streaming mode (H-4, L-5): quiet-heartbeats, standalone UNBONDING_SOON + V
   assert.ok(recsQuiet.some((r) => r.type === 'alert' && r.alert === 'UNBONDING_SOON'));
 });
 
+test('M5: trackedUnbonding enforces cap (evicting earliest readyAt + warning) and alerts per slice when a later slice fails transiently', async () => {
+  const fnGetBond = REGISTRY_ABI.find((f) => f.type === 'function' && f.name === 'getBond');
+  const fnSlashable = REGISTRY_ABI.find((f) => f.type === 'function' && f.name === 'slashableAssets');
+  const getBondSel = selector(fnGetBond);
+  const slashableSel = selector(fnSlashable);
+  const canaryHash = Object.keys(PHASE1_BY_CODEHASH)[0];
+  const mkBondTuple = (readyAt) => ({
+    claimant: ADDR_A,
+    state: STATE.UNBONDING,
+    createdAt: 1_000n,
+    unbondReadyAt: readyAt,
+    unbondingPeriod: 199_000n,
+    holdUntil: 0n,
+    challengeDeadline: 0n,
+    scdCheckpoint: 1_000n,
+    closedAt: 0n,
+    lastSkimAt: 1_000n,
+    trancheBps: 500n,
+    vault: ADDR_B,
+    verifier: ADDR_C,
+    asset: ADDR_D,
+    commitDepositWei: 10n ** 16n,
+    verifierCodehash: canaryHash,
+    specHash: HASH_1,
+    shares: 10_000n,
+    principalAssets: 10_000n,
+    baselineAssets: 10_000n,
+    scdAccum: 0n,
+    claimParams: '0x',
+  });
+  const encodedSlash = bytesToHex(encode(fnSlashable.outputs, [true, 10_000n]));
+  const h1 = '0x' + '11'.repeat(32);
+  const h2 = '0x' + '22'.repeat(32);
+  const h3 = '0x' + '33'.repeat(32);
+  const blocks = [
+    { number: 1n, timestamp: 10_000n, hash: h1 },
+    { number: 2n, timestamp: 190_000n, hash: h2 },
+    { number: 3n, timestamp: 190_010n, hash: h3 },
+  ];
+  const blockByTag = new Map(blocks.map((b) => ['0x' + b.number.toString(16), b]));
+  let pollIdx = 0;
+  let bond2CallCountOnPoll2 = 0;
+  const warnings = [];
+  const recs = [];
+
+  const res = await watchBonds(
+    { rpc: 'https://rpc-m5.example', registry: REG_ADDR, fromBlock: 1n, pollMs: 250, once: false, quietHeartbeats: true },
+    {
+      maxPolls: 3,
+      maxTrackedUnbonding: 2,
+      unbondRefreshSlice: 1,
+      warn: (m) => warnings.push(m),
+      onRecord: (r) => recs.push(r),
+      mkClient: (u) =>
+        makeMockClient(u, {
+          chainId: 31337n,
+          getBlock: (tag) => (tag === 'latest' ? blocks[Math.min(pollIdx, blocks.length - 1)] : blockByTag.get(tag) || blocks[0]),
+          getLogs: () => {
+            const cur = pollIdx++;
+            if (cur === 0) {
+              // 3 UnbondingStarted events: cap=2 evicts earliest readyAt (bond #1) and keeps #2 and #3
+              return [
+                makeRawLog('UnbondingStarted', { bondId: 1n, readyAt: 150_000n }, { blockNumber: '0x1', blockHash: h1, logIndex: '0x0' }),
+                makeRawLog('UnbondingStarted', { bondId: 2n, readyAt: 200_000n }, { blockNumber: '0x1', blockHash: h1, logIndex: '0x1' }),
+                makeRawLog('UnbondingStarted', { bondId: 3n, readyAt: 210_000n }, { blockNumber: '0x1', blockHash: h1, logIndex: '0x2' }),
+              ];
+            }
+            return [];
+          },
+          ethCall: (tx, tag) => {
+            const sel = String(tx.data).toLowerCase().slice(0, 10);
+            if (sel === getBondSel) {
+              const idHex = String(tx.data).slice(10, 74);
+              const id = BigInt('0x' + idHex);
+              if (tag === '0x2' && id === 3n) {
+                return { error: { code: -32000, message: 'temporary timeout on slice 2' } };
+              }
+              if (tag === '0x2' && id === 2n) bond2CallCountOnPoll2++;
+              const readyAt = id === 1n ? 150_000n : id === 2n ? 200_000n : 210_000n;
+              return bytesToHex(encode(fnGetBond.outputs, [mkBondTuple(readyAt)]));
+            }
+            if (sel === slashableSel) return encodedSlash;
+            return undefined;
+          },
+          getCode: () => '0x6001600101',
+        }),
+    },
+  );
+
+  assert.equal(res.trackedUnbondingCount, 2);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /evicted bond=#1/);
+
+  // Poll 2 alerted slice 1 (bond #2) and failed transiently on slice 2 (bond #3).
+  // Poll 3 retries bond #3 and MUST NOT re-alert bond #2!
+  const unbondAlerts = recs.filter((r) => r.type === 'alert' && r.alert === 'UNBONDING_SOON');
+  assert.deepEqual(
+    unbondAlerts.map((a) => a.bondId),
+    [2n, 3n],
+  );
+  assert.equal(bond2CallCountOnPoll2, 1);
+  assert.ok(recs.some((r) => r.type === 'error' && r.transient === true));
+});
+
+test('M6: scanRange iterates chunks lazily in chronological order without eager splitBlockRanges array materialization', async () => {
+  const ranges = [];
+  const client = makeMockClient('https://lazy.example', {
+    chainId: 31337n,
+    block: { number: 10n, timestamp: 1000n, hash: HASH_2 },
+    getLogs: (filter) => {
+      ranges.push([BigInt(filter.fromBlock), BigInt(filter.toBlock)]);
+      return [];
+    },
+  });
+  const res = await scanRange({
+    clients: [client],
+    registry: REG_ADDR,
+    fromBlock: 0n,
+    toBlock: 9n,
+    maxRange: 4,
+    pinnedBlock: { number: 9n, numberHex: '0x9', timestamp: 1000n, hash: HASH_2 },
+    enrich: false,
+  });
+  assert.equal(res.chunksScanned, 3);
+  assert.deepEqual(ranges, [
+    [0n, 3n],
+    [4n, 7n],
+    [8n, 9n],
+  ]);
+  const src = readFileSync(new URL('./watch-bonds.mjs', import.meta.url), 'utf8');
+  assert.ok(!/splitBlockRanges\s*\(/.test(src.slice(src.indexOf('async function fetchRangeLogs'), src.indexOf('async function fetchEnrichmentBatch'))));
+});
+
 /* ------------------------------------------------------------------ 6. Live Anvil integration test */
 
 test('live Anvil: watches all 7 SeedLocal lifecycle events across 2 proxies, verifies A10 payout, A11 UNBONDING_SOON, Phase-1 classification, adversarial --rpc2 rejection, and clean SIGTERM shutdown', async () => {
@@ -1844,3 +1977,164 @@ test('live Anvil: watches all 7 SeedLocal lifecycle events across 2 proxies, ver
     }
   }
 });
+
+/* ------------------------------------------------------------------ deterministic fuzz & burst stress tests */
+
+function makeWatcherRng(seed) {
+  let state = seed >>> 0;
+  const nextU32 = () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return (t ^ (t >>> 14)) >>> 0;
+  };
+  const int = (min, max) => min + (nextU32() % (max - min + 1));
+  const bytes = (len) => {
+    const out = new Uint8Array(len);
+    for (let i = 0; i < len; i++) out[i] = nextU32() & 0xff;
+    return out;
+  };
+  const hex = (len) => bytesToHex(bytes(len));
+  return { nextU32, int, bytes, hex };
+}
+
+test('fuzz: decodeEventLog rejects or cleanly handles 300 malformed/truncated/wrong-topic logs across all 7 event topics', () => {
+  const rng = makeWatcherRng(0xe7e27000);
+  const regLower = REG_ADDR.toLowerCase();
+
+  for (let iter = 0; iter < 300; iter++) {
+    const ev = WATCHED_EVENTS[iter % WATCHED_EVENTS.length];
+    const t0 = topic0(ev);
+    const mode = iter % 10;
+    let log;
+    if (mode === 0) {
+      // Unknown topic0.
+      log = { address: regLower, topics: [rng.hex(32)], data: '0x', blockNumber: '0x1', blockHash: rng.hex(32), transactionHash: rng.hex(32), transactionIndex: '0x0', logIndex: '0x0' };
+    } else if (mode === 1) {
+      // Missing indexed topics.
+      log = { address: regLower, topics: [t0], data: rng.hex(rng.int(0, 128)), blockNumber: '0x1', blockHash: rng.hex(32), transactionHash: rng.hex(32), transactionIndex: '0x0', logIndex: '0x0' };
+    } else if (mode === 2) {
+      // Too many topics.
+      log = { address: regLower, topics: [t0, rng.hex(32), rng.hex(32), rng.hex(32), rng.hex(32)], data: '0x', blockNumber: '0x1', blockHash: rng.hex(32), transactionHash: rng.hex(32), transactionIndex: '0x0', logIndex: '0x0' };
+    } else if (mode === 3) {
+      // Truncated/corrupted data with right topic count.
+      const indexedCount = ev.inputs.filter((p) => p.indexed).length;
+      const topics = [t0, ...Array.from({ length: indexedCount }, () => rng.hex(32))];
+      log = { address: regLower, topics, data: rng.hex(rng.int(0, 96)), blockNumber: '0x1', blockHash: rng.hex(32), transactionHash: rng.hex(32), transactionIndex: '0x0', logIndex: '0x0' };
+    } else if (mode === 4) {
+      // Wrong registry address.
+      log = { address: rng.hex(20), topics: [t0], data: '0x', blockNumber: '0x1', blockHash: rng.hex(32), transactionHash: rng.hex(32), transactionIndex: '0x0', logIndex: '0x0' };
+    } else if (mode === 5) {
+      // Invalid hex data or odd length.
+      const indexedCount = ev.inputs.filter((p) => p.indexed).length;
+      const topics = [t0, ...Array.from({ length: indexedCount }, () => rng.hex(32))];
+      log = { address: regLower, topics, data: rng.int(0, 1) === 0 ? '0x123' : 'not-hex', blockNumber: '0x1', blockHash: rng.hex(32), transactionHash: rng.hex(32), transactionIndex: '0x0', logIndex: '0x0' };
+    } else if (mode === 6) {
+      // Malformed non-32-byte topic.
+      log = { address: regLower, topics: [t0, rng.hex(20)], data: '0x', blockNumber: '0x1', blockHash: rng.hex(32), transactionHash: rng.hex(32), transactionIndex: '0x0', logIndex: '0x0' };
+    } else if (mode === 7) {
+      // Huge offset/length bomb inside data.
+      const indexedCount = ev.inputs.filter((p) => p.indexed).length;
+      const topics = [t0, ...Array.from({ length: indexedCount }, () => '0x' + '00'.repeat(31) + '01')];
+      const bomb = '0x' + '00'.repeat(28) + 'ffffffff' + 'ff'.repeat(rng.int(0, 64));
+      log = { address: regLower, topics, data: bomb, blockNumber: '0x1', blockHash: rng.hex(32), transactionHash: rng.hex(32), transactionIndex: '0x0', logIndex: '0x0' };
+    } else if (mode === 8) {
+      // Removed log should cleanly return null.
+      log = { address: regLower, topics: [t0], data: '0x', blockNumber: '0x1', blockHash: rng.hex(32), transactionHash: rng.hex(32), transactionIndex: '0x0', logIndex: '0x0', removed: true };
+    } else {
+      // Completely malformed object shapes.
+      log = rng.int(0, 1) === 0 ? null : { address: regLower, topics: 'oops', data: 42 };
+    }
+
+    try {
+      const decoded = decodeEventLog(log, regLower);
+      if (decoded !== null) {
+        assert.equal(decoded.type, 'event');
+        assert.equal(typeof decoded.event, 'string');
+      }
+    } catch (e) {
+      assert.ok(
+        e instanceof AbiError || e instanceof RpcError,
+        `expected AbiError or RpcError at iter ${iter} (${ev.name}, mode=${mode}), got ${e?.constructor?.name}: ${e?.message}`,
+      );
+    }
+  }
+  assert.equal(({}).polluted, undefined);
+});
+
+test('stress: 150-bond event burst through watchBonds keeps trackedUnbonding bounded with exact event counts', async () => {
+  const cap = 50;
+  const burstCount = 150;
+  const settledIds = 25; // Bonds 126..150 subsequently emit BondWithdrawn/BondFalsified on poll 2.
+  const h1 = '0x' + '1a'.repeat(32);
+  const h2 = '0x' + '2b'.repeat(32);
+  const blocks = [
+    { number: 10n, timestamp: 100_000n, hash: h1 },
+    { number: 11n, timestamp: 100_012n, hash: h2 },
+  ];
+  const blockByTag = new Map(blocks.map((b) => ['0x' + b.number.toString(16), b]));
+
+  const burstLogs = [];
+  for (let i = 1; i <= burstCount; i++) {
+    burstLogs.push(
+      makeRawLog(
+        'UnbondingStarted',
+        { bondId: BigInt(i), readyAt: 500_000n + BigInt(i * 100) },
+        { blockNumber: '0xa', blockHash: h1, transactionIndex: '0x0', logIndex: '0x' + (i - 1).toString(16) },
+      ),
+    );
+  }
+  const closeLogs = [];
+  for (let i = 1; i <= settledIds; i++) {
+    // Bonds 1..100 were evicted by the cap (earliest readyAt), so closing 126..150 exercises active pruning.
+    const bondId = BigInt(burstCount - settledIds + i);
+    const evName = i % 2 === 0 ? 'BondFalsified' : 'BondWithdrawn';
+    const args =
+      evName === 'BondFalsified'
+        ? { bondId, hunter: ADDR_A, hunterShares: 9_000n, feeShares: 300n, trancheShares: 500n }
+        : { bondId, claimantShares: 9_500n };
+    closeLogs.push(
+      makeRawLog(evName, args, {
+        blockNumber: '0xb',
+        blockHash: h2,
+        transactionIndex: '0x0',
+        logIndex: '0x' + (i - 1).toString(16),
+      }),
+    );
+  }
+
+  let pollIdx = 0;
+  const records = [];
+  const warnings = [];
+  const res = await watchBonds(
+    { rpc: 'https://rpc-burst.example', registry: REG_ADDR, fromBlock: 10n, pollMs: 250, once: false, quietHeartbeats: true },
+    {
+      enrich: false,
+      maxPolls: 2,
+      maxTrackedUnbonding: cap,
+      warn: (m) => warnings.push(m),
+      onRecord: (r) => records.push(r),
+      mkClient: (u) =>
+        makeMockClient(u, {
+          chainId: 31337n,
+          getBlock: (tag) => (tag === 'latest' ? blocks[Math.min(pollIdx, blocks.length - 1)] : blockByTag.get(tag) || blocks[0]),
+          getLogs: () => {
+            const cur = pollIdx++;
+            if (cur === 0) return burstLogs;
+            if (cur === 1) return closeLogs;
+            return [];
+          },
+          getCode: () => '0x6001600101',
+        }),
+    },
+  );
+
+  const eventRecs = records.filter((r) => r.type === 'event');
+  assert.equal(res.eventsFound, burstCount + settledIds);
+  assert.equal(eventRecs.length, burstCount + settledIds);
+  // 150 UnbondingStarted with cap=50 causes exactly 100 evictions; then 25 closes remove 25 tracked bonds -> 25 remaining.
+  assert.equal(warnings.length, burstCount - cap);
+  assert.equal(res.trackedUnbondingCount, cap - settledIds);
+  assert.ok(res.trackedUnbondingCount <= cap);
+});
+

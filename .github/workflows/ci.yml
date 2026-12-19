@@ -25,8 +25,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}-${{ inputs.campaign || 'default' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   FOUNDRY_VERSION: v1.5.1
@@ -182,7 +182,8 @@ jobs:
         env:
           FOUNDRY_INVARIANT_RUNS: "5000"
           FOUNDRY_INVARIANT_DEPTH: "200"
-        run: forge test --match-contract "^${{ matrix.suite }}$"
+          SUITE: ${{ matrix.suite }}
+        run: forge test --match-contract "^${SUITE}$"
 
   static-analysis:
     runs-on: ubuntu-latest
@@ -199,7 +200,7 @@ jobs:
             ~/.npm
             ~/.svm
             ~/.foundry/bin
-          key: slither-deps-${{ env.FOUNDRY_VERSION }}-${{ hashFiles('package-lock.json', 'foundry.toml') }}
+          key: slither-deps-${{ env.FOUNDRY_VERSION }}-${{ env.FOUNDRY_SHA256 }}-${{ hashFiles('package-lock.json', 'foundry.toml') }}
 
       - name: Install Foundry if not cached (pinned, sha256-verified)
         run: |
@@ -234,7 +235,7 @@ jobs:
             --fail-medium
           FOUNDRY_PROFILE=extensions slither . \
             --foundry-out-directory out-extensions \
-            --filter-paths "lib/|node_modules/|test/|test-extensions/|src/|script/" \
+            --filter-paths "lib/|node_modules/|test/|test-realvault/|test-extensions/|src/|script/" \
             --exclude-dependencies \
             --fail-medium
 

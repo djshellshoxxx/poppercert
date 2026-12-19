@@ -86,13 +86,17 @@ export class RegistryReader {
     this._tokens = new Map();
   }
 
-  /** Decode one batched eth_call result using `fn`. Returns {ok, value} | {ok:false, error, transient}. */
+  /** Decode one batched eth_call result using `fn`. Returns {ok, value} | {ok:false, error, transient, errorKind}. */
   _decoded(fn, r) {
-    if (!r.ok) return { ok: false, error: describeFailure(r.error), transient: isTransientError(r.error) };
+    if (!r.ok) {
+      const transient = isTransientError(r.error);
+      const errorKind = transient ? null : r.error instanceof RpcError && r.error.kind === 'revert' ? 'revert' : 'decode';
+      return { ok: false, error: describeFailure(r.error), transient, errorKind };
+    }
     try {
       return { ok: true, value: decodeOutputs(fn, r.data) };
     } catch (e) {
-      return { ok: false, error: describeFailure(e), transient: false };
+      return { ok: false, error: describeFailure(e), transient: false, errorKind: 'decode' };
     }
   }
 
@@ -279,9 +283,15 @@ export class RegistryReader {
     const res = await this._many(specs);
     const views = ids.map((id, i) => {
       const [b, scs, slash, ch] = res.slice(i * 4, i * 4 + 4);
-      const v = { id, bond: b.ok ? b.value[0] : null, scs: scs.ok ? scs.value[0] : null, slashable: null, challenged: ch.ok ? ch.value[0] : null, errors: [], transient: [] };
+      const v = { id, bond: b.ok ? b.value[0] : null, scs: scs.ok ? scs.value[0] : null, slashable: null, challenged: ch.ok ? ch.value[0] : null, errors: [], transient: [], errorKinds: {} };
       // `transient` names the reads that failed with a transport / RPC error: unknown, not different (see sources.js compareViews).
-      for (const [name, r] of [['getBond', b], ['survivalCapitalSeconds', scs], ['slashableAssets', slash], ['isChallenged', ch]]) if (!r.ok && r.transient) v.transient.push(name);
+      // `errorKinds` tags deterministic non-transient failures ('revert' vs 'decode') so revert vs malformed ABI still disagrees.
+      for (const [name, r] of [['getBond', b], ['survivalCapitalSeconds', scs], ['slashableAssets', slash], ['isChallenged', ch]]) {
+        if (!r.ok) {
+          if (r.transient) v.transient.push(name);
+          else if (r.errorKind) v.errorKinds[name] = r.errorKind;
+        }
+      }
       if (!b.ok) v.errors.push('getBond: ' + b.error);
       if (!scs.ok) v.errors.push('survivalCapitalSeconds: ' + scs.error);
       if (slash.ok) v.slashable = { ok: slash.value[0], assets: slash.value[1] };

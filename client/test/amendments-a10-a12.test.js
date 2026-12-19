@@ -856,11 +856,13 @@ test('Audit H4: checkCommit fails closed on missing bond or verifierCode, reload
   }
 });
 
-test('Audit M1: hostKey normalises trailing DNS dots and preserves IPv6 brackets', () => {
+test('Audit M1: hostKey normalises trailing DNS dots, omits non-loopback ports, decodes IPv4-mapped IPv6, and collapses loopback aliases', () => {
   assert.equal(hostKey('https://rpc.example.com/a'), hostKey('https://rpc.example.com./b'));
   assert.equal(hostKey('https://rpc.example.com:8443/a'), hostKey('https://rpc.example.com.:8443/b'));
-  assert.equal(hostKey('http://[::1]:8545/rpc'), '[::1]:8545');
-  assert.equal(hostKey('http://[::1]/rpc'), '[::1]');
+  assert.equal(hostKey('https://rpc.example.com/a'), hostKey('https://rpc.example.com:8443/b'));
+  assert.equal(hostKey('http://[::1]:8545/rpc'), '127.0.0.1:8545');
+  assert.equal(hostKey('http://[::1]/rpc'), '127.0.0.1:80');
+  assert.equal(hostKey('https://[::ffff:7f00:1]:8545/rpc'), '127.0.0.1:8545');
 });
 
 test('Audit M3: renderDetail handles hostile slashFeeBps/trancheBps without throwing and handles 0% hunter share without +0%', async () => {

@@ -423,3 +423,13 @@ test('leftover b: a verifier with no claim kind anywhere gets no claim check (no
   const app = readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
   assert.match(app, /return claimLoadOpts\(state\.tiers\)/);
 });
+
+test('L4: badge.js captures tiers load error, sets tiersProblem, and surfaces sanitized error in sourceLine', () => {
+  const s = { ...source('amber', [{ level: 'amber', code: 'TIERS_PROBLEM', text: 'trust list problem' }]), tiersError: 'Could not load tiers.json (HTTP 404)\nFAKE\u202e' };
+  const line = sourceLine(s);
+  assert.match(line, /Could not load tiers\.json \(HTTP 404\)/);
+  assert.ok(!line.includes('\n') && !line.includes('\u202e'), line);
+  const src = readFileSync(new URL('../js/badge.js', import.meta.url), 'utf8');
+  assert.match(src, /const \{ tiers, error: tiersError \} = await loadTiers\('tiers\.json'\)/);
+  assert.match(src, /tiersProblem: !!tiersError \|\| tiers\.warnings\.length > 0/);
+});

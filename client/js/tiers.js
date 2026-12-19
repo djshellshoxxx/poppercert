@@ -246,18 +246,60 @@ export function parseTiers(obj) {
   return { version: 1, registries, verifiers, vaults, rpcs, warnings };
 }
 
+const MAX_TIERS_BYTES = 1_000_000;
+const TIERS_TIMEOUT_MS = 10_000;
+
+async function readBoundedText(res, ctl, maxBytes) {
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const parts = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > maxBytes) {
+        ctl.abort();
+        try {
+          await reader.cancel();
+        } catch (_) {
+          /* ignore */
+        }
+        throw new TiersError('tiers.json too large');
+      }
+      parts.push(value);
+    }
+    const buf = new Uint8Array(total);
+    let offset = 0;
+    for (const p of parts) {
+      buf.set(p, offset);
+      offset += p.length;
+    }
+    return new TextDecoder('utf-8').decode(buf);
+  }
+  const text = await res.text();
+  if (new TextEncoder().encode(text).length > maxBytes) throw new TiersError('tiers.json too large');
+  return text;
+}
+
 /** Fetch + validate tiers.json from the same origin. Never throws: returns {tiers, error}. */
-export async function loadTiers(url = 'tiers.json', fetchImpl = globalThis.fetch) {
+export async function loadTiers(url = 'tiers.json', fetchImpl = globalThis.fetch, timeoutMs = TIERS_TIMEOUT_MS) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try {
-    const res = await fetchImpl(url, { cache: 'no-store', credentials: 'omit' });
+    const res = await fetchImpl(url, { cache: 'no-store', credentials: 'omit', signal: ctl.signal });
     if (!res.ok) throw new TiersError('HTTP ' + res.status);
-    const text = await res.text();
-    if (text.length > 1_000_000) throw new TiersError('tiers.json too large');
+    const declared = Number(res.headers && res.headers.get ? res.headers.get('content-length') : NaN);
+    if (Number.isFinite(declared) && declared > MAX_TIERS_BYTES) throw new TiersError('tiers.json too large');
+    const text = await readBoundedText(res, ctl, MAX_TIERS_BYTES);
     const tiers = parseTiers(JSON.parse(text));
     for (const w of tiers.warnings) if (typeof console !== 'undefined' && console.warn) console.warn(w);
     return { tiers, error: null };
   } catch (e) {
-    return { tiers: EMPTY_TIERS, error: 'Could not load tiers.json (' + (e && e.message ? e.message : e) + '); everything will be shown as UNKNOWN.' };
+    const msg = ctl.signal.aborted && !(e instanceof TiersError) ? `timeout after ${timeoutMs} ms` : (e && e.message ? e.message : e);
+    return { tiers: EMPTY_TIERS, error: 'Could not load tiers.json (' + msg + '); everything will be shown as UNKNOWN.' };
+  } finally {
+    clearTimeout(timer);
   }
 }
 

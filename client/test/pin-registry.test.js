@@ -197,10 +197,13 @@ test('chainId > Number.MAX_SAFE_INTEGER is explicitly rejected in readRegistryCo
   );
 });
 
-test('readRegistryCode (M1): rejects same-host endpoints including trailing DNS dot normalization', async () => {
+test('readRegistryCode (M1): rejects same-host endpoints including trailing DNS dot, non-loopback port, IPv4-mapped IPv6, and loopback aliases', async () => {
   assert.equal(normalizedHostKey('https://rpc.example.com./a'), 'rpc.example.com');
-  assert.equal(normalizedHostKey('https://RPC.EXAMPLE.COM:8443/a'), 'rpc.example.com:8443');
-  assert.equal(normalizedHostKey('https://rpc.example.com.:8443/b'), 'rpc.example.com:8443');
+  assert.equal(normalizedHostKey('https://RPC.EXAMPLE.COM:8443/a'), 'rpc.example.com');
+  assert.equal(normalizedHostKey('https://rpc.example.com.:8443/b'), 'rpc.example.com');
+  assert.equal(normalizedHostKey('https://[::ffff:192.0.2.1]:8443/a'), '192.0.2.1');
+  assert.equal(normalizedHostKey('https://[::ffff:7f00:1]:8545/a'), '127.0.0.1:8545');
+  assert.equal(normalizedHostKey('http://localhost:8545/a'), '127.0.0.1:8545');
   await assert.rejects(
     readRegistryCode(['https://same.example/key1', 'https://SAME.EXAMPLE/key2'], REG, mk({})),
     /share the same host/,
@@ -208,6 +211,18 @@ test('readRegistryCode (M1): rejects same-host endpoints including trailing DNS 
   await assert.rejects(
     readRegistryCode(['https://rpc.example.com/a', 'https://rpc.example.com./b'], REG, mk({})),
     /share the same host/,
+  );
+  await assert.rejects(
+    readRegistryCode(['https://rpc.example.com/a', 'https://rpc.example.com:8443/b'], REG, mk({})),
+    /share the same host/,
+  );
+  await assert.rejects(
+    readRegistryCode(['http://localhost:8545/a', 'http://127.0.0.1:8545/b'], REG, mk({})),
+    /share the same host/,
+  );
+  assert.throws(
+    () => parseArgs(['--rpc=https://provider.example/SUPER_SECRET_KEY']),
+    (e) => /unknown argument: --rpc/.test(e.message) && !e.message.includes('SUPER_SECRET_KEY'),
   );
 });
 

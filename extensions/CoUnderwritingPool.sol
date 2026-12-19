@@ -23,25 +23,42 @@ interface IPopperRegistryBounds {
 /// @notice Immutable, zero-admin, pull-based senior/junior co-underwriting pool that posts a single Standing
 ///         Falsification Bond on `PopperRegistry` (SPEC section 6, design D1).
 /// @dev A `SPONSOR` funds a first-loss junior tranche (`sponsorFirstLoss >= MIN_FIRST_LOSS`) plus an upfront
-///      `premiumAssets` stream paid to co-underwriters. Permissionless co-underwriters deposit senior collateral
-///      up to `MAX_UNDERWRITER_ASSETS` before `FUNDING_DEADLINE`. Once the sponsor launches the bond, the pool
-///      itself becomes `b.claimant` on `REGISTRY` with combined capital `sponsorFirstLoss + totalUnderwritten`.
+///      `premiumAssets` stream (`>= MIN_PREMIUM`) paid to co-underwriters. Permissionless co-underwriters
+///      deposit senior collateral up to `MAX_UNDERWRITER_ASSETS` before `FUNDING_DEADLINE`. The claim identity
+///      (`VERIFIER`, `CLAIM_PARAMS_HASH = keccak256(claimParams)`, `SPEC_HASH`) is pinned at construction so
+///      the sponsor cannot swap the risk profile before calling {launchBond}. Once the sponsor launches the bond,
+///      the pool itself becomes `b.claimant` on `REGISTRY` with combined capital
+///      `sponsorFirstLoss + totalUnderwritten`.
 ///      At settlement:
-///        - `WITHDRAWN`: shares returned by `REGISTRY` are distributed senior-first. Underwriters receive up to
-///          their pro-rata share of `initialBondShares` (rounded up, capped at `initialBondShares`), plus their
-///          pro-rata share of any surplus shares above `initialBondShares` (rounded down), plus 100% of
-///          `premiumAssets` pro-rata. The sponsor receives the residual shares (absorbing yield-skim fees and
-///          vault drawdowns first).
+///        - `WITHDRAWN`: shares returned by `REGISTRY` are distributed senior-first by **vault share count**
+///          (NOT asset-per-share value). Underwriters receive up to their pro-rata share of `initialBondShares`
+///          (rounded up, capped at `initialBondShares`), plus their pro-rata share of any surplus shares above
+///          `initialBondShares` (rounded down), plus 100% of `premiumAssets` pro-rata. The sponsor receives the
+///          residual shares.
 ///        - `FALSIFIED`: the bond shares are slashed by the hunter on `REGISTRY`; underwriters recover 100% of
 ///          `premiumAssets` pro-rata and zero shares; the sponsor receives zero.
 ///        - Sponsor-only bond (`totalUnderwritten == 0`): `premiumAssets` is refunded to the sponsor on either
 ///          `WITHDRAWN` or `FALSIFIED`.
 ///        - `CANCELED` (funding deadline passed without launch): everyone pulls 100% of their deposited assets.
-///      Key security invariants:
+///      Key security invariants and caveats:
 ///        - Zero admin, owner, pause, upgradeability, or protocol fees.
 ///        - All mutators are `nonReentrant` and follow CEI; all payouts are strictly pull-based.
 ///        - `underwriterSharePool + sponsorSharePayout == returnedShares` always holds after `SETTLED_WITHDRAWN`,
 ///          and floored pro-rata claims never exceed the finalized pool balances.
+///        - Seniority is denominated in **vault share count**, NOT asset-per-share value: the sponsor's first-loss
+///          share fraction absorbs yield-skim fee shares and any share-count shortfall below `initialBondShares`;
+///          standard ERC-4626 asset-per-share drawdowns (e.g., bad debt lowering `convertToAssets`) are borne
+///          pro-rata by share holders.
+///        - Insider-provable verifiers (e.g. `CanaryPreimage`, `KeyCompromise`, `SignedRelease`) still allow a
+///          malicious sponsor holding the secret/key to self-slash through a burner address (loss capped by
+///          `1 - SLASH_FEE_BPS - TRANCHE_BPS`).
+///        - Direct third-party `REGISTRY.topUp()` shares pushing `returnedShares > initialBondShares` are shared
+///          pro-rata with underwriters.
+///        - `finalize()` pulls shares via `REGISTRY.withdrawShares`, so a paused or blocklisting `VAULT`
+///          temporarily delays `premiumAssets` claims alongside share claims.
+///        - `launchBond` accepts caller-supplied `minShares` (allowing up to `PopperRegistry.MAX_DEPOSIT_LOSS_BPS`
+///          entry loss); at exact `MAX_AMOUNT`, vault rounding upward by 1 wei can revert `AmountTooLarge` until
+///          `cancelFunding()`.
 ///        - Separate {claimUnderwriter} and {claimSponsor} entry points allow the sponsor to also participate as
 ///          a co-underwriter without claim ambiguity.
 ///        - Token support: fee-on-transfer and rebasing ERC-20 tokens are unsupported for `ASSET` and `VAULT`
@@ -64,12 +81,32 @@ contract CoUnderwritingPool is ReentrancyGuard {
         CANCELED
     }
 
+    struct PoolConfig {
+        IPopperRegistry registry;
+        IERC4626 vault;
+        address sponsor;
+        IFalsifier verifier;
+        bytes32 claimParamsHash;
+        bytes32 specHash;
+        uint256 minFirstLoss;
+        uint256 maxUnderwriterAssets;
+        uint256 minPremium;
+        uint40 fundingDeadline;
+        uint40 termSeconds;
+        uint16 trancheBps;
+        uint40 unbondingPeriod;
+        uint96 commitDepositWei;
+    }
+
     /*//////////////////////////////////////////////////////////////
                                 CONSTANTS
     //////////////////////////////////////////////////////////////*/
 
     /// @notice Hard ceiling on tracked asset amounts to match `PopperRegistry.MAX_AMOUNT` and prevent overflow.
     uint256 public constant MAX_AMOUNT = type(uint128).max;
+
+    /// @notice Hard ceiling on `TERM_SECONDS` (10 years) to prevent indefinite lockups without sponsor action.
+    uint40 public constant MAX_TERM_SECONDS = 3650 days;
 
     /*//////////////////////////////////////////////////////////////
                                IMMUTABLES
@@ -79,8 +116,12 @@ contract CoUnderwritingPool is ReentrancyGuard {
     IERC4626 public immutable VAULT;
     IERC20 public immutable ASSET;
     address public immutable SPONSOR;
+    IFalsifier public immutable VERIFIER;
+    bytes32 public immutable CLAIM_PARAMS_HASH;
+    bytes32 public immutable SPEC_HASH;
     uint256 public immutable MIN_FIRST_LOSS;
     uint256 public immutable MAX_UNDERWRITER_ASSETS;
+    uint256 public immutable MIN_PREMIUM;
     uint40 public immutable FUNDING_DEADLINE;
     uint40 public immutable TERM_SECONDS;
     uint16 public immutable TRANCHE_BPS;
@@ -145,6 +186,10 @@ contract CoUnderwritingPool is ReentrancyGuard {
     error DeadlinePassed();
     error FundingActive();
     error InsufficientFirstLoss();
+    error InsufficientPremium();
+    error VerifierMismatch();
+    error ClaimParamsMismatch();
+    error SpecHashMismatch();
     error ZeroShares();
     error UnauthorizedOrTermActive();
     error NotFinalizable();
@@ -156,59 +201,64 @@ contract CoUnderwritingPool is ReentrancyGuard {
                                CONSTRUCTOR
     //////////////////////////////////////////////////////////////*/
 
-    constructor(
-        IPopperRegistry registry_,
-        IERC4626 vault_,
-        address sponsor_,
-        uint256 minFirstLoss_,
-        uint256 maxUnderwriterAssets_,
-        uint40 fundingDeadline_,
-        uint40 termSeconds_,
-        uint16 trancheBps_,
-        uint40 unbondingPeriod_,
-        uint96 commitDepositWei_
-    ) {
-        if (address(registry_) == address(0) || address(vault_) == address(0) || sponsor_ == address(0)) {
+    constructor(PoolConfig memory cfg) {
+        if (
+            address(cfg.registry) == address(0) || address(cfg.vault) == address(0)
+                || cfg.sponsor == address(0) || address(cfg.verifier) == address(0)
+        ) {
             revert ZeroAddress();
         }
-        if (address(registry_).code.length == 0 || address(vault_).code.length == 0) {
+        if (
+            address(cfg.registry).code.length == 0 || address(cfg.vault).code.length == 0
+                || address(cfg.verifier).code.length == 0
+        ) {
             revert NotAContract();
         }
 
-        address asset_ = vault_.asset();
+        address asset_ = cfg.vault.asset();
         if (asset_ == address(0)) revert ZeroAddress();
-        if (asset_ == address(vault_)) revert AssetIsVault();
+        if (asset_ == address(cfg.vault)) revert AssetIsVault();
         if (asset_.code.length == 0) revert NotAContract();
 
-        if (minFirstLoss_ == 0 || maxUnderwriterAssets_ == 0) revert ZeroAmount();
-        if (minFirstLoss_ > MAX_AMOUNT || maxUnderwriterAssets_ > MAX_AMOUNT) revert AmountTooLarge();
-        if (minFirstLoss_ + maxUnderwriterAssets_ > MAX_AMOUNT) revert AmountTooLarge();
+        if (cfg.minFirstLoss == 0 || cfg.maxUnderwriterAssets == 0) revert ZeroAmount();
+        if (
+            cfg.minFirstLoss > MAX_AMOUNT || cfg.maxUnderwriterAssets > MAX_AMOUNT
+                || cfg.minPremium > MAX_AMOUNT
+        ) {
+            revert AmountTooLarge();
+        }
+        if (cfg.minFirstLoss + cfg.maxUnderwriterAssets > MAX_AMOUNT) revert AmountTooLarge();
 
-        if (fundingDeadline_ <= block.timestamp) revert InvalidDeadline();
-        if (termSeconds_ == 0) revert InvalidTerm();
+        if (cfg.fundingDeadline <= block.timestamp) revert InvalidDeadline();
+        if (cfg.termSeconds == 0 || cfg.termSeconds > MAX_TERM_SECONDS) revert InvalidTerm();
 
-        IPopperRegistryBounds bounds = IPopperRegistryBounds(address(registry_));
-        if (trancheBps_ > bounds.MAX_TRANCHE_BPS()) revert TrancheOutOfRange();
-        if (unbondingPeriod_ < bounds.MIN_UNBONDING() || unbondingPeriod_ > bounds.MAX_UNBONDING()) {
+        IPopperRegistryBounds bounds = IPopperRegistryBounds(address(cfg.registry));
+        if (cfg.trancheBps > bounds.MAX_TRANCHE_BPS()) revert TrancheOutOfRange();
+        if (cfg.unbondingPeriod < bounds.MIN_UNBONDING() || cfg.unbondingPeriod > bounds.MAX_UNBONDING()) {
             revert UnbondingPeriodOutOfRange();
         }
         if (
-            commitDepositWei_ < bounds.MIN_COMMIT_DEPOSIT() || commitDepositWei_ > bounds.MAX_COMMIT_DEPOSIT()
+            cfg.commitDepositWei < bounds.MIN_COMMIT_DEPOSIT()
+                || cfg.commitDepositWei > bounds.MAX_COMMIT_DEPOSIT()
         ) {
             revert CommitDepositOutOfRange();
         }
 
-        REGISTRY = registry_;
-        VAULT = vault_;
+        REGISTRY = cfg.registry;
+        VAULT = cfg.vault;
         ASSET = IERC20(asset_);
-        SPONSOR = sponsor_;
-        MIN_FIRST_LOSS = minFirstLoss_;
-        MAX_UNDERWRITER_ASSETS = maxUnderwriterAssets_;
-        FUNDING_DEADLINE = fundingDeadline_;
-        TERM_SECONDS = termSeconds_;
-        TRANCHE_BPS = trancheBps_;
-        UNBONDING_PERIOD = unbondingPeriod_;
-        COMMIT_DEPOSIT_WEI = commitDepositWei_;
+        SPONSOR = cfg.sponsor;
+        VERIFIER = cfg.verifier;
+        CLAIM_PARAMS_HASH = cfg.claimParamsHash;
+        SPEC_HASH = cfg.specHash;
+        MIN_FIRST_LOSS = cfg.minFirstLoss;
+        MAX_UNDERWRITER_ASSETS = cfg.maxUnderwriterAssets;
+        MIN_PREMIUM = cfg.minPremium;
+        FUNDING_DEADLINE = cfg.fundingDeadline;
+        TERM_SECONDS = cfg.termSeconds;
+        TRANCHE_BPS = cfg.trancheBps;
+        UNBONDING_PERIOD = cfg.unbondingPeriod;
+        COMMIT_DEPOSIT_WEI = cfg.commitDepositWei;
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -271,7 +321,9 @@ contract CoUnderwritingPool is ReentrancyGuard {
     //////////////////////////////////////////////////////////////*/
 
     /// @notice Launches the Standing Falsification Bond on `REGISTRY` with pooled collateral.
-    /// @dev Restricted to `SPONSOR` at or before `FUNDING_DEADLINE` once `sponsorFirstLoss >= MIN_FIRST_LOSS`.
+    /// @dev Restricted to `SPONSOR` at or before `FUNDING_DEADLINE` once `sponsorFirstLoss >= MIN_FIRST_LOSS`,
+    ///      `premiumAssets >= MIN_PREMIUM`, and `(verifier, keccak256(claimParams), specHash)` match the
+    ///      constructor-pinned immutables.
     function launchBond(
         IFalsifier verifier,
         bytes calldata claimParams,
@@ -282,9 +334,13 @@ contract CoUnderwritingPool is ReentrancyGuard {
         if (msg.sender != SPONSOR) revert NotSponsor();
         if (state != PoolState.FUNDING) revert WrongState();
         if (block.timestamp > FUNDING_DEADLINE) revert DeadlinePassed();
+        if (verifier != VERIFIER) revert VerifierMismatch();
+        if (keccak256(claimParams) != CLAIM_PARAMS_HASH) revert ClaimParamsMismatch();
+        if (specHash != SPEC_HASH) revert SpecHashMismatch();
 
         uint256 firstLoss = sponsorFirstLoss;
         if (firstLoss < MIN_FIRST_LOSS) revert InsufficientFirstLoss();
+        if (premiumAssets < MIN_PREMIUM) revert InsufficientPremium();
 
         uint256 bonded = firstLoss + totalUnderwritten;
         state = PoolState.BONDED;

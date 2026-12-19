@@ -418,10 +418,13 @@ test('checkDelegationBytecode (M5): detects standard, genuine vanity zero-trimme
   assert.equal(r4.isEip1167, false);
   assert.equal(r4.isEip7702, false);
 
-  // Trailing DNS dot normalization helper (M1)
+  // Canonical host key normalization (M1)
   assert.equal(normalizedHostKey('https://rpc.example.com./a'), 'rpc.example.com');
-  assert.equal(normalizedHostKey('https://RPC.EXAMPLE.COM:8443/b'), 'rpc.example.com:8443');
-  assert.equal(normalizedHostKey('https://rpc.example.com.:8443/c'), 'rpc.example.com:8443');
+  assert.equal(normalizedHostKey('https://RPC.EXAMPLE.COM:8443/b'), 'rpc.example.com');
+  assert.equal(normalizedHostKey('https://rpc.example.com.:8443/c'), 'rpc.example.com');
+  assert.equal(normalizedHostKey('https://[::ffff:192.0.2.1]:8443/a'), '192.0.2.1');
+  assert.equal(normalizedHostKey('https://[::ffff:7f00:1]:8545/a'), '127.0.0.1:8545');
+  assert.equal(normalizedHostKey('http://localhost:8545/a'), '127.0.0.1:8545');
 });
 
 test('checkProxyStorage: rejects non-zero EIP-1967 / EIP-1822 / ERC-7201 slots, bad ReentrancyGuard status, and Ownable slot 0', () => {
@@ -495,6 +498,7 @@ test('parseArgs & parseVerifiersArg: validates flags, verifiers, and rejects mal
   assert.equal(parsed.verifiers.length, 2);
 
   assert.throws(() => parseArgs(['--unknown', '1']), /unknown argument/);
+  assert.throws(() => parseArgs(['--rpc=https://provider.example/SUPER_SECRET_KEY']), (e) => /unknown argument: --rpc/.test(e.message) && !e.message.includes('SUPER_SECRET_KEY'));
   assert.throws(() => parseArgs(['--rpc']), /missing value/);
   assert.throws(() => parseVerifiersArg('../Evil=' + addr1), /invalid verifier contract name/);
   assert.throws(() => parseVerifiersArg('CanaryPreimageFalsifier=0xnotanaddr'), /40 hex/);
@@ -884,3 +888,100 @@ test('live Anvil: SeedLocal deployment passes with 2 proxies + all 4 Phase-1 ver
     }
   }
 });
+
+/* ------------------------------------------------------------------ deterministic fuzz tests */
+
+function makeToolRng(seed) {
+  let state = seed >>> 0;
+  const nextU32 = () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return (t ^ (t >>> 14)) >>> 0;
+  };
+  const int = (min, max) => min + (nextU32() % (max - min + 1));
+  const bytes = (len) => {
+    const out = new Uint8Array(len);
+    for (let i = 0; i < len; i++) out[i] = nextU32() & 0xff;
+    return out;
+  };
+  return { nextU32, int, bytes };
+}
+
+test('fuzz: scanForbiddenOpcodes handles 300 random bytecodes including truncated PUSH1..PUSH32 safely', () => {
+  const rng = makeToolRng(0x09c0de00);
+  const forbiddenSet = new Set([0xf0, 0xf2, 0xf4, 0xf5, 0xff]);
+
+  for (let iter = 0; iter < 300; iter++) {
+    let raw;
+    if (iter < 32) {
+      // Exact truncated PUSH(iter+1) at end of random prefix with 0..iter trailing bytes.
+      const pushOp = 0x60 + iter;
+      const prefix = rng.bytes(rng.int(0, 16));
+      const tailLen = iter === 0 ? 0 : rng.int(0, iter);
+      const tail = rng.bytes(tailLen);
+      raw = new Uint8Array(prefix.length + 1 + tail.length);
+      raw.set(prefix);
+      raw[prefix.length] = pushOp;
+      raw.set(tail, prefix.length + 1);
+    } else if (iter % 10 === 0) {
+      // Random bytecode deliberately packed with forbidden bytes inside PUSH32 immediates.
+      raw = new Uint8Array(1 + 32 + 1);
+      raw[0] = 0x7f;
+      raw.fill(0xf4, 1, 33);
+      raw[33] = 0x00;
+    } else {
+      raw = rng.bytes(iter === 32 ? 0 : rng.int(1, 512));
+    }
+
+    const res = scanForbiddenOpcodes(bytesToHex(raw));
+    assert.equal(res.byteLength, raw.length, `byteLength mismatch at iter ${iter}`);
+    assert.equal(typeof res.ok, 'boolean');
+    assert.equal(res.ok, res.findings.length === 0);
+    assert.ok(res.instructionsScanned <= raw.length, `scanned more instructions than bytes at iter ${iter}`);
+    for (const f of res.findings) {
+      assert.ok(f.pc >= 0 && f.pc < raw.length);
+      assert.ok(forbiddenSet.has(raw[f.pc]), `finding at pc=${f.pc} does not point to forbidden opcode`);
+    }
+    if (res.truncatedPush !== null) {
+      assert.ok(res.truncatedPush.pc >= 0 && res.truncatedPush.pc < raw.length);
+      assert.ok(res.truncatedPush.availableBytes < res.truncatedPush.expectedBytes);
+    }
+    if (iter % 10 === 0 && iter >= 32) {
+      assert.equal(res.ok, true, `PUSH32 immediate of 0xf4 must not false-positive at iter ${iter}`);
+    }
+  }
+});
+
+test('fuzz: checkDelegationBytecode handles 200 random and crafted bytecodes cleanly', () => {
+  const rng = makeToolRng(0xde1e6a00);
+
+  for (let iter = 0; iter < 200; iter++) {
+    let hex;
+    if (iter === 0) hex = '0x';
+    else if (iter === 1) hex = '0xef0100' + bytesToHex(rng.bytes(20)).slice(2);
+    else if (iter === 2) hex = '0x363d3d373d3d3d363d73' + bytesToHex(rng.bytes(20)).slice(2) + '5af43d82803e903d91602b57fd5bf3';
+    else if (iter % 25 === 0) hex = '0xnothex';
+    else if (iter % 17 === 0) hex = '0xef0100' + bytesToHex(rng.bytes(rng.int(0, 40))).slice(2);
+    else hex = bytesToHex(rng.bytes(rng.int(0, 256)));
+
+    const res = checkDelegationBytecode(hex);
+    assert.equal(typeof res.ok, 'boolean');
+    assert.equal(typeof res.isEip1167, 'boolean');
+    assert.equal(typeof res.isEip7702, 'boolean');
+    assert.ok(Array.isArray(res.reasons));
+    assert.equal(res.ok, res.reasons.length === 0);
+    if (iter === 1 || (iter % 17 === 0 && iter >= 3)) {
+      assert.equal(res.isEip7702, true);
+      assert.equal(res.ok, false);
+    }
+    if (iter === 2) {
+      assert.equal(res.isEip1167, true);
+      assert.equal(res.ok, false);
+    }
+    if (iter === 0 || (iter % 25 === 0 && iter >= 3)) {
+      assert.equal(res.ok, false);
+    }
+  }
+});
+

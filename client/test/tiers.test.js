@@ -52,6 +52,15 @@ test('loadTiers fails closed on bad JSON / HTTP error', async () => {
   assert.ok(r.error);
   r = await loadTiers('tiers.json', mk(new Response(JSON.stringify({ version: 1, registries: [], verifiers: [], vaults: [] }))));
   assert.equal(r.error, null);
+  // L6: timeout via AbortController
+  const hanging = (_u, init) => new Promise((_, rej) => init.signal.addEventListener('abort', () => rej(new Error('aborted'))));
+  const timedOut = await loadTiers('tiers.json', hanging, 25);
+  assert.equal(timedOut.tiers, EMPTY_TIERS);
+  assert.match(timedOut.error, /timeout/);
+  // L6: declared content-length over 1 MB rejected immediately
+  const tooBig = await loadTiers('tiers.json', mk(new Response('{}', { headers: { 'content-length': '2000000' } })));
+  assert.equal(tooBig.tiers, EMPTY_TIERS);
+  assert.match(tooBig.error, /too large/);
 });
 
 test('registry matching honours codehash, chain and address pins', () => {

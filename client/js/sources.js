@@ -81,14 +81,19 @@ export function viewDigest(v) {
  */
 function viewParts(v) {
   const t = new Set(v.transient || []);
+  const ek = v.errorKinds || {};
   const out = (...names) => names.some((n) => t.has(n));
   const c = (x) => (x ? { hash: x.hash, size: x.size } : null);
-  const part = (unavailable, value) => (unavailable ? undefined : canon(value));
+  const part = (unavailable, value, errKey) => {
+    if (unavailable) return undefined;
+    const kind = errKey && Object.prototype.hasOwnProperty.call(ek, errKey) ? ek[errKey] : null;
+    return kind ? 'err:' + kind : canon(value);
+  };
   return {
-    bond: part(out('getBond'), v.bond),
-    scs: part(out('survivalCapitalSeconds'), v.scs),
-    slashable: part(out('slashableAssets'), v.slashable),
-    challenged: part(out('isChallenged'), v.challenged),
+    bond: part(out('getBond'), v.bond, 'getBond'),
+    scs: part(out('survivalCapitalSeconds'), v.scs, 'survivalCapitalSeconds'),
+    slashable: part(out('slashableAssets'), v.slashable, 'slashableAssets'),
+    challenged: part(out('isChallenged'), v.challenged, 'isChallenged'),
     verifierCode: part(out('getBond', 'verifierCode'), c(v.verifierCode)),
     vaultCode: part(out('getBond', 'vaultCode'), c(v.vaultCode)),
     token: part(out('getBond', 'token'), v.token ? { asset: v.token.asset, vaultAsset: v.token.vaultAsset, decimals: v.token.decimals, symbolRaw: v.token.symbolRaw, ok: v.token.problem === null } : null),
@@ -227,7 +232,7 @@ export class Sources {
       const err = pinned[i].reason;
       const text = `The ${who} RPC endpoint answered a request for block ${common} with block ${err.returned}: it does not serve the block it claims to. One of the endpoints is wrong or lying; nothing is shown.`;
       if (other.status === 'fulfilled') return this._reject(other.value, 'BLOCK_MISMATCH', text);
-      throw pinned[0].reason;
+      throw err;
     }
     if (pinned[0].status === 'rejected') throw pinned[0].reason;
     if (pinned[1].status === 'rejected') return this._degrade(`second RPC endpoint could not serve block ${common} (${describeFailure(pinned[1].reason)})`, pinned[0].value);
@@ -269,7 +274,10 @@ export class Sources {
     if (typeof count === 'bigint' && count > 0n) {
       const rs = await Promise.allSettled([p.loadBonds([count]), s.loadBonds([count])]);
       if (rs[0].status === 'rejected') throw rs[0].reason;
-      if (rs[1].status === 'rejected') return this._degrade(`second RPC endpoint could not serve bond #${count} (${describeFailure(rs[1].reason)})`, ia);
+      if (rs[1].status === 'rejected') {
+        if (!isTransientError(rs[1].reason)) throw rs[1].reason;
+        return this._degrade(`second RPC endpoint could not serve bond #${count} (${describeFailure(rs[1].reason)})`, ia);
+      }
       const [va, vb] = [rs[0].value[0], rs[1].value[0]];
       const cmp = compareViews(va, vb);
       if (cmp.differing.length) {
@@ -509,12 +517,48 @@ export function assessConnection(p) {
   return { level, reasons, headline: connectionHeadline(level, reasons), age };
 }
 
-/** Host (and port) of an RPC URL, for "same host" and short display. Normalises trailing DNS dots (M1). */
+/** Decode IPv4-mapped IPv6 addresses (`::ffff:7f00:1`, `::ffff:127.0.0.1`, etc.) into dotted IPv4, or null. */
+function decodeIpv4MappedIpv6(bareIpv6) {
+  const hexMatch = /^(?:::ffff:|(?:0{1,4}:){5}ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(bareIpv6);
+  if (hexMatch) {
+    const hi = parseInt(hexMatch[1], 16);
+    const lo = parseInt(hexMatch[2], 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+  const dotMatch = /^(?:::ffff:|(?:0{1,4}:){5}ffff:)(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(bareIpv6);
+  if (dotMatch) return dotMatch[1];
+  return null;
+}
+
+/**
+ * Canonical host key of an RPC URL for same-operator / same-host detection (M1):
+ *  - lowercases and strips trailing DNS dots;
+ *  - decodes IPv4-mapped IPv6 (`[::ffff:xxxx:yyyy]` / `[::ffff:a.b.c.d]`) to dotted IPv4;
+ *  - collapses loopback aliases (`localhost`, `127.0.0.1`, `[::1]`, `[::ffff:7f00:1]`, `[::ffff:127.0.0.1]`)
+ *    to canonical `127.0.0.1[:port]`.
+ * Ports are omitted on non-loopback hosts so `https://rpc.example.com` and `https://rpc.example.com:8443`
+ * are treated as the same host; distinct ports are allowed ONLY on loopback.
+ */
 export function hostKey(url) {
   try {
-    const u = new URL(url);
-    const hostname = u.hostname.toLowerCase().replace(/\.+$/, '');
-    return u.port ? hostname + ':' + u.port : hostname;
+    const u = new URL(String(url).trim());
+    const rawHost = u.hostname.toLowerCase().replace(/\.+$/, '');
+    const isBracketed = rawHost.startsWith('[') && rawHost.endsWith(']');
+    const bare = isBracketed ? rawHost.slice(1, -1) : rawHost;
+    const mappedV4 = isBracketed ? decodeIpv4MappedIpv6(bare) : null;
+    const canonical = mappedV4 || (isBracketed ? `[${bare}]` : bare);
+
+    const isLoopback =
+      canonical === 'localhost' ||
+      canonical === '127.0.0.1' ||
+      canonical === '[::1]' ||
+      canonical === '[0:0:0:0:0:0:0:1]';
+
+    if (isLoopback) {
+      const effectivePort = u.port || (u.protocol === 'https:' ? '443' : u.protocol === 'http:' ? '80' : '');
+      return effectivePort ? `127.0.0.1:${effectivePort}` : '127.0.0.1';
+    }
+    return canonical;
   } catch (_) {
     return sanitizeText(String(url), 40);
   }

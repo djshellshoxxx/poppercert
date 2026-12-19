@@ -42,6 +42,9 @@ export function parseType(p, depth = 0) {
     if (!Array.isArray(p.components) || p.components.length === 0) throw new AbiError('TYPE', 'tuple without components');
     const comps = p.components.map((c) => parseType(c, depth + 1));
     const names = p.components.map((c) => (typeof c.name === 'string' ? c.name : ''));
+    if (names.some((n) => n === '__proto__' || n === 'constructor' || n === 'prototype')) {
+      throw new AbiError('TYPE', 'forbidden tuple field name');
+    }
     const named = names.every((n) => n !== '') && new Set(names).size === names.length;
     return { kind: 'tuple', comps, names, named };
   }
@@ -205,22 +208,22 @@ function decodeValue(t, data, pos, ctx, depth) {
       if (n === null) {
         n = readSmall(data, pos, 'LENGTH', 'array length');
         frame = pos + WORD;
-        // Every element needs at least headSize bytes of head, so a length larger than the remaining bytes can
-        // never be honest. This also bounds the allocation below by the response size.
-        const min = headSize(t.elem); // always >= 32: zero-size types are rejected by parseType
-        if (n > Math.floor((data.length - frame) / min)) throw new AbiError('LENGTH', 'array length exceeds data');
       }
-      const out = new Array(n);
+      // Every element needs at least headSize bytes of head, so a length larger than the remaining bytes can
+      // never be honest. This bounds both dynamic and fixed-size array allocations by the response size.
+      const min = headSize(t.elem); // always >= 32: zero-size types are rejected by parseType
+      const rem = data.length - frame;
+      if (rem < 0 || n > Math.floor(rem / min)) throw new AbiError('LENGTH', 'array length exceeds data');
       const elemTypes = new Array(n).fill(t.elem);
-      const vals = decodeFrame(elemTypes, data, frame, ctx, depth);
-      for (let i = 0; i < n; i++) out[i] = vals[i];
-      return out;
+      return decodeFrame(elemTypes, data, frame, ctx, depth);
     }
     case 'tuple': {
       const vals = decodeFrame(t.comps, data, pos, ctx, depth);
       if (!t.named) return vals;
       const obj = {};
-      for (let i = 0; i < vals.length; i++) obj[t.names[i]] = vals[i];
+      for (let i = 0; i < vals.length; i++) {
+        Object.defineProperty(obj, t.names[i], { value: vals[i], enumerable: true, writable: true, configurable: true });
+      }
       return obj;
     }
     default:

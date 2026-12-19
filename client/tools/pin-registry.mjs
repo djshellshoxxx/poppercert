@@ -22,7 +22,7 @@ import { RegistryReader, describeFailure } from '../js/registry.js';
 import { validateSettings } from '../js/config.js';
 import { toChecksumAddress, ZERO_ADDRESS } from '../js/address.js';
 import { isHexN } from '../js/bytes.js';
-import { sanitizeText } from '../js/format.js';
+import { sanitizeLine } from '../js/format.js';
 import { MAX_BLOCK_SKEW, hostKey } from '../js/sources.js';
 
 const MAX_SAFE_CHAIN_ID = BigInt(Number.MAX_SAFE_INTEGER);
@@ -32,15 +32,24 @@ const EXPECTED_REVEAL_WINDOW = 86400n;
 const MAX_NAME_LEN = 80;
 const MAX_SOURCE_LEN = 200;
 
-/** Host (with trailing DNS dots stripped) and port of an RPC URL, for same-host detection. */
+const ANSI_ESCAPE_RE = /\x1b\][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|\x1b[PX^_][^\x1b\x9c]*(?:\x1b\\|\x9c)|[\x90\x98\x9d\x9e\x9f][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
+
+function sanitizeStderr(raw, maxLen = 300) {
+  return sanitizeLine(String(raw ?? '').replace(ANSI_ESCAPE_RE, ''), maxLen);
+}
+
+function redactUnknownToken(token) {
+  const s = typeof token === 'string' ? token : String(token ?? '');
+  const eq = s.indexOf('=');
+  const head = eq >= 0 ? s.slice(0, eq) : s;
+  if (head.includes('://')) return '<redacted-url>';
+  if (head.includes('/') && head.length > 20) return '<redacted>';
+  return sanitizeStderr(head, 80);
+}
+
+/** Canonical host key of an RPC URL for same-host detection (delegates to sources.js hostKey). */
 export function normalizedHostKey(url) {
-  try {
-    const u = new URL(url);
-    const host = u.hostname.toLowerCase().replace(/\.+$/, '');
-    return u.port ? `${host}:${u.port}` : host;
-  } catch (_) {
-    return hostKey(url);
-  }
+  return hostKey(url);
 }
 
 /** The pinned tiers.json registries entry. Pure. `chainId` bigint, `address` any-case address, `codehash` 0x + 64 hex. */
@@ -75,10 +84,10 @@ export function parseArgs(argv) {
   const out = {};
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (!a.startsWith('--') || !known.has(a.slice(2))) throw new Error('unknown argument: ' + a);
-    if (i + 1 >= argv.length) throw new Error('missing value for ' + a);
+    if (!a.startsWith('--') || !known.has(a.slice(2))) throw new Error('unknown argument: ' + redactUnknownToken(a));
+    if (i + 1 >= argv.length) throw new Error('missing value for ' + redactUnknownToken(a));
     const key = a.slice(2);
-    if (Object.prototype.hasOwnProperty.call(out, key)) throw new Error('duplicate argument: ' + a);
+    if (Object.prototype.hasOwnProperty.call(out, key)) throw new Error('duplicate argument: ' + redactUnknownToken(a));
     out[key] = argv[++i];
   }
   return out;
@@ -212,7 +221,7 @@ export async function main(argv, mkClient = (u) => new RpcClient(u)) {
   try {
     args = parseArgs(argv);
   } catch (e) {
-    console.error('error: ' + e.message + '\nusage: node tools/pin-registry.mjs --rpc <url> --registry <0x..> [--chain <id>] [--rpc2 <url>] [--name <text>] [--source <url>]');
+    console.error('error: ' + sanitizeStderr(e && e.message ? e.message : String(e)) + '\nusage: node tools/pin-registry.mjs --rpc <url> --registry <0x..> [--chain <id>] [--rpc2 <url>] [--name <text>] [--source <url>]');
     return 2;
   }
   const v = validateSettings({ rpc: args.rpc, rpc2: args.rpc2, registry: args.registry, chain: args.chain ?? '1' });
@@ -235,7 +244,7 @@ export async function main(argv, mkClient = (u) => new RpcClient(u)) {
   try {
     r = await readRegistryCode(rpcs, v.value.registry, mkClient);
   } catch (e) {
-    console.error('error: ' + (e && e.message && !/^RpcError/.test(e.name) ? sanitizeText(e.message, 300) : describeFailure(e)));
+    console.error('error: ' + (e && e.message && !/^RpcError/.test(e.name) ? sanitizeStderr(e.message, 300) : describeFailure(e)));
     return 1;
   }
   if (args.chain !== undefined && v.value.chainId !== r.chainId) {
@@ -246,7 +255,7 @@ export async function main(argv, mkClient = (u) => new RpcClient(u)) {
   try {
     entry = buildRegistryEntry({ chainId: r.chainId, address: v.value.registry, codehash: r.codehash, name, source });
   } catch (e) {
-    console.error('error: ' + sanitizeText(e && e.message ? e.message : String(e), 300));
+    console.error('error: ' + sanitizeStderr(e && e.message ? e.message : String(e), 300));
     return 2;
   }
   console.error(`chain ${r.chainId}, block ${r.block}, runtime code ${r.size} bytes, ${r.sources} RPC source${r.sources === 1 ? '' : 's'}`);
@@ -259,7 +268,7 @@ export async function main(argv, mkClient = (u) => new RpcClient(u)) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main(process.argv.slice(2)).then((c) => void (process.exitCode = c), (e) => {
-    console.error('error: ' + (e && e.message));
+    console.error('error: ' + sanitizeStderr(e && e.message ? e.message : String(e), 300));
     process.exitCode = 1;
   });
 }
