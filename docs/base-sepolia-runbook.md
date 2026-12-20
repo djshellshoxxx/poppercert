@@ -8,6 +8,28 @@
 > (two independent human audits, ≥ 10⁶ invariant runs/property, public testnet soak, and completion of
 > [docs/deployment-checklist.md](deployment-checklist.md)) remain mandatory before any mainnet deployment.
 
+## Readiness record
+
+**Preparation only. No deployment, signing, release or client activation is authorized here.** Copy this record
+and the Step 7 table into a fresh private evidence directory per candidate. Leave missing, skipped, stale or
+contradictory evidence open. Record each decision with the full commit SHA, UTC time, responsible person, result
+and a link or digest for the supporting material. Exclude keys, endpoint URLs, unrevealed proofs and hunter salts.
+
+| Decision | Evidence required to close it |
+|---|---|
+| Engineering candidate | Clean checkout, Step 1 hashes, generated ABI and five verifier pins, exact-head contracts, client, client-e2e and static-analysis results, and resolved substantive reviews. Record the merged main SHA separately. |
+| Target compatibility | Complete Step 4 and checklist §§1–5 for the exact target. Save target-engine traces or receipts with block numbers and hashes, input cases, return values and gas. Record local fork observations separately. |
+| Signing and broadcast | Named operator approval for the specific chain, accounts, sink, bounds, deployment mode and dry-run output. Obtain explicit broadcast authorization before Step 2c or any other transaction, including Step 5. |
+| Deployment verification and pinning | After authorized execution, record receipts, source verification, Step 3 strict report, independent codehash checks and Step 6 isolated-client results. Public pins and activation require a separate decision. |
+| Audit freeze | Record the selected final SHA and both invariant suite logs from the separate `audit-freeze` dispatch. The workflow runs 5,000 sequences × 200 calls per property. Preserve the distinction between calls and the §11b requirement of 10⁶ runs per property. |
+| Human review | Obtain two independent human audits of the final bytecode and record scope, findings and disposition. See [audit scope](audit-prep.md#7-locked-owner-decisions--remaining-pre-mainnet-gates) for the separate extension wave. |
+| Public rehearsal | Document public testnet soak, bounty, dogfood bond, successful reveal and withdrawal, delayed settlement and watcher results. |
+| Owner and legal | Before mainnet, obtain owner confirmation of the independently verified multisig or splitter and separate counsel sign-off on fee routing. A test sink cannot satisfy either gate. |
+
+[Run 50581924311](https://github.com/djshellshoxxx/poppercert/actions/runs/50581924311) passed both invariant
+jobs on `99d62eda86c51e2c217224daa7dff6d6eb3549c2`. It only covers that snapshot. A skipped matrix on a PR
+does not count. Keep all real-value gates open pending the [§11b requirements](superpowers/specs/2026-12-16-popper-core-design.md#11b-release-gates-za-6).
+
 ## Prerequisites & Environment Setup
 
 - Pinned toolchain: Foundry `v1.5.1`, `solc 0.8.28`, `evm_version = shanghai`, `optimizer = true`,
@@ -49,7 +71,10 @@ Verify the checkout matches the pinned compiler (`solc 0.8.28`, `shanghai`) and 
 bytecode digest before broadcasting anything:
 
 ```bash
-git status --short
+set -euo pipefail
+git rev-parse HEAD
+test -z "$(git status --porcelain)"
+test "$(git rev-parse HEAD:src)" = b795854cae81b53a6b9c5cf65d79faa7ce6612be
 forge --version
 npm ci --ignore-scripts --no-audit --no-fund
 
@@ -64,7 +89,8 @@ node client/tools/verifier-codehashes.mjs --check
 
 # Verify PopperRegistry runtime bytecode SHA-256 (0x-prefixed hex string)
 # Expected: 14e0169692a85ad7a63ab623af80f202e4c3218d41fbf992d4cb3cdcff0d7f9d
-jq -rj '.deployedBytecode.object' out/PopperRegistry.sol/PopperRegistry.json | sha256sum
+jq -erj '.deployedBytecode.object' out/PopperRegistry.sol/PopperRegistry.json | \
+  sha256sum -c <(echo '14e0169692a85ad7a63ab623af80f202e4c3218d41fbf992d4cb3cdcff0d7f9d  -')
 ```
 
 Expected checkpoints:
@@ -72,12 +98,14 @@ Expected checkpoints:
 - `jq -rj '.deployedBytecode.object' out/PopperRegistry.sol/PopperRegistry.json | sha256sum` equals
   `14e0169692a85ad7a63ab623af80f202e4c3218d41fbf992d4cb3cdcff0d7f9d` (raw decoded-bytes SHA-256:
   `1d2c8a76443d2a871ee7fa77e67d76f20dcf96856e46f04b56ccbd77de8504ae`).
-- All four Phase-1 verifiers match `client/tiers.json` and `client/js/phase1.js` with zero drift.
+- Four Phase-1 verifiers match both tables. The unaudited solvency extension matches only `client/tiers.json`.
+  The template digest above precedes immutable substitution. Record the deployed Keccak codehash separately.
 
 ---
 
 ## Step 2: Deploy `PopperRegistry` + Four Phase-1 Verifiers (`script/Deploy.s.sol`)
 
+Complete the pre-deployment target checks in Step 4 first. Keep any unmeasured paths open.
 Always run a **simulation dry run** first (omit `--broadcast`) with `EXPECTED_CHAIN_ID=84532`. Confirm chain ID,
 deploy mode (`CREATE` vs `CREATE2`), throwaway `FEE_SINK`, and commit-deposit bounds before broadcasting.
 
@@ -92,6 +120,11 @@ forge script script/Deploy.s.sol:Deploy \
   --account "$DEPLOYER_ACCOUNT" \
   -vvv
 
+```
+
+**Stop here until signing and broadcast are explicitly approved.** Check the dry run against the approved inputs.
+
+```bash
 # 2c. Broadcast deployment (use --ledger instead of --account if signing on hardware)
 # Add ALLOW_CONTRACT_SINK=1 in the env ONLY if FEE_SINK is a deployed Base Sepolia Safe/contract.
 forge script script/Deploy.s.sol:Deploy \
@@ -136,6 +169,10 @@ delegation slots (EIP-1967, EIP-1822, ERC-7201, EIP-1167, EIP-7702), zero forbid
 `CALLCODE`, `DELEGATECALL`, `SELFDESTRUCT`), and every immutable / protocol constant.
 
 ```bash
+set -euo pipefail
+umask 077
+EVIDENCE="$(mktemp -d)"
+git rev-parse HEAD > "$EVIDENCE/commit.txt"
 node tools/verify-deployment.mjs \
   --rpc "$RPC_URL" \
   --rpc2 "$RPC_URL_2" \
@@ -145,10 +182,20 @@ node tools/verify-deployment.mjs \
   --min-deposit "$MIN_COMMIT_DEPOSIT" \
   --max-deposit "$MAX_COMMIT_DEPOSIT" \
   --verifiers "CanaryPreimageFalsifier=${CANARY_VERIFIER},KeyCompromiseFalsifier=${KEY_VERIFIER},SignedReleaseFalsifier=${RELEASE_VERIFIER},OnChainInvariantFalsifier=${INVARIANT_VERIFIER}" \
-  --strict
+  --strict --json > "$EVIDENCE/report.partial"
+jq -e '.strictOk == true and .exitCode == 0 and .failed == 0 and .warnings == [] and
+       .summary.chainId == "84532" and .summary.sources == 2 and
+       (.summary.blockHash | test("^0x[0-9a-fA-F]{64}$")) and
+       ([.checks[] | select(.id == "verifier_bytecodes" and .ok) | .verifiers[]] | length == 4)' \
+  "$EVIDENCE/report.partial"
+mv "$EVIDENCE/report.partial" "$EVIDENCE/deployment.json"
+(cd "$EVIDENCE" && sha256sum commit.txt deployment.json > SHA256SUMS)
+printf 'Private evidence directory %s\n' "$EVIDENCE"
 ```
 
-Confirm exit code `0` (`0` failures, `0` warnings). Also save `--json` output alongside your rehearsal notes for Step 7.
+Require exit 0 from the verifier and the report checks. A partial file or `ok` alone is insufficient.
+Review the pinned block, registry, constructor values and each address against approved inputs and receipts.
+Archive the report with Step 7. Distinct hostnames alone cannot establish independent provider ownership.
 
 ---
 
@@ -156,7 +203,9 @@ Confirm exit code `0` (`0` failures, `0` warnings). Also save `--json` output al
 
 ### 4a. Target-L2 Precompile Gas (`0x01` `ecrecover`, `0x06`/`0x07`/`0x08` BN254 Groth16)
 
-Re-verify precompile pricing on live Base Sepolia (`VERIFIER_GAS = 300,000`, documented reveal tx budget `500,000`;
+The fork command below loads remote state into Foundry's local Shanghai EVM. Treat it as a local baseline.
+Direct RPC estimates are preliminary and include transaction overhead. Neither establishes full verifier or
+reveal costs. Measure opcode support and pricing using Base Sepolia's own execution engine (`VERIFIER_GAS = 300,000`, documented reveal tx budget `500,000`;
 design §12 Q2 / `docs/deployment-checklist.md` §1–§2):
 
 ```bash
@@ -180,14 +229,16 @@ cast estimate 0x0000000000000000000000000000000000000007 \
   "0x$(printf '%064x%064x%064x' 1 2 2)" \
   --rpc-url "$RPC_URL"
 
-#    0x08 ecPairing (1-pair 192-byte input — invokes ecPairing, ~100.8k gas; full 4-pair cost is measured by BenchGroth16Verifier above)
+#    0x08 ecPairing (1-pair 192-byte input — invokes ecPairing, ~100.8k gas; the local 4-pair benchmark is separate)
 cast estimate 0x0000000000000000000000000000000000000008 \
   "0x$(printf '%0384x' 0)" \
   --rpc-url "$RPC_URL"
 ```
 
-Confirm all Phase-1 verifiers and 4-pair BN254 Groth16 benchmarks fit comfortably inside `VERIFIER_GAS = 300,000`
-with ≥ 20% headroom and total reveal gas `< 500,000`.
+Record a target-side Shanghai `PUSH0` execution, correct and incorrect signature cases, precompile outputs and
+full Phase-1 and 4-pair BN254 execution traces. Require ≥ 20% headroom under `VERIFIER_GAS = 300,000` and total
+reveal gas `< 500,000`. Check the cap-burning reveal, gas-floor failures and each vault separately per
+[checklist §§1–2](deployment-checklist.md). A successful canary reveal covers only that path.
 
 ### 4b. OP Stack `L1Block` / `OptimismPortal` Forced-Inclusion Delay & Timestamp Check
 
@@ -228,6 +279,9 @@ Note the operational rules from A5/A11:
 
 ## Step 5: §11b Dogfood Solvency Bond & Full Hunter Dry Run
 
+Bond numbers below assume a fresh, uncontested registry. Verify each `BondCreated` event and claimant before
+continuing. If IDs differ, substitute the observed IDs everywhere, including the offline commit calculation.
+
 ### 5a. Deploy `RegistrySolvencyFalsifier` & Create Dogfood Solvency Bond
 
 `extensions/RegistrySolvencyFalsifier.sol` is stateless, zero-admin, and proves `PopperRegistry` share or ETH
@@ -243,6 +297,11 @@ FOUNDRY_PROFILE=extensions forge create \
   --broadcast
 
 export SOLVENCY_VERIFIER="0x<RegistrySolvencyFalsifier>"
+# Compare the extension separately against the drift-checked, non-authoritative table.
+EXPECTED_SOLVENCY_HASH="$(jq -er '.verifiers[] | select(.claimKind == "registrySolvency" and .audited == false) | .codehash' client/tiers.json)"
+for endpoint in "$RPC_URL" "$RPC_URL_2"; do
+  test "$(cast codehash "$SOLVENCY_VERIFIER" --rpc-url "$endpoint")" = "$EXPECTED_SOLVENCY_HASH"
+done
 export TEST_VAULT="0x<BaseSepolia_ERC4626_Vault>"
 export TEST_ASSET="$(cast call "$TEST_VAULT" "asset()(address)" --rpc-url "$RPC_URL")"
 
@@ -371,7 +430,7 @@ node tools/watch-bonds.mjs \
   --rpc2 "$RPC_URL_2" \
   --registry "$REGISTRY" \
   --from-block "$DEPLOY_BLOCK" \
-  --forced-inclusion-s 43200 \
+  --forced-inclusion-s "${VERIFIED_F_SECONDS:?set from Step 4b}" \
   --once
 
 # Continuous live soak watcher (append --json for NDJSON logs)
@@ -380,12 +439,12 @@ node tools/watch-bonds.mjs \
   --rpc2 "$RPC_URL_2" \
   --registry "$REGISTRY" \
   --from-block "$DEPLOY_BLOCK" \
-  --forced-inclusion-s 43200
+  --forced-inclusion-s "${VERIFIED_F_SECONDS:?set from Step 4b}"
 ```
 
 Confirm startup prints matching constants (`SLASH_FEE_BPS=300`, `YIELD_FEE_BPS=1000`, `MAX_TRANCHE_BPS=1500`,
 `COMMIT_MATURITY=600`, `REVEAL_WINDOW=86400`), two-RPC agreement, and zero disagreement alerts, and emits
-`UNBONDING_SOON` when Bond #3 enters its final 12h+1h window.
+`UNBONDING_SOON` when Bond #3 enters its final verified F + 1h window.
 
 ### 6b. Pin Testnet Registry into a Local (Uncommitted) Client Copy & Verify Green Verdict
 
@@ -405,7 +464,7 @@ node client/tools/pin-registry.mjs \
 LOCAL_CLIENT="$(mktemp -d)"
 cp -r client/* "$LOCAL_CLIENT/"
 # Paste the generated entry into "$LOCAL_CLIENT/tiers.json" -> registries[], adding:
-#   "forcedInclusionSeconds": 43200
+#   "forcedInclusionSeconds": <verified numeric F from Step 4b>
 # Optionally add both Base Sepolia RPC origins under rpcs[] (origin only, no path/API keys) and TEST_VAULT under vaults[].
 
 # 3. Serve locally on loopback only
@@ -447,14 +506,17 @@ checklist items in [docs/deployment-checklist.md](deployment-checklist.md):
 | `SignedReleaseFalsifier` address & `cast codehash` | `0x...` / `0xea7679698129e0d68faa1cbf95deba3d21c4e6c700ee351aaeee65f5db22881f` |
 | `OnChainInvariantFalsifier` address & `cast codehash` | `0x...` / `0x158f19dae3dbc00beecd79c5f6b0973ae97299d8ba3791560f2fe0c7ddf1d415` |
 | `RegistrySolvencyFalsifier` address & `cast codehash` | `0x...` / `0x...` |
-| `tools/verify-deployment.mjs --strict` result | `<PASS (exit 0) / FAIL>` |
+| Strict report, SHA-256, pinned block number and hash | `<result / file digest / block / hash>` |
+| Target PUSH0, EIP-6780 and EIP-7702 evidence | `<chain rules / execution records>` |
+| Cap-burning reveal, negative cases and vault view gas | `<target traces / gas / outcome>` |
+| Local fork observations only | `<fork block / vault / harvest outcome or skipped>` |
 | Precompile gas (`0x01` ecrecover; `0x06`/`0x07`/`0x08` + 5-input Groth16) | `<gas readings & VERIFIER_GAS headroom>` |
-| OP Stack L1 `OptimismPortal` / `SystemConfig` & verified `F` | `0x...` / `0x...` / `F = <seconds>` (`REVEAL_WINDOW=86400s >= F+600s`: `<YES/NO>`) |
+| OP Stack L1 `OptimismPortal` / `SystemConfig` & verified `F` | `0x...` / `0x...` / `F = <seconds>` (`REVEAL_WINDOW=86400s >= F+600s+margin`: `<YES/NO>`) |
 | Consecutive equal timestamps observed? | `<YES/NO>` (block cadence: `<seconds>`) |
 | Dogfood Solvency Bond #1 tx hash & `createBond` gas used | `0x...` / `<gas>` |
 | Dry-run Bond #2 `commitChallenge` tx hash & gas used | `0x...` / `<gas>` |
 | Dry-run Bond #2 `revealAndFalsify` (`--gas-limit 500000`) tx hash & gas used | `0x...` / `<gas> / 500,000` |
 | Dry-run `withdrawShares` / `withdrawEth` / `sweepFees` tx hashes | `0x...` / `0x...` / `0x...` |
 | Dry-run Bond #3 `initiateUnbond` & `settle` tx hashes & gas used | `0x...` / `0x...` (`<gas>`) |
-| `tools/watch-bonds.mjs` 2-RPC soak result | `<PASS — 0 disagreements>` |
-| Local pinned client 2-RPC verdict (`CONNECTION: GREEN` + fail-closed `RED`) | `<VERIFIED>` |
+| `tools/watch-bonds.mjs` 2-RPC soak result | `<result / disagreement count / observation period>` |
+| Local pinned client 2-RPC verdict (`CONNECTION: GREEN` + fail-closed `RED`) | `<observed results>` |

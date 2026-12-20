@@ -22,9 +22,9 @@
 | Scope Tier | Files | Purpose |
 |---|---|---|
 | **In-Scope Core (`src/`)** | `src/PopperRegistry.sol` (615 LOC)<br>`src/interfaces/IPopperRegistry.sol` (193 LOC)<br>`src/interfaces/IFalsifier.sol` (16 LOC)<br>`src/libraries/SafeCalls.sol` (51 LOC)<br>`src/libraries/StrictSig.sol` (29 LOC)<br>`src/libraries/MerkleLib.sol` (33 LOC)<br>`src/falsifiers/CanaryPreimageFalsifier.sol` (44 LOC)<br>`src/falsifiers/KeyCompromiseFalsifier.sol` (49 LOC)<br>`src/falsifiers/SignedReleaseFalsifier.sol` (81 LOC)<br>`src/falsifiers/OnChainInvariantFalsifier.sol` (101 LOC) | Frozen v1 immutable core (1,212 LOC total). Target for primary human audits. |
-| **In-Scope Ops & Client** | `script/Deploy.s.sol` (86 LOC)<br>`tools/verify-deployment.mjs`<br>`tools/watch-bonds.mjs`<br>`client/js/*`, `client/tools/*`, `client/tiers.json` | Deterministic deployment, reproducible immutability verification (SPEC §9.3), read-only Hunter Watcher CLI (SPEC §7.3), and zero-backend static client (291 unit tests + 200 real Chrome E2E checks in CI `client-e2e`, including non-authoritative `RegistrySolvencyFalsifier` claim decoding). |
+| **In-Scope Ops & Client** | `script/Deploy.s.sol` (86 LOC)<br>`tools/verify-deployment.mjs`<br>`tools/watch-bonds.mjs`<br>`client/js/*`, `client/tools/*`, `client/tiers.json` | Deterministic deployment, reproducible immutability verification (SPEC §9.3), read-only Hunter Watcher CLI (SPEC §7.3), and zero-backend static client (unit tests and real Chrome E2E checks in CI `client-e2e`, including non-authoritative `RegistrySolvencyFalsifier` claim decoding). |
 | **Isolated Extensions (`extensions/`)** | `extensions/PopperTrustGate.sol` (184 LOC)<br>`extensions/HuntPool.sol` (442 LOC)<br>`extensions/HuntCommitEscrow.sol` (65 LOC)<br>`extensions/RegistrySolvencyFalsifier.sol` (524 LOC)<br>`extensions/CoUnderwritingPool.sol` (626 LOC) | Second-order permissionless primitives (SPEC §6, Research A18(2), Design §11b dogfood solvency verifier, Design §12 D1 co-underwriting), compiled under `[profile.extensions]`. Strictly outside `src/` v1 core bytecode; Wave 1 includes `PopperTrustGate`, Wave 2 covers `HuntPool`/`HuntCommitEscrow`, `RegistrySolvencyFalsifier`, and `CoUnderwritingPool`. |
-| **Out of Scope (Test/Dev Only)** | `test/`, `test-realvault/`, `test-extensions/`, `test-fork/`, `script/SeedLocal.s.sol`, `client/test/`, `client/e2e/`, `lib/forge-std/`, `node_modules/@openzeppelin/` | Test harnesses (including opt-in live-chain `test-fork/` checklist suite), vendored `forge-std v1.12.0`, and pinned OpenZeppelin `5.6.1`. |
+| **Out of Scope (Test/Dev Only)** | `test/`, `test-realvault/`, `test-extensions/`, `test-fork/`, `script/SeedLocal.s.sol`, `client/test/`, `client/e2e/`, `lib/forge-std/`, `node_modules/@openzeppelin/` | Test harnesses (including local Shanghai tests over optional forked state), vendored `forge-std v1.12.0`, and pinned OpenZeppelin `5.6.1`. |
 
 ### Pinned Toolchain & Build Instructions
 
@@ -47,9 +47,12 @@ node client/e2e/e2e.mjs   # automated in CI job `client-e2e` with headless Chrom
 forge test
 FOUNDRY_PROFILE=extensions forge test
 FOUNDRY_PROFILE=realvault forge test
-FOUNDRY_PROFILE=fork forge test   # opt-in live-chain checklist: set FORK_RPC_URL=... [FORK_VAULT=...]
+FOUNDRY_PROFILE=fork forge test   # offline harvest regressions plus optional local replay over forked state
 FOUNDRY_PROFILE=ci forge test
 ```
+
+See the [Base Sepolia evidence packet](base-sepolia-runbook.md#readiness-record) for the separation between
+build checks, target execution, authorization and release evidence.
 
 ## 2. Bytecode Size & EIP-170 Headroom (`solc 0.8.28`, `shanghai`)
 

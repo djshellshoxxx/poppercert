@@ -35,7 +35,7 @@ Capital-Seconds*. There is no owner, proxy, pause switch, allowlist, oracle, gov
 | `docs/review-2.md` | second adversarial review: lenses, findings, verdicts, status (AI-assisted, not an audit) |
 | `docs/audit-prep.md` | audit-prep package: scope, bytecode sizes, coverage, gas benchmarks, Slither triage, diagrams |
 | `docs/deployment-checklist.md` | per-chain checks the tests do not cover, to run before a deployment |
-| `docs/base-sepolia-runbook.md` | copy-paste Base Sepolia testnet deployment, precompile check, dogfood solvency bond, and watcher rehearsal runbook |
+| `docs/base-sepolia-runbook.md` | Base Sepolia readiness record, manual execution gates and authorized testnet rehearsal |
 | `NOTES.md` | working notes and pitfalls |
 
 ## Build and test
@@ -55,6 +55,9 @@ node --test tools/watch-bonds.test.mjs         # Hunter Watcher CLI tests (uses 
 ```
 
 ## Deploy (dry run first)
+
+Follow the [readiness record](docs/base-sepolia-runbook.md#readiness-record) first. Signing and broadcast
+require separate approval. For testnet, keep pins in an isolated client copy.
 
 Every operational value is required and never defaulted; the fee sink and deposit bounds are **immutable forever**.
 
@@ -77,14 +80,14 @@ node tools/verify-deployment.mjs \
   --rpc "$RPC_URL" --rpc2 "$RPC_URL_2" \
   --registry "$REG" --chain "$EXPECTED_CHAIN_ID" \
   --fee-sink "$FEE_SINK" --min-deposit "$MIN_COMMIT_DEPOSIT" --max-deposit "$MAX_COMMIT_DEPOSIT" \
-  --strict
+  --verifiers "CanaryPreimageFalsifier=${CANARY_VERIFIER},KeyCompromiseFalsifier=${KEY_VERIFIER},SignedReleaseFalsifier=${RELEASE_VERIFIER},OnChainInvariantFalsifier=${INVARIANT_VERIFIER}" \
+  --strict --json
 cast codehash "$REG" --rpc-url "$RPC_URL"   # must equal the printed registry codehash
 ```
 
-The script's own post-deploy self-check only re-reads the values it was given, so the verification step above is the
-real check. Then pin the registry codehash with its `chainId` and address in `client/tiers.json`
-(`client/tools/pin-registry.mjs` prints the entry), and run the per-chain checks in
-[docs/deployment-checklist.md](docs/deployment-checklist.md).
+The script's own self-check only re-reads the supplied inputs. Require strict exit 0 and complete the applicable
+[per-chain checks](docs/deployment-checklist.md) before pinning the registry codehash, chain ID and address
+with `client/tools/pin-registry.mjs`.
 
 `DEPLOY_SALT` (optional) selects the standard CREATE2 factory by **presence**, not value (an explicit
 `DEPLOY_SALT=0x0000000000000000000000000000000000000000000000000000000000000000` deploys via CREATE2; leaving
