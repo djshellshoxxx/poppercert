@@ -1,16 +1,16 @@
 // views.js - renders the bond list, bond detail and "How to hunt" panels into DOM nodes. All values pass through
 // dom.js (text nodes only). `ctx` = {reader, info, settings, tiers, regAssess}. Licence: MIT.
 
-import { el, chip, banners, link, downloadJson } from './dom.js';
+import { el, setChildren, chip, banners, link, downloadJson } from './dom.js';
 import {
   formatUnits, formatDays, formatDuration, formatNative, formatPercent, formatTimestamp, rawUnits,
-  shortHex, sanitizeText,
+  shortHex, sanitizeText, parseBondId,
 } from './format.js';
 import { toChecksumAddress, shortAddress, isAddress, parseAddress } from './address.js';
 import { REGISTRY_ABI } from './registry-abi.js';
 import { assessBond, severityOf, drawdownLevel } from './assess.js';
 import { effectiveRisk, effectiveClaimMeta, CLAIM_CLASS_LABELS } from './tiers.js';
-import { STATE, stateName, BPS, DEFAULT_SLASH_FEE_BPS, computeHunterPayout, unbondingTierNote } from './metrics.js';
+import { STATE, stateName, BPS, DEFAULT_SLASH_FEE_BPS, DEFAULT_YIELD_FEE_BPS, computeHunterPayout, unbondingTierNote } from './metrics.js';
 import { describeFailure } from './registry.js';
 import { SourceDisagreement } from './sources.js';
 import {
@@ -20,6 +20,10 @@ import {
 import { bytesToHex, isHex } from './bytes.js';
 import { amountText, capitalDaysText, tierName } from './display.js';
 import { claimCaveat } from './claims.js';
+import { STATE_FILTERS, FLAG_FILTERS, LIST_SORTS, filterAndSortViews } from './list-controls.js';
+import {
+  buildBondActionCommands, validateCreateBondInput, buildCreateBondCommands, buildPullWithdrawCommands,
+} from './claimant.js';
 
 export const PAGE_SIZE = 10;
 
@@ -151,38 +155,114 @@ export function renderListSkeleton() {
   return el('p', { role: 'status', text: 'Loading bonds...' });
 }
 
-export function renderList(ctx, views, page, pages, count) {
-  const rows = views.map((v) => {
-    const idCell = el('th', { scope: 'row' }, el('a', { text: '#' + v.id }));
-    idCell.firstChild.setAttribute('href', '#/bond/' + v.id);
-    if (!v.bond) return el('tr', {}, idCell, el('td', { colspan: 10 }, chip('ERROR', 'red'), ' ' + v.errors.join('; ')));
-    if (v.bond.state === STATE.NONE) return el('tr', {}, idCell, el('td', { colspan: 10, text: 'does not exist (state NONE)' }));
-    const b = v.bond;
-    const flags = LIST_FLAG_CHIPS.flatMap(([code, label]) => {
-      const f = v.assess.flags.find((x) => x.code === code);
-      return f ? [flagChip(code, label, f.level)] : [];
-    });
-    return el('tr', {},
-      idCell,
-      el('td', {}, chip(stateName(b.state), b.state === STATE.ACTIVE ? 'ok' : b.state === STATE.FALSIFIED ? 'red' : 'info')),
-      el('td', { text: amount(v, b.principalAssets) }),
-      el('td', {}, liveCell(v)),
-      el('td', {}, unbrokenCell(v)),
-      el('td', { text: capitalDays(v) }),
-      el('td', { text: formatUnits(b.commitDepositWei, 18, 6) + ' native' }),
-      el('td', { text: trancheText(b) }),
-      el('td', {}, verifierCell(v)),
-      el('td', {}, vaultCell(v)),
-      el('td', {}, flags),
-    );
+function buildBondRow(v) {
+  const idCell = el('th', { scope: 'row' }, el('a', { text: '#' + v.id }));
+  idCell.firstChild.setAttribute('href', '#/bond/' + v.id);
+  if (!v.bond) return el('tr', {}, idCell, el('td', { colspan: 10 }, chip('ERROR', 'red'), ' ' + v.errors.join('; ')));
+  if (v.bond.state === STATE.NONE) return el('tr', {}, idCell, el('td', { colspan: 10, text: 'does not exist (state NONE)' }));
+  const b = v.bond;
+  const flags = LIST_FLAG_CHIPS.flatMap(([code, label]) => {
+    const f = v.assess.flags.find((x) => x.code === code);
+    return f ? [flagChip(code, label, f.level)] : [];
   });
+  return el('tr', {},
+    idCell,
+    el('td', {}, chip(stateName(b.state), b.state === STATE.ACTIVE ? 'ok' : b.state === STATE.FALSIFIED ? 'red' : 'info')),
+    el('td', { text: amount(v, b.principalAssets) }),
+    el('td', {}, liveCell(v)),
+    el('td', {}, unbrokenCell(v)),
+    el('td', { text: capitalDays(v) }),
+    el('td', { text: formatUnits(b.commitDepositWei, 18, 6) + ' native' }),
+    el('td', { text: trancheText(b) }),
+    el('td', {}, verifierCell(v)),
+    el('td', {}, vaultCell(v)),
+    el('td', {}, flags),
+  );
+}
+
+function makeSelect(id, options) {
+  return el('select', { id }, options.map(([val, label]) => el('option', { value: val, text: label })));
+}
+
+export function renderList(ctx, views, page, pages, count) {
+  const totalOnPage = views.length;
+  const tbody = el('tbody', {}, views.map(buildBondRow));
+  const countNote = el('p', { class: 'muted list-count', role: 'status', 'aria-live': 'polite', text: 'Showing ' + totalOnPage + ' of ' + totalOnPage + ' bonds on this page' });
+  const jumpMsg = el('div', { class: 'list-jump-msg', role: 'alert' });
+
+  const searchInput = el('input', { id: 'f-search', type: 'search', autocomplete: 'off', spellcheck: 'false', placeholder: '#id, address, specHash, tier, symbol' });
+  const stateSelect = makeSelect('f-state', STATE_FILTERS);
+  const flagSelect = makeSelect('f-flag', FLAG_FILTERS);
+  const sortSelect = makeSelect('f-sort', LIST_SORTS);
+  const jumpInput = el('input', { id: 'f-jump', type: 'text', inputmode: 'numeric', autocomplete: 'off', placeholder: 'e.g. 1' });
+
+  const applyControls = () => {
+    const filtered = filterAndSortViews(views, {
+      query: searchInput.value || '',
+      state: stateSelect.value || 'all',
+      flag: flagSelect.value || 'all',
+      sort: sortSelect.value || 'id-asc',
+    });
+    if (filtered.length === 0) {
+      setChildren(tbody, el('tr', {}, el('td', { colspan: 11, class: 'muted', text: 'No bonds on this page match the current search or filters.' })));
+    } else {
+      setChildren(tbody, filtered.map(buildBondRow));
+    }
+    countNote.textContent = 'Showing ' + filtered.length + ' of ' + totalOnPage + ' bonds on this page';
+  };
+
+  const doJump = () => {
+    setChildren(jumpMsg);
+    const raw = (jumpInput.value || '').trim().replace(/^#/, '');
+    const id = parseBondId(raw);
+    if (id === null) {
+      setChildren(jumpMsg, el('div', { class: 'banner banner-amber', text: 'Enter a positive integer bond ID (e.g. 1 or #1).' }));
+      return;
+    }
+    if (globalThis.location) globalThis.location.hash = '#/bond/' + id.toString();
+  };
+
+  searchInput.addEventListener('input', applyControls);
+  stateSelect.addEventListener('change', applyControls);
+  flagSelect.addEventListener('change', applyControls);
+  sortSelect.addEventListener('change', applyControls);
+
+  const clearBtn = el('button', {
+    type: 'button',
+    text: 'Clear filters',
+    on: {
+      click: () => {
+        searchInput.value = '';
+        stateSelect.value = 'all';
+        flagSelect.value = 'all';
+        sortSelect.value = 'id-asc';
+        setChildren(jumpMsg);
+        applyControls();
+      },
+    },
+  });
+
+  const controls = el('div', { class: 'list-controls', role: 'search', 'aria-label': 'Filter and sort bonds on this page' },
+    el('div', { class: 'list-ctrl list-ctrl-grow' }, el('label', { for: 'f-search', text: 'Search page' }), searchInput),
+    el('div', { class: 'list-ctrl' }, el('label', { for: 'f-state', text: 'State' }), stateSelect),
+    el('div', { class: 'list-ctrl' }, el('label', { for: 'f-flag', text: 'Flags' }), flagSelect),
+    el('div', { class: 'list-ctrl' }, el('label', { for: 'f-sort', text: 'Sort (exact BigInt)' }), sortSelect),
+    el('div', { class: 'list-ctrl' }, clearBtn),
+    el('form', { class: 'list-ctrl', on: { submit: (e) => { e.preventDefault(); doJump(); } } },
+      el('label', { for: 'f-jump', text: 'Jump to bond #' }),
+      el('div', { class: 'list-ctrl-inline' }, jumpInput, el('button', { type: 'submit', text: 'Go' })),
+    ),
+    countNote,
+    jumpMsg,
+  );
+
   const head = ['Bond', 'State', 'Bonded (principal)', 'Live slashable', 'Days unbroken', 'Survival capital-days', 'Hunter commit deposit', 'Tranche', 'Verifier tier', 'Vault tier', 'Flags'];
   const table = el('table', { class: 'bonds' },
     el('caption', { text: 'Bonds ' + (views.length ? '#' + views[0].id + ' to #' + views[views.length - 1].id : '') + ' of ' + count }),
     el('thead', {}, el('tr', {}, head.map((h) => el('th', { scope: 'col', text: h })))),
-    el('tbody', {}, rows),
+    tbody,
   );
-  return el('div', {}, el('div', { class: 'table-wrap' }, table), pager(page, pages));
+  return el('div', {}, controls, el('div', { class: 'table-wrap' }, table), pager(page, pages));
 }
 
 function pager(page, pages) {
@@ -357,6 +437,19 @@ export function renderDetail(ctx, view) {
   const tier = unbondingTierNote(b.unbondingPeriod);
   add('Unbonding period', formatDuration(b.unbondingPeriod), el('div', { class: 'muted', text: tier.note }));
   add('Survival capital-days', capitalDays(view), el('div', { class: 'muted', text: 'raw survivalCapitalSeconds: ' + (view.scs === null ? '?' : rawUnits(view.scs)) }));
+  const yieldFeeBps = ctx.info && typeof ctx.info.yieldFeeBps === 'bigint' ? ctx.info.yieldFeeBps : DEFAULT_YIELD_FEE_BPS;
+  const slashFeeLabelBps = ctx.info && typeof ctx.info.slashFeeBps === 'bigint' ? ctx.info.slashFeeBps : DEFAULT_SLASH_FEE_BPS;
+  const yieldLines = [
+    el('div', { class: 'muted', text: `Protocol fees: ${formatPercent(yieldFeeBps, BPS)} of recognized yield (to FEE_SINK), ${formatPercent(slashFeeLabelBps, BPS)} on slash.` }),
+  ];
+  if ((b.state === STATE.ACTIVE || b.state === STATE.UNBONDING) && view.slashable && view.slashable.ok) {
+    const liveVal = view.slashable.assets;
+    const vsPrincipal = liveVal >= b.principalAssets ? '+' + amount(view, liveVal - b.principalAssets) : '-' + amount(view, b.principalAssets - liveVal);
+    const vsBaseline = liveVal >= b.baselineAssets ? '+' + amount(view, liveVal - b.baselineAssets) : '-' + amount(view, b.baselineAssets - liveVal);
+    yieldLines.push(el('div', { class: 'muted', text: `Unrealized change vs principal: ${vsPrincipal}; vs high-water mark: ${vsBaseline}.` }));
+  }
+  yieldLines.push(el('div', { class: 'muted', text: `Last yield skim: ${formatTimestamp(b.lastSkimAt)} (high-water mark: ${amount(view, b.baselineAssets)}).` }));
+  add('Yield & protocol fees', yieldLines);
   add('Hunter commit deposit', formatNative(b.commitDepositWei), el('div', { class: 'muted', text: 'exactly this value must be sent with a commit; a deposit that is forfeited is burned' }));
   add('Tranche', trancheText(b));
   add('Verifier tier', verifierCell(view));
@@ -377,6 +470,7 @@ export function renderDetail(ctx, view) {
     el('div', { class: 'table-wrap' }, el('table', { class: 'fields' }, el('caption', { text: 'Bond struct' }), el('tbody', {}, rows))),
   );
   if (view.errors.length) root.append(el('p', { class: 'muted', text: 'Partial read errors: ' + view.errors.join('; ') }));
+  root.append(renderClaimantActions(ctx, view));
   root.append(renderBadgeEmbed(ctx, view.id));
   root.append(renderHunt(ctx, { bondId: view.id, deposit: b.commitDepositWei, verifier: b.verifier, claimParams: b.claimParams, view }));
   return root;
@@ -753,6 +847,141 @@ export function renderHunt(ctx, preset = {}) {
       el('h4', { text: 'Custom / unaudited verifier diagnostic (read-only)' }),
       el('p', { class: 'muted', text: 'Run against a local fork with a dummy proof only — never send a real proof to a third-party RPC. Passing --from <registry> checks whether the verifier behaves cleanly when invoked by the registry, but this probe is necessary-not-sufficient (a hostile verifier can still branch on block state, gas, or specific proof bytes).' }),
       el('pre', { class: 'mono', text: probeCmd }),
+    ),
+  );
+}
+
+/* ------------------------------------------------------------------ claimant CLI (read-only) */
+
+function cmdBlock(title, note, command) {
+  const status = el('span', { class: 'muted badge-copy-status', role: 'status', 'aria-live': 'polite' });
+  return el('div', { class: 'claimant-cmd-item' },
+    el('div', { class: 'claimant-cmd-title', text: title }),
+    note ? el('p', { class: 'muted', text: note }) : null,
+    el('pre', { class: 'mono wrap', text: command }),
+    el('div', { class: 'actions' },
+      el('button', { type: 'button', text: 'Copy', on: { click: () => copySnippet(command, status) } }),
+      status,
+    ),
+  );
+}
+
+function renderClaimantActions(ctx, view) {
+  const details = el('details', { class: 'claimant-actions' }, el('summary', { text: 'Claimant & keeper CLI commands (read-only)' }));
+  const cmds = buildBondActionCommands({
+    registry: ctx && ctx.settings ? ctx.settings.registry : '',
+    bondId: view.id,
+    bond: view.bond,
+    settleReady: Boolean(view.metrics && view.metrics.settleReady),
+  });
+  if (!cmds.length) {
+    details.append(el('p', { class: 'muted', text: 'No claimant or keeper actions apply to this bond state.' }));
+    return details;
+  }
+  details.append(
+    el('p', { class: 'muted', text: 'Read-only cast command generator. Replace https://rpc.example.org and <keystore> locally. This client never signs or sends transactions.' }),
+    ...cmds.map((c) => cmdBlock(c.title, c.note, c.command)),
+  );
+  return details;
+}
+
+/** Read-only #/claimant view: createBond command builder + pull-withdrawal commands. */
+export function renderClaimant(ctx) {
+  const info = (ctx && ctx.info) || {};
+  const bounds = {
+    minCommitDeposit: typeof info.minCommitDeposit === 'bigint' ? info.minCommitDeposit : null,
+    maxCommitDeposit: typeof info.maxCommitDeposit === 'bigint' ? info.maxCommitDeposit : null,
+    maxTrancheBps: typeof info.maxTrancheBps === 'bigint' ? info.maxTrancheBps : null,
+  };
+  const inputs = {
+    vault: el('input', { id: 'c-vault', type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: '0x... vetted ERC-4626 vault' }),
+    verifier: el('input', { id: 'c-verifier', type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: '0x... IFalsifier verifier' }),
+    claimParams: el('textarea', { id: 'c-claim', rows: 2, autocomplete: 'off', spellcheck: 'false', placeholder: '0x... ABI-encoded claimParams (max 2048 bytes)' }),
+    specHash: el('input', { id: 'c-spec', type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: '0x + 64 hex chars (bytes32)' }),
+    metadataRef: el('input', { id: 'c-meta', type: 'text', autocomplete: 'off', placeholder: 'optional reference string (e.g. ipfs://...)' }),
+    unbondingDays: el('input', { id: 'c-unbond', type: 'text', inputmode: 'numeric', autocomplete: 'off', value: '30' }),
+    trancheBps: el('input', { id: 'c-tranche', type: 'text', inputmode: 'numeric', autocomplete: 'off', value: '0' }),
+    commitDepositWei: el('input', {
+      id: 'c-deposit',
+      type: 'text',
+      inputmode: 'numeric',
+      autocomplete: 'off',
+      value: bounds.minCommitDeposit !== null ? bounds.minCommitDeposit.toString() : '',
+      placeholder: 'wei (within MIN/MAX_COMMIT_DEPOSIT)',
+    }),
+    assets: el('input', { id: 'c-assets', type: 'text', inputmode: 'numeric', autocomplete: 'off', placeholder: 'collateral asset raw integer units' }),
+    minSharesOut: el('input', { id: 'c-minshares', type: 'text', inputmode: 'numeric', autocomplete: 'off', value: '0' }),
+  };
+  const out = el('div', { id: 'c-out', role: 'status', 'aria-live': 'polite' });
+  const field = (label, input) => el('div', { class: 'field' }, el('label', { for: input.getAttribute('id'), text: label }), input);
+
+  const generate = () => {
+    setChildren(out);
+    const parsed = validateCreateBondInput({
+      vault: inputs.vault.value,
+      verifier: inputs.verifier.value,
+      claimParams: inputs.claimParams.value,
+      specHash: inputs.specHash.value,
+      metadataRef: inputs.metadataRef.value,
+      unbondingDays: inputs.unbondingDays.value,
+      trancheBps: inputs.trancheBps.value,
+      commitDepositWei: inputs.commitDepositWei.value,
+      assets: inputs.assets.value,
+      minSharesOut: inputs.minSharesOut.value,
+    }, bounds);
+    if (!parsed.ok) {
+      setChildren(out, el('div', { class: 'banner banner-amber', role: 'alert', text: parsed.error }));
+      return;
+    }
+    let cmds;
+    try {
+      cmds = buildCreateBondCommands({ registry: ctx.settings.registry, validated: parsed.value });
+    } catch (e) {
+      setChildren(out, el('div', { class: 'banner banner-amber', role: 'alert', text: e.message }));
+      return;
+    }
+    const items = [];
+    for (const w of parsed.warnings) items.push(el('div', { class: 'banner banner-amber', role: 'note', text: w }));
+    items.push(
+      el('p', { class: 'muted', text: cmds.note }),
+      cmdBlock('Approve exact collateral amount', 'Reads vault.asset() and approves PopperRegistry.', cmds.approveCmd),
+      cmdBlock('Create bond', 'Uses explicit --gas-limit 3000000 so SafeCalls receives its full vault-view gas floor.', cmds.createCmd),
+    );
+    setChildren(out, ...items);
+  };
+
+  const pull = buildPullWithdrawCommands({ registry: ctx && ctx.settings ? ctx.settings.registry : '', vault: '' });
+  const boundsLine = [
+    bounds.minCommitDeposit !== null ? 'MIN_COMMIT_DEPOSIT=' + rawUnits(bounds.minCommitDeposit) + ' wei' : null,
+    bounds.maxCommitDeposit !== null ? 'MAX_COMMIT_DEPOSIT=' + rawUnits(bounds.maxCommitDeposit) + ' wei' : null,
+    bounds.maxTrancheBps !== null ? 'MAX_TRANCHE_BPS=' + rawUnits(bounds.maxTrancheBps) : null,
+  ].filter(Boolean).join(', ');
+
+  return el('section', { class: 'claimant-section', 'aria-labelledby': 'claimant-title' },
+    el('h3', { id: 'claimant-title', text: 'Create a bond (read-only cast CLI builder)' }),
+    el('p', { text: 'Build copyable Foundry cast commands locally in your browser. This page never signs, never connects a wallet, and never broadcasts transactions.' }),
+    boundsLine ? el('p', { class: 'muted mono', text: 'Active registry bounds: ' + boundsLine }) : null,
+    el('p', { class: 'banner banner-amber', role: 'note', text: 'Immutable risk disclosure: once deployed, a bond\'s vault, verifier, claimParams, unbondingPeriod, trancheBps, and commitDepositWei cannot be changed. Always verify verifier bytecode and run a dry-run simulation first.' }),
+    el('form', { class: 'claimant-form', on: { submit: (e) => { e.preventDefault(); generate(); } } },
+      field('Vault address (ERC-4626, EIP-55)', inputs.vault),
+      field('Verifier address (IFalsifier, EIP-55)', inputs.verifier),
+      field('Claim params (hex bytes, max 2048 B)', inputs.claimParams),
+      field('Spec hash (bytes32 hex)', inputs.specHash),
+      field('Metadata reference (event-only string, optional)', inputs.metadataRef),
+      field('Unbonding period (days, >= 14)', inputs.unbondingDays),
+      field('Burned tranche (bps, <= MAX_TRANCHE_BPS)', inputs.trancheBps),
+      field('Hunter commit deposit (wei)', inputs.commitDepositWei),
+      field('Collateral assets (raw integer units)', inputs.assets),
+      field('Minimum shares out (slippage floor)', inputs.minSharesOut),
+      el('div', { class: 'actions' }, el('button', { type: 'submit', text: 'Generate cast commands' })),
+    ),
+    out,
+    el('div', { class: 'claimant-section' },
+      el('h3', { text: 'Pull withdrawals & fee sweeps' }),
+      el('p', { class: 'muted', text: 'All settlements, slashes, refunds, and yield skims record ledger credits only. Pull your funds explicitly with cast:' }),
+      cmdBlock('Withdraw credited vault shares', 'Pulls shares from shareCredits[vault][account].', pull.withdrawShares),
+      cmdBlock('Withdraw refunded ETH', 'Pulls ETH from ethCredits[account].', pull.withdrawEth),
+      cmdBlock('Sweep protocol fees (permissionless)', 'Pushes accumulated fee shares for a vault to the immutable FEE_SINK.', pull.sweepFees),
     ),
   );
 }

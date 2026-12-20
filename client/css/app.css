@@ -119,3 +119,31 @@ footer { margin-top: 2rem; font-size: .85rem; }
 .prefill-note { min-height: 0; }
 .claim table.fields th { width: 12rem; }
 .badge-detail { margin-top: .15rem; font-size: 12px; }
+
+/* onboarding, registry params, list controls, claimant CLI */
+#onboarding { background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: .5rem .75rem; }
+#onboarding ul { margin: .4rem 0 .2rem; padding-left: 1.25rem; }
+.reg-params { background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: .4rem .75rem; margin-top: .6rem; }
+.reg-params dl.summary { border: 0; padding: .4rem 0 0; background: transparent; }
+.list-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: .6rem; margin: .75rem 0; padding: .6rem .75rem; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; }
+.list-ctrl { display: flex; flex-direction: column; gap: .2rem; min-width: 9rem; }
+.list-ctrl-grow { flex: 1 1 14rem; }
+.list-ctrl-inline { display: flex; gap: .35rem; align-items: center; }
+.list-ctrl-inline input { width: 7rem; }
+.list-count { align-self: center; font-size: .85rem; margin: 0; }
+.list-jump-msg { width: 100%; margin: 0; }
+.claimant-actions, .claimant-section { border-top: 1px solid var(--line); padding-top: .5rem; margin-top: 1rem; }
+.claimant-cmd-item { margin-top: .75rem; }
+.claimant-cmd-title { font-weight: 600; }
+.section-nav { display: flex; flex-wrap: wrap; gap: .35rem .6rem; align-items: center; margin: .5rem 0; }
+
+@media (max-width: 640px) {
+  body { padding: .65rem; }
+  .kv { grid-template-columns: 1fr; gap: .15rem; }
+  table.fields th, .claim table.fields th { width: auto; }
+  .list-controls { flex-direction: column; align-items: stretch; }
+  .list-ctrl, .list-ctrl-grow { min-width: 0; width: 100%; }
+  .list-ctrl-inline input { flex: 1 1 auto; width: auto; }
+  button, input, select, textarea { min-height: 2.4rem; }
+  .section-nav { gap: .4rem .75rem; }
+}
