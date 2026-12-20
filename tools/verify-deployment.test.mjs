@@ -637,6 +637,7 @@ test('live Anvil: SeedLocal deployment passes with 2 proxies + all 4 Phase-1 ver
     });
     assert.equal(strictWithoutVerifiers.ok, true, 'missing evidence remains a warning in diagnostic mode');
     assert.equal(strictWithoutVerifiers.strictOk, false);
+    assert.equal(strictWithoutVerifiers.exitCode, 1);
     for (const v of PHASE1_VERIFIERS) assert.ok(strictWithoutVerifiers.warnings.some((w) => w.startsWith(v.name + ' not supplied')));
 
     const strictWithPartialVerifiers = await verifyDeployment({

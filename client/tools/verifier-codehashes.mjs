@@ -1,20 +1,20 @@
 #!/usr/bin/env node
-// verifier-codehashes.mjs - print (or check, or write) the tiers.json entries of the four Phase-1 verifiers.
+// verifier-codehashes.mjs - print (or check, or write) the shipped core and extension entries in tiers.json.
 //
 // The verifiers are stateless and have no immutables, so their runtime code is exactly the `deployedBytecode` that
 // `forge build` writes to out/<Name>.sol/<Name>.json (foundry.toml: solc 0.8.28, shanghai, bytecode_hash = none,
 // cbor_metadata = false: the output is deterministic). The hash is computed with the client's own keccak.js, the same
 // function the browser uses on eth_getCode output, so a match here is a match in the client.
 //
-// The same four codehashes are also HARDCODED in the client (client/js/phase1.js, generated here): that table is what
+// Only the four Phase-1 codehashes are HARDCODED in the client (client/js/phase1.js, generated here): that table is what
 // gives the four Phase-1 verifiers their INSIDER-PROVABLE / FLIP-CONTESTABLE class and claim decoder no matter what the
 // (non-authoritative, host-controlled) tiers.json says, so tiers.json can add information but never remove a flag.
 //
 //   node tools/verifier-codehashes.mjs              print the entries as JSON
 //   node tools/verifier-codehashes.mjs --check      exit 1 if client/tiers.json OR the hardcoded js/phase1.js differs from a fresh forge build
-//   node tools/verifier-codehashes.mjs --write      rewrite the four entries in client/tiers.json (others untouched) and regenerate js/phase1.js
+//   node tools/verifier-codehashes.mjs --write      rewrite shipped entries in client/tiers.json (others untouched) and regenerate js/phase1.js
 //
-// Run `forge build` first. Licence: MIT.
+// Run `forge build` and `FOUNDRY_PROFILE=extensions forge build` first. Licence: MIT.
 
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';

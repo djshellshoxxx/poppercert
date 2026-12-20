@@ -15,10 +15,10 @@ Run target-specific checks in an environment that executes with the target chain
 ## 0. Before anything
 
 - [ ] Toolchain matches the pins: Solidity 0.8.28, `evm_version = shanghai`, Foundry v1.5.1, OpenZeppelin 5.6.1,
-  `bytecode_hash = none` (`foundry.toml`). Rebuild from a clean checkout and run
-  `node tools/verify-deployment.mjs --strict` against two independent RPCs to verify exact runtime bytecode
-  (immutable-reference aware), zero proxy/delegation slots, zero forbidden opcodes, and all on-chain constants.
-- [ ] All release gates in the design (section 11b) are met. This checklist does not replace them.
+  `bytecode_hash = none` (`foundry.toml`). Rebuild from a clean checkout and verify the frozen runtime template,
+  ABI and five verifier hashes. After authorized deployment, verify the deployed instances in §6.
+- [ ] Before any real-value deployment, meet all design §11b release gates. Keep the separate
+  [testnet readiness record](base-sepolia-runbook.md#readiness-record) for rehearsals.
 
 ## 1. Opcode and precompile support
 
@@ -31,7 +31,7 @@ Run target-specific checks in an environment that executes with the target chain
   `0x01`). Some zk rollups implement or price precompiles differently. Run both verifiers on the target chain with a
   known-good signature and a known-bad one, and read the gas used: both must fit inside `VERIFIER_GAS` (300,000) with
   room to spare. The fork suite also exercises `0x06`/`0x07`/`0x08` BN254 Groth16, but local fork results are observations
-  under Foundry's EVM and cannot satisfy this target-chain gate.
+  under Foundry's EVM and cannot satisfy this target-chain gate. Measure the BN254 cases on the target too.
 - [ ] **`SELFDESTRUCT` and EIP-6780.** Find out whether the chain implements EIP-6780 (Cancun semantics: code is
   deleted only in the creating transaction). If it does not, a verifier that can self-destruct and be recreated at the
   same address with other code makes its bond unfalsifiable: reveals revert `VerifierCodeChanged` and hunters are
@@ -71,7 +71,9 @@ Run target-specific checks in an environment that executes with the target chain
   harvest, unbond, settle, withdraw, slash) on a fork of the target chain against the specific production vaults to be
   vetted (e.g., sUSDS, Aave vaults, wstETH wrappers), including any share transfer hooks or rounding edge cases.
   `FOUNDRY_PROFILE=fork FORK_RPC_URL="$RPC_URL" FORK_VAULT="$VAULT" forge test -vv` exercises lifecycle behavior
-  against forked vault state with Foundry's local EVM; it does not certify target-chain opcode or gas compatibility.
+  against forked vault state using the local EVM. Record the block, vault and harvest diagnostic. No recognized
+  yield means harvest was untested. Exact `NothingToHarvest()` records rounding only. Require a positive harvest
+  and withdrawal for the successful path and investigate any other error.
 
 ## 3. Time
 
@@ -114,20 +116,21 @@ Run target-specific checks in an environment that executes with the target chain
 
 ## 6. Deployment and pinning
 
-- [ ] Dry run first (no `--broadcast`) with `EXPECTED_CHAIN_ID` set, then broadcast with a keystore or hardware wallet,
-  never a private key in the environment.
+- [ ] Dry run first (no `--broadcast`) with `EXPECTED_CHAIN_ID` set. Require explicit signing and broadcast
+  authorization before using a keystore or hardware wallet. Never put a private key in the environment.
 - [ ] **Verify deployed bytecode and immutability.** Run `node tools/verify-deployment.mjs --rpc "$RPC_URL" --rpc2
   "$RPC_URL_2" --registry "$REG" --chain "$EXPECTED_CHAIN_ID" --fee-sink "$FEE_SINK" --min-deposit
   "$MIN_COMMIT_DEPOSIT" --max-deposit "$MAX_COMMIT_DEPOSIT" --verifiers ... --strict` and cross-check
   `cast codehash $REG --rpc-url $RPC_URL` against the value printed by `Deploy.s.sol`. The script's own self-check
-  only re-reads the values it was given.
+  only re-reads the values it was given. Supply all four Phase-1 verifiers and archive the strict JSON report
+  per [runbook Step 3](base-sepolia-runbook.md#step-3-strict-multi-rpc-deployment--immutability-verification).
 - [ ] `DEPLOY_SALT` (optional) selects CREATE2 by **presence** (`vm.envExists("DEPLOY_SALT")`), so an explicit
   `DEPLOY_SALT=0x00..00` deploys via CREATE2 while leaving it unset uses plain CREATE. The registry's CREATE2 address
   is reproducible across chains only for identical `(FEE_SINK, MIN_COMMIT_DEPOSIT, MAX_COMMIT_DEPOSIT)`; the four
   verifiers, which have no constructor arguments, share an address across chains.
 - [ ] **Pin the registry** with its chain id, address and codehash in `client/tiers.json`
   (`node client/tools/pin-registry.mjs --rpc ... --rpc2 ... --registry 0x... --chain <id>`; two independent endpoints
-  required for a green verdict).
+  required for a green verdict). Use an isolated local client copy for testnet.
 - [ ] **Pin the verifiers' codehashes** and confirm they match the table the client ships
   (`node client/tools/verifier-codehashes.mjs --check` after clean `forge build` and `FOUNDRY_PROFILE=extensions forge build`, covering the 4 Phase-1 verifiers in `out/` and the non-authoritative `RegistrySolvencyFalsifier` in `out-extensions/`). A changed verifier gets a new
   codehash and is shown as unvetted.

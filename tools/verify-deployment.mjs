@@ -943,10 +943,12 @@ export async function verifyDeployment(options) {
       : null;
 
   const normVerifiers = verifiers.map((v) => {
-    if (strict && !PHASE1_NAMES.has(v.name)) {
-      throw new Error(`verifier ${v.name}: strict deployment evidence accepts only the four Phase-1 verifiers; extensions are checked separately`);
+    if (typeof v.name !== 'string' || !/^[A-Za-z0-9_]+$/.test(v.name)) throw new Error('invalid verifier contract name');
+    if (!PHASE1_NAMES.has(v.name)) {
+      const message = `verifier ${v.name}: strict deployment evidence accepts only the four Phase-1 verifiers. Check extensions separately.`;
+      if (strict) throw new Error(message);
+      warnings.push(message);
     }
-    if (typeof v.name !== 'string') throw new Error('verifier name must be a string');
     const pa = parseAddress(v.address);
     if (!pa.ok) throw new Error(`verifier ${v.name}: ${pa.error}`);
     return { name: v.name, address: pa.address, checksum: pa.checksum };
