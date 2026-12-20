@@ -274,7 +274,8 @@ export class RegistryReader {
    * Load a set of bonds (ids are BigInt). One batched round trip for the bond views, then code hashes and token
    * metadata for the distinct verifiers / vaults involved.
    * `opts.claimKindOf(codehashLowerCase) -> kind | null` (from the trust list) selects bonds whose claimParams are decoded
-   * and sent to the verifier's own `validateClaim(bytes)` (read-only eth_call) for the four Phase-1 verifiers.
+   * and sent to the verifier's own `validateClaim(bytes)` (read-only eth_call) for any recognized claim kind, including
+   * the non-authoritative registrySolvency extension when its codehash is listed in tiers.json.
    */
   async loadBonds(ids, opts = {}) {
     const fns = ['getBond', 'survivalCapitalSeconds', 'slashableAssets', 'isChallenged'].map((n) => fnOf(REGISTRY_ABI, n));

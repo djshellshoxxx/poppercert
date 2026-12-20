@@ -943,10 +943,19 @@ export async function verifyDeployment(options) {
       : null;
 
   const normVerifiers = verifiers.map((v) => {
+    if (strict && !PHASE1_NAMES.has(v.name)) {
+      throw new Error(`verifier ${v.name}: strict deployment evidence accepts only the four Phase-1 verifiers; extensions are checked separately`);
+    }
+    if (typeof v.name !== 'string') throw new Error('verifier name must be a string');
     const pa = parseAddress(v.address);
     if (!pa.ok) throw new Error(`verifier ${v.name}: ${pa.error}`);
     return { name: v.name, address: pa.address, checksum: pa.checksum };
   });
+  const verifierNames = normVerifiers.map((v) => v.name);
+  if (new Set(verifierNames).size !== verifierNames.length) throw new Error('duplicate verifier name');
+  for (const v of PHASE1_VERIFIERS) {
+    if (!verifierNames.includes(v.name)) warnings.push(`${v.name} not supplied; Phase-1 verifier evidence is incomplete`);
+  }
 
   if (urls.length === 1) {
     warnings.push('single RPC endpoint only; pass --rpc2 <independent url> to cross-check against a second source');
@@ -1469,6 +1478,7 @@ const USAGE = [
   'usage: node tools/verify-deployment.mjs --rpc <url> --registry <0x..> [--rpc2 <url>] [--chain <id>]',
   '                                        [--fee-sink <0x..>] [--min-deposit <wei>] [--max-deposit <wei>]',
   '                                        [--verifiers name=0x...,...] [--artifact-root <dir>] [--json] [--strict]',
+  '                                        --strict requires all four Phase-1 verifiers; extension verifiers are separate.',
 ].join('\n');
 
 async function main(argv) {
