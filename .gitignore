@@ -5,6 +5,8 @@ out-realvault/
 cache-realvault/
 out-extensions/
 cache-extensions/
+out-fork/
+cache-fork/
 .worktrees/
 broadcast/
 .env

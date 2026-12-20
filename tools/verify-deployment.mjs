@@ -943,10 +943,21 @@ export async function verifyDeployment(options) {
       : null;
 
   const normVerifiers = verifiers.map((v) => {
+    if (typeof v.name !== 'string' || !/^[A-Za-z0-9_]+$/.test(v.name)) throw new Error('invalid verifier contract name');
+    if (!PHASE1_NAMES.has(v.name)) {
+      const message = `verifier ${v.name}: strict deployment evidence accepts only the four Phase-1 verifiers. Check extensions separately.`;
+      if (strict) throw new Error(message);
+      warnings.push(message);
+    }
     const pa = parseAddress(v.address);
     if (!pa.ok) throw new Error(`verifier ${v.name}: ${pa.error}`);
     return { name: v.name, address: pa.address, checksum: pa.checksum };
   });
+  const verifierNames = normVerifiers.map((v) => v.name);
+  if (new Set(verifierNames).size !== verifierNames.length) throw new Error('duplicate verifier name');
+  for (const v of PHASE1_VERIFIERS) {
+    if (!verifierNames.includes(v.name)) warnings.push(`${v.name} not supplied; Phase-1 verifier evidence is incomplete`);
+  }
 
   if (urls.length === 1) {
     warnings.push('single RPC endpoint only; pass --rpc2 <independent url> to cross-check against a second source');
@@ -1469,6 +1480,7 @@ const USAGE = [
   'usage: node tools/verify-deployment.mjs --rpc <url> --registry <0x..> [--rpc2 <url>] [--chain <id>]',
   '                                        [--fee-sink <0x..>] [--min-deposit <wei>] [--max-deposit <wei>]',
   '                                        [--verifiers name=0x...,...] [--artifact-root <dir>] [--json] [--strict]',
+  '                                        --strict requires all four Phase-1 verifiers; extension verifiers are separate.',
 ].join('\n');
 
 async function main(argv) {

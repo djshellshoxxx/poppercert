@@ -4,6 +4,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { spawn, execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createServer } from 'node:http';
@@ -370,6 +371,17 @@ test('verifyRuntimeBytecode (L1): enforces PUSH32 + length=32 + zero placeholder
   assert.equal(verifyRuntimeBytecode(namedSynthArt, unmappableLive, { FOO: 0x2an }, { allowSynthetic: true }).ok, true);
 });
 
+test('deployment freeze: registry runtime template remains exactly 21,361 bytes with the runbook SHA-256', () => {
+  const art = loadArtifact('PopperRegistry', REPO_ROOT);
+  const template = art.deployedBytecode.object;
+  assert.equal((template.length - 2) / 2, 21_361, 'runtime byte length');
+  assert.equal(
+    createHash('sha256').update(template, 'utf8').digest('hex'),
+    '14e0169692a85ad7a63ab623af80f202e4c3218d41fbf992d4cb3cdcff0d7f9d',
+    'SHA-256 of the exact 0x-prefixed runtime hex, without a newline',
+  );
+});
+
 test('verifyRuntimeBytecode: Phase-1 verifiers have zero immutables and exact 100% byte match', () => {
   for (const v of PHASE1_VERIFIERS) {
     const art = loadArtifact(v.name, REPO_ROOT);
@@ -581,6 +593,7 @@ test('live Anvil: SeedLocal deployment passes with 2 proxies + all 4 Phase-1 ver
     assert.equal(cliReport.ok, true);
     assert.equal(cliReport.strictOk, true);
     assert.equal(cliReport.summary.bondCount, '11');
+    assert.doesNotMatch(cliStdout, /https?:\/\//, 'JSON evidence contains canonical RPC hosts, never endpoint URLs or API-key paths');
 
     // (c) Single-RPC mode warns: exitCode 0 without --strict, exitCode 1 with --strict
     const single = await verifyDeployment({
@@ -597,6 +610,7 @@ test('live Anvil: SeedLocal deployment passes with 2 proxies + all 4 Phase-1 ver
     const singleStrict = await verifyDeployment({
       rpc: honestA.url,
       registry: seed.registry,
+      verifiers,
       artifactRoot: REPO_ROOT,
       strict: true,
     });
@@ -610,7 +624,57 @@ test('live Anvil: SeedLocal deployment passes with 2 proxies + all 4 Phase-1 ver
       feeSink: seed.feeSink,
       minDeposit: 10n ** 15n,
       maxDeposit: 10n ** 18n,
+      verifiers,
     };
+    const strictWithoutVerifiers = await verifyDeployment({
+      rpc: honestA.url,
+      rpc2: honestB.url,
+      registry: seed.registry,
+      ...fullExpected,
+      verifiers: [],
+      artifactRoot: REPO_ROOT,
+      strict: true,
+    });
+    assert.equal(strictWithoutVerifiers.ok, true, 'missing evidence remains a warning in diagnostic mode');
+    assert.equal(strictWithoutVerifiers.strictOk, false);
+    assert.equal(strictWithoutVerifiers.exitCode, 1);
+    for (const v of PHASE1_VERIFIERS) assert.ok(strictWithoutVerifiers.warnings.some((w) => w.startsWith(v.name + ' not supplied')));
+
+    const strictWithPartialVerifiers = await verifyDeployment({
+      rpc: honestA.url,
+      rpc2: honestB.url,
+      registry: seed.registry,
+      ...fullExpected,
+      verifiers: [verifiers[0]],
+      artifactRoot: REPO_ROOT,
+      strict: true,
+    });
+    assert.equal(strictWithPartialVerifiers.ok, true);
+    assert.equal(strictWithPartialVerifiers.strictOk, false);
+    assert.equal(strictWithPartialVerifiers.exitCode, 1);
+    assert.equal(strictWithPartialVerifiers.checks.find((c) => c.id === 'verifier_bytecodes').verifiers.length, 1);
+
+    await assert.rejects(
+      verifyDeployment({
+        rpc: honestA.url,
+        registry: seed.registry,
+        verifiers: [{ name: 'RegistrySolvencyFalsifier', address: seed.canaryVerifier }],
+        artifactRoot: REPO_ROOT,
+        strict: true,
+      }),
+      /strict deployment evidence accepts only the four Phase-1 verifiers/,
+      'the dogfood extension has its own non-authoritative evidence path',
+    );
+    await assert.rejects(
+      verifyDeployment({
+        rpc: honestA.url,
+        registry: seed.registry,
+        verifiers: [verifiers[0], verifiers[0]],
+        artifactRoot: REPO_ROOT,
+      }),
+      /duplicate verifier name/,
+      'the exported API enforces the same no-duplicate invariant as CLI parsing',
+    );
     const sameHost = await verifyDeployment({
       rpc: honestA.url + '/a',
       rpc2: honestA.url + '/b',

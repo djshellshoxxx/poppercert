@@ -25,7 +25,12 @@ const entriesFromShipped = () => PHASE1_VERIFIERS.map((v) => ({
 }));
 
 test('L4: the hardcoded table holds exactly the four shipped Phase-1 codehashes, with the design flags and claim kinds', () => {
-  assert.deepEqual(Object.keys(PHASE1_BY_CODEHASH).sort(), shipped.verifiers.map((v) => v.codehash).sort(), 'the same four codehashes as tiers.json');
+  const phase1Names = new Set(PHASE1_VERIFIERS.map((v) => v.name));
+  const shippedPhase1 = shipped.verifiers.filter((v) => phase1Names.has(v.name));
+  assert.deepEqual(Object.keys(PHASE1_BY_CODEHASH).sort(), shippedPhase1.map((v) => v.codehash).sort(), 'the same four codehashes as the Phase-1 entries in tiers.json');
+  const ext = shipped.verifiers.find((v) => v.name === 'RegistrySolvencyFalsifier');
+  assert.ok(ext, 'tiers.json lists RegistrySolvencyFalsifier as a non-authoritative extension');
+  assert.equal(Object.prototype.hasOwnProperty.call(PHASE1_BY_CODEHASH, ext.codehash), false, 'RegistrySolvencyFalsifier must NOT be hardcoded in js/phase1.js');
   for (const v of PHASE1_VERIFIERS) {
     assert.deepEqual(
       { ...PHASE1_BY_CODEHASH[hashOf(v.name)] },

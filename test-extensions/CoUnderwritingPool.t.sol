@@ -62,6 +62,7 @@ contract AdjustableRegistry {
     uint256 public mintBonusSharesOnWithdraw;
     uint256 public mintedSharesOnCreate;
     bool public zeroSharesOnCreate;
+    bool public skipStateChangeOnSettle;
 
     mapping(uint256 => IPopperRegistry.Bond) private _bonds;
     mapping(address => mapping(address => uint256)) public shareCredits;
@@ -82,6 +83,10 @@ contract AdjustableRegistry {
 
     function setZeroSharesOnCreate(bool on) external {
         zeroSharesOnCreate = on;
+    }
+
+    function setSkipStateChangeOnSettle(bool on) external {
+        skipStateChangeOnSettle = on;
     }
 
     function createBond(IPopperRegistry.CreateParams calldata p) external returns (uint256 id) {
@@ -129,6 +134,7 @@ contract AdjustableRegistry {
         IPopperRegistry.Bond storage b = _bonds[id];
         require(b.state == IPopperRegistry.BondState.UNBONDING, "state");
         require(block.timestamp > b.unbondReadyAt && block.timestamp > b.holdUntil, "wait");
+        if (skipStateChangeOnSettle) return;
         uint256 payout = useOverrideShares ? overrideReturnedShares : b.shares;
         b.shares = 0;
         b.state = IPopperRegistry.BondState.WITHDRAWN;
@@ -1630,5 +1636,334 @@ contract CoUnderwritingPoolTest is Test {
         // Exact conservation: everything remaining in the pool is purely rounding dust.
         assertEq(vault.balanceOf(address(pool)), uwPool - claimedShares);
         assertEq(usd.balanceOf(address(pool)), premium - claimedPrem);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                       COMPLETE COVERAGE GUARDS
+    //////////////////////////////////////////////////////////////*/
+
+    function test_fundSponsor_overflowAndCapGuards() public {
+        CoUnderwritingPool pool = _defaultPool();
+        uint256 maxAmt = uint256(type(uint128).max);
+        uint256 overMax = maxAmt + 1;
+
+        // Direct premium > MAX_AMOUNT.
+        vm.prank(sponsor);
+        vm.expectRevert(CoUnderwritingPool.AmountTooLarge.selector);
+        pool.fundSponsor(0, overMax);
+
+        // Cumulative newFirstLoss > MAX_AMOUNT (use pool with maxFirstLoss room via two calls).
+        CoUnderwritingPool poolFl = _poolWith(reg, IERC4626(address(vault)), 100, 100);
+        usd.mint(sponsor, maxAmt);
+        vm.startPrank(sponsor);
+        usd.approve(address(poolFl), maxAmt);
+        poolFl.fundSponsor(maxAmt, 0);
+        vm.expectRevert(CoUnderwritingPool.AmountTooLarge.selector);
+        poolFl.fundSponsor(1, 0);
+        vm.stopPrank();
+
+        // Cumulative newPremium > MAX_AMOUNT.
+        CoUnderwritingPool poolPrem = _poolWith(reg, IERC4626(address(vault)), 100, 100);
+        usd.mint(sponsor, maxAmt);
+        vm.startPrank(sponsor);
+        usd.approve(address(poolPrem), maxAmt);
+        poolPrem.fundSponsor(0, maxAmt);
+        vm.expectRevert(CoUnderwritingPool.AmountTooLarge.selector);
+        poolPrem.fundSponsor(0, 1);
+        vm.stopPrank();
+
+        // newFirstLoss + totalUnderwritten > MAX_AMOUNT (underwriter fills near MAX_AMOUNT first).
+        CoUnderwritingPool poolSum = _poolWith(reg, IERC4626(address(vault)), 100, maxAmt - 100);
+        _underwrite(poolSum, usd, uw1, maxAmt - 100);
+        vm.prank(sponsor);
+        vm.expectRevert(CoUnderwritingPool.AmountTooLarge.selector);
+        poolSum.fundSponsor(101, 0);
+    }
+
+    function test_stateGuards_allLifecycleMethodsAndViews() public {
+        // FUNDING state guards & view checks.
+        CoUnderwritingPool pool = _defaultPool();
+        assertFalse(pool.canCancel());
+        assertFalse(pool.canInitiateUnbond());
+        assertFalse(pool.canFinalize());
+        (uint256 ps, uint256 pa) = pool.previewSponsorClaim();
+        assertEq(ps, 0);
+        assertEq(pa, 0);
+        (uint256 pu, uint256 pua) = pool.previewUnderwriterClaim(uw1);
+        assertEq(pu, 0);
+        assertEq(pua, 0);
+
+        vm.prank(sponsor);
+        vm.expectRevert(CoUnderwritingPool.WrongState.selector);
+        pool.initiateUnbond();
+
+        vm.expectRevert(CoUnderwritingPool.WrongState.selector);
+        pool.finalize();
+
+        // Underwrite before launch so stake > 0 while FUNDING/BONDED/UNBONDING.
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
+        _underwrite(pool, usd, uw1, 10_000 * ONE);
+        (pu, pua) = pool.previewUnderwriterClaim(uw1);
+        assertEq(pu, 0);
+        assertEq(pua, 0);
+        (pu, pua) = pool.previewUnderwriterClaim(attacker);
+        assertEq(pu, 0);
+        assertEq(pua, 0);
+
+        // Launch -> BONDED guards.
+        _launch(pool);
+        assertFalse(pool.canCancel());
+        assertFalse(pool.canFinalize());
+        vm.prank(sponsor);
+        vm.expectRevert(CoUnderwritingPool.WrongState.selector);
+        pool.launchBond(
+            IFalsifier(address(verifier)), abi.encode(keccak256(PROOF)), SPEC_HASH, "ipfs://spec", 0
+        );
+        vm.prank(uw1);
+        vm.expectRevert(CoUnderwritingPool.WrongState.selector);
+        pool.claimUnderwriter(uw1);
+        vm.prank(sponsor);
+        vm.expectRevert(CoUnderwritingPool.WrongState.selector);
+        pool.claimSponsor(sponsor);
+        (pu, pua) = pool.previewUnderwriterClaim(uw1);
+        assertEq(pu, 0);
+        assertEq(pua, 0);
+        (ps, pa) = pool.previewSponsorClaim();
+        assertEq(ps, 0);
+        assertEq(pa, 0);
+
+        // UNBONDING guards.
+        vm.prank(sponsor);
+        pool.initiateUnbond();
+        assertFalse(pool.canInitiateUnbond());
+        vm.prank(sponsor);
+        vm.expectRevert(CoUnderwritingPool.WrongState.selector);
+        pool.initiateUnbond();
+        vm.prank(uw1);
+        vm.expectRevert(CoUnderwritingPool.WrongState.selector);
+        pool.claimUnderwriter(uw1);
+        vm.prank(sponsor);
+        vm.expectRevert(CoUnderwritingPool.WrongState.selector);
+        pool.claimSponsor(sponsor);
+
+        // SETTLED_WITHDRAWN guards.
+        skip(UNBONDING + 1);
+        pool.finalize();
+        assertFalse(pool.canFinalize());
+        assertFalse(pool.canInitiateUnbond());
+        vm.expectRevert(CoUnderwritingPool.WrongState.selector);
+        pool.finalize();
+
+        // CANCELED guards & previews.
+        CoUnderwritingPool canceled = _defaultPool();
+        _fundSponsor(canceled, usd, MIN_FIRST_LOSS, PREMIUM);
+        _underwrite(canceled, usd, uw1, 15_000 * ONE);
+        skip(FUNDING_WINDOW + 1);
+        canceled.cancelFunding();
+        assertFalse(canceled.canCancel());
+        assertFalse(canceled.canInitiateUnbond());
+        assertFalse(canceled.canFinalize());
+        vm.prank(sponsor);
+        vm.expectRevert(CoUnderwritingPool.WrongState.selector);
+        canceled.launchBond(
+            IFalsifier(address(verifier)), abi.encode(keccak256(PROOF)), SPEC_HASH, "ipfs://spec", 0
+        );
+        vm.prank(sponsor);
+        vm.expectRevert(CoUnderwritingPool.WrongState.selector);
+        canceled.initiateUnbond();
+        vm.expectRevert(CoUnderwritingPool.WrongState.selector);
+        canceled.finalize();
+        (pu, pua) = canceled.previewUnderwriterClaim(uw1);
+        assertEq(pu, 0);
+        assertEq(pua, 15_000 * ONE);
+        (ps, pa) = canceled.previewSponsorClaim();
+        assertEq(ps, 0);
+        assertEq(pa, MIN_FIRST_LOSS + PREMIUM);
+
+        // SETTLED_FALSIFIED previews (both with underwriters and sponsor-only).
+        CoUnderwritingPool falsifiedPool = _defaultPool();
+        _fundSponsor(falsifiedPool, usd, MIN_FIRST_LOSS, PREMIUM);
+        _underwrite(falsifiedPool, usd, uw1, 20_000 * ONE);
+        uint256 fId = _launch(falsifiedPool);
+        _externalFalsify(fId, hunter, bytes32(uint256(41)));
+        falsifiedPool.finalize();
+        assertFalse(falsifiedPool.canFinalize());
+        (pu, pua) = falsifiedPool.previewUnderwriterClaim(uw1);
+        assertEq(pu, 0);
+        assertEq(pua, PREMIUM);
+        (ps, pa) = falsifiedPool.previewSponsorClaim();
+        assertEq(ps, 0);
+        assertEq(pa, 0);
+
+        CoUnderwritingPool falsifiedSponsorOnly = _defaultPool();
+        _fundSponsor(falsifiedSponsorOnly, usd, MIN_FIRST_LOSS, PREMIUM);
+        uint256 fsId = _launch(falsifiedSponsorOnly);
+        _externalFalsify(fsId, hunter, bytes32(uint256(42)));
+        falsifiedSponsorOnly.finalize();
+        (ps, pa) = falsifiedSponsorOnly.previewSponsorClaim();
+        assertEq(ps, 0);
+        assertEq(pa, PREMIUM);
+    }
+
+    function test_finalize_revertsIfRegistrySettleLeavesBondUnbonding() public {
+        AdjustableRegistry adj = new AdjustableRegistry(vault, usd);
+        adj.setSkipStateChangeOnSettle(true);
+        CoUnderwritingPool pool =
+            _poolWith(IPopperRegistry(address(adj)), IERC4626(address(vault)), MIN_FIRST_LOSS, MAX_UW);
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
+        _underwrite(pool, usd, uw1, 10_000 * ONE);
+        _launch(pool);
+        vm.prank(sponsor);
+        pool.initiateUnbond();
+        skip(UNBONDING + 1);
+        vm.expectRevert(CoUnderwritingPool.NotFinalizable.selector);
+        pool.finalize();
+    }
+
+    function test_zeroPayoutClaims_succeed() public {
+        // Zero premium + withdrawn -> underwriter assetOut == 0.
+        CoUnderwritingPool poolW = _defaultPool();
+        _fundSponsor(poolW, usd, MIN_FIRST_LOSS, 0);
+        _underwrite(poolW, usd, uw1, 10_000 * ONE);
+        _launch(poolW);
+        vm.prank(sponsor);
+        poolW.initiateUnbond();
+        skip(UNBONDING + 1);
+        poolW.finalize();
+        vm.prank(uw1);
+        poolW.claimUnderwriter(uw1);
+        assertGt(vault.balanceOf(uw1), 0);
+        assertEq(usd.balanceOf(uw1), 0);
+
+        // Zero premium + falsified -> underwriter sharesOut == 0 && assetOut == 0.
+        CoUnderwritingPool poolF = _defaultPool();
+        _fundSponsor(poolF, usd, MIN_FIRST_LOSS, 0);
+        _underwrite(poolF, usd, uw2, 10_000 * ONE);
+        uint256 fId = _launch(poolF);
+        _externalFalsify(fId, hunter, bytes32(uint256(51)));
+        poolF.finalize();
+        vm.prank(uw2);
+        poolF.claimUnderwriter(uw2);
+        assertEq(vault.balanceOf(uw2), 0);
+        assertEq(usd.balanceOf(uw2), 0);
+
+        // Unfunded sponsor + canceled -> sponsor sharesOut == 0 && assetOut == 0.
+        CoUnderwritingPool poolC = _defaultPool();
+        skip(FUNDING_WINDOW + 1);
+        poolC.cancelFunding();
+        vm.prank(sponsor);
+        poolC.claimSponsor(sponsor);
+        assertEq(vault.balanceOf(sponsor), 0);
+        assertEq(usd.balanceOf(sponsor), 0);
+    }
+
+    function test_weirdBalanceDeltas_revertTokenTransferMismatch() public {
+        WeirdBalanceAsset wa = new WeirdBalanceAsset();
+        WeirdBalanceVault wv = new WeirdBalanceVault(wa);
+        CoUnderwritingPool pool = _poolWith(reg, IERC4626(address(wv)), MIN_FIRST_LOSS, MAX_UW);
+
+        // 1. transferFrom leaves pool balance lower than before (after_ < before_).
+        wa.mint(sponsor, MIN_FIRST_LOSS);
+        wa.setDrainOnTransferFrom(true);
+        vm.startPrank(sponsor);
+        wa.approve(address(pool), MIN_FIRST_LOSS);
+        vm.expectRevert(CoUnderwritingPool.TokenTransferMismatch.selector);
+        pool.fundSponsor(MIN_FIRST_LOSS, 0);
+        vm.stopPrank();
+        wa.setDrainOnTransferFrom(false);
+
+        // Fund honestly and cancel so we can test outgoing transfer mismatches.
+        wa.mint(address(pool), 0); // ensure code path clean
+        vm.startPrank(sponsor);
+        pool.fundSponsor(MIN_FIRST_LOSS, 0);
+        vm.stopPrank();
+        wa.mint(uw1, 10_000 * ONE);
+        vm.startPrank(uw1);
+        wa.approve(address(pool), 10_000 * ONE);
+        pool.underwrite(10_000 * ONE);
+        vm.stopPrank();
+        skip(FUNDING_WINDOW + 1);
+        pool.cancelFunding();
+
+        // 2. transfer deducts less than requested (before_ - after_ != amount).
+        wa.setTransferMode(1);
+        vm.prank(uw1);
+        vm.expectRevert(CoUnderwritingPool.TokenTransferMismatch.selector);
+        pool.claimUnderwriter(uw1);
+
+        // 3. transfer increases sender balance (after_ > before_).
+        wa.setTransferMode(2);
+        vm.prank(sponsor);
+        vm.expectRevert(CoUnderwritingPool.TokenTransferMismatch.selector);
+        pool.claimSponsor(sponsor);
+    }
+}
+
+/// @dev TEST ONLY. ERC-20 with configurable balance-delta anomalies to cover `_safeTransferFromExact` and
+///      `_safeTransferExact` failure branches in `CoUnderwritingPool`.
+contract WeirdBalanceAsset is SimpleERC20 {
+    bool public drainOnTransferFrom;
+    uint8 public transferMode; // 0 = normal, 1 = deduct amount - 1, 2 = increase sender by 1
+
+    constructor() SimpleERC20("Weird Asset", "wAST", 6) {}
+
+    function mint(address to, uint256 amount) external {
+        _mint(to, amount);
+    }
+
+    function setDrainOnTransferFrom(bool on) external {
+        drainOnTransferFrom = on;
+    }
+
+    function setTransferMode(uint8 mode) external {
+        transferMode = mode;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) public override returns (bool) {
+        if (drainOnTransferFrom) {
+            if (balanceOf[to] > 0) balanceOf[to] -= 1;
+            return true;
+        }
+        return super.transferFrom(from, to, amount);
+    }
+
+    function transfer(address to, uint256 amount) public override returns (bool) {
+        if (transferMode == 1 && amount > 0) {
+            balanceOf[msg.sender] -= (amount - 1);
+            balanceOf[to] += (amount - 1);
+            return true;
+        }
+        if (transferMode == 2) {
+            balanceOf[msg.sender] += 1;
+            return true;
+        }
+        return super.transfer(to, amount);
+    }
+}
+
+/// @dev TEST ONLY. Minimal ERC-4626 shell around `WeirdBalanceAsset`.
+contract WeirdBalanceVault is SimpleERC20 {
+    WeirdBalanceAsset public immutable UNDERLYING;
+
+    constructor(WeirdBalanceAsset asset_) SimpleERC20("Weird Vault", "wVLT", 9) {
+        UNDERLYING = asset_;
+    }
+
+    function asset() external view returns (address) {
+        return address(UNDERLYING);
+    }
+
+    function convertToShares(uint256 assets) external pure returns (uint256) {
+        return assets;
+    }
+
+    function convertToAssets(uint256 shares) external pure returns (uint256) {
+        return shares;
+    }
+
+    function deposit(uint256 assets, address receiver) external returns (uint256) {
+        require(UNDERLYING.transferFrom(msg.sender, address(this), assets), "pull");
+        _mint(receiver, assets);
+        return assets;
     }
 }

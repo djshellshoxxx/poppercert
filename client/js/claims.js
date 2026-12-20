@@ -1,4 +1,5 @@
-// claims.js - decode a bond's claimParams for display, for the four Phase-1 verifiers (design section 9). This is a
+// claims.js - decode a bond's claimParams for display, for the four Phase-1 verifiers (design section 9) and the
+// non-authoritative §11b dogfood extension verifier (RegistrySolvencyFalsifier). This is a
 // DISPLAY aid so a person can see what is actually claimed; it proves nothing. The verifier itself is the authority:
 // the client also asks it `validateClaim(claimParams)` (registry.js) and shows both. Which decoder to use is the hardcoded
 // kind of the four Phase-1 codehashes (phase1.js), else the `claimKind` of the matching tiers.json entry (tiers.js
@@ -13,6 +14,7 @@ import { toChecksumAddress } from './address.js';
 /** `op` codes of OnChainInvariantFalsifier: `v <op> bound` must HOLD, falsified when it does not. */
 export const OP_SYMBOLS = Object.freeze(['<', '<=', '>', '>=', '==', '!=']);
 export const MAX_INVARIANT_CALLDATA = 512;
+const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 
 const T = (type) => ({ type });
 
@@ -46,12 +48,37 @@ export function decodeClaim(kind, claimParams) {
       }
       case 'onChainInvariant':
         return decodeInvariant(b);
+      case 'registrySolvency':
+        return decodeRegistrySolvency(b);
       default:
         return fail(String(kind), 'no decoder for this verifier kind');
     }
   } catch (e) {
     return fail(String(kind), 'could not decode (' + (e && e.code ? e.code : 'malformed') + ')');
   }
+}
+
+function decodeRegistrySolvency(b) {
+  const kind = 'registrySolvency';
+  if (b.length !== 64) return fail(kind, `expected exactly 64 bytes (address registry, address vault), got ${b.length}`);
+  const [registry, vault] = decode([T('address'), T('address')], b);
+  if (registry.toLowerCase() === ZERO_ADDRESS) {
+    return fail(kind, 'registry address must be non-zero (the verifier rejects zero registry)');
+  }
+  const isEthOnly = vault.toLowerCase() === ZERO_ADDRESS;
+  const regCheck = toChecksumAddress(registry);
+  const vaultCheck = toChecksumAddress(vault);
+  const r = ok(kind, [
+    ['Registry', regCheck],
+    ['Vault', isEthOnly ? `${vaultCheck} (ETH-only solvency; share insolvency disabled)` : vaultCheck],
+    ['Mode', isEthOnly
+      ? 'ETH-only solvency (live commits + ethCredits <= registry.balance)'
+      : 'Share + ETH solvency (bond shares + shareCredits <= vault.balanceOf(registry), plus ETH ledger)'],
+  ]);
+  r.registry = regCheck;
+  r.vault = vaultCheck;
+  r.ethOnly = isEthOnly;
+  return r;
 }
 
 function decodeInvariant(b) {
@@ -99,6 +126,8 @@ export function claimCaveat(kind) {
       return 'Whoever holds the release key can sign a deviating release and take the bond (including the claimant, through a burner address). The manifest holds one leaf per (nameHash, versionHash): use a distinct nameHash per artifact and platform, because if two leaves share a pair the key\'s own legitimate signature over one of them falsifies the other. Publish the manifest at the bond\'s uri (set in its creation event), because a hunter needs its sibling hashes to build a Merkle path.';
     case 'onChainInvariant':
       return 'A current-block spot predicate: it says nothing about history and can be flipped for one block by anyone who can move the target value (flash loan, donation). Treat the bond as contestable. "Anyone who can move the target value" includes the claimant if it controls the target (owner-set gauge, upgradeable proxy, multisig oracle): then it is insider-provable in practice (~10 min self-slash).';
+    case 'registrySolvency':
+      return 'Design §11b dogfood solvency verifier (non-authoritative extension, Wave 2 audit pending). Inside VERIFIER_GAS (300,000), a cold witness fits up to ~8 compact bonds, 1 max-2048B bond, or 64 credit holders in one reveal, so shortfalls smaller than an omitted tail on a crowded vault cannot be proved in a single reveal. During COMMIT_MATURITY (10 min), a defender can pad balance by creating a new liability outside the committed witness. For ETH insolvency on the same registry, the shortfall must exceed this bond\'s commitDepositWei. Share insolvency assumes the pinned vault does not rebase down or confiscate registry shares.';
     default:
       return '';
   }

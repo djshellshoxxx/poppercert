@@ -6,7 +6,7 @@ test = "test"
 script = "script"
 # Pinned compiler. Downloaded from binaries.soliditylang.org on first build.
 solc_version = "0.8.28"
-# Shanghai: no MCOPY/TSTORE, so the same bytecode runs on any chain with Shanghai (PUSH0): Base, Arbitrum, ...
+# Compile for Shanghai (PUSH0, no MCOPY/TSTORE). Verify execution and pricing separately on each target.
 evm_version = "shanghai"
 optimizer = true
 optimizer_runs = 20000
@@ -61,3 +61,12 @@ src = "extensions"
 test = "test-extensions"
 out = "out-extensions"
 cache_path = "cache-extensions"
+
+# Remote state, local Shanghai execution. Only fork-dependent tests skip without FORK_RPC_URL.
+# FOUNDRY_PROFILE=fork FORK_RPC_URL=... [FORK_VAULT=...] forge test -vv
+# Target opcode support and gas pricing remain manual gates in docs/deployment-checklist.md §§1–2.
+[profile.fork]
+src = "src"
+test = "test-fork"
+out = "out-fork"
+cache_path = "cache-fork"

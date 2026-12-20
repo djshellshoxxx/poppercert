@@ -17,7 +17,7 @@ export class TiersError extends Error {
 export const EMPTY_TIERS = Object.freeze({ version: 1, registries: [], verifiers: [], vaults: [], rpcs: [], warnings: [] });
 
 /** How the client decodes claimParams for a verifier (js/claims.js). tiers.json is NON-AUTHORITATIVE: this only picks a decoder. */
-export const CLAIM_KINDS = Object.freeze(['canary', 'keyCompromise', 'signedRelease', 'onChainInvariant']);
+export const CLAIM_KINDS = Object.freeze(['canary', 'keyCompromise', 'signedRelease', 'onChainInvariant', 'registrySolvency']);
 
 /** Claim classes A..D (research amendment A12). */
 export const CLAIM_CLASSES = Object.freeze(['A', 'B', 'C', 'D']);
@@ -56,6 +56,7 @@ export const RISK_DEFAULTS = Object.freeze({
   keyCompromise: Object.freeze({ insiderProvable: true, flipContestable: false }),
   signedRelease: Object.freeze({ insiderProvable: true, flipContestable: false }),
   onChainInvariant: Object.freeze({ insiderProvable: false, flipContestable: true }),
+  registrySolvency: Object.freeze({ insiderProvable: false, flipContestable: false }),
 });
 
 /**

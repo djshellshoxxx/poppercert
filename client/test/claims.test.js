@@ -137,3 +137,125 @@ test('review 2 V2: the FLIP-CONTESTABLE flag text says the claimant may control 
   assert.match(flip.text, /insider-provable in practice \(~10 min self-slash\)/);
   assert.ok(!a.flags.some((f) => f.code === 'INSIDER_PROVABLE'), 'no INSIDER_PROVABLE flag is raised for the invariant verifier');
 });
+
+test('registrySolvency: decodes share+ETH and ETH-only claims, rejects zero registry / wrong length / dirty padding', () => {
+  const ZERO = '0x0000000000000000000000000000000000000000';
+  const VAULT = '0xDc64a140Aa3E981100a9becA4E685f962f0cF6C9';
+
+  const bothCp = enc(['address', 'address'], [KEY.toLowerCase(), VAULT.toLowerCase()]);
+  const both = decodeClaim('registrySolvency', bothCp);
+  assert.equal(both.ok, true);
+  assert.equal(both.registry, KEY);
+  assert.equal(both.vault, VAULT);
+  assert.equal(both.ethOnly, false);
+  const bothRows = rows(both);
+  assert.equal(bothRows.Registry, KEY);
+  assert.equal(bothRows.Vault, VAULT);
+  assert.match(bothRows.Mode, /Share \+ ETH solvency/);
+
+  const ethCp = enc(['address', 'address'], [KEY.toLowerCase(), ZERO]);
+  const eth = decodeClaim('registrySolvency', ethCp);
+  assert.equal(eth.ok, true);
+  assert.equal(eth.registry, KEY);
+  assert.equal(eth.vault, ZERO);
+  assert.equal(eth.ethOnly, true);
+  const ethRows = rows(eth);
+  assert.equal(ethRows.Registry, KEY);
+  assert.match(ethRows.Vault, /ETH-only solvency/);
+  assert.match(ethRows.Mode, /ETH-only solvency/);
+
+  // Zero registry rejected
+  const zeroReg = decodeClaim('registrySolvency', enc(['address', 'address'], [ZERO, VAULT.toLowerCase()]));
+  assert.equal(zeroReg.ok, false);
+  assert.match(zeroReg.error, /non-zero/);
+
+  // Wrong lengths
+  for (const bad of ['0x', '0x' + '00'.repeat(32), '0x' + '00'.repeat(63), bothCp + '00', '0x' + '11'.repeat(96), null, 'zz']) {
+    assert.equal(decodeClaim('registrySolvency', bad).ok, false, String(bad));
+  }
+
+  // Dirty upper-12-byte padding in registry or vault word
+  assert.equal(decodeClaim('registrySolvency', '0x' + 'ff' + bothCp.slice(4)).ok, false);
+  assert.equal(decodeClaim('registrySolvency', bothCp.slice(0, 66) + '01' + bothCp.slice(68)).ok, false);
+
+  // Caveat notes all documented §11b residuals without forbidden wording
+  const caveat = claimCaveat('registrySolvency');
+  assert.match(caveat, /VERIFIER_GAS \(300,000\)/);
+  assert.match(caveat, /COMMIT_MATURITY/);
+  assert.match(caveat, /commitDepositWei/);
+  assert.match(caveat, /rebase/);
+  assert.doesNotMatch(caveat, /\b(verified|tested|safe up to)\b/i);
+});
+
+test('registrySolvency: dogfood bond renders cleanly with shipped tiers.json and stays non-authoritative', async () => {
+  const { parseTiers, claimLoadOpts } = await import('../js/tiers.js');
+  const { RegistryReader, hashCode } = await import('../js/registry.js');
+  const { renderDetail, decorate } = await import('../js/views.js');
+  const { fakeNode, strWord, word, REG, VAULT } = await import('./helpers/fake-node.js');
+  const { withFakeDom, textOf } = await import('./helpers/fake-dom.js');
+  const { PHASE1_BY_CODEHASH } = await import('../js/phase1.js');
+
+  const shipped = JSON.parse(readFileSync(new URL('../tiers.json', import.meta.url), 'utf8'));
+  const ext = shipped.verifiers.find((v) => v.name === 'RegistrySolvencyFalsifier');
+  assert.ok(ext, 'RegistrySolvencyFalsifier entry present in shipped tiers.json');
+  assert.equal(ext.audited, false);
+  assert.equal(Object.prototype.hasOwnProperty.call(PHASE1_BY_CODEHASH, ext.codehash), false, 'not hardcoded in phase1.js');
+
+  const dummyCode = '0x60016000';
+  const dummyHash = hashCode(dummyCode).hash;
+  const customTiers = parseTiers({
+    ...shipped,
+    verifiers: shipped.verifiers.map((v) => (v.name === 'RegistrySolvencyFalsifier' ? { ...v, codehash: dummyHash } : v)),
+  });
+  const withoutExt = parseTiers({
+    ...shipped,
+    verifiers: shipped.verifiers.filter((v) => v.name !== 'RegistrySolvencyFalsifier'),
+  });
+  const cp = enc(['address', 'address'], [REG.toLowerCase(), VAULT.toLowerCase()]);
+
+  await withFakeDom(async () => {
+    const rd = new RegistryReader(fakeNode({
+      decimals: word(6),
+      symbol: strWord('mUSD'),
+      bondOverrides: { verifierCodehash: dummyHash, claimParams: cp },
+      validateClaim: true,
+    }), REG);
+    const info = await rd.connect();
+    const [vKnown] = await rd.loadBonds([1n], claimLoadOpts(customTiers));
+    const ctxKnown = { reader: rd, info, settings: { chainId: 31337n, registry: REG }, tiers: customTiers, regAssess: { known: true, entry: null, flags: [] } };
+    decorate(ctxKnown, [vKnown]);
+
+    assert.equal(vKnown.assess.verifier.known, true);
+    assert.ok(!vKnown.assess.flags.some((f) => f.code === 'UNAUDITED_VERIFIER'));
+    assert.ok(!vKnown.assess.flags.some((f) => f.code === 'INSIDER_PROVABLE'));
+    assert.ok(!vKnown.assess.flags.some((f) => f.code === 'FLIP_CONTESTABLE'));
+    assert.ok(vKnown.assess.flags.some((f) => f.code === 'VERIFIER_AUDIT_PENDING'));
+    assert.equal(vKnown.claim.validated, true);
+    assert.equal(vKnown.claim.decoded.ok, true);
+    assert.equal(vKnown.claim.decoded.target, undefined, 'must not trigger OnChainInvariant target codehash check');
+    assert.equal(vKnown.claim.targetCodeMatches, null);
+
+    const htmlText = textOf(renderDetail(ctxKnown, vKnown));
+    assert.match(htmlText, /KNOWN/);
+    assert.doesNotMatch(htmlText, /UNAUDITED VERIFIER/);
+    assert.match(htmlText, /Class A/);
+    assert.match(htmlText, /Share \+ ETH solvency/);
+    assert.match(htmlText, /VALID/);
+
+    // Non-authoritative guarantee: removing it from tiers.json drops classification & decoder.
+    const rd2 = new RegistryReader(fakeNode({
+      decimals: word(6),
+      symbol: strWord('mUSD'),
+      bondOverrides: { verifierCodehash: dummyHash, claimParams: cp },
+      validateClaim: true,
+    }), REG);
+    const info2 = await rd2.connect();
+    const [vUnknown] = await rd2.loadBonds([1n], claimLoadOpts(withoutExt));
+    const ctxUnknown = { reader: rd2, info: info2, settings: { chainId: 31337n, registry: REG }, tiers: withoutExt, regAssess: { known: true, entry: null, flags: [] } };
+    decorate(ctxUnknown, [vUnknown]);
+
+    assert.equal(vUnknown.assess.verifier.known, false);
+    assert.ok(vUnknown.assess.flags.some((f) => f.code === 'UNAUDITED_VERIFIER'));
+    assert.equal(vUnknown.claim, undefined);
+  });
+});

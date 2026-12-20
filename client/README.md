@@ -285,12 +285,13 @@ commands is local: **the proof and the salt are never sent to an RPC**, and the 
 * **Unbonding-length tier note (A12)**: informational note on bond detail distinguishing short static-claim unbonding
   periods (`< 30 days`) from extended periods (`>= 30 days`, recommended for dynamic or expensive-check claims).
 
-## The four Phase-1 verifiers
+## The four Phase-1 verifiers (plus §11b dogfood extension)
 
-The shipped `tiers.json` lists them with deterministic runtime codehashes computed from the forge `deployedBytecode`
-(they are stateless and have no immutables, so one codehash covers every deployment of the same compiled contract).
-None is audited. For each of them the client calls `validateClaim(claimParams)` on the verifier (an `eth_call`) and
-decodes the claim for display (the `claimKind` field of the `tiers.json` entry chooses the decoder):
+The shipped `tiers.json` lists the four Phase-1 verifiers plus the non-authoritative §11b `RegistrySolvencyFalsifier`
+extension, all with deterministic runtime codehashes computed from the forge `deployedBytecode` (they are stateless and
+have no immutables, so one codehash covers every deployment of the same compiled contract). None is audited. For each
+of them the client calls `validateClaim(claimParams)` on the verifier (an `eth_call`) and decodes the claim for display
+(the `claimKind` field of the `tiers.json` entry chooses the decoder):
 
 | Verifier | `claimKind` | `claimClass` | `needsPublicData` | Claim decoded | Risk |
 |---|---|---|---|---|---|
@@ -298,6 +299,7 @@ decodes the claim for display (the `claimKind` field of the `tiers.json` entry c
 | `KeyCompromiseFalsifier` | `keyCompromise` | `A` | `false` | key, tag | INSIDER-PROVABLE |
 | `SignedReleaseFalsifier` | `signedRelease` | `A` | `true` | release key, manifest root | INSIDER-PROVABLE |
 | `OnChainInvariantFalsifier` | `onChainInvariant` | `A` | `false` | target, target codehash, selector, op, bound | FLIP-CONTESTABLE (spot predicate) |
+| `RegistrySolvencyFalsifier` *(Wave 2 extension, non-authoritative)* | `registrySolvency` | `A` | `false` | registry, vault (or `address(0)` for ETH-only), mode | neither (see caveats) |
 
 **INSIDER-PROVABLE** means whoever holds the secret or key, including the claimant through a burner address, can
 falsify the bond; self-slashing costs the protocol fee and the burned tranche, so it is a commitment device with a
@@ -314,15 +316,22 @@ artifact and platform, and publish the manifest at the bond's `uri` (which only 
 oracle), which includes the claimant, and then the bond is insider-provable in practice (about a 10 minute
 self-slash). The client cannot know who controls the target, so it does **not** set `INSIDER-PROVABLE` for that
 verifier by itself; it prints the sentence under `FLIP-CONTESTABLE` and tells you to read who can move the value.
+A **registrySolvency** dogfood claim (`abi.encode(address registry, address vault)`) proves share/ETH ledger insolvency
+within `VERIFIER_GAS = 300,000` (cold witness capacity: ~8 compact bonds, 1 max-2048B bond, or 64 credit holders);
+defenders can pad balance during `COMMIT_MATURITY`, ETH-mode shortfalls on the same registry must exceed
+`commitDepositWei`, and share mode assumes the pinned vault does not rebase down or confiscate registry shares.
 
-The same four codehashes (with their claim kind, claim class, `needsPublicData`, and risk class) are also **hardcoded
+The four Phase-1 codehashes (with their claim kind, claim class, `needsPublicData`, and risk class) are also **hardcoded
 in the client**, in the generated `js/phase1.js`, so that nothing in the host-controlled `tiers.json` can take their
-flags or claim checks away (see the trust model). Regenerate or verify both after a contract change:
+flags or claim checks away (see the trust model). `RegistrySolvencyFalsifier` is intentionally **NOT** hardcoded in
+`js/phase1.js`: it lives only as a non-authoritative entry in `tiers.json` and is drift-checked against
+`out-extensions/`. Regenerate or verify both after a contract change:
 
 ```sh
 forge build
-node client/tools/verifier-codehashes.mjs --check    # exit 1 if tiers.json OR the hardcoded js/phase1.js differs from the build
-node client/tools/verifier-codehashes.mjs --write    # rewrite the four tiers.json entries (others untouched) and js/phase1.js
+FOUNDRY_PROFILE=extensions forge build
+node client/tools/verifier-codehashes.mjs --check    # exit 1 if tiers.json (out/ + out-extensions/) OR js/phase1.js (out/) differs
+node client/tools/verifier-codehashes.mjs --write    # rewrite the 5 tiers.json entries (others untouched) and js/phase1.js (4 Phase-1)
 ```
 
 ## Adding tiers
@@ -355,9 +364,9 @@ file makes everything show as UNKNOWN):
   `forcedInclusionSeconds` (positive integer, seconds) configures the chain's L1 forced-inclusion delay so
   `UNBONDING_SOON` warns at `forcedInclusionSeconds + 3600s` (default `86400s` = 24h when omitted).
 * `verifiers[]`: `tier`, `insiderProvable`, `flipContestable`, `claimKind` (`canary`, `keyCompromise`,
-  `signedRelease`, `onChainInvariant`), `claimClass` (`A`, `B`, `C`, `D`) and `needsPublicData` (boolean) are optional.
-  The flags can only add to the hardcoded risk class and metadata of the four Phase-1 codehashes (their `claimKind` is
-  not even consulted) or, for any other verifier, of its `claimKind`.
+  `signedRelease`, `onChainInvariant`, `registrySolvency`), `claimClass` (`A`, `B`, `C`, `D`) and `needsPublicData`
+  (boolean) are optional. The flags can only add to the hardcoded risk class and metadata of the four Phase-1 codehashes
+  (their `claimKind` is not even consulted) or, for any other verifier, of its `claimKind`.
 * `vaults[]` match by `(chainId, address)`.
 * `rpcs[]` is an optional allow-list of RPC **origins**. An RPC on it counts as trusted for a green verdict even when it
   arrives in a link (the file's host vouches for it, exactly as for the pinned registry). When it is non-empty, any RPC
@@ -421,7 +430,7 @@ CID.
 ```
 index.html, badge.html        pages (CSP meta, no inline script or style)
 css/app.css                   light/dark via prefers-color-scheme
-tiers.json                    trust lists: Phase-1 verifiers shipped, registries / vaults / rpcs empty
+tiers.json                    trust lists: 4 Phase-1 verifiers + §11b RegistrySolvencyFalsifier; registries / vaults / rpcs empty
 js/keccak.js                  pure-JS Keccak-256 (0x01 padding, not NIST SHA3)
 js/abi.js                     generic ABI encoder/decoder driven by ABI JSON; hostile-input safe; describeRevert
 js/registry-abi.js            GENERATED subset of the ABI (tools/gen-abi.mjs)
@@ -430,7 +439,7 @@ js/registry.js                read-only registry access, local code hashing, tok
 js/sources.js                 two-endpoint cross-check (headers, constants, last bond), bond-state hash, data age, connection verdict
 js/tiers.js, assess.js        trust lists (pinning, hardcoded risk classes, rpcs[], RPC trust), matching; assess.js FLAGS = the one severity table
 js/phase1.js                  GENERATED: the four Phase-1 verifier codehashes, hardcoded (tools/verifier-codehashes.mjs --write / --check)
-js/claims.js                  claimParams decoders for the four Phase-1 verifiers
+js/claims.js                  claimParams decoders for the four Phase-1 verifiers + §11b RegistrySolvencyFalsifier
 js/metrics.js, format.js      days unbroken / countdown / drawdown; exact BigInt formatting; sanitiser
 js/display.js                 RPC URL redaction, amounts that always name their asset
 js/commit.js                  local proofDigestOf / commitHashLocal (mirror the contract), throwaway cross-check vector, hunt input parsing
@@ -440,11 +449,11 @@ js/config.js, address.js, bytes.js   settings (blocked-storage safe, anti-framin
 js/boot.js                    classic script warning for file:// or blocked ES modules
 js/badge.js                   badge page logic
 tools/gen-abi.mjs             regenerate js/registry-abi.js from out/ (forge build first)
-tools/phase1.mjs              the four Phase-1 verifiers and their runtime codehash from forge output
-tools/verifier-codehashes.mjs print / check / write the Phase-1 tiers.json entries and the hardcoded js/phase1.js
+tools/phase1.mjs              the four Phase-1 verifiers (out/) and extension verifiers (out-extensions/) runtime codehash helpers
+tools/verifier-codehashes.mjs print / check / write the tiers.json entries (out/ + out-extensions/) and the hardcoded js/phase1.js (out/)
 tools/pin-registry.mjs        print the pinned registry entry for a deployment, from an RPC
 tools/capture-fixture.mjs     regenerate test/fixtures/getbond-anvil.json from a fresh anvil + the seed script
-e2e/e2e.mjs                   end-to-end run against anvil + headless Chromium (test only)
+e2e/e2e.mjs                   end-to-end run against anvil + headless Chromium (test only; automated in CI job client-e2e)
 test/                         node --test suites and fixtures
 ```
 
@@ -469,16 +478,18 @@ cd client && npm test                      # = node --test test/*.test.js ; zero
 node --test client/test/*.test.js          # the same, from the repository root
 ```
 
-Four tests compare the committed generated files and `tiers.json` with the forge build (`gen-abi`, `phase1-table`,
-`phase1-tiers`): they **skip** with "run forge build first" when `out/` is missing, so a fresh checkout still passes.
-Set `CI_REQUIRE_BUILD=1` in any job that runs after `forge build` and a missing `out/` makes them **fail** instead of
-skipping, so the drift checks cannot be silently skipped where they must run.
+Build-dependent tests compare the committed generated files and `tiers.json` with the forge builds (`gen-abi`,
+`phase1-table`, `phase1-tiers`): they **skip** when `out/` or `out-extensions/` is missing, so a fresh checkout still
+passes. Set `CI_REQUIRE_BUILD=1` in any job that runs after `forge build` and `FOUNDRY_PROFILE=extensions forge build`
+and a missing build artifact makes them **fail** instead of skipping, so the drift checks cannot be silently skipped
+where they must run.
 
 **Node 22: pass a glob (or `npm test`), not a directory.** `node --test test/` makes Node 22 try to load `test` as a
 module and fail; the shell (or a quoted glob) must expand to the files. Node 20+ is required.
 
 End to end (needs Foundry, Python 3 and Playwright with Chromium, resolvable by `require('playwright')`, e.g. through
-`NODE_PATH`; starts and stops its own anvil and servers):
+`NODE_PATH` or `PLAYWRIGHT_MODULE`; starts and stops its own anvil and servers; runs automatically on every push/PR in
+the CI `client-e2e` job using `playwright-core` and system Chrome):
 
 ```sh
 forge build

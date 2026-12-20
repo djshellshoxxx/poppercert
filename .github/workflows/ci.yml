@@ -77,7 +77,7 @@ jobs:
           ~/.foundry/bin/forge --version
 
       - name: Format check
-        run: forge fmt --check src test script test-realvault extensions test-extensions
+        run: forge fmt --check src test script test-realvault extensions test-extensions test-fork
 
       - name: Build and size gate
         run: |
@@ -87,9 +87,30 @@ jobs:
           echo "PopperRegistry runtime bytes: ${size}"
           test -n "$size" && [ "$size" -lt "$MAX_RUNTIME_BYTES" ]
 
-      # forge, node and out/ all exist here. Without this step a verifier or ABI change can drift from the client's
-      # hardcoded tables with every job green: the client job below has no out/, so its 4 build-dependent tests skip.
-      - name: Client and contract drift checks (generated ABI, verifier codehash table, client tests with out/)
+      # Isolated second-order primitives (extensions/): kept outside src/ v1 audit scope, built on Shanghai.
+      # Runs before client drift checks so both out/ and out-extensions/ exist for verifier-codehashes.mjs --check.
+      - name: Extensions build, size gate, and tests (extensions profile, shanghai)
+        env:
+          FOUNDRY_PROFILE: extensions
+        run: |
+          set -euo pipefail
+          forge build --sizes | tee build-extensions.log
+          for c in PopperTrustGate HuntPool HuntCommitEscrow RegistrySolvencyFalsifier CoUnderwritingPool; do
+            size=$(grep -E "^\| ${c} " build-extensions.log | awk -F'|' '{gsub(/[ ,]/,"",$3); print $3}')
+            echo "${c} runtime bytes: ${size}"
+            test -n "$size" && [ "$size" -lt "$MAX_RUNTIME_BYTES" ]
+          done
+          forge test
+
+      # Opt-in live-chain fork checklist suite (docs/deployment-checklist.md §§1-2): compiles and skips cleanly without FORK_RPC_URL.
+      - name: Fork checklist compile & skip check (fork profile, shanghai, no network)
+        env:
+          FOUNDRY_PROFILE: fork
+        run: forge test
+
+      # forge, node, out/, and out-extensions/ all exist here. Without this step a verifier or ABI change can drift from the client's
+      # hardcoded tables with every job green: the client job below has no build artifacts, so its build-dependent tests skip.
+      - name: Client and contract drift checks (generated ABI, verifier codehash table, client tests with out/ and out-extensions/)
         run: |
           set -euo pipefail
           node client/tools/gen-abi.mjs --check
@@ -103,20 +124,6 @@ jobs:
           set -euo pipefail
           node --test tools/verify-deployment.test.mjs
           node --test tools/watch-bonds.test.mjs
-
-      # Isolated second-order primitives (extensions/): kept outside src/ v1 audit scope, built on Shanghai.
-      - name: Extensions build, size gate, and tests (extensions profile, shanghai)
-        env:
-          FOUNDRY_PROFILE: extensions
-        run: |
-          set -euo pipefail
-          forge build --sizes | tee build-extensions.log
-          for c in PopperTrustGate HuntPool HuntCommitEscrow RegistrySolvencyFalsifier CoUnderwritingPool; do
-            size=$(grep -E "^\| ${c} " build-extensions.log | awk -F'|' '{gsub(/[ ,]/,"",$3); print $3}')
-            echo "${c} runtime bytes: ${size}"
-            test -n "$size" && [ "$size" -lt "$MAX_RUNTIME_BYTES" ]
-          done
-          forge test
 
       - name: Test (parallel; default profile; pull requests only, main runs the deep profile instead)
         if: github.event_name == 'pull_request'
@@ -229,13 +236,13 @@ jobs:
         run: |
           set -euo pipefail
           slither . \
-            --filter-paths "test/|test-realvault/|script/|lib/|node_modules/|extensions/|test-extensions/" \
+            --filter-paths "test/|test-realvault/|test-fork/|script/|lib/|node_modules/|extensions/|test-extensions/" \
             --exclude-dependencies \
             --exclude reentrancy-balance,reentrancy-no-eth,incorrect-equality \
             --fail-medium
           FOUNDRY_PROFILE=extensions slither . \
             --foundry-out-directory out-extensions \
-            --filter-paths "lib/|node_modules/|test/|test-realvault/|test-extensions/|src/|script/" \
+            --filter-paths "lib/|node_modules/|test/|test-realvault/|test-fork/|test-extensions/|src/|script/" \
             --exclude-dependencies \
             --fail-medium
 
@@ -246,8 +253,59 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 1
-      # No forge here, so the 4 tests that need out/ skip in this job. The contracts job runs the same tests with
-      # out/ present and CI_REQUIRE_BUILD=1 (a missing build fails there instead of skipping).
+      # No forge here, so the tests that need out/ and out-extensions/ skip in this job. The contracts job runs the same
+      # tests with both build dirs present and CI_REQUIRE_BUILD=1 (a missing build fails there instead of skipping).
       - name: Client unit tests (Node built-in test runner, zero dependencies)
         working-directory: client
         run: node --test test/*.test.js
+
+  client-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+
+      - name: Cache npm, solc, and Foundry binaries
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.npm
+            ~/.svm
+            ~/.foundry/bin
+          key: e2e-deps-${{ env.FOUNDRY_VERSION }}-${{ env.FOUNDRY_SHA256 }}-${{ hashFiles('package-lock.json', 'foundry.toml') }}
+
+      - name: Install Foundry if not cached (pinned, sha256-verified)
+        run: |
+          set -euo pipefail
+          if [ ! -x ~/.foundry/bin/forge ]; then
+            mkdir -p ~/.foundry/bin
+            f="foundry_${FOUNDRY_VERSION}_linux_amd64.tar.gz"
+            curl -fsSL -o "$f" "https://github.com/foundry-rs/foundry/releases/download/${FOUNDRY_VERSION}/${f}"
+            echo "${FOUNDRY_SHA256}  ${f}" | sha256sum -c -
+            tar -xzf "$f" -C ~/.foundry/bin
+          fi
+          echo "$HOME/.foundry/bin" >> "$GITHUB_PATH"
+
+      - name: Install JS dependencies (lockfile, no scripts)
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Build contracts for local Anvil E2E seed
+        run: forge build
+
+      - name: Install pinned playwright-core (out of repo, uses preinstalled Chrome)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/pw-e2e
+          npm --prefix /tmp/pw-e2e install --no-save --ignore-scripts --no-audit --no-fund playwright-core@1.66.1
+
+      - name: Run client Chrome E2E suite against local Anvil
+        env:
+          PLAYWRIGHT_MODULE: /tmp/pw-e2e/node_modules/playwright-core
+          E2E_NO_SANDBOX: "1"
+        run: |
+          set -euo pipefail
+          CHROME_BIN="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
+          test -n "$CHROME_BIN"
+          CHROME_EXECUTABLE_PATH="$CHROME_BIN" node client/e2e/e2e.mjs /tmp/popper-client-e2e.png
