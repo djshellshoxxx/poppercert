@@ -24,17 +24,35 @@ export const PHASE1_VERIFIERS = [
   { name: 'OnChainInvariantFalsifier', claimKind: 'onChainInvariant', claimClass: 'A', needsPublicData: false, insiderProvable: false, flipContestable: true, label: 'Phase 1: current-block spot predicate (flash-loan / donation manipulable)' },
 ];
 
-export function artifactPath(name, root = REPO_ROOT) {
-  return resolve(root, 'out', `${name}.sol`, `${name}.json`);
+export const EXTENSION_VERIFIERS = [
+  {
+    name: 'RegistrySolvencyFalsifier',
+    outDir: 'out-extensions',
+    sourcePath: 'extensions/RegistrySolvencyFalsifier.sol',
+    buildCmd: 'FOUNDRY_PROFILE=extensions forge build',
+    claimKind: 'registrySolvency',
+    claimClass: 'A',
+    needsPublicData: false,
+    insiderProvable: false,
+    flipContestable: false,
+    label: 'Design §11b: dogfood registry solvency (share + ETH ledgers)',
+  },
+];
+
+export const SHIPPED_VERIFIERS = [...PHASE1_VERIFIERS, ...EXTENSION_VERIFIERS];
+
+export function artifactPath(name, root = REPO_ROOT, outDir = 'out') {
+  return resolve(root, outDir, `${name}.sol`, `${name}.json`);
 }
 
 /** Runtime bytecode (0x hex) of a compiled contract. Throws with a clear message if `forge build` has not run. */
-export function runtimeBytecode(name, root = REPO_ROOT) {
+export function runtimeBytecode(name, root = REPO_ROOT, outDir = 'out') {
   let art;
   try {
-    art = JSON.parse(readFileSync(artifactPath(name, root), 'utf8'));
+    art = JSON.parse(readFileSync(artifactPath(name, root, outDir), 'utf8'));
   } catch (e) {
-    throw new Error(`cannot read the Foundry artifact for ${name} (run "forge build" first): ${e.message}`);
+    const hint = outDir === 'out-extensions' ? 'FOUNDRY_PROFILE=extensions forge build' : 'forge build';
+    throw new Error(`cannot read the Foundry artifact for ${name} (run "${hint}" first): ${e.message}`);
   }
   const obj = art && art.deployedBytecode && art.deployedBytecode.object;
   if (typeof obj !== 'string' || !/^0x([0-9a-fA-F]{2})+$/.test(obj)) throw new Error(`${name}: artifact has no deployedBytecode`);
@@ -43,6 +61,6 @@ export function runtimeBytecode(name, root = REPO_ROOT) {
 }
 
 /** keccak256 of the runtime bytecode, computed with the client's keccak. */
-export function runtimeCodehash(name, root = REPO_ROOT) {
-  return bytesToHex(keccak256(hexToBytes(runtimeBytecode(name, root), 1 << 20)));
+export function runtimeCodehash(name, root = REPO_ROOT, outDir = 'out') {
+  return bytesToHex(keccak256(hexToBytes(runtimeBytecode(name, root, outDir), 1 << 20)));
 }

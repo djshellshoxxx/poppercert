@@ -22,9 +22,9 @@
 | Scope Tier | Files | Purpose |
 |---|---|---|
 | **In-Scope Core (`src/`)** | `src/PopperRegistry.sol` (615 LOC)<br>`src/interfaces/IPopperRegistry.sol` (193 LOC)<br>`src/interfaces/IFalsifier.sol` (16 LOC)<br>`src/libraries/SafeCalls.sol` (51 LOC)<br>`src/libraries/StrictSig.sol` (29 LOC)<br>`src/libraries/MerkleLib.sol` (33 LOC)<br>`src/falsifiers/CanaryPreimageFalsifier.sol` (44 LOC)<br>`src/falsifiers/KeyCompromiseFalsifier.sol` (49 LOC)<br>`src/falsifiers/SignedReleaseFalsifier.sol` (81 LOC)<br>`src/falsifiers/OnChainInvariantFalsifier.sol` (101 LOC) | Frozen v1 immutable core (1,212 LOC total). Target for primary human audits. |
-| **In-Scope Ops & Client** | `script/Deploy.s.sol` (86 LOC)<br>`tools/verify-deployment.mjs`<br>`tools/watch-bonds.mjs`<br>`client/js/*`, `client/tools/*`, `client/tiers.json` | Deterministic deployment, reproducible immutability verification (SPEC §9.3), read-only Hunter Watcher CLI (SPEC §7.3), and zero-backend static client (289 unit tests + 200 real Chrome E2E checks). |
+| **In-Scope Ops & Client** | `script/Deploy.s.sol` (86 LOC)<br>`tools/verify-deployment.mjs`<br>`tools/watch-bonds.mjs`<br>`client/js/*`, `client/tools/*`, `client/tiers.json` | Deterministic deployment, reproducible immutability verification (SPEC §9.3), read-only Hunter Watcher CLI (SPEC §7.3), and zero-backend static client (291 unit tests + 200 real Chrome E2E checks in CI `client-e2e`, including non-authoritative `RegistrySolvencyFalsifier` claim decoding). |
 | **Isolated Extensions (`extensions/`)** | `extensions/PopperTrustGate.sol` (184 LOC)<br>`extensions/HuntPool.sol` (442 LOC)<br>`extensions/HuntCommitEscrow.sol` (65 LOC)<br>`extensions/RegistrySolvencyFalsifier.sol` (524 LOC)<br>`extensions/CoUnderwritingPool.sol` (626 LOC) | Second-order permissionless primitives (SPEC §6, Research A18(2), Design §11b dogfood solvency verifier, Design §12 D1 co-underwriting), compiled under `[profile.extensions]`. Strictly outside `src/` v1 core bytecode; Wave 1 includes `PopperTrustGate`, Wave 2 covers `HuntPool`/`HuntCommitEscrow`, `RegistrySolvencyFalsifier`, and `CoUnderwritingPool`. |
-| **Out of Scope (Test/Dev Only)** | `test/`, `test-realvault/`, `test-extensions/`, `script/SeedLocal.s.sol`, `client/test/`, `client/e2e/`, `lib/forge-std/`, `node_modules/@openzeppelin/` | Test harnesses, vendored `forge-std v1.12.0`, and pinned OpenZeppelin `5.6.1`. |
+| **Out of Scope (Test/Dev Only)** | `test/`, `test-realvault/`, `test-extensions/`, `test-fork/`, `script/SeedLocal.s.sol`, `client/test/`, `client/e2e/`, `lib/forge-std/`, `node_modules/@openzeppelin/` | Test harnesses (including opt-in live-chain `test-fork/` checklist suite), vendored `forge-std v1.12.0`, and pinned OpenZeppelin `5.6.1`. |
 
 ### Pinned Toolchain & Build Instructions
 
@@ -35,7 +35,7 @@
 
 ```bash
 npm ci --ignore-scripts --no-audit --no-fund
-forge fmt --check src test script test-realvault extensions test-extensions
+forge fmt --check src test script test-realvault extensions test-extensions test-fork
 forge build --sizes
 FOUNDRY_PROFILE=extensions forge build --sizes
 node client/tools/gen-abi.mjs --check
@@ -43,9 +43,11 @@ node client/tools/verifier-codehashes.mjs --check
 node --test tools/verify-deployment.test.mjs
 node --test tools/watch-bonds.test.mjs
 (cd client && CI_REQUIRE_BUILD=1 node --test test/*.test.js)
+node client/e2e/e2e.mjs   # automated in CI job `client-e2e` with headless Chrome
 forge test
 FOUNDRY_PROFILE=extensions forge test
 FOUNDRY_PROFILE=realvault forge test
+FOUNDRY_PROFILE=fork forge test   # opt-in live-chain checklist: set FORK_RPC_URL=... [FORK_VAULT=...]
 FOUNDRY_PROFILE=ci forge test
 ```
 
@@ -89,7 +91,7 @@ are invalidated by coverage instrumentation):
 | `extensions/HuntCommitEscrow.sol` | 100.00% (23/23) | 100.00% (32/32) | 100.00% (8/8) | 100.00% (6/6) |
 | `extensions/HuntPool.sol` | 100.00% (146/146) | 99.57% (231/232) | 97.87% (46/47) | 100.00% (16/16) |
 | `extensions/RegistrySolvencyFalsifier.sol` | 100.00% (215/215) | 100.00% (310/310) | 100.00% (51/51) | 100.00% (17/17) |
-| `extensions/CoUnderwritingPool.sol` | 95.55% (236/247) | 95.22% (339/356) | 85.54% (71/83) | 100.00% (17/17) |
+| `extensions/CoUnderwritingPool.sol` | 100.00% (247/247) | 100.00% (356/356) | 100.00% (83/83) | 100.00% (17/17) |
 
 \*The 3 unhit branches in `script/Deploy.s.sol` are the unreachable false paths of the post-constructor echo `require`s.
 

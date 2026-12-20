@@ -19,7 +19,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PHASE1_VERIFIERS, runtimeCodehash } from './phase1.mjs';
+import { PHASE1_VERIFIERS, EXTENSION_VERIFIERS, runtimeCodehash } from './phase1.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const TIERS_PATH = resolve(here, '..', 'tiers.json');
@@ -39,6 +39,27 @@ export function phase1Entries(root) {
     claimClass: v.claimClass,
     needsPublicData: v.needsPublicData,
   }));
+}
+
+/** Non-authoritative extension verifier entries for tiers.json (NOT hardcoded in js/phase1.js). */
+export function extensionEntries(root) {
+  return EXTENSION_VERIFIERS.map((v) => ({
+    name: v.name,
+    codehash: runtimeCodehash(v.name, root, v.outDir),
+    source: `${v.sourcePath} (${v.buildCmd}: solc 0.8.28, shanghai, optimizer 20000 runs, bytecode_hash none; runtime code = deployedBytecode, no immutables)`,
+    audited: false,
+    tier: v.label,
+    insiderProvable: v.insiderProvable,
+    flipContestable: v.flipContestable,
+    claimKind: v.claimKind,
+    claimClass: v.claimClass,
+    needsPublicData: v.needsPublicData,
+  }));
+}
+
+/** All shipped verifier entries for client/tiers.json (4 Phase-1 core + non-authoritative extension verifiers). */
+export function shippedEntries(root) {
+  return [...phase1Entries(root), ...extensionEntries(root)];
 }
 
 /** Replace entries of the same name in `tiers.verifiers`, append the missing ones, keep every other entry in place. */
@@ -116,26 +137,27 @@ export function diffPhase1Table(actual, entries) {
 }
 
 async function main(argv) {
-  const entries = phase1Entries();
+  const coreEntries = phase1Entries();
+  const entries = shippedEntries();
   if (argv.includes('--check')) {
     // Imported only here so that --write can regenerate a missing or stale js/phase1.js.
     const { PHASE1_BY_CODEHASH } = await import('../js/phase1.js');
     const problems = [
       ...diffVerifiers(JSON.parse(readFileSync(TIERS_PATH, 'utf8')), entries),
-      ...diffPhase1Table(PHASE1_BY_CODEHASH, entries),
+      ...diffPhase1Table(PHASE1_BY_CODEHASH, coreEntries),
     ];
     if (problems.length) {
       console.error('tiers.json / js/phase1.js are out of date with the forge build:\n  ' + problems.join('\n  ') + '\nrun: node tools/verifier-codehashes.mjs --write');
       return 1;
     }
-    console.log('tiers.json and the hardcoded js/phase1.js table match the forge build (' + entries.length + ' Phase-1 verifiers).');
+    console.log('tiers.json (' + entries.length + ' verifiers: ' + coreEntries.length + ' Phase-1 + ' + (entries.length - coreEntries.length) + ' extension) and the hardcoded js/phase1.js table (' + coreEntries.length + ' Phase-1 verifiers) match the forge build.');
     return 0;
   }
   if (argv.includes('--write')) {
     const merged = mergeVerifiers(JSON.parse(readFileSync(TIERS_PATH, 'utf8')), entries);
     writeFileSync(TIERS_PATH, JSON.stringify(merged, null, 2) + '\n');
-    writeFileSync(PHASE1_MODULE_PATH, renderPhase1Module(phase1Table(entries)));
-    console.log('wrote ' + entries.length + ' verifier entries to ' + TIERS_PATH + ' and the hardcoded table to ' + PHASE1_MODULE_PATH);
+    writeFileSync(PHASE1_MODULE_PATH, renderPhase1Module(phase1Table(coreEntries)));
+    console.log('wrote ' + entries.length + ' verifier entries to ' + TIERS_PATH + ' and the hardcoded table (' + coreEntries.length + ' Phase-1) to ' + PHASE1_MODULE_PATH);
     return 0;
   }
   console.log(JSON.stringify(entries, null, 2));

@@ -61,3 +61,13 @@ src = "extensions"
 test = "test-extensions"
 out = "out-extensions"
 cache_path = "cache-extensions"
+
+# Opt-in live-chain fork checklist suite (`FOUNDRY_PROFILE=fork FORK_RPC_URL=... [FORK_VAULT=...] forge test -vv`).
+# Automates docs/deployment-checklist.md sections 1-2 (PUSH0, precompile 0x01/0x06/0x07/0x08 gas under VERIFIER_GAS,
+# 500,000-gas reveal check, EIP-7702 designator rejection, and real ERC-4626 vault view gas & lifecycle).
+# Skips cleanly via vm.skip(true) when FORK_RPC_URL is unset so default CI never needs network access.
+[profile.fork]
+src = "src"
+test = "test-fork"
+out = "out-fork"
+cache_path = "cache-fork"

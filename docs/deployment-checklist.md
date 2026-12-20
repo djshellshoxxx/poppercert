@@ -2,10 +2,12 @@
 
 Status: pre-deployment, AI-assisted, not an audit. Written after the second adversarial review
 ([review-2.md](review-2.md), GAP-2). **The default and `extensions` suites run on Foundry's local EVM configured as
-Shanghai, and `[profile.realvault]` runs on local Cancun against OpenZeppelin 5.6.1 ERC-4626 vaults. Nothing in the
-repo has been run on a live fork or a testnet of any target chain** (there is no fork test). The checks below are
-therefore open until someone performs them on the chain being deployed to, and each one should be recorded (chain id,
-date, tool versions, result) before the registry is pinned in `client/tiers.json`.
+Shanghai, and `[profile.realvault]` runs on local Cancun against OpenZeppelin 5.6.1 ERC-4626 vaults. An opt-in
+live-chain fork suite (`test-fork/`, `[profile.fork]`) now automates sections 1–2 below when invoked with
+`FOUNDRY_PROFILE=fork FORK_RPC_URL="$RPC_URL" [FORK_VAULT="$VAULT"] forge test -vv` (skipped automatically when
+`FORK_RPC_URL` is unset). Nothing in the repo has been run against a live target chain yet.** The checks below are
+therefore open until someone executes and records them (chain id, date, tool versions, result) before the registry is
+pinned in `client/tiers.json`.
 
 The registry is immutable, and several of its constants cannot change after deployment (design sections 11b and 12).
 Run these on a testnet or fork of the exact target chain first.
@@ -24,11 +26,12 @@ Run these on a testnet or fork of the exact target chain first.
 - [ ] **`PUSH0` (Shanghai).** The registry is compiled for Shanghai, and its runtime and init code contain `PUSH0`. A
   chain without Shanghai fails closed at deployment (invalid opcode), but check before spending time. Note that
   `foundry.toml` says the bytecode "runs on any EVM L2"; read that as "on any chain that has Shanghai". The bytecode
-  does not use `MCOPY` or transient storage.
+  does not use `MCOPY` or transient storage. Automated on a fork by `test_fork_section1_push0AndCoreDeployment`.
 - [ ] **`ecrecover` on the target chain** (the `KeyCompromise` and `SignedRelease` verifiers depend on precompile
   `0x01`). Some zk rollups implement or price precompiles differently. Run both verifiers on the target chain with a
   known-good signature and a known-bad one, and read the gas used: both must fit inside `VERIFIER_GAS` (300,000) with
-  room to spare.
+  room to spare. Automated on a fork (plus `0x06`/`0x07`/`0x08` BN254 Groth16) by
+  `FOUNDRY_PROFILE=fork FORK_RPC_URL="$RPC_URL" forge test -vv`.
 - [ ] **`SELFDESTRUCT` and EIP-6780.** Find out whether the chain implements EIP-6780 (Cancun semantics: code is
   deleted only in the creating transaction). If it does not, a verifier that can self-destruct and be recreated at the
   same address with other code makes its bond unfalsifiable: reveals revert `VerifierCodeChanged` and hunters are
@@ -37,7 +40,7 @@ Run these on a testnet or fork of the exact target chain first.
 - [ ] **EIP-7702.** Find out whether the chain has activated it. The registry rejects verifier code that starts with
   the `0xef0100` delegation designator at creation and re-checks the verifier's `extcodehash` at commit, reveal and
   resolve (D13, T4), which is only meaningful where delegation exists. Where it does not exist, confirm nothing else
-  depends on it.
+  depends on it. Automated on a fork by `test_fork_section1_eip7702DelegationRejected`.
 
 ## 2. Gas accounting
 
@@ -46,7 +49,7 @@ Run these on a testnet or fork of the exact target chain first.
   vault view (cap 500k). Because `_skim` executes up to **two** capped vault views when yield is positive
   (`convertToAssets` and `convertToShares`), worst-case hostile `settle` / `skimYield` callers should supply > 1.05M
   gas. L2s that charge an L1 data component or report `gasleft()` differently (OP Stack, Arbitrum and others) can move
-  these numbers. Check on a fork or testnet:
+  these numbers. Check on a fork or testnet (automated by `FOUNDRY_PROFILE=fork FORK_RPC_URL="$RPC_URL" [FORK_VAULT="$VAULT"] forge test -vv`):
   - [ ] a reveal with a verifier that uses its whole 300k cap succeeds at a **500,000** gas limit (the review measured
     about 465k in total with cold storage on a mainnet-like schedule, review 2 C2; see also
     `test/Registry.VerifierGasBenchmark.t.sol` for worst-case Phase-1 and BN254 Groth16 benchmarks) and fails closed
@@ -63,7 +66,9 @@ Run these on a testnet or fork of the exact target chain first.
   (offsets 0 and 6, standard and USDT-like assets) are now tested in-repo under `test-realvault/`
   (`FOUNDRY_PROFILE=realvault forge test`). Before production deployment, run the same lifecycle (create, top up, skim,
   harvest, unbond, settle, withdraw, slash) on a fork of the target chain against the specific production vaults to be
-  vetted (e.g., sUSDS, Aave vaults, wstETH wrappers), including any share transfer hooks or rounding edge cases.
+  vetted (e.g., sUSDS, Aave vaults, wstETH wrappers) via
+  `FOUNDRY_PROFILE=fork FORK_RPC_URL="$RPC_URL" FORK_VAULT="$VAULT" forge test -vv`, including any share transfer hooks
+  or rounding edge cases.
 
 ## 3. Time
 
@@ -121,7 +126,7 @@ Run these on a testnet or fork of the exact target chain first.
   (`node client/tools/pin-registry.mjs --rpc ... --rpc2 ... --registry 0x... --chain <id>`; two independent endpoints
   required for a green verdict).
 - [ ] **Pin the verifiers' codehashes** and confirm they match the table the client ships
-  (`node client/tools/verifier-codehashes.mjs --check` after a clean `forge build`). A changed verifier gets a new
+  (`node client/tools/verifier-codehashes.mjs --check` after clean `forge build` and `FOUNDRY_PROFILE=extensions forge build`, covering the 4 Phase-1 verifiers in `out/` and the non-authoritative `RegistrySolvencyFalsifier` in `out-extensions/`). A changed verifier gets a new
   codehash and is shown as unvetted.
 - [ ] Verify the source on the chain's explorer with the pinned compiler settings.
 - [ ] Open the client against the new chain with two independent RPC endpoints and check that the connection verdict

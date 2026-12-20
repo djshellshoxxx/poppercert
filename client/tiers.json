@@ -1,5 +1,5 @@
 {
-  "_readme": "Trust lists for the Popper client. NON-AUTHORITATIVE: this file is hosted next to the page, so whoever hosts the page controls it; the client therefore always shows the on-chain verifier address and codehash beside any tier label here, and a registry is only \"known\" when this file pins its chainId, its address AND its codehash (an entry without chainId and address is ignored with a warning). Codehashes are computed by the client ITSELF from eth_getCode (keccak-256 of the runtime code). The four Phase-1 verifiers below are stateless with no immutables, so one codehash covers every deployment; they were computed from forge deployedBytecode (node tools/verifier-codehashes.mjs --check re-verifies them). They are NOT audited. registries and vaults are empty on purpose: add the registry deployment you audited with node tools/pin-registry.mjs (see client/README.md). Optional rpcs[] is an allow-list of RPC origins ({name, origin, chainId?}); when it is non-empty any other RPC is shown amber. Keys starting with an underscore are ignored.",
+  "_readme": "Trust lists for the Popper client. NON-AUTHORITATIVE: this file is hosted next to the page, so whoever hosts the page controls it; the client therefore always shows the on-chain verifier address and codehash beside any tier label here, and a registry is only \"known\" when this file pins its chainId, its address AND its codehash (an entry without chainId and address is ignored with a warning). Codehashes are computed by the client ITSELF from eth_getCode (keccak-256 of the runtime code). The four Phase-1 verifiers and the §11b RegistrySolvencyFalsifier extension below are stateless with no immutables, so one codehash covers every deployment; they were computed from forge deployedBytecode (node tools/verifier-codehashes.mjs --check re-verifies them against out/ and out-extensions/). RegistrySolvencyFalsifier is listed here only (NOT hardcoded in js/phase1.js). None are audited. registries and vaults are empty on purpose: add the registry deployment you audited with node tools/pin-registry.mjs (see client/README.md). Optional rpcs[] is an allow-list of RPC origins ({name, origin, chainId?}); when it is non-empty any other RPC is shown amber. Keys starting with an underscore are ignored.",
   "version": 1,
   "registries": [],
   "verifiers": [
@@ -48,6 +48,18 @@
       "insiderProvable": false,
       "flipContestable": true,
       "claimKind": "onChainInvariant",
+      "claimClass": "A",
+      "needsPublicData": false
+    },
+    {
+      "name": "RegistrySolvencyFalsifier",
+      "codehash": "0x5eb0c4c06f6c49da335d1d18ca3e27d0f169ec6d2343000b5001d3d3842215ec",
+      "source": "extensions/RegistrySolvencyFalsifier.sol (FOUNDRY_PROFILE=extensions forge build: solc 0.8.28, shanghai, optimizer 20000 runs, bytecode_hash none; runtime code = deployedBytecode, no immutables)",
+      "audited": false,
+      "tier": "Design §11b: dogfood registry solvency (share + ETH ledgers)",
+      "insiderProvable": false,
+      "flipContestable": false,
+      "claimKind": "registrySolvency",
       "claimClass": "A",
       "needsPublicData": false
     }

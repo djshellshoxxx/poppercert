@@ -294,7 +294,7 @@ test('fuzz: format.js sanitizeText/sanitizeLine and BigInt numeric formatters (5
 
 test('fuzz: claims.js Phase-1 decoders never throw and always return {ok: boolean} (400 iterations)', () => {
   const rng = makeRng(0xc1a1a000);
-  const kinds = ['canary', 'keyCompromise', 'signedRelease', 'onChainInvariant'];
+  const kinds = ['canary', 'keyCompromise', 'signedRelease', 'onChainInvariant', 'registrySolvency'];
 
   for (let iter = 0; iter < 400; iter++) {
     const kind = kinds[iter % kinds.length];

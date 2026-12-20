@@ -1267,6 +1267,9 @@ contract RegistryUnitTest is AdvBase {
         assertEq(reg.shareCredits(address(vault), hunter), hs);
         assertEq(reg.ethCredits(hunter), 0.01 ether, "commit deposit refunded to the hunter's ledger");
         assertEq(reg.getCommit(hunter, h).committedAt, 0, "commit consumed");
+        vm.expectRevert(IPopperRegistry.NoSuchCommit.selector);
+        reg.resolveCommit(id, hunter, h);
+        assertEq(reg.ethCredits(hunter), 0.01 ether, "winning commit cannot be double-credited");
         assertEq(vault.balanceOf(address(reg)), SHARES, "no transfers at falsification: pull model");
         assertFalse(reg.isChallenged(id));
     }
