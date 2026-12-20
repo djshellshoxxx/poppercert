@@ -23,15 +23,18 @@ import {CapBurnVerifier} from "../test/mocks/adv/CapBurnVerifier.sol";
 import {Push0Probe, ForkOpcodeLib, ForkGroth16Verifier} from "./ForkHelpers.sol";
 
 /// @title DeploymentChecklistForkTest
-/// @notice Opt-in live-chain fork test suite automating `docs/deployment-checklist.md` sections 1-2:
+/// @notice Opt-in local-EVM fork suite for deployment-checklist observations. Results do not prove target-chain
+///         opcode execution or gas pricing; those checks require execution by the target chain itself.
+///         The suite exercises:
 ///         - Shanghai `PUSH0` opcode execution and core size/constant checks
 ///         - Precompile `0x01` (`ecrecover`) via `KeyCompromiseFalsifier` and `SignedReleaseFalsifier`
 ///         - Precompiles `0x06`/`0x07`/`0x08` (BN254 Groth16, 1/2/5 pubInputs) under `VERIFIER_GAS = 300_000`
 ///         - EIP-7702 delegation designator (`0xef0100...`) rejection
 ///         - `500,000` tx gas limit reveal check against a cap-burning verifier + fail-closed OOG/floor checks
-///         - Real ERC-4626 vault view gas (`< VAULT_VIEW_GAS = 500_000`) and full unbond/settle & slash lifecycles
-/// @dev Skips cleanly unless `FORK_RPC_URL` is set in the environment:
-///        `FOUNDRY_PROFILE=fork FORK_RPC_URL="$RPC_URL" [FORK_VAULT="$VAULT"] [FORK_BLOCK_NUMBER=N] forge test -vv`
+///         - Real ERC-4626 vault view gas under Foundry's local EVM and full unbond/settle & slash lifecycles
+/// @dev Fork-dependent tests skip unless `FORK_RPC_URL` is set. The harvest-outcome regression tests run offline
+///      without RPC; they validate handling of success, `NothingToHarvest`, and unexpected errors.
+///      `FOUNDRY_PROFILE=fork FORK_RPC_URL="$RPC_URL" [FORK_VAULT="$VAULT"] [FORK_BLOCK_NUMBER=N] forge test -vv`
 contract DeploymentChecklistForkTest is Test {
     using SafeERC20 for IERC20;
 
@@ -71,7 +74,6 @@ contract DeploymentChecklistForkTest is Test {
     function setUp() public {
         string memory rpcUrl = vm.envOr("FORK_RPC_URL", string(""));
         if (bytes(rpcUrl).length == 0) {
-            vm.skip(true);
             return;
         }
 
@@ -124,11 +126,16 @@ contract DeploymentChecklistForkTest is Test {
         }
     }
 
+    modifier requiresFork() {
+        if (bytes(vm.envOr("FORK_RPC_URL", string(""))).length == 0) vm.skip(true);
+        _;
+    }
+
     /*//////////////////////////////////////////////////////////////
                        §1: OPCODES & PRECOMPILES
     //////////////////////////////////////////////////////////////*/
 
-    function test_fork_section1_push0AndCoreDeployment() public {
+    function test_fork_section1_push0AndCoreDeployment() public requiresFork {
         bytes memory code = address(reg).code;
         assertEq(code.length, 21_361, "frozen PopperRegistry runtime bytecode length");
         assertLt(code.length, 24_576, "EIP-170 runtime ceiling");
@@ -147,7 +154,7 @@ contract DeploymentChecklistForkTest is Test {
         assertEq(reg.FEE_SINK(), sink);
     }
 
-    function test_fork_section1_ecrecover0x01_underVerifierGas() public {
+    function test_fork_section1_ecrecover0x01_underVerifierGas() public requiresFork {
         // Direct precompile 0x01 check with a real signature.
         bytes32 digest = keccak256("popper-fork-ecrecover-probe");
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_PK, digest);
@@ -212,7 +219,7 @@ contract DeploymentChecklistForkTest is Test {
         _revealAt500kBudget(relBondId, goodRelProof, bytes32(uint256(SALT) + 1), address(signedRel));
     }
 
-    function test_fork_section1_bn254Precompiles0x06_0x07_0x08_underVerifierGas() public {
+    function test_fork_section1_bn254Precompiles0x06_0x07_0x08_underVerifierGas() public requiresFork {
         // Direct probes of precompiles 0x06 (ecAdd), 0x07 (ecMul), 0x08 (ecPairing).
         {
             uint256[4] memory addIn = [uint256(1), 2, 1, 2];
@@ -269,7 +276,7 @@ contract DeploymentChecklistForkTest is Test {
         }
     }
 
-    function test_fork_section1_eip7702DelegationRejected() public {
+    function test_fork_section1_eip7702DelegationRejected() public requiresFork {
         address delegated = makeAddr("eip7702_delegated_verifier");
         vm.etch(delegated, abi.encodePacked(hex"ef0100", address(canary)));
 
@@ -296,7 +303,7 @@ contract DeploymentChecklistForkTest is Test {
               §2: 500K REVEAL GAS & REAL VAULT LIFECYCLE
     //////////////////////////////////////////////////////////////*/
 
-    function test_fork_section2_revealGas500k_capBurningVerifier_andFailClosed() public {
+    function test_fork_section2_revealGas500k_capBurningVerifier_andFailClosed() public requiresFork {
         CapBurnVerifier capBurn = new CapBurnVerifier(true);
         bytes memory proof = "fork-cap-burn-proof";
         bytes memory claim = abi.encode(keccak256(proof));
@@ -340,7 +347,7 @@ contract DeploymentChecklistForkTest is Test {
         assertEq(reg.ethCredits(hunter), MIN_DEP);
     }
 
-    function test_fork_section2_realVault_viewGasAndUnbondSettleLifecycle() public {
+    function test_fork_section2_realVault_viewGasAndUnbondSettleLifecycle() public requiresFork {
         bytes memory claim = abi.encode(keccak256("fork-unbond-secret"));
         uint256 id = _createBond(IFalsifier(address(canary)), claim, 0, stakeAssets);
         uint256 s0 = reg.getBond(id).shares;
@@ -372,15 +379,22 @@ contract DeploymentChecklistForkTest is Test {
         IPopperRegistry.Bond memory bAfterSkim = reg.getBond(id);
         uint256 hSharesWithdrawn;
         if (bAfterSkim.baselineAssets > bAfterSkim.principalAssets) {
+            emit log_string("Harvest diagnostic: recognized yield after skim");
             vm.prank(claimant);
-            try reg.harvestYield(id) returns (uint256 hShares) {
+            (bool harvestOk, bytes memory harvestResult) =
+                address(reg).call(abi.encodeCall(reg.harvestYield, (id)));
+            (bool harvested, uint256 hShares) = this.requireHarvestOutcome(harvestOk, harvestResult);
+            if (harvested) {
+                emit log_string("Harvest diagnostic: recognized yield harvested");
                 assertGe(vault.convertToAssets(reg.getBond(id).shares), reg.getBond(id).principalAssets);
-                if (hShares > 0) {
-                    vm.prank(claimant);
-                    reg.withdrawShares(address(vault), claimant, hShares);
-                    hSharesWithdrawn = hShares;
-                }
-            } catch {}
+                vm.prank(claimant);
+                reg.withdrawShares(address(vault), claimant, hShares);
+                hSharesWithdrawn = hShares;
+            } else {
+                emit log_string("Harvest diagnostic: rounding (NothingToHarvest)");
+            }
+        } else {
+            emit log_string("Harvest diagnostic: no recognized yield after skim");
         }
 
         // Unbond -> settle -> withdrawShares -> redeem.
@@ -401,7 +415,7 @@ contract DeploymentChecklistForkTest is Test {
         _assertShareLedger(id);
     }
 
-    function test_fork_section2_realVault_slashLifecycleAt500kGas() public {
+    function test_fork_section2_realVault_slashLifecycleAt500kGas() public requiresFork {
         bytes memory proof = "fork-canary-slash-secret";
         bytes memory claim = abi.encode(keccak256(proof));
         uint256 id = _createBond(IFalsifier(address(canary)), claim, 500, stakeAssets);
@@ -437,6 +451,58 @@ contract DeploymentChecklistForkTest is Test {
     /*//////////////////////////////////////////////////////////////
                                HELPERS
     //////////////////////////////////////////////////////////////*/
+
+    function test_harvestOutcome_successWithShares_isAccepted() public view {
+        (bool harvested, uint256 shares) = this.requireHarvestOutcome(true, abi.encode(uint256(123)));
+        assert(harvested && shares == 123);
+    }
+
+    function test_harvestOutcome_exactNothingToHarvest_isAccepted() public view {
+        (bool harvested, uint256 shares) = this.requireHarvestOutcome(
+            false, abi.encodeWithSelector(IPopperRegistry.NothingToHarvest.selector)
+        );
+        assert(!harvested && shares == 0);
+    }
+
+    function test_harvestOutcome_unexpectedVaultFailure_reverts() public {
+        vm.expectRevert("unexpected harvest result");
+        this.requireHarvestOutcome(false, abi.encodeWithSelector(IPopperRegistry.VaultCallFailed.selector));
+    }
+
+    function test_harvestOutcome_emptyAndTrailingRevertData_revert() public {
+        vm.expectRevert("unexpected harvest result");
+        this.requireHarvestOutcome(false, bytes(""));
+        vm.expectRevert("unexpected harvest result");
+        this.requireHarvestOutcome(
+            false, abi.encodeWithSelector(IPopperRegistry.NothingToHarvest.selector, uint256(1))
+        );
+    }
+
+    function test_harvestOutcome_malformedAndZeroShareSuccess_revert() public {
+        vm.expectRevert("malformed harvest return");
+        this.requireHarvestOutcome(true, hex"01");
+        vm.expectRevert("harvest returned zero shares");
+        this.requireHarvestOutcome(true, abi.encode(uint256(0)));
+    }
+
+    function requireHarvestOutcome(bool callSucceeded, bytes memory result)
+        external
+        pure
+        returns (bool harvested, uint256 shares)
+    {
+        if (callSucceeded) {
+            require(result.length == 32, "malformed harvest return");
+            shares = abi.decode(result, (uint256));
+            require(shares > 0, "harvest returned zero shares");
+            return (true, shares);
+        }
+
+        require(
+            result.length == 4 && bytes4(result) == IPopperRegistry.NothingToHarvest.selector,
+            "unexpected harvest result"
+        );
+        return (false, 0);
+    }
 
     function _fundAndApprove(address who, address spender, uint256 amount) internal {
         if (usingEnvVault) {
