@@ -61,7 +61,7 @@ export function buildBondActionCommands({ registry, bondId, bond, settleReady = 
     cmds.push({
       title: 'Harvest accrued yield (claimant only)',
       note: 'Skims the protocol yield fee first, then credits net recognized yield shares to shareCredits[vault][claimant].',
-      command: `cast send ${reg} "harvestYield(uint256,uint256)" ${id} <maxSharesToWithdraw> --gas-limit ${GAS_CREATE_OR_VAULT}${rpcFlags}`,
+      command: `cast send ${reg} "harvestYield(uint256)" ${id} --gas-limit ${GAS_CREATE_OR_VAULT}${rpcFlags}`,
     });
     cmds.push({
       title: 'Skim protocol yield fee (permissionless keeper)',
