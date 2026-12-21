@@ -1,0 +1,168 @@
+// deploy-plan.test.mjs - focused tests for tools/deploy-plan.mjs (plan-only deployment planner).
+// Run: node --test tools/deploy-plan.test.mjs
+// Licence: MIT.
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { buildPlan, formatPlan, parseArgs, main, BLOCKED_MESSAGE } from './deploy-plan.mjs';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const EXAMPLE = resolve(here, '../deploy/base-sepolia.example.json');
+// EIP-55 reference address (checksummed).
+const SINK = '0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed';
+const SALT = '0x' + '00'.repeat(31) + '01';
+
+function base(over = {}) {
+  return {
+    name: 'Rehearsal',
+    chainId: 84532,
+    feeSink: SINK,
+    minCommitDeposit: '5000000000000000',
+    maxCommitDeposit: '1000000000000000000',
+    allowContractSink: false,
+    rpcEnvVar: 'RPC_URL',
+    ...over,
+  };
+}
+
+test('valid Base Sepolia config yields env, dry run without --broadcast, and a broadcast command', () => {
+  const res = buildPlan(base());
+  assert.equal(res.ok, true, res.errors.join('; '));
+  const p = res.plan;
+  assert.equal(p.env.FEE_SINK, SINK);
+  assert.equal(p.env.MIN_COMMIT_DEPOSIT, '5000000000000000');
+  assert.equal(p.env.MAX_COMMIT_DEPOSIT, '1000000000000000000');
+  assert.equal(p.env.EXPECTED_CHAIN_ID, '84532');
+  assert.equal(p.deployMode, 'CREATE');
+  assert.ok(!('DEPLOY_SALT' in p.env));
+  assert.ok(!('ALLOW_CONTRACT_SINK' in p.env));
+  assert.match(p.dryRun.command, /^forge script script\/Deploy\.s\.sol:Deploy --rpc-url "\$RPC_URL" --account "\$DEPLOYER_ACCOUNT"/);
+  assert.ok(!p.dryRun.command.includes('--broadcast'));
+  assert.equal(p.broadcast.allowed, true);
+  assert.match(p.broadcast.command, /--broadcast$/);
+});
+
+test('example config fails validation because the placeholder sink is not an address', () => {
+  const res = buildPlan(JSON.parse(readFileSync(EXAMPLE, 'utf8')));
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.some((e) => e.startsWith('feeSink:')));
+  assert.equal(res.plan, null);
+});
+
+test('rejects a mixed-case address with a bad EIP-55 checksum', () => {
+  const bad = SINK.replace('aAeb', 'AAeb');
+  const res = buildPlan(base({ feeSink: bad }));
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.some((e) => e.includes('checksum')));
+});
+
+test('accepts an all-lowercase sink with a warning', () => {
+  const res = buildPlan(base({ feeSink: SINK.toLowerCase() }));
+  assert.equal(res.ok, true);
+  assert.equal(res.plan.env.FEE_SINK, SINK);
+  assert.ok(res.warnings.some((w) => w.includes('checksum')));
+});
+
+test('rejects zero sink and malformed sink', () => {
+  assert.equal(buildPlan(base({ feeSink: '0x' + '0'.repeat(40) })).ok, false);
+  assert.equal(buildPlan(base({ feeSink: '0x1234' })).ok, false);
+});
+
+test('deposit bounds: min > 0, max >= min, max <= uint96 max', () => {
+  assert.equal(buildPlan(base({ minCommitDeposit: '0' })).ok, false);
+  assert.equal(buildPlan(base({ maxCommitDeposit: '1' })).ok, false); // below min
+  const atMax = ((1n << 96n) - 1n).toString();
+  const res = buildPlan(base({ chainId: 1, minCommitDeposit: '1', maxCommitDeposit: atMax }));
+  assert.equal(res.ok, true, 'non-Base chain only needs range rules');
+  assert.equal(res.plan.broadcast.allowed, false);
+  assert.equal(buildPlan(base({ chainId: 1, minCommitDeposit: '1', maxCommitDeposit: (1n << 96n).toString() })).ok, false);
+});
+
+test('Base chains must use the Q1 bounds exactly', () => {
+  const res = buildPlan(base({ chainId: 84532, minCommitDeposit: '1', maxCommitDeposit: '2' }));
+  assert.equal(res.ok, false);
+  assert.ok(res.errors.some((e) => e.startsWith('Base bounds')));
+  assert.equal(buildPlan(base({ chainId: 8453, maxCommitDeposit: '2000000000000000000' })).ok, false);
+});
+
+test('deploySalt: presence selects CREATE2 and must be bytes32', () => {
+  const res = buildPlan(base({ deploySalt: SALT }));
+  assert.equal(res.ok, true, res.errors.join('; '));
+  assert.equal(res.plan.deployMode, 'CREATE2');
+  assert.equal(res.plan.env.DEPLOY_SALT, SALT);
+  assert.equal(buildPlan(base({ deploySalt: '0x1234' })).ok, false);
+});
+
+test('allowContractSink true prints ALLOW_CONTRACT_SINK=1', () => {
+  const res = buildPlan(base({ allowContractSink: true }));
+  assert.equal(res.plan.env.ALLOW_CONTRACT_SINK, '1');
+});
+
+test('mainnet and other chains get no broadcast command and a BLOCKED line', () => {
+  for (const chainId of [8453, 1]) {
+    const cfg = chainId === 8453
+      ? base({ chainId, minCommitDeposit: '5000000000000000', maxCommitDeposit: '1000000000000000000' })
+      : base({ chainId });
+    const res = buildPlan(cfg);
+    assert.equal(res.ok, true, `chain ${chainId}: ${res.errors.join('; ')}`);
+    assert.equal(res.plan.broadcast.allowed, false);
+    assert.equal(res.plan.broadcast.command, null);
+    assert.equal(res.plan.broadcast.reason, BLOCKED_MESSAGE);
+    assert.ok(res.warnings.includes(BLOCKED_MESSAGE));
+    assert.ok(!formatPlan(res.plan).includes('--broadcast'));
+    assert.match(formatPlan(res.plan), /BLOCKED: pre-mainnet gates \(docs\/audit-prep\.md section 7\)/);
+  }
+});
+
+test('unknown keys, bad names and bad env var names are rejected', () => {
+  assert.equal(buildPlan(base({ extra: 1 })).ok, false);
+  assert.equal(buildPlan(base({ name: 'bad"name' })).ok, false);
+  assert.equal(buildPlan(base({ rpcEnvVar: 'rpc-url' })).ok, false);
+  assert.equal(buildPlan(base({ chainId: '84532' })).ok, false);
+  assert.equal(buildPlan(null).ok, false);
+});
+
+test('follow-up commands reference verify-deployment and pin-registry', () => {
+  const p = buildPlan(base()).plan;
+  assert.match(p.followUp.verify, /^node tools\/verify-deployment\.mjs /);
+  assert.match(p.followUp.verify, /--strict/);
+  assert.match(p.followUp.pin, /^node client\/tools\/pin-registry\.mjs /);
+});
+
+test('parseArgs handles flags and rejects unknown or incomplete ones', () => {
+  assert.deepEqual(parseArgs(['--config', 'x.json', '--json']), { config: 'x.json', json: true, help: false });
+  assert.throws(() => parseArgs(['--config']));
+  assert.throws(() => parseArgs(['--nope']));
+});
+
+test('main exit codes: 0 valid example config via temp copy, 1 invalid, 2 usage', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'deploy-plan-'));
+  const good = join(dir, 'good.json');
+  writeFileSync(good, JSON.stringify(base()));
+  const bad = join(dir, 'bad.json');
+  writeFileSync(bad, JSON.stringify(base({ feeSink: '0x0' })));
+  const sink = { out: [], err: [] };
+  const io = { out: (s) => sink.out.push(s), err: (s) => sink.err.push(s) };
+  assert.equal(main(['--config', good], io), 0);
+  assert.equal(main(['--config', bad], io), 1);
+  assert.equal(main(['--config', EXAMPLE], io), 1);
+  assert.equal(main(['--config', join(dir, 'missing.json')], io), 2);
+  assert.equal(main([], io), 2);
+  assert.equal(main(['--help'], io), 0);
+  assert.ok(sink.out.join('').includes('forge script script/Deploy.s.sol:Deploy'));
+});
+
+test('--json prints machine-readable plan with broadcast state', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'deploy-plan-json-'));
+  const cfg = join(dir, 'c.json');
+  writeFileSync(cfg, JSON.stringify(base({ chainId: 1, minCommitDeposit: '1', maxCommitDeposit: '2' })));
+  const out = [];
+  assert.equal(main(['--config', cfg, '--json'], { out: (s) => out.push(s), err: () => {} }), 0);
+  const parsed = JSON.parse(out.join(''));
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.plan.broadcast.allowed, false);
+});
