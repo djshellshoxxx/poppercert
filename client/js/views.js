@@ -25,6 +25,7 @@ import { appendTimeline } from './views-timeline.js';
 import { STATE_FILTERS, FLAG_FILTERS, LIST_SORTS, filterAndSortViews } from './list-controls.js';
 import {
   buildBondActionCommands, validateCreateBondInput, buildCreateBondCommands, buildPullWithdrawCommands,
+  GAS_CREATE_OR_VAULT,
 } from './claimant.js';
 
 export const PAGE_SIZE = 10;
@@ -264,7 +265,7 @@ export function renderList(ctx, views, page, pages, count) {
     el('thead', {}, el('tr', {}, head.map((h) => el('th', { scope: 'col', text: h })))),
     tbody,
   );
-  return el('div', {}, controls, el('div', { class: 'table-wrap' }, table), pager(page, pages));
+  return el('div', {}, controls, el('div', { class: 'table-wrap', tabindex: '0', role: 'region', 'aria-label': 'Bond list' }, table), pager(page, pages));
 }
 
 function pager(page, pages) {
@@ -470,7 +471,7 @@ export function renderDetail(ctx, view) {
   const rows = comps.map((c) => el('tr', {}, el('th', { scope: 'row', text: FIELD_LABELS[c.name] || c.name }), el('td', { class: 'mono wrap', text: fieldValue(view, c.name, b[c.name]) })));
   root.append(
     el('h3', { text: 'Every Bond field (as returned by getBond)' }),
-    el('div', { class: 'table-wrap' }, el('table', { class: 'fields' }, el('caption', { text: 'Bond struct' }), el('tbody', {}, rows))),
+    el('div', { class: 'table-wrap', tabindex: '0', role: 'region', 'aria-label': 'Bond fields' }, el('table', { class: 'fields' }, el('caption', { text: 'Bond struct' }), el('tbody', {}, rows))),
   );
   if (view.errors.length) root.append(el('p', { class: 'muted', text: 'Partial read errors: ' + view.errors.join('; ') }));
   root.append(renderClaimantActions(ctx, view));
@@ -812,7 +813,7 @@ export function renderClaimant(ctx) {
     items.push(
       el('p', { class: 'muted', text: cmds.note }),
       cmdBlock('Approve exact collateral amount', 'Reads vault.asset() and approves PopperRegistry.', cmds.approveCmd),
-      cmdBlock('Create bond', 'Uses explicit --gas-limit 3000000 so SafeCalls receives its full vault-view gas floor.', cmds.createCmd),
+      cmdBlock('Create bond', 'Uses explicit --gas-limit ' + GAS_CREATE_OR_VAULT + ' so SafeCalls receives its full vault-view gas floor.', cmds.createCmd),
     );
     setChildren(out, ...items);
   };
