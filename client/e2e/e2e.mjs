@@ -166,7 +166,7 @@ async function waitFor(fn, what, ms = 20000) {
  * A JSON-RPC proxy in front of anvil with CORS. `mutate` functions may rewrite each (request, response) pair; `delayMs`
  * delays every answer. With no mutators it is a faithful second endpoint.
  */
-function proxy(upstream, port, { delayMs = 0, mutate = [] } = {}) {
+async function proxy(upstream, { delayMs = 0, mutate = [] } = {}) {
   const srv = createServer((req, res) => {
     const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'POST' };
     if (req.method === 'OPTIONS') {
@@ -190,9 +190,12 @@ function proxy(upstream, port, { delayMs = 0, mutate = [] } = {}) {
       res.end(JSON.stringify(Array.isArray(reqs) ? out : out[0]));
     });
   });
-  srv.listen(port, '127.0.0.1');
+  await new Promise((res, rej) => {
+    srv.once('error', rej);
+    srv.listen(0, '127.0.0.1', res);
+  });
   servers.push(srv);
-  return `http://127.0.0.1:${port}`;
+  return `http://127.0.0.1:${srv.address().port}`;
 }
 
 const isCall = (r, dataPrefix) => r.method === 'eth_call' && String(r.params[0].data).startsWith(dataPrefix);
@@ -303,25 +306,23 @@ async function main() {
   };
 
   // 3. second endpoints and adversarial stand-ins (all in front of the same anvil)
-  const P = {};
-  for (const n of ['honest2', 'lying', 'evil', 'slow', 'noCode', 'latestOnly', 'shiftA', 'shiftB', 'wrongBlock', 'feeSink', 'targetChanged', 'validateFails', 'lying3', 'feeSinkFails', 'lastBondFails', 'getCommitReverts', 'spyA', 'spyB']) P[n] = await freePort();
-  const rpc2Secret = `http://127.0.0.1:${P.honest2}/secret-key-123?apikey=hunter2`;
-  proxy(rpcUrl, P.honest2);
+  const honest2Url = await proxy(rpcUrl);
+  const rpc2Secret = `${honest2Url}/secret-key-123?apikey=hunter2`;
   const evilText = '<img src=x onerror=window.__pwned=1><script>window.__pwned=2</script>';
   const evilHex = '0x' + Buffer.concat([Buffer.from('20'.padStart(64, '0'), 'hex'), Buffer.from(evilText.length.toString(16).padStart(64, '0'), 'hex'), Buffer.from(evilText), Buffer.alloc((32 - (evilText.length % 32)) % 32)]).toString('hex');
-  const evilUrl = proxy(rpcUrl, P.evil, { mutate: [evilToken(evilHex)] });
-  const lyingUrl = proxy(rpcUrl, P.lying, { mutate: [lyingPrincipal] });
-  const lying3Url = proxy(rpcUrl, P.lying3, { mutate: [lyingBondId(3)] });
-  const slowUrl = proxy(rpcUrl, P.slow, { delayMs: 500 });
-  const noCodeUrl = proxy(rpcUrl, P.noCode, { mutate: [failCodeOf(seed.registry)] });
-  const latestUrl = proxy(rpcUrl, P.latestOnly, { mutate: [latestOnly] });
-  const wrongBlockUrl = proxy(rpcUrl, P.wrongBlock, { mutate: [wrongBlockNumber] });
-  const feeSinkUrl = proxy(rpcUrl, P.feeSink, { mutate: [lyingFeeSink] });
-  const targetChangedUrl = proxy(rpcUrl, P.targetChanged, { mutate: [changedCodeOf(seed.vaultA)] });
-  const validateFailsUrl = proxy(rpcUrl, P.validateFails, { mutate: [validateFails] });
-  const feeSinkFailsUrl = proxy(rpcUrl, P.feeSinkFails, { mutate: [feeSinkFails] });
-  const lastBondFailsUrl = proxy(rpcUrl, P.lastBondFails, { mutate: [getBondFails(11)] });
-  const getCommitRevertsUrl = proxy(rpcUrl, P.getCommitReverts, { mutate: [revertGetCommit] });
+  const evilUrl = await proxy(rpcUrl, { mutate: [evilToken(evilHex)] });
+  const lyingUrl = await proxy(rpcUrl, { mutate: [lyingPrincipal] });
+  const lying3Url = await proxy(rpcUrl, { mutate: [lyingBondId(3)] });
+  const slowUrl = await proxy(rpcUrl, { delayMs: 500 });
+  const noCodeUrl = await proxy(rpcUrl, { mutate: [failCodeOf(seed.registry)] });
+  const latestUrl = await proxy(rpcUrl, { mutate: [latestOnly] });
+  const wrongBlockUrl = await proxy(rpcUrl, { mutate: [wrongBlockNumber] });
+  const feeSinkUrl = await proxy(rpcUrl, { mutate: [lyingFeeSink] });
+  const targetChangedUrl = await proxy(rpcUrl, { mutate: [changedCodeOf(seed.vaultA)] });
+  const validateFailsUrl = await proxy(rpcUrl, { mutate: [validateFails] });
+  const feeSinkFailsUrl = await proxy(rpcUrl, { mutate: [feeSinkFails] });
+  const lastBondFailsUrl = await proxy(rpcUrl, { mutate: [getBondFails(11)] });
+  const getCommitRevertsUrl = await proxy(rpcUrl, { mutate: [revertGetCommit] });
 
   // 4. client copies: trusted tiers for this deployment (shipped Phase-1 verifiers + the pins this deployment needs),
   //    the shipped tiers.json as is, an unpinned-registry tiers, and a pinned forcedInclusionSeconds (12h OP Stack) tiers.
@@ -341,7 +342,7 @@ async function main() {
       vaults: [{ name: 'MockVault A', chainId: 31337, address: seed.vaultA, source: 'test/mocks/MockVault.sol', audited: false }],
       rpcs: [
         { name: 'local anvil', origin: rpcUrl, chainId: 31337 },
-        { name: 'second local endpoint', origin: `http://127.0.0.1:${P.honest2}`, chainId: 31337 },
+        { name: 'second local endpoint', origin: honest2Url, chainId: 31337 },
         { name: 'getCommit-reverting stand-in', origin: getCommitRevertsUrl, chainId: 31337 },
       ],
     }));
@@ -427,7 +428,7 @@ async function main() {
     check(/2 RPC ENDPOINTS AGREE/.test(t), 'sources row: 2 endpoints agree');
     check(/Data as of block \d+/.test(t) && /FRESH/.test(t) && /age: \d+s old/.test(t), 'data age shown with block number, FRESH', t.match(/Data as of[^]{0,160}/)?.[0]);
     check(!t.includes('UNKNOWN REGISTRY BYTECODE') && /Known registry "PopperRegistry \(local e2e\)"/.test(t), 'known registry: no red banner, note shown');
-    check(t.includes(rpcUrl) && t.includes(`http://127.0.0.1:${P.honest2}/...`) && t.includes('31337'), 'RPC hosts and chain shown prominently');
+    check(t.includes(rpcUrl) && t.includes(`${honest2Url}/...`) && t.includes('31337'), 'RPC hosts and chain shown prominently');
     check(!t.includes('secret-key-123') && !t.includes('apikey') && !t.includes('hunter2'), 'RPC URL path and query are redacted everywhere on the page');
     check((await page.locator('.prefill-note').allInnerTexts()).filter((x) => /from link, not yet saved/.test(x)).length === 4, 'values taken from the link are marked "from link, not yet saved" (4 fields)');
     check((await page.evaluate(() => localStorage.getItem('popper-client/v1/settings'))) === null, 'link values are NOT silently saved to localStorage');
@@ -493,7 +494,7 @@ async function main() {
       b = await badge(ports.norpcs, 1, two);
       check(/badge-ok/.test(b.cls) && /registry: 0 admin keys/.test(b.t) && !/from link/.test(b.t), 'R1: the badge for RPCs the viewer saved: positive again', b.t + ' | ' + b.cls);
       // a link that brings DIFFERENT RPCs is back to amber even though other settings are saved
-      await loadList(`${nb}/index.html${q({ rpc: rpcUrl, rpc2: `http://127.0.0.1:${P.slow}` })}`);
+      await loadList(`${nb}/index.html${q({ rpc: rpcUrl, rpc2: slowUrl })}`);
       check(/CONNECTION: AMBER/.test(await verdictText()) && /RPCs come from the link/.test(await verdictText()), 'R1: saved settings do not vouch for other RPCs that arrive in a link', await verdictText());
       await page.evaluate(() => localStorage.clear());
     }
@@ -711,8 +712,8 @@ async function main() {
     // below that the real proof, salt and digest never reach an RPC, not even through the registry cross-check or backup download.
     const sentToRpc = [];
     const spy = (r) => sentToRpc.push(JSON.stringify(r).toLowerCase());
-    const spyA = proxy(rpcUrl, P.spyA, { mutate: [spy] });
-    const spyB = proxy(rpcUrl, P.spyB, { mutate: [spy] });
+    const spyA = await proxy(rpcUrl, { mutate: [spy] });
+    const spyB = await proxy(rpcUrl, { mutate: [spy] });
     const proofHex = '0x' + Buffer.from(seed.falsifyProof).toString('hex');
     const saltBare = seed.falsifySalt.replace(/^0x/, '');
     const digest = cast('keccak', '0x' + saltBare + proofHex.slice(2)); // proofDigest = keccak256(salt ++ proof), by cast
@@ -1041,8 +1042,8 @@ async function main() {
     // stale data: two honest endpoints that both serve a block 30 minutes older than their chain says
     const latestTs = BigInt((await rpc(rpcUrl, 'eth_getBlockByNumber', ['latest', false])).timestamp);
     const shift = Number(latestTs - BigInt(Math.floor(Date.now() / 1000))) + 1800;
-    const staleA = proxy(rpcUrl, P.shiftA, { mutate: [shiftTime(shift)] });
-    const staleB = proxy(rpcUrl, P.shiftB, { mutate: [shiftTime(shift)] });
+    const staleA = await proxy(rpcUrl, { mutate: [shiftTime(shift)] });
+    const staleB = await proxy(rpcUrl, { mutate: [shiftTime(shift)] });
     await page.goto(`${base}/index.html${q({ rpc: staleA, rpc2: staleB })}`);
     await page.waitForFunction(() => /Data as of/.test(document.body.innerText), null, { timeout: 25000 });
     t = await text();
@@ -1153,12 +1154,15 @@ async function main() {
     p4.on('pageerror', (e) => errors4.push(e.message));
     // The embedding page is served from a second loopback origin (a different port is a different origin): Chromium refuses to let
     // a page on a non-loopback host (even a faked one) embed a loopback page ("local network access checks").
-    const framerPort = await freePort();
     const framer = createServer((req, res) => {
       res.writeHead(200, { 'content-type': 'text/html' });
       res.end(`<!doctype html><title>framer</title><iframe id="f" src="${base}/index.html${q(two)}" width="1250" height="950"></iframe>`);
     });
-    framer.listen(framerPort, '127.0.0.1');
+    await new Promise((res, rej) => {
+      framer.once('error', rej);
+      framer.listen(0, '127.0.0.1', res);
+    });
+    const framerPort = framer.address().port;
     servers.push(framer);
     await p4.goto(`http://127.0.0.1:${framerPort}/`);
     const frameEl = await p4.waitForSelector('#f');
@@ -1183,6 +1187,69 @@ async function main() {
     check(!/SAVED by you/.test(t) && !/from this browser's saved settings/.test(t) && (await fr.locator('table.bonds').count()) === 0 && (await fr.inputValue('#in-rpc')) === '', 'DCO-7: a framed page does not read saved settings (no auto-connect, empty form, nothing marked saved)', t.slice(0, 200));
     check(errors4.length === 0, 'DCO-7: no page errors in the framed run', errors4.join('|'));
     await ctx4.close();
+
+    // ---- 7d. PR #6 UX: onboarding, verified registry params, bond discovery, yield/claimant drawers, #/claimant -----
+    await loadList(`${base}/index.html${q(two)}`);
+    // Quick start onboarding panel
+    check((await page.locator('#onboarding').count()) === 1, 'UX: Quick start onboarding panel is present');
+    await page.locator('#onboarding summary').click();
+    const obText = await text('#onboarding');
+    check(/Claimant:/.test(obText) && /Hunter:/.test(obText) && /Verifier:/.test(obText) && /Two-RPC trust model:/.test(obText), 'UX: Quick start explains roles and two-RPC trust model', obText.slice(0, 200));
+    // Verified registry parameters drawer
+    check((await page.locator('.reg-params').count()) === 1, 'UX: Verified registry parameters panel is present');
+    await page.locator('.reg-params summary').click();
+    const rpText = await text('.reg-params');
+    check(/FEE_SINK/.test(rpText) && /SLASH_FEE_BPS/.test(rpText) && /YIELD_FEE_BPS/.test(rpText), 'UX: Verified registry parameters shows FEE_SINK, SLASH_FEE_BPS, and YIELD_FEE_BPS', rpText.slice(0, 200));
+    // Bond list discovery controls
+    const initialCount = await page.locator('table.bonds tbody tr').count();
+    check(initialCount === 10, 'UX: page 1 starts with 10 rows before filtering', String(initialCount));
+    await page.selectOption('#f-state', 'falsified');
+    const falsifiedRows = await page.locator('table.bonds tbody tr').allInnerTexts();
+    check(falsifiedRows.length >= 1 && falsifiedRows.every((r) => /FALSIFIED/.test(r)), 'UX: state filter "falsified" shows only falsified bond(s)', falsifiedRows.join(' || '));
+    check(new RegExp(`Showing ${falsifiedRows.length} of ${initialCount}`).test(await text('.list-count')), 'UX: list count updates after state filter', await text('.list-count'));
+    await page.selectOption('#f-state', 'all');
+    await page.selectOption('#f-sort', 'id-desc');
+    const firstDescId = (await page.locator('table.bonds tbody tr th').first().innerText()).trim();
+    check(firstDescId === '#10', 'UX: sort id-desc puts #10 first on page 1', firstDescId);
+    await page.fill('#f-search', '#1');
+    // Note: #1 matches #1 and #10 on page 1, so check specific search or row count
+    const hash1Rows = await page.locator('table.bonds tbody tr th').allInnerTexts();
+    check(hash1Rows.includes('#1') && hash1Rows.every((h) => h.includes('#1')), 'UX: search "#1" filters matching bond IDs', hash1Rows.join(','));
+    await page.getByRole('button', { name: 'Clear filters' }).click();
+    check((await page.locator('table.bonds tbody tr').count()) === 10 && (await page.locator('table.bonds tbody tr th').first().innerText()).trim() === '#1', 'UX: Clear filters restores all 10 rows in id-asc order');
+    // Jump to bond #1
+    await page.fill('#f-jump', '1');
+    await page.locator('.list-controls form button[type="submit"]').click();
+    await page.waitForSelector('h2#view-title', { timeout: 15000 });
+    await page.waitForFunction(() => /Bond #1\b/.test(document.querySelector('h2#view-title')?.innerText || ''), null, { timeout: 15000 });
+    const d1Text = await text();
+    check(/Yield & protocol fees/.test(d1Text) && /high-water mark/.test(d1Text), 'UX: bond #1 detail shows Yield & protocol fees row');
+    check((await page.locator('.claimant-actions').count()) === 1, 'UX: bond #1 detail has Claimant & keeper CLI drawer');
+    await page.locator('.claimant-actions summary').click();
+    const caText = await text('.claimant-actions');
+    check(/topUp/.test(caText) && /harvestYield/.test(caText) && /initiateUnbond/.test(caText), 'UX: bond #1 Claimant & keeper CLI drawer includes topUp, harvestYield, and initiateUnbond', caText.slice(0, 260));
+    // #/claimant route
+    await page.goto(`${base}/index.html${q(two)}#/claimant`);
+    await page.waitForSelector('#c-vault', { timeout: 15000 });
+    check(/Claimant CLI \(read-only\)/.test(await text('#view-title')), 'UX: #/claimant route renders Claimant CLI (read-only) heading');
+    await page.fill('#c-vault', seed.vaultA);
+    await page.fill('#c-verifier', seed.canaryVerifier);
+    await page.fill('#c-spec', '0x' + 'ab'.repeat(32));
+    await page.fill('#c-unbond', '30');
+    await page.fill('#c-tranche', '0');
+    await page.fill('#c-deposit', '5000000000000000');
+    await page.fill('#c-assets', '1000000');
+    await page.getByRole('button', { name: 'Generate cast commands' }).click();
+    await page.waitForSelector('#c-out .claimant-cmd-item', { timeout: 10000 });
+    const cOut = await text('#c-out');
+    check(
+      /approve\(address,uint256\)/.test(cOut) &&
+        /createBond\(/.test(cOut) &&
+        /--gas-limit 3000000/.test(cOut) &&
+        /--account <keystore>/.test(cOut),
+      'UX: #/claimant generates approve and createBond cast commands with --gas-limit 3000000 and --account <keystore>',
+      cOut.slice(0, 320),
+    );
 
     const relevant = problems.filter((p) => !/Failed to load resource/.test(p) && !/file:\/\//.test(p) && !/CORS|origin 'null'/i.test(p));
     check(relevant.length === 0, 'no page errors / CSP violations on http pages', relevant.join(' | '));
