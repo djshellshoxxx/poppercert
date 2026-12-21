@@ -180,3 +180,15 @@ footer { margin-top: 2rem; font-size: .85rem; }
   .tl-step { padding: .4rem .55rem .5rem; }
   .tl-notes { padding-left: .9rem; }
 }
+
+/* bond detail "What can happen now" panel (views-actions.js) */
+.next-actions { margin-top: 1rem; }
+.act-list { list-style: none; margin: .5rem 0; padding: 0; }
+.act-row { margin: 0; padding: .45rem .75rem .55rem; border-left: 4px solid var(--line); background: var(--panel); border-bottom: 1px solid var(--bg); }
+.act-row-ready { border-left-color: var(--ok-line); }
+.act-row-claimant-only, .act-row-upcoming { border-left-color: var(--info-line); }
+.act-row-unknown { border-left-color: var(--amber-line); }
+.act-row-unavailable { border-left-style: dashed; color: var(--muted); }
+.act-head { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
+.act-when, .act-reason, .act-cli { margin-top: .2rem; font-size: .9rem; }
+.chip-muted { background: transparent; color: var(--muted); border-color: var(--muted); }

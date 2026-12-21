@@ -22,6 +22,7 @@ import { bytesToHex, isHex } from './bytes.js';
 import { amountText, capitalDaysText, tierName } from './display.js';
 import { claimCaveat } from './claims.js';
 import { appendTimeline } from './views-timeline.js';
+import { appendActions } from './views-actions.js';
 import { STATE_FILTERS, FLAG_FILTERS, LIST_SORTS, filterAndSortViews } from './list-controls.js';
 import {
   buildBondActionCommands, validateCreateBondInput, buildCreateBondCommands, buildPullWithdrawCommands,
@@ -465,6 +466,7 @@ export function renderDetail(ctx, view) {
   }
   root.append(el('dl', { class: 'summary' }, kv));
   appendTimeline(root, view, ctx);
+  appendActions(root, view, ctx);
   root.append(verifierSection(ctx, view));
 
   const comps = REGISTRY_ABI.find((i) => i.name === 'getBond').outputs[0].components;
