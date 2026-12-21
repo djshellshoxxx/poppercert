@@ -52,9 +52,7 @@ or add them to tiers.json rpcs[] to trust` and the verdict can be at most amber.
 endpoints yours (the same view is then green); they are never saved for you, and your saved settings do not vouch for
 other RPCs that arrive in a link.
 
-Views: bond list (`#/`, 10 per page, loaded lazily per page), bond detail (`#/bond/<id>`, every field of the 22-field
-`Bond` struct, `claimParams` as inert hex plus a decoded form for the four Phase-1 verifiers), How to hunt
-(`#/hunt`).
+Views: bond list (`#/`, 10 per page, loaded lazily per page, with client-side search, state/flag filters, exact `BigInt` sorting, and Jump-to-Bond-ID), bond detail (`#/bond/<id>`, every field of the 22-field `Bond` struct, yield/fee summary vs `baselineAssets` high-water mark, collapsible read-only claimant/keeper CLI commands, `claimParams` as inert hex plus a decoded form for the four Phase-1 verifiers), Claimant CLI (`#/claimant`, read-only `createBond` and pull-withdrawal `cast` command builder), and How to hunt (`#/hunt`). The header includes a collapsible **Quick start** guide and the status box includes a collapsible **Verified registry parameters** panel displaying the cross-checked immutable constants.
 
 ### Two RPC endpoints (why a single one is never green)
 

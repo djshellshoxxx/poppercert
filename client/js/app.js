@@ -11,9 +11,10 @@ import { assessRegistry } from './assess.js';
 import { validateSettings, paramsFromLocation, loadSaved, save, clearSaved, isFramed } from './config.js';
 import { installReevaluation, nowSecondsOf, verdictSignature, registryReadFlags } from './status.js';
 import { toChecksumAddress } from './address.js';
-import { formatTimestamp, parseBondId, shortHex } from './format.js';
+import { formatTimestamp, formatDuration, formatNative, formatPercent, rawUnits, parseBondId, shortHex } from './format.js';
+import { BPS } from './metrics.js';
 import { redactRpcUrl } from './display.js';
-import { renderList, renderListSkeleton, renderDetail, renderHunt, decorate, PAGE_SIZE } from './views.js';
+import { renderList, renderListSkeleton, renderDetail, renderHunt, renderClaimant, decorate, PAGE_SIZE } from './views.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -241,9 +242,28 @@ function renderStatus() {
   const headline = verdict.level === 'green'
     ? '2 independent RPC endpoints, saved by you or allow-listed, agree on headers, registry code and registry constants (bond data is checked per bond when opened); the registry is pinned and recognised; the data is fresh'
     : verdict.headline; // the first RED reason when red (never an amber one listed above it), else the first reason
+  const paramRows = [];
+  const addParam = (k, val) => {
+    if (val !== null && val !== undefined) paramRows.push(kv(k, val));
+  };
+  addParam('FEE_SINK', typeof info.feeSink === 'string' && info.feeSink ? toChecksumAddress(info.feeSink) : null);
+  addParam('MIN_COMMIT_DEPOSIT', typeof info.minCommitDeposit === 'bigint' ? formatNative(info.minCommitDeposit) + ' (' + rawUnits(info.minCommitDeposit) + ' wei)' : null);
+  addParam('MAX_COMMIT_DEPOSIT', typeof info.maxCommitDeposit === 'bigint' ? formatNative(info.maxCommitDeposit) + ' (' + rawUnits(info.maxCommitDeposit) + ' wei)' : null);
+  addParam('SLASH_FEE_BPS', typeof info.slashFeeBps === 'bigint' ? formatPercent(info.slashFeeBps, BPS) + ' (' + rawUnits(info.slashFeeBps) + ' bps)' : null);
+  addParam('YIELD_FEE_BPS', typeof info.yieldFeeBps === 'bigint' ? formatPercent(info.yieldFeeBps, BPS) + ' (' + rawUnits(info.yieldFeeBps) + ' bps)' : null);
+  addParam('MAX_TRANCHE_BPS', typeof info.maxTrancheBps === 'bigint' ? formatPercent(info.maxTrancheBps, BPS) + ' (' + rawUnits(info.maxTrancheBps) + ' bps)' : null);
+  addParam('COMMIT_MATURITY', typeof info.commitMaturity === 'bigint' ? formatDuration(info.commitMaturity) + ' (' + rawUnits(info.commitMaturity) + ' s)' : null);
+  addParam('REVEAL_WINDOW', typeof info.revealWindow === 'bigint' ? formatDuration(info.revealWindow) + ' (' + rawUnits(info.revealWindow) + ' s)' : null);
+  const paramsPanel = paramRows.length
+    ? el('details', { class: 'reg-params' },
+        el('summary', { text: 'Verified registry parameters' }),
+        el('dl', { class: 'summary' }, paramRows),
+      )
+    : null;
   setChildren($('status'),
     el('p', { class: 'verdict verdict-' + verdict.level, role: 'status' }, chip('CONNECTION: ' + verdict.level.toUpperCase(), verdict.level === 'green' ? 'ok' : verdict.level === 'red' ? 'red' : 'amber'), ' ' + headline),
     inUse,
+    paramsPanel,
     ...banners(flags),
   );
 }
@@ -277,6 +297,7 @@ function parseRoute() {
   const bond = /^\/bond\/([^/]+)$/.exec(path);
   if (bond) return { name: 'bond', id: parseBondId(bond[1]) };
   if (path === '/hunt') return { name: 'hunt' };
+  if (path === '/claimant') return { name: 'claimant' };
   const p = /^[1-9][0-9]{0,9}$/.test(q.get('page') || '') ? Number(q.get('page')) : 1;
   return { name: 'list', page: p };
 }
@@ -311,12 +332,14 @@ async function renderRoute() {
       if (conn === state.connSeq) renderStatus();
     },
   };
-  const nav = el('nav', { 'aria-label': 'Sections' }, navLink('Bonds', '#/'), ' | ', navLink('How to hunt', '#/hunt'));
+  const nav = el('nav', { 'aria-label': 'Sections', class: 'section-nav' }, navLink('Bonds', '#/'), ' | ', navLink('Claimant CLI', '#/claimant'), ' | ', navLink('How to hunt', '#/hunt'));
   const page = el('div', { class: 'route' }); // detached until complete
   setChildren(main, nav, renderListSkeleton()); // synchronous, before any await
   try {
     if (route.name === 'hunt') {
       page.append(el('h2', { id: 'view-title', tabindex: -1, text: 'How to hunt' }), renderHunt(ctx));
+    } else if (route.name === 'claimant') {
+      page.append(el('h2', { id: 'view-title', tabindex: -1, text: 'Claimant CLI (read-only)' }), renderClaimant(ctx));
     } else if (route.name === 'bond') {
       if (route.id === null) page.append(el('p', { class: 'banner banner-amber', text: 'Invalid bond id in the URL.' }));
       else {
