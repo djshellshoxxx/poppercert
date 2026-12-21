@@ -137,7 +137,9 @@ test('C1: the registry cross-check sends a THROWAWAY vector: the real proof, sal
 test('C2: the gas text is built from the same constant as the printed command, in the source too', () => {
   const src = readFileSync(new URL('../js/views.js', import.meta.url), 'utf8');
   const lookupSrc = readFileSync(new URL('../js/commit-lookup.js', import.meta.url), 'utf8');
-  assert.match(lookupSrc, /export const REVEAL_GAS = 500000;/, 'the one definition lives in commit-lookup.js');
+  const claimantSrc = readFileSync(new URL('../js/claimant.js', import.meta.url), 'utf8');
+  assert.match(claimantSrc, /export const GAS_REVEAL = 500_000;/, 'the one definition lives in claimant.js');
+  assert.match(lookupSrc, /export const REVEAL_GAS = GAS_REVEAL;/, 'commit-lookup.js aliases the shared constant');
   assert.match(src, /export \{ REVEAL_GAS \};/, 'views.js re-exports it, it does not redefine it');
   assert.ok(!/400,000|400000/.test(src + lookupSrc), 'no stale 400k floor anywhere in views.js or commit-lookup.js');
   assert.ok(!/at least 400/.test(readFileSync(new URL('../README.md', import.meta.url), 'utf8')), 'nor in the README');
