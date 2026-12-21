@@ -14,12 +14,14 @@ import { STATE, stateName, BPS, DEFAULT_SLASH_FEE_BPS, DEFAULT_YIELD_FEE_BPS, co
 import { describeFailure } from './registry.js';
 import { SourceDisagreement } from './sources.js';
 import {
-  commitHashLocal, proofDigestOf, parseHuntInput, crossCheckVector, COMMIT_DOMAIN_HASH,
-  buildCommitBackup, parseCommitLookupInput, classifyCommitStatus,
+  commitHashLocal, proofDigestOf, parseHuntInput, crossCheckVector, COMMIT_DOMAIN_HASH, buildCommitBackup,
 } from './commit.js';
+import { REVEAL_GAS } from './commit-lookup.js';
+import { renderCommitLookup } from './views-commit.js';
 import { bytesToHex, isHex } from './bytes.js';
 import { amountText, capitalDaysText, tierName } from './display.js';
 import { claimCaveat } from './claims.js';
+import { appendTimeline } from './views-timeline.js';
 import { STATE_FILTERS, FLAG_FILTERS, LIST_SORTS, filterAndSortViews } from './list-controls.js';
 import {
   buildBondActionCommands, validateCreateBondInput, buildCreateBondCommands, buildPullWithdrawCommands,
@@ -461,6 +463,7 @@ export function renderDetail(ctx, view) {
     add('Bond-state hash', shortHex(view.stateHash, 18, 8), el('div', { class: 'muted', text: partial ? 'identical on ' + view.sources + ' RPC endpoints for every part both could read; NOT compared: ' + view.unchecked.join(', ') + ' (retry by opening the bond again)' : view.sources > 1 ? 'identical on ' + view.sources + ' independent RPC endpoints' : 'one RPC endpoint only (single source)' }));
   }
   root.append(el('dl', { class: 'summary' }, kv));
+  appendTimeline(root, view, ctx);
   root.append(verifierSection(ctx, view));
 
   const comps = REGISTRY_ABI.find((i) => i.name === 'getBond').outputs[0].components;
@@ -581,21 +584,9 @@ function renderBadgeEmbed(ctx, bondId) {
 
 /* ------------------------------------------------------------------ hunt */
 
-/**
- * Gas limit printed with the reveal command. The registry needs about 315,000 gas left at the verifier call (300k * 64/63 +
- * 10k) and a verifier that burns its whole 300,000 cap needs about 465,000 in total, so 500,000 (review 2 C2). The text of the
- * panel is built from this constant, so it can never disagree with the printed command.
- */
-export const REVEAL_GAS = 500000;
+// REVEAL_GAS (500,000) is defined once in commit-lookup.js; the panel text and every printed reveal command use it.
+export { REVEAL_GAS };
 const withCommas = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-
-const COMMIT_STATUS_LEVEL = Object.freeze({
-  NOT_FOUND: 'info',
-  MATURING: 'info',
-  REVEALABLE: 'ok',
-  REFUNDABLE: 'amber',
-  FORFEITABLE: 'red',
-});
 
 /** The honest statement of what the commit scheme stops and what it does not (design D8, D23; threat model T5, T12, T13; A11). Plain text only. */
 export const HUNT_PROTECTION_TEXT = Object.freeze({
@@ -694,121 +685,6 @@ export function renderHunt(ctx, preset = {}) {
     f.salt.value = bytesToHex(b);
   };
 
-  // SPEC 8.2: Live getCommit(hunter, commitHash) status lookup + resolveCommit helper. Never accepts proof or salt.
-  const cInputs = {
-    hunter: el('input', { id: 'hc-hunter', type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: '0x... hunter address (checksummed)' }),
-    hash: el('input', { id: 'hc-hash', type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: '0x + 64 hex chars (commitHash only; never proof or salt)' }),
-  };
-  const cOut = el('div', { id: 'hc-out', role: 'status', 'aria-live': 'polite' });
-
-  const checkCommit = async () => {
-    cOut.replaceChildren();
-    const parsed = parseCommitLookupInput({ hunter: cInputs.hunter.value, commitHash: cInputs.hash.value });
-    if (!parsed.ok) {
-      cOut.append(el('div', { class: 'banner banner-amber', role: 'alert', text: parsed.error }));
-      return;
-    }
-    const lk = parsed.value;
-    if (!ctx.reader || typeof ctx.reader.getCommit !== 'function') {
-      cOut.append(el('div', { class: 'banner banner-amber', role: 'alert', text: 'No active RPC reader available.' }));
-      return;
-    }
-    if (ctx.info.commitMaturity == null || ctx.info.revealWindow == null) {
-      cOut.append(el('div', { class: 'banner banner-amber', role: 'alert', text: 'COMMIT_MATURITY or REVEAL_WINDOW could not be read from the registry; reconnect and retry.' }));
-      return;
-    }
-    try {
-      const commit = await ctx.reader.getCommit(lk.hunter, lk.commitHash);
-      const hunterEcho = el('div', { class: 'hunter-echo' },
-        el('strong', { text: 'Hunter address (checksummed): ' }), el('code', { text: lk.hunterChecksum }), ' ',
-        lk.unchecksummed ? chip('NO CHECKSUM - compare every character with your wallet', 'amber') : chip('CHECKSUM OK', 'ok'));
-      const nowSeconds = ctx.info.block && typeof ctx.info.block.timestamp === 'bigint'
-        ? ctx.info.block.timestamp
-        : BigInt(Math.floor(Date.now() / 1000));
-
-      let loadedView = null;
-      if (commit && commit.committedAt > 0n) {
-        // Only reuse preset.view when BOTH bond state and verifierCode are present (and cross-checked); otherwise reload from chain (H4).
-        const presetComplete = !!(preset.view && preset.view.id === commit.bondId && preset.view.bond && preset.view.verifierCode);
-        const presetUnchecked = presetComplete && Array.isArray(preset.view.unchecked)
-          && preset.view.unchecked.some((k) => k === 'bond' || k === 'verifierCode');
-        if (presetComplete && !presetUnchecked) {
-          loadedView = preset.view;
-        } else if (typeof ctx.reader.loadBonds === 'function') {
-          const [v] = await ctx.reader.loadBonds([commit.bondId]);
-          loadedView = v || null;
-        } else if (presetComplete) {
-          loadedView = preset.view;
-        }
-        const bond = loadedView && loadedView.bond ? loadedView.bond : null;
-        const verifierCode = loadedView && loadedView.verifierCode ? loadedView.verifierCode : null;
-        // Fail closed (H4): without both bond state and verifierCode we cannot know closedInWindow or verifierChanged,
-        // so refuse to classify as MATURING / REVEALABLE / FORFEITABLE.
-        if (!bond || !verifierCode) {
-          const rawKv = [
-            el('div', { class: 'kv' }, el('dt', { text: 'Bond' }), el('dd', { class: 'mono', text: '#' + commit.bondId })),
-            el('div', { class: 'kv' }, el('dt', { text: 'Deposit' }), el('dd', { class: 'mono', text: formatNative(commit.deposit) + ' (raw ' + rawUnits(commit.deposit) + ' wei)' })),
-            el('div', { class: 'kv' }, el('dt', { text: 'Committed at' }), el('dd', { class: 'mono', text: formatTimestamp(commit.committedAt) + ' (raw ' + commit.committedAt + ')' })),
-          ];
-          cOut.append(
-            hunterEcho,
-            el('div', { class: 'banner banner-amber', role: 'alert', text: 'Cannot verify commit status: bond state or verifier code could not be read (transient RPC error); retry before acting.' }),
-            el('dl', { class: 'summary' }, rawKv),
-          );
-          return;
-        }
-      }
-
-      const bond = loadedView ? loadedView.bond : null;
-      const verifierChanged = !!(bond && loadedView.verifierCode && loadedView.verifierCode.hash !== String(bond.verifierCodehash).toLowerCase());
-      const res = classifyCommitStatus({
-        commit,
-        bond,
-        commitMaturity: ctx.info.commitMaturity,
-        revealWindow: ctx.info.revealWindow,
-        verifierChanged,
-        nowSeconds,
-      });
-      const lines = [hunterEcho];
-      const uncheckedCritical = loadedView && Array.isArray(loadedView.unchecked)
-        ? loadedView.unchecked.filter((k) => k === 'bond' || k === 'verifierCode')
-        : [];
-      if (uncheckedCritical.length > 0) {
-        lines.push(el('div', {
-          class: 'banner banner-amber',
-          role: 'alert',
-          text: `NOT FULLY CROSS-CHECKED: ${uncheckedCritical.join(', ')} could not be read from one of the two RPC endpoints (transient RPC error), so this commit status was not cross-checked across both endpoints; retry before acting.`,
-        }));
-      }
-      lines.push(el('div', {}, el('strong', { text: 'Commit status: ' }), chip(res.status, COMMIT_STATUS_LEVEL[res.status] || 'info'), ' ' + res.summary));
-      if (res.status !== 'NOT_FOUND') {
-        const kv = [
-          el('div', { class: 'kv' }, el('dt', { text: 'Bond' }), el('dd', { class: 'mono', text: '#' + commit.bondId })),
-          el('div', { class: 'kv' }, el('dt', { text: 'Deposit' }), el('dd', { class: 'mono', text: formatNative(commit.deposit) + ' (raw ' + rawUnits(commit.deposit) + ' wei)' })),
-          el('div', { class: 'kv' }, el('dt', { text: 'Committed at' }), el('dd', { class: 'mono', text: formatTimestamp(commit.committedAt) + ' (raw ' + commit.committedAt + ')' })),
-          el('div', { class: 'kv' }, el('dt', { text: 'Matures at' }), el('dd', { class: 'mono', text: formatTimestamp(res.maturesAt) + ' (raw ' + res.maturesAt + ')' })),
-          el('div', { class: 'kv' }, el('dt', { text: 'Reveal deadline (inclusive)' }), el('dd', { class: 'mono', text: formatTimestamp(res.deadline) + ' (raw ' + res.deadline + ')' })),
-          el('div', { class: 'kv' }, el('dt', { text: 'Evaluated at block time' }), el('dd', { class: 'mono', text: formatTimestamp(nowSeconds) + ' (raw ' + nowSeconds + ')' })),
-        ];
-        lines.push(el('dl', { class: 'summary' }, kv));
-      }
-      if (res.canResolve) {
-        lines.push(
-          el('p', { class: 'muted', text: 'Resolve this commit (anyone may call resolveCommit; this page never sends transactions):' }),
-          el('pre', { class: 'mono', text: 'cast send ' + reg + ' "resolveCommit(uint256,address,bytes32)" ' + commit.bondId + ' ' + lk.hunterChecksum + ' ' + lk.commitHash + ' --rpc-url <rpc> --private-key <your key>' }),
-        );
-      }
-      cOut.append(...lines);
-    } catch (e) {
-      if (isDisagreement(e)) {
-        if (typeof ctx.onDisagreement === 'function') ctx.onDisagreement();
-        cOut.append(el('div', { class: 'banner banner-red', role: 'alert' }, chip('RPC DISAGREE', 'red'), ' ' + describeFailure(e)));
-      } else {
-        cOut.append(el('div', { class: 'banner banner-amber', role: 'alert' }, chip('CHECK FAILED', 'amber'), ' ' + describeFailure(e)));
-      }
-    }
-  };
-
   const forcedSec = ctx.regAssess && ctx.regAssess.entry ? ctx.regAssess.entry.forcedInclusionSeconds : null;
   const verAddr = preset.verifier && isAddress(preset.verifier) ? toChecksumAddress(preset.verifier) : '<verifier>';
   const claimHex = typeof preset.claimParams === 'string' && isHex(preset.claimParams) ? preset.claimParams : '<claimParamsHex>';
@@ -833,16 +709,7 @@ export function renderHunt(ctx, preset = {}) {
       ),
     ),
     out,
-    el('div', { class: 'commit-check' },
-      el('h4', { text: 'Check existing on-chain commit' }),
-      el('p', { class: 'muted', text: 'Reads only public on-chain commit records via getCommit(hunter, commitHash). Never enter your proof or salt here.' }),
-      el('form', { class: 'commit-check-form', on: { submit: (e) => { e.preventDefault(); return checkCommit(); } } },
-        field('Hunter address', cInputs.hunter),
-        field('Commit hash (bytes32)', cInputs.hash),
-        el('div', { class: 'actions' }, el('button', { type: 'submit', text: 'Check commit status' })),
-      ),
-      cOut,
-    ),
+    renderCommitLookup(ctx, preset),
     el('div', { class: 'verifier-probe' },
       el('h4', { text: 'Custom / unaudited verifier diagnostic (read-only)' }),
       el('p', { class: 'muted', text: 'Run against a local fork with a dummy proof only — never send a real proof to a third-party RPC. Passing --from <registry> checks whether the verifier behaves cleanly when invoked by the registry, but this probe is necessary-not-sufficient (a hostile verifier can still branch on block state, gas, or specific proof bytes).' }),

@@ -24,7 +24,8 @@ test('buildBondActionCommands covers ACTIVE, UNBONDING, WITHDRAWN, and FALSIFIED
   const baseBond = { vault: VAULT, asset: ASSET, state: STATE.ACTIVE };
   const active = buildBondActionCommands({ registry: REG, bondId: 7n, bond: baseBond });
   assert.ok(active.some((c) => c.command.includes('topUp') && c.command.includes(`--gas-limit ${GAS_CREATE_OR_VAULT}`)));
-  assert.ok(active.some((c) => c.command.includes('harvestYield')));
+  assert.ok(active.some((c) => c.command.includes('"harvestYield(uint256)" ')));
+  assert.ok(!active.some((c) => c.command.includes('harvestYield(uint256,uint256)')));
   assert.ok(active.some((c) => c.command.includes('skimYield')));
   assert.ok(active.some((c) => c.command.includes('initiateUnbond') && c.command.includes(`--gas-limit ${GAS_UNBOND}`)));
 

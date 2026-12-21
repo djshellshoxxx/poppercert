@@ -259,6 +259,14 @@ jobs:
         working-directory: client
         run: node --test test/*.test.js
 
+      # Operator CLIs (mock-RPC only, no forge or anvil): lifecycle command generator, keeper scanner, deploy planner.
+      - name: Operator CLI tests (popper-cli, popper-keeper, deploy-plan)
+        run: |
+          set -euo pipefail
+          node --test tools/popper-cli.test.mjs
+          node --test tools/popper-keeper.test.mjs
+          node --test tools/deploy-plan.test.mjs
+
   client-e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 15

@@ -1,0 +1,496 @@
+// popper-keeper.test.mjs - focused functional tests of tools/popper-keeper.mjs against a mocked JSON-RPC node (no anvil, no network).
+// Run: node --test tools/popper-keeper.test.mjs
+// Licence: MIT.
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  KEEPER_ABI,
+  DEFAULTS,
+  parseArgs,
+  validateConfig,
+  scanKeeper,
+  runKeeper,
+  reportRecords,
+  formatHumanRecord,
+  serializeNdjson,
+  main,
+} from './popper-keeper.mjs';
+import { RpcClient } from '../client/js/rpc.js';
+import { REGISTRY_ABI } from '../client/js/registry-abi.js';
+import { decode, encode, selector, topic0 } from '../client/js/abi.js';
+import { hashCode } from '../client/js/registry.js';
+import { WATCHED_EVENTS } from './watch-bonds.mjs';
+import { STATE } from '../client/js/metrics.js';
+import { toChecksumAddress } from '../client/js/address.js';
+import { bytesToHex } from '../client/js/bytes.js';
+
+const DAY = 86_400n;
+const NOW = 1_800_000_000n;
+const REG = '0x5FbDB2315678afecb367f032d93F642f64180aa3';
+const REG_L = REG.toLowerCase();
+const VAULT = '0x1111111111111111111111111111111111111111';
+const VAULT2 = '0x1212121212121212121212121212121212121212';
+const CLAIMANT = '0x2222222222222222222222222222222222222222';
+const OTHER = '0x2323232323232323232323232323232323232323';
+const SINK = '0x3333333333333333333333333333333333333333';
+const HUNTER = '0x4444444444444444444444444444444444444444';
+const VERIFIER = '0x5555555555555555555555555555555555555555';
+const ASSET = '0x6666666666666666666666666666666666666666';
+const VERIFIER_CODE = '0x600160005260206000f3';
+const VERIFIER_HASH = hashCode(VERIFIER_CODE).hash;
+const CHAIN_HASH = '0x' + 'dd'.repeat(32);
+const TX_HASH = '0x' + 'cc'.repeat(32);
+
+const fnOf = (name) => REGISTRY_ABI.find((f) => f.type === 'function' && f.name === name);
+const INFO = { ...KEEPER_ABI, ...Object.fromEntries(['bondCount', 'getBond', 'getCommit', 'slashableAssets', 'FEE_SINK', 'SLASH_FEE_BPS', 'YIELD_FEE_BPS', 'MAX_TRANCHE_BPS', 'COMMIT_MATURITY', 'REVEAL_WINDOW'].map((n) => [n, fnOf(n)])) };
+const BY_SELECTOR = new Map(Object.values(INFO).map((f) => [selector(f), f]));
+
+function bond(over = {}) {
+  return {
+    claimant: CLAIMANT, state: STATE.ACTIVE, createdAt: NOW - 200n * DAY, unbondReadyAt: 0n, unbondingPeriod: 30n * DAY, holdUntil: 0n,
+    challengeDeadline: 0n, scdCheckpoint: NOW - 200n * DAY, closedAt: 0n, lastSkimAt: NOW - 30n * DAY, trancheBps: 500n, vault: VAULT,
+    verifier: VERIFIER, asset: ASSET, commitDepositWei: 10n ** 16n, verifierCodehash: VERIFIER_HASH, specHash: '0x' + '22'.repeat(32),
+    shares: 1_000_000_000n, principalAssets: 1_000_000_000n, baselineAssets: 1_000_000_000n, scdAccum: 0n, claimParams: '0x',
+    ...over,
+  };
+}
+
+/** Mutable mock chain state shared by the clients built from it. */
+function chain(over = {}) {
+  return {
+    chainId: 1n,
+    block: { number: 1000n, timestamp: NOW, hash: CHAIN_HASH },
+    bonds: new Map(),
+    live: new Map(), // bondId -> convertToAssets(shares); default: principal
+    feeSink: SINK,
+    shareCredits: new Map(), // `${vault}:${account}` (lower) -> bigint
+    ethCredits: new Map(),
+    commits: new Map(), // `${hunter}:${hash}` -> {bondId, deposit, committedAt}
+    logs: [],
+    codes: new Map([[VERIFIER, VERIFIER_CODE]]),
+    vaultFail: new Set(), // method names that revert on the vault
+    methods: [],
+    selectors: [],
+    ...over,
+  };
+}
+
+function putBond(st, id, b, live) {
+  st.bonds.set(BigInt(id), b);
+  if (live !== undefined) st.live.set(BigInt(id), live);
+}
+
+let logSeq = 0;
+function logOf(bondId, hunter, commitHash, blockNumber = 900n) {
+  const ev = WATCHED_EVENTS.find((e) => e.name === 'ChallengeCommitted');
+  const idx = ev.inputs.filter((p) => p.indexed);
+  const data = ev.inputs.filter((p) => !p.indexed);
+  const word = (p, v) => bytesToHex(encode([p], [v]));
+  const vals = { bondId, hunter, commitHash, revealDeadline: 0n };
+  return {
+    address: REG_L,
+    topics: [topic0(ev), ...idx.map((p) => word(p, vals[p.name]))],
+    data: bytesToHex(encode(data, data.map((p) => vals[p.name]))),
+    blockNumber: '0x' + blockNumber.toString(16),
+    blockHash: '0x' + 'ee'.repeat(32),
+    transactionHash: TX_HASH,
+    transactionIndex: '0x0',
+    logIndex: '0x' + (++logSeq).toString(16),
+    removed: false,
+  };
+}
+
+const revert = { error: { code: 3, message: 'execution reverted', data: '0x' } };
+
+function handleCall(st, params) {
+  const to = String(params.to).toLowerCase();
+  const data = String(params.data).toLowerCase();
+  const sel = data.slice(0, 10);
+  st.selectors.push(sel);
+  const f = BY_SELECTOR.get(sel);
+  if (!f) return revert;
+  const args = f.inputs.length ? decode(f.inputs, '0x' + data.slice(10)) : [];
+  const out = (vals) => bytesToHex(encode(f.outputs, vals));
+  if (to === REG_L) {
+    switch (f.name) {
+      case 'bondCount': return out([BigInt(st.bonds.size === 0 ? 0 : Math.max(...[...st.bonds.keys()].map(Number)))]);
+      case 'getBond': return out([st.bonds.get(args[0]) || bond({ state: STATE.NONE, claimant: '0x' + '00'.repeat(20), vault: '0x' + '00'.repeat(20), verifier: '0x' + '00'.repeat(20), asset: '0x' + '00'.repeat(20), verifierCodehash: '0x' + '00'.repeat(32), specHash: '0x' + '00'.repeat(32), shares: 0n, principalAssets: 0n, baselineAssets: 0n })]);
+      case 'slashableAssets': {
+        const b = st.bonds.get(args[0]);
+        if (!b) return revert;
+        if (st.slashFail && st.slashFail.has(args[0])) return out([false, 0n]);
+        return out([true, st.live.has(args[0]) ? st.live.get(args[0]) : b.shares]);
+      }
+      case 'FEE_SINK': return out([st.feeSink]);
+      case 'SLASH_FEE_BPS': return out([300n]);
+      case 'YIELD_FEE_BPS': return out([1000n]);
+      case 'MAX_TRANCHE_BPS': return out([1500n]);
+      case 'COMMIT_MATURITY': return out([600n]);
+      case 'REVEAL_WINDOW': return out([86_400n]);
+      case 'MAX_SKIM_ELAPSED': return out([90n * DAY]);
+      case 'MAX_YIELD_BPS_PER_YEAR': return out([10_000n]);
+      case 'shareCredits': return out([st.shareCredits.get(`${String(args[0]).toLowerCase()}:${String(args[1]).toLowerCase()}`) ?? 0n]);
+      case 'ethCredits': return out([st.ethCredits.get(String(args[0]).toLowerCase()) ?? 0n]);
+      case 'getCommit': return out([st.commits.get(`${String(args[0]).toLowerCase()}:${args[1]}`) || { bondId: 0n, deposit: 0n, committedAt: 0n }]);
+      default: return revert;
+    }
+  }
+  // a vault
+  if (f.name === 'convertToShares' || f.name === 'previewWithdraw') {
+    if (st.vaultFail.has(f.name)) return revert;
+    const fnv = st.vaultMath && st.vaultMath[f.name];
+    return out([fnv ? fnv(args[0], to) : args[0]]);
+  }
+  return revert;
+}
+
+function client(url, st) {
+  const one = (req) => {
+    const { id, method, params } = req;
+    st.methods.push(method);
+    if (st.fail && st.fail(method, req)) return { jsonrpc: '2.0', id, error: { code: -32000, message: 'header not found' } };
+    switch (method) {
+      case 'eth_chainId': return { jsonrpc: '2.0', id, result: '0x' + st.chainId.toString(16) };
+      case 'eth_getBlockByNumber': {
+        const b = st.block;
+        if (params[0] !== 'latest' && BigInt(params[0]) !== b.number) return { jsonrpc: '2.0', id, result: null };
+        return { jsonrpc: '2.0', id, result: { number: '0x' + b.number.toString(16), timestamp: '0x' + b.timestamp.toString(16), hash: b.hash } };
+      }
+      case 'eth_getCode': {
+        const a = String(params[0]).toLowerCase();
+        return { jsonrpc: '2.0', id, result: a === REG_L ? '0x6001600101' : st.codes.get(a) || '0x' };
+      }
+      case 'eth_call': {
+        const r = handleCall(st, params[0]);
+        return r && r.error ? { jsonrpc: '2.0', id, error: r.error } : { jsonrpc: '2.0', id, result: r };
+      }
+      case 'eth_getLogs': {
+        const f = params[0];
+        const lo = BigInt(f.fromBlock);
+        const hi = BigInt(f.toBlock);
+        return { jsonrpc: '2.0', id, result: st.logs.filter((l) => BigInt(l.blockNumber) >= lo && BigInt(l.blockNumber) <= hi && f.topics[0].includes(l.topics[0])) };
+      }
+      default:
+        return { jsonrpc: '2.0', id, error: { code: -32601, message: 'method not found' } };
+    }
+  };
+  return new RpcClient(url, {
+    fetch: async (_u, init) => {
+      const parsed = JSON.parse(init.body);
+      return new Response(JSON.stringify(Array.isArray(parsed) ? parsed.map(one) : one(parsed)), { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+  });
+}
+
+const cfgOf = (extra = {}) => validateConfig({ rpc: 'https://rpc-a.example.com', registry: REG, once: true, ...extra });
+const mk = (st) => (url) => client(url, st);
+
+async function runMain(argv, st, extraIo = {}) {
+  const out = [];
+  const err = [];
+  const code = await main(argv, { writeOut: (l) => out.push(l), writeErr: (l) => err.push(l), mkClient: mk(st), ...extraIo });
+  return { code, out, err };
+}
+const ndjson = (lines) => lines.map((l) => JSON.parse(l));
+
+/** A registry with one bond in each interesting state. */
+function world() {
+  const st = chain();
+  putBond(st, 1, bond(), 1_100_000_000n); // ACTIVE, 30d since last skim, 10% unrecognised yield -> skimYield
+  putBond(st, 2, bond({ state: STATE.UNBONDING, unbondReadyAt: NOW - 100n, createdAt: NOW - 300n * DAY })); // settle due
+  putBond(st, 3, bond({ state: STATE.UNBONDING, unbondReadyAt: NOW })); // boundary second: not yet
+  putBond(st, 4, bond({ state: STATE.WITHDRAWN, closedAt: NOW - DAY, shares: 0n }));
+  st.shareCredits.set(`${VAULT}:${SINK}`, 4242n);
+  return st;
+}
+
+/* ------------------------------------------------------------------ CLI parsing */
+
+test('parseArgs / validateConfig accept the full flag set and normalise it', () => {
+  const cfg = validateConfig(parseArgs([
+    '--rpc', ' https://rpc-a.example.com/v1 ', '--rpc2', 'https://rpc-b.example.com', '--registry', REG, '--chain', '1', '--from-id', '2', '--to-id', '9',
+    '--accounts', `${CLAIMANT},${OTHER},${CLAIMANT}`, '--commits-from-block', '0x10', '--skim-min-interval-s', '60', '--min-skim-fee', '5',
+    '--max-range', '500', '--include-optional', '--once', '--json', '--poll-ms', '500',
+  ]));
+  assert.equal(cfg.registry, REG_L);
+  assert.deepEqual(cfg.rpcs, ['https://rpc-a.example.com/v1', 'https://rpc-b.example.com/']);
+  assert.equal(cfg.chainId, 1n);
+  assert.equal(cfg.fromId, 2n);
+  assert.equal(cfg.toId, 9n);
+  assert.deepEqual(cfg.accounts, [CLAIMANT, OTHER]);
+  assert.equal(cfg.commitsFromBlock, 16n);
+  assert.equal(cfg.skimMinIntervalSeconds, 60n);
+  assert.equal(cfg.minSkimFeeAssets, 5n);
+  assert.equal(cfg.maxRange, 500);
+  assert.equal(cfg.includeOptional, true);
+  assert.equal(cfg.once, true);
+  assert.equal(cfg.json, true);
+  assert.equal(cfg.pollMs, 500);
+  const d = validateConfig(parseArgs(['--rpc', 'http://127.0.0.1:8545', '--registry', REG_L]));
+  assert.equal(d.chainId, null);
+  assert.equal(d.fromId, null);
+  assert.equal(d.commitsFromBlock, null);
+  assert.equal(d.skimMinIntervalSeconds, DEFAULTS.skimMinIntervalSeconds);
+  assert.equal(d.once, false);
+});
+
+test('parseArgs / validateConfig reject bad input and never echo a secret RPC URL', async () => {
+  assert.throws(() => parseArgs(['--bogus']), /unknown argument/);
+  assert.throws(() => parseArgs(['x']), /unknown argument/);
+  assert.throws(() => parseArgs(['--rpc']), /missing value/);
+  assert.throws(() => parseArgs(['--rpc', ' ']), /empty value/);
+  assert.throws(() => parseArgs(['--once', '--once']), /duplicate flag/);
+  assert.throws(() => parseArgs(['--rpc', 'a', '--rpc', 'b']), /duplicate flag/);
+  assert.throws(() => validateConfig({ registry: REG }), /--rpc is required/);
+  assert.throws(() => validateConfig({ rpc: 'https://a.example.com' }), /--registry is required/);
+  assert.throws(() => validateConfig({ rpc: 'ftp://a.example.com', registry: REG }), /https/);
+  assert.throws(() => validateConfig({ rpc: 'https://a.example.com', rpc2: 'https://a.example.com/x', registry: REG }), /same host/);
+  assert.throws(() => validateConfig({ rpc: 'https://a.example.com', registry: REG, 'from-id': '5', 'to-id': '2' }), /--to-id/);
+  assert.throws(() => validateConfig({ rpc: 'https://a.example.com', registry: REG, 'from-id': '1', 'to-id': '9999' }), /at most 5000/);
+  assert.throws(() => validateConfig({ rpc: 'https://a.example.com', registry: REG, 'from-id': '0' }), /--from-id/);
+  assert.throws(() => validateConfig({ rpc: 'https://a.example.com', registry: REG, chain: '0' }), /--chain/);
+  assert.throws(() => validateConfig({ rpc: 'https://a.example.com', registry: REG, accounts: '0x1234' }), /--accounts/);
+  const good = toChecksumAddress('0xabcdefabcdefabcdefabcdefabcdefabcdefabcd');
+  const flipped = good.replace(/[a-f]/, (c) => c.toUpperCase()) === good ? good.replace(/[A-F]/, (c) => c.toLowerCase()) : good.replace(/[a-f]/, (c) => c.toUpperCase());
+  assert.notEqual(flipped, good);
+  assert.throws(() => validateConfig({ rpc: 'https://a.example.com', registry: REG, accounts: flipped }), /--accounts.*checksum/);
+  const errs = [];
+  const code = await main(['--rpc=https://rpc.example.com/SUPER_SECRET_KEY'], { writeOut: () => {}, writeErr: (l) => errs.push(l) });
+  assert.equal(code, 2);
+  assert.equal(errs.join('\n').includes('SUPER_SECRET_KEY'), false);
+});
+
+/* ------------------------------------------------------------------ a full scan */
+
+test('--once --json: due settle / skimYield / sweepFees with exact cast lines; the boundary-second settle is only upcoming', async () => {
+  const st = world();
+  const { code, out, err } = await runMain(['--rpc', 'https://rpc-a.example.com', '--registry', REG, '--once', '--json'], st);
+  assert.equal(code, 0, err.join('\n'));
+  const recs = ndjson(out);
+  assert.equal(recs[0].type, 'scan');
+  assert.equal(recs[0].chainId, '1');
+  assert.equal(recs[0].block.number, '1000');
+  assert.deepEqual([recs[0].range.from, recs[0].range.to], ['1', '4']);
+  assert.equal(recs.at(-1).type, 'summary');
+
+  const actions = recs.filter((r) => r.type === 'action');
+  assert.deepEqual(actions.map((a) => `${a.action}:${a.bondId}`), ['skimYield:1', 'settle:2', 'sweepFees:null']);
+  const skim = actions[0];
+  assert.equal(skim.kind, 'due');
+  assert.equal(skim.role, 'anyone');
+  assert.equal(skim.exact, true);
+  assert.equal(skim.details.feeAssets, '8219178'); // 30d rate cap on 1e9: 82_191_780 recognised, 10% fee
+  assert.equal(skim.details.feeShares, '8219178');
+  assert.equal(skim.cast, `cast send ${REG} "skimYield(uint256)" 1 --gas-limit 3000000 --chain 1 --rpc-url https://rpc.example.org --account <keystore>`);
+  assert.equal(actions[1].cast, `cast send ${REG} "settle(uint256)" 2 --gas-limit 3000000 --chain 1 --rpc-url https://rpc.example.org --account <keystore>`);
+  assert.equal(actions[2].cast, `cast send ${REG} "sweepFees(address)" ${toChecksumAddress(VAULT)} --gas-limit 1000000 --chain 1 --rpc-url https://rpc.example.org --account <keystore>`);
+
+  const later = recs.filter((r) => r.type === 'upcoming');
+  assert.deepEqual(later.map((u) => [u.action, u.bondId, u.atSec]), [['settle', '3', String(NOW + 1n)]]);
+  const unsupported = recs.filter((r) => r.type === 'unsupported');
+  assert.equal(unsupported.length, 1);
+  assert.equal(unsupported[0].feature, 'resolveCommit');
+  assert.match(unsupported[0].reason, /--commits-from-block/);
+  assert.equal(recs.at(-1).due, 3);
+  // the RPC URL the operator passed is never echoed into a command or record
+  assert.equal(out.join('\n').includes('rpc-a.example.com'), false);
+});
+
+test('human output prints reason and the ready-to-run cast line; optional actions need --include-optional and an --accounts match', async () => {
+  const st = world();
+  putBond(st, 5, bond({ claimant: OTHER, baselineAssets: 1_050_000_000n, lastSkimAt: NOW }), 1_050_000_000n);
+  st.vaultMath = { previewWithdraw: (x) => x - 60_000_000n, convertToShares: (x) => x };
+  const plain = await runMain(['--rpc', 'https://rpc-a.example.com', '--registry', REG, '--once', '--accounts', OTHER], st);
+  assert.equal(plain.code, 0, plain.err.join('\n'));
+  assert.doesNotMatch(plain.out.join('\n'), /harvestYield|initiateUnbond/);
+  assert.match(plain.out.join('\n'), /^DUE\s+settle bond=2 \[anyone\]/m);
+
+  const full = await runMain(['--rpc', 'https://rpc-a.example.com', '--registry', REG, '--once', '--accounts', OTHER, '--include-optional'], st);
+  const text = full.out.join('\n');
+  assert.match(text, /OPTIONAL harvestYield bond=5 \[claimant 0x[0-9a-fA-F]{40}\]/);
+  assert.match(text, /\$ cast send 0x5FbDB2315678afecb367f032d93F642f64180aa3 "harvestYield\(uint256\)" 5 --gas-limit 3000000 --chain 1 /);
+  assert.match(text, /\$ cast send .* "initiateUnbond\(uint256\)" 5 --gas-limit 500000 /);
+  assert.match(text, /IRREVERSIBLE/);
+  // an account that is not the claimant gets no claimant-only actions
+  const nobody = await runMain(['--rpc', 'https://rpc-a.example.com', '--registry', REG, '--once', '--accounts', HUNTER, '--include-optional'], st);
+  assert.doesNotMatch(nobody.out.join('\n'), /harvestYield|initiateUnbond/);
+});
+
+test('--accounts lists withdrawShares / withdrawEth credits for those holders only', async () => {
+  const st = world();
+  st.shareCredits.set(`${VAULT}:${CLAIMANT}`, 555n);
+  st.shareCredits.set(`${VAULT}:${OTHER}`, 999n); // not one of ours
+  st.ethCredits.set(HUNTER, 10n ** 16n);
+  const { code, out } = await runMain(['--rpc', 'https://rpc-a.example.com', '--registry', REG, '--once', '--json', '--accounts', `${CLAIMANT},${HUNTER}`], st);
+  assert.equal(code, 0);
+  const pulls = ndjson(out).filter((r) => r.type === 'action' && (r.action === 'withdrawShares' || r.action === 'withdrawEth'));
+  assert.deepEqual(pulls.map((p) => p.action).sort(), ['withdrawEth', 'withdrawShares']);
+  const ws = pulls.find((p) => p.action === 'withdrawShares');
+  assert.equal(ws.signer, toChecksumAddress(CLAIMANT));
+  assert.deepEqual(ws.args, [toChecksumAddress(VAULT), toChecksumAddress(CLAIMANT), '555']);
+  assert.match(ws.cast, /--gas-limit 1000000 /);
+  const we = pulls.find((p) => p.action === 'withdrawEth');
+  assert.deepEqual(we.args, [toChecksumAddress(HUNTER), '10000000000000000']);
+  assert.match(we.cast, /--gas-limit 300000 /);
+});
+
+test('--from-id / --to-id narrow the scan; ids above bondCount and an empty registry are reported, not errors', async () => {
+  const st = world();
+  const one = ndjson((await runMain(['--rpc', 'https://rpc-a.example.com', '--registry', REG, '--once', '--json', '--from-id', '2', '--to-id', '2'], st)).out);
+  assert.deepEqual(one.filter((r) => r.type === 'action' && r.bondId !== null).map((a) => a.action), ['settle']);
+  const above = await runMain(['--rpc', 'https://rpc-a.example.com', '--registry', REG, '--once', '--json', '--from-id', '99'], st);
+  assert.equal(above.code, 0);
+  assert.match(ndjson(above.out).find((r) => r.type === 'note').message, /above bondCount/);
+  const empty = await runMain(['--rpc', 'https://rpc-a.example.com', '--registry', REG, '--once', '--json'], chain());
+  assert.equal(empty.code, 0);
+  assert.match(ndjson(empty.out).find((r) => r.type === 'note').message, /no bonds/);
+});
+
+test('a failed vault read is reported as blocked (skim would revert VaultCallFailed), never as a due action', async () => {
+  const st = world();
+  st.vaultFail.add('convertToShares');
+  const { code, out } = await runMain(['--rpc', 'https://rpc-a.example.com', '--registry', REG, '--once', '--json'], st);
+  assert.equal(code, 0);
+  const recs = ndjson(out);
+  assert.equal(recs.some((r) => r.type === 'action' && r.action === 'skimYield'), false);
+  assert.ok(recs.some((r) => r.type === 'blocked' && r.action === 'skimYield' && r.bondId === '1'));
+  const st2 = world();
+  st2.slashFail = new Set([1n]);
+  const r2 = ndjson((await runMain(['--rpc', 'https://rpc-a.example.com', '--registry', REG, '--once', '--json'], st2)).out);
+  assert.ok(r2.some((r) => r.type === 'blocked' && r.action === 'skimYield' && /convertToAssets/.test(r.reason)));
+});
+
+/* ------------------------------------------------------------------ resolveCommit via logs */
+
+test('resolveCommit: refund (due), forfeit (optional) and live (upcoming) come from ChallengeCommitted logs checked against getCommit', async () => {
+  const st = chain();
+  putBond(st, 1, bond({ state: STATE.FALSIFIED, closedAt: NOW - 3000n, shares: 0n }));
+  putBond(st, 2, bond());
+  const h1 = '0x' + '01'.repeat(32);
+  const h2 = '0x' + '02'.repeat(32);
+  const h3 = '0x' + '03'.repeat(32);
+  const h4 = '0x' + '04'.repeat(32);
+  // 1: bond closed inside the hunter's window -> refund; 2: expired window on an open bond -> forfeit; 3: still live; 4: already resolved (committedAt 0)
+  st.commits.set(`${HUNTER}:${h1}`, { bondId: 1n, deposit: 10n ** 16n, committedAt: NOW - 4000n });
+  st.commits.set(`${HUNTER}:${h2}`, { bondId: 2n, deposit: 10n ** 16n, committedAt: NOW - 2n * DAY });
+  st.commits.set(`${HUNTER}:${h3}`, { bondId: 2n, deposit: 10n ** 16n, committedAt: NOW - 1000n });
+  st.logs = [logOf(1n, HUNTER, h1), logOf(2n, HUNTER, h2), logOf(2n, HUNTER, h3), logOf(2n, HUNTER, h4), logOf(2n, HUNTER, h3)];
+
+  const base = ['--rpc', 'https://rpc-a.example.com', '--registry', REG, '--once', '--json', '--commits-from-block', '800'];
+  const def = ndjson((await runMain(base, st)).out);
+  assert.equal(def.some((r) => r.type === 'unsupported'), false);
+  const due = def.filter((r) => r.type === 'action' && r.action === 'resolveCommit');
+  assert.equal(due.length, 1); // forfeit is optional
+  assert.equal(due[0].details.outcome, 'refund');
+  assert.deepEqual(due[0].args, ['1', toChecksumAddress(HUNTER), h1]);
+  assert.equal(due[0].cast, `cast send ${REG} "resolveCommit(uint256,address,bytes32)" 1 ${toChecksumAddress(HUNTER)} ${h1} --gas-limit 500000 --chain 1 --rpc-url https://rpc.example.org --account <keystore>`);
+  const deadline = NOW - 1000n + 600n + 86_400n;
+  assert.deepEqual(def.filter((r) => r.type === 'upcoming' && r.action === 'resolveCommit').map((u) => [u.bondId, u.atSec]), [['2', String(deadline + 1n)]]);
+  assert.equal(def.find((r) => r.type === 'scan').counts.commitsSeen, 4);
+  assert.equal(def.find((r) => r.type === 'scan').counts.commitsLive, 3);
+
+  const all = ndjson((await runMain([...base, '--include-optional'], st)).out).filter((r) => r.type === 'action' && r.action === 'resolveCommit');
+  assert.deepEqual(all.map((a) => a.details.outcome).sort(), ['forfeit', 'refund']);
+});
+
+test('resolveCommit: a verifier whose code changed makes every live commit on its bond refundable', async () => {
+  const st = chain();
+  putBond(st, 1, bond());
+  st.codes.set(VERIFIER, '0x6002600055'); // not the pinned codehash
+  const h = '0x' + '09'.repeat(32);
+  st.commits.set(`${HUNTER}:${h}`, { bondId: 1n, deposit: 10n ** 16n, committedAt: NOW - 100n });
+  st.logs = [logOf(1n, HUNTER, h)];
+  const recs = ndjson((await runMain(['--rpc', 'https://rpc-a.example.com', '--registry', REG, '--once', '--json', '--commits-from-block', '0'], st)).out);
+  const a = recs.find((r) => r.type === 'action' && r.action === 'resolveCommit');
+  assert.equal(a.kind, 'due');
+  assert.match(a.reason, /verifier code changed/);
+});
+
+/* ------------------------------------------------------------------ errors, disagreement, read-only guarantee */
+
+test('exit 1 on chain id mismatch, transport errors and two-RPC disagreement; the error is a record, not a crash', async () => {
+  const st = world();
+  const mismatch = await runMain(['--rpc', 'https://rpc-a.example.com', '--registry', REG, '--once', '--json', '--chain', '5'], st);
+  assert.equal(mismatch.code, 1);
+  assert.match(mismatch.err.join('\n'), /chain id mismatch/);
+
+  const flaky = world();
+  flaky.fail = (m) => m === 'eth_getBlockByNumber';
+  const t = await runMain(['--rpc', 'https://rpc-a.example.com', '--registry', REG, '--once', '--json'], flaky);
+  assert.equal(t.code, 1);
+  assert.equal(ndjson(t.out)[0].type, 'error');
+
+  const a = world();
+  const b = world();
+  b.live.set(1n, 1_200_000_000n); // the second endpoint reports a different vault value
+  const mkTwo = (url) => client(url, url.includes('rpc-b') ? b : a);
+  const out = [];
+  const err = [];
+  const code = await main(['--rpc', 'https://rpc-a.example.com', '--rpc2', 'https://rpc-b.example.org', '--registry', REG, '--once', '--json'], { writeOut: (l) => out.push(l), writeErr: (l) => err.push(l), mkClient: mkTwo });
+  assert.equal(code, 1);
+  const rec = ndjson(out).find((r) => r.type === 'error');
+  assert.equal(rec.code, 'DISAGREEMENT');
+  assert.equal(rec.kind, 'call');
+
+  // two agreeing endpoints produce the same answer as one
+  const mkSame = (url) => client(url, a);
+  const ok = await main(['--rpc', 'https://rpc-a.example.com', '--rpc2', 'https://rpc-b.example.org', '--registry', REG, '--once', '--json'], { writeOut: (l) => out.push(l), writeErr: (l) => err.push(l), mkClient: mkSame });
+  assert.equal(ok, 0);
+});
+
+test('strictly read-only: only view methods and view selectors are ever sent; no transaction method, no state-changing calldata', async () => {
+  const st = world();
+  st.logs = [logOf(1n, HUNTER, '0x' + '07'.repeat(32))];
+  await runMain(['--rpc', 'https://rpc-a.example.com', '--registry', REG, '--once', '--json', '--commits-from-block', '0', '--accounts', CLAIMANT], st);
+  const allowed = new Set(['eth_chainId', 'eth_getBlockByNumber', 'eth_getCode', 'eth_call', 'eth_getLogs']);
+  assert.ok(st.methods.length > 5);
+  for (const m of st.methods) assert.ok(allowed.has(m), 'unexpected RPC method ' + m);
+  const mutating = ['settle(uint256)', 'skimYield(uint256)', 'harvestYield(uint256)', 'initiateUnbond(uint256)', 'resolveCommit(uint256,address,bytes32)', 'sweepFees(address)', 'withdrawShares(address,address,uint256)', 'withdrawEth(address,uint256)', 'commitChallenge(uint256,bytes32)', 'revealAndFalsify(uint256,bytes,bytes32)']
+    .map((sig) => selector({ type: 'function', name: sig.slice(0, sig.indexOf('(')), inputs: sig.slice(sig.indexOf('(') + 1, -1).split(',').filter(Boolean).map((type) => ({ type })) }));
+  for (const sel of st.selectors) assert.ok(!mutating.includes(sel), 'eth_call carried a state-changing selector ' + sel);
+});
+
+/* ------------------------------------------------------------------ polling dedupe */
+
+test('polling mode prints each action once and prints again only for new work', async () => {
+  const st = world();
+  const cfg = cfgOf({ once: false });
+  cfg.pollMs = 1;
+  const recs = [];
+  const hooks = { mkClient: mk(st), onRecord: (r) => recs.push(r), maxPolls: 3 };
+  // between pass 1 and 2 nothing changes; before pass 3 bond 3 crosses its boundary second and becomes settleable
+  let passes = 0;
+  const base = st.block.timestamp;
+  const origFail = st.fail;
+  st.fail = (method) => {
+    if (method === 'eth_chainId') {
+      passes++;
+      if (passes === 3) st.block = { ...st.block, number: 1001n, timestamp: base + 1n, hash: '0x' + 'de'.repeat(32) };
+    }
+    return origFail ? origFail(method) : false;
+  };
+  await runKeeper(cfg, hooks);
+  const actions = recs.filter((r) => r.type === 'action').map((a) => `${a.action}:${a.bondId}`);
+  assert.deepEqual(actions, ['skimYield:1', 'settle:2', 'sweepFees:null', 'settle:3']);
+  assert.equal(recs.filter((r) => r.type === 'scan').length, 2); // first pass + the pass that found something new
+});
+
+/* ------------------------------------------------------------------ output helpers */
+
+test('serializeNdjson stringifies BigInts; formatHumanRecord never lets control characters through', () => {
+  assert.equal(serializeNdjson({ a: 5n, b: [1n] }), '{"a":"5","b":["1"]}');
+  const line = formatHumanRecord({ type: 'note', message: 'bad\x1b[31m\nFAKE' });
+  assert.equal(/[\x00-\x1f]/.test(line), false);
+  const recs = reportRecords({ chainId: 1n, block: { number: 1n, timestamp: 2n }, registry: REG, range: { from: null, to: null, bondCount: 0n }, counts: { open: 0, closed: 0 }, actions: [], upcoming: [], blocked: [], notes: [], unsupported: [] });
+  assert.deepEqual(recs.map((r) => r.type), ['scan', 'summary']);
+});
+
+test('scanKeeper returns the structured report (library use)', async () => {
+  const st = world();
+  const report = await scanKeeper([client('https://rpc-a.example.com', st)], cfgOf());
+  assert.equal(report.counts.open, 3);
+  assert.equal(report.counts.closed, 1);
+  assert.deepEqual(report.actions.map((a) => a.action), ['skimYield', 'settle', 'sweepFees']);
+  assert.equal(report.registry, REG);
+});

@@ -1,0 +1,9 @@
+{
+  "name": "Base Sepolia rehearsal",
+  "chainId": 84532,
+  "feeSink": "0x<THROWAWAY_BASE_SEPOLIA_FEE_SINK>",
+  "minCommitDeposit": "5000000000000000",
+  "maxCommitDeposit": "1000000000000000000",
+  "allowContractSink": false,
+  "rpcEnvVar": "RPC_URL"
+}

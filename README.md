@@ -27,6 +27,9 @@ Capital-Seconds*. There is no owner, proxy, pause switch, allowlist, oracle, gov
 | `script/Deploy.s.sol` | deploy with env-supplied operational values, dry-run first; `script/SeedLocal.s.sol` seeds a local anvil |
 | `tools/verify-deployment.mjs` | reproducible deployment and immutability verifier (exact bytecode, zero proxy slots, opcode scan, constants) |
 | `tools/watch-bonds.mjs` | zero-dependency read-only Hunter Watcher CLI (SPEC §7.3: streams bond events, A10 payouts, A11 `UNBONDING_SOON`, 2-RPC checks) |
+| `tools/popper-cli.mjs` | non-custodial CLI: validates inputs, reads bond state, prints `cast` commands for claimant (create, topup, harvest, skim, unbond, settle, withdraw, sweep) and hunter (commit, reveal, resolve) flows; never signs or sends |
+| `tools/popper-keeper.mjs` | read-only keeper scanner: lists due `settle`, `skimYield`, `harvestYield`, `resolveCommit`, `sweepFees` and pull withdrawals with ready-to-run `cast` commands (`--json` for NDJSON) |
+| `tools/deploy-plan.mjs` | plan-only deploy config validator: prints env, dry-run `forge script` and verify steps; `--broadcast` command only for allow-listed testnets |
 | `client/` | static, zero-backend, read-only browser client (no build step, no third-party code; deployed to GitHub Pages via `.github/workflows/pages.yml`) |
 | `docs/SPEC.md` | the original brief (cleaned; recovered remainder of section 7 and sections 8-9 appended) |
 | `docs/superpowers/specs/` | the design: decisions D1-D23, deviations V1-V15, normative accounting, release gates |
