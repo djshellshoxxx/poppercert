@@ -1076,12 +1076,12 @@ function isSplittableLogError(err) {
 }
 
 /** Fetch & cross-check `eth_getLogs` for one chunk across 1 or 2 RPCs. */
-async function fetchChunkLogs(clients, registryLower, chunk) {
+async function fetchChunkLogs(clients, registryLower, chunk, topic0s = ALL_TOPIC0S) {
   const filter = {
     address: registryLower,
     fromBlock: '0x' + chunk.fromBlock.toString(16),
     toBlock: '0x' + chunk.toBlock.toString(16),
-    topics: [ALL_TOPIC0S],
+    topics: [topic0s],
   };
   const perRpc = await Promise.all(
     clients.map(async (c) => canonicalizeLogs(await c.request('eth_getLogs', [filter]), registryLower, chunk)),
@@ -1121,7 +1121,7 @@ async function fetchChunkLogs(clients, registryLower, chunk) {
  * Fetch & cross-check logs across `[fromBlock, toBlock]` in `<= maxRange` chunks, adaptively bisecting any chunk
  * down to single-block granularity when an RPC rejects it for log-count, response-size, or block-range limits.
  */
-async function fetchRangeLogs(clients, registryLower, fromBlock, toBlock, maxRange) {
+export async function fetchRangeLogs(clients, registryLower, fromBlock, toBlock, maxRange, topic0s = ALL_TOPIC0S) {
   const start = typeof fromBlock === 'bigint' ? fromBlock : BigInt(fromBlock);
   const end = typeof toBlock === 'bigint' ? toBlock : BigInt(toBlock);
   const step = typeof maxRange === 'bigint' ? maxRange : BigInt(maxRange);
@@ -1144,7 +1144,7 @@ async function fetchRangeLogs(clients, registryLower, fromBlock, toBlock, maxRan
       cursor = hi + 1n;
     }
     try {
-      const chunkLogs = await fetchChunkLogs(clients, registryLower, chunk);
+      const chunkLogs = await fetchChunkLogs(clients, registryLower, chunk, topic0s);
       chunksScanned++;
       for (const l of chunkLogs) logs.push(l);
     } catch (e) {
