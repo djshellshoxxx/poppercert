@@ -119,11 +119,13 @@ jobs:
 
       # Reproducible deployment & immutability verifier (SPEC 9.3) + Hunter Watcher CLI (SPEC 7.3):
       # verifies artifacts, opcode scan, proxy slots, event streaming, and live Anvil + adversarial RPC mutations.
-      - name: Deployment verifier and Hunter Watcher CLI tests (anvil + artifacts)
+      # popper-cli live E2E executes every printed `cast` command on a seeded registry (catches signature/flag drift).
+      - name: Deployment verifier, Hunter Watcher and operator CLI E2E tests (anvil + artifacts)
         run: |
           set -euo pipefail
           node --test tools/verify-deployment.test.mjs
           node --test tools/watch-bonds.test.mjs
+          node --test tools/popper-cli.e2e.test.mjs
 
       - name: Test (parallel; default profile; pull requests only, main runs the deep profile instead)
         if: github.event_name == 'pull_request'

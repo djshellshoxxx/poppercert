@@ -54,6 +54,7 @@ FOUNDRY_PROFILE=realvault forge test           # real OpenZeppelin ERC-4626 comp
 FOUNDRY_PROFILE=extensions forge test          # isolated primitives (PopperTrustGate, HuntPool, HuntCommitEscrow, CoUnderwritingPool, RegistrySolvencyFalsifier)
 node --test tools/verify-deployment.test.mjs   # deployment/immutability verifier tests (uses local anvil)
 node --test tools/watch-bonds.test.mjs         # Hunter Watcher CLI tests (uses local anvil)
+node --test tools/popper-cli.e2e.test.mjs      # popper-cli live E2E: runs every printed cast command on a seeded local anvil registry
 (cd client && CI_REQUIRE_BUILD=1 node --test test/*.test.js)  # client unit & contract-drift tests, zero dependencies
 ```
 

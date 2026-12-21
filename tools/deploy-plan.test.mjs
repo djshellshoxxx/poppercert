@@ -8,6 +8,7 @@ import { mkdtempSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
 import { buildPlan, formatPlan, parseArgs, main, BLOCKED_MESSAGE } from './deploy-plan.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -165,4 +166,28 @@ test('--json prints machine-readable plan with broadcast state', () => {
   const parsed = JSON.parse(out.join(''));
   assert.equal(parsed.ok, true);
   assert.equal(parsed.plan.broadcast.allowed, false);
+});
+
+test('plan drift: printed env names and contract exist in Deploy.s.sol, and the printed verify/pin commands parse in the tools they target', () => {
+  const sol = readFileSync(resolve(here, '../script/Deploy.s.sol'), 'utf8');
+  const { plan } = buildPlan(base({ deploySalt: SALT, allowContractSink: true }));
+  assert.match(sol, /contract Deploy is Script/);
+  assert.ok(plan.dryRun.command.includes('script/Deploy.s.sol:Deploy'));
+  for (const name of Object.keys(plan.env)) assert.ok(sol.includes(`"${name}"`), `Deploy.s.sol does not read ${name}`);
+
+  // Run the printed follow-up text with dummy values and a dead RPC: a wrong or renamed flag exits 2 (usage), a dead endpoint exits 1.
+  const env = {
+    ...process.env,
+    RPC_URL: 'http://127.0.0.1:9',
+    RPC_URL_2: 'http://localhost:9',
+    REGISTRY: '0x5FbDB2315678afecb367f032d93F642f64180aa3',
+    CANARY_VERIFIER: '0x0165878A594ca255338adfa4d48449f69242Eb8F',
+    KEY_VERIFIER: '0xa513E6E4b8f2a923D98304ec87F64353C4D5C853',
+    RELEASE_VERIFIER: '0x2279B7A0a67DB372996a5FaB50D91eAA73d2eBe6',
+    INVARIANT_VERIFIER: '0x8A791620dd6260079BF849Dc5567aDC3F2FdC318',
+  };
+  for (const which of ['verify', 'pin']) {
+    const r = spawnSync('bash', ['-c', plan.followUp[which]], { cwd: resolve(here, '..'), env, encoding: 'utf8' });
+    assert.equal(r.status, 1, `${which}: expected a runtime failure (exit 1) from the dead RPC, got ${r.status}: ${r.stderr || r.stdout}`);
+  }
 });
