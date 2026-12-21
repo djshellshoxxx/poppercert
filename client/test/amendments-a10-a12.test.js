@@ -512,10 +512,10 @@ test('A11 & SPEC 8.2: Hunt panel backup download, getCommit lookup + resolveComm
       assert.match(rootText, /never send a real proof to a third-party RPC/);
       assert.match(rootText, /necessary-not-sufficient/);
 
-      // Check-commit sub-section has ONLY hunter and commitHash inputs (no proof/salt inputs!)
+      // Check-commit sub-section has ONLY bond id, hunter and commitHash inputs (no proof/salt inputs!)
       const checkForm = findAll(root, (n) => n.attrs.class === 'commit-check-form')[0];
       const checkInputs = findAll(checkForm, (n) => n.tag === 'input' || n.tag === 'textarea');
-      assert.deepEqual(checkInputs.map((i) => i.attrs.id), ['hc-hunter', 'hc-hash']);
+      assert.deepEqual(checkInputs.map((i) => i.attrs.id), ['hc-bond', 'hc-hunter', 'hc-hash']);
 
       // Compute + cross-check + download backup
       byId('h-bond').value = '3';
