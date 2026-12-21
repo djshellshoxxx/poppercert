@@ -1,8 +1,9 @@
 // views-actions.js - "What can happen now" panel of the bond detail. A thin, read-only shaping layer over actions.js: every
 // legality and fee decision comes from analyzeBond / skimOutcome / harvestOutcome (never re-derived here), and the view's
-// own already-loaded reads (bond struct, chain time, slashableAssets) are the only inputs. Vault reads the page does not make
-// (convertToShares, previewWithdraw) stay UNKNOWN, never guessed. The command text itself lives in the existing CLI drawer;
-// this panel only names the matching drawer entry. Text only via dom.js (textContent); static hosting and CSP safe. Licence: MIT.
+// own already-loaded reads (bond struct, chain time, slashableAssets, and the pinned-block vault reads of yield-reads.js) are the
+// only inputs. A vault read (convertToShares, previewWithdraw) that could not be made and cross-checked stays UNKNOWN, never
+// guessed. The command text itself lives in the existing CLI drawer; this panel only names the matching drawer entry.
+// Text only via dom.js (textContent); static hosting and CSP safe. Licence: MIT.
 
 import { el, chip } from './dom.js';
 import { STATE, stateName } from './metrics.js';
@@ -47,8 +48,9 @@ const CLAIMANT_KEYS = new Set([ACTION.HARVEST_YIELD, ACTION.INITIATE_UNBOND]);
  * @param {object} view loaded bond view (`id`, `bond`, `slashable`, `token`, `assess`, `metrics.now`, optional `yieldReads`)
  * @param {object} [ctx] `{info, settings}` as in views.js
  * @returns {null | {now: bigint, state: string, open: boolean, rows: object[], missingReads: string[], note: string|null, error: string|null}}
- *   `view.yieldReads` (optional `{feeShares, reservedShares, harvestShares}`, BigInt or null on a failed read) lets a caller that
- *   did make those vault reads turn the estimates exact; this page does not make them, so they are normally absent.
+ *   `view.yieldReads` (optional `{feeShares, reservedShares, harvestShares}`, BigInt or null on a failed read) is filled by the bond
+ *   detail loader (yield-reads.js) from the pinned block when every endpoint agrees; absent means "could not be read" and the
+ *   estimates stay estimates.
  */
 export function shapeActions(view, ctx = {}) {
   if (!view || !view.bond || !view.metrics || typeof view.metrics.now !== 'bigint') return null;
@@ -139,7 +141,7 @@ export function shapeActions(view, ctx = {}) {
     const urgency = d.urgency === 'overdue' ? ' Overdue: the 90-day clamp is already limiting what one call can recognise.' : d.urgency === 'soon' ? ' Due soon: close to the 90-day clamp.' : '';
     row(ACTION.SKIM_YIELD, ACTION_STATUS.READY,
       `Fee ${fmt(d.feeAssets)} on ${fmt(d.recognised)} recognised yield${d.capped ? ' (rate-capped)' : ''}; last skim ${formatDuration(d.elapsed)} ago.${urgency}` +
-      (due.exact ? ` Credits ${rawUnits(d.feeShares)} shares to FEE_SINK.` : ' Estimate: the vault share rounding of the fee is not read by this page.'));
+      (due.exact ? ` Credits ${rawUnits(d.feeShares)} shares to FEE_SINK.` : ' Estimate: the vault share rounding of the fee could not be read and cross-checked.'));
   } else if (later) {
     row(ACTION.SKIM_YIELD, ACTION_STATUS.UPCOMING, `Fee accrues but is below the keeper policy (skim at most every ${formatDuration(c.skimMinIntervalSeconds)}); last skim ${formatDuration(sk.math ? sk.math.elapsed : 0n)} ago.`, countdown(later.atSec));
   } else if (skimBlocked) {
@@ -167,7 +169,7 @@ export function shapeActions(view, ctx = {}) {
     } else if (h.status === 'nothing') {
       row(ACTION.HARVEST_YIELD, ACTION_STATUS.UNAVAILABLE, h.why.charAt(0).toUpperCase() + h.why.slice(1) + '.');
     } else {
-      row(ACTION.HARVEST_YIELD, ACTION_STATUS.UNKNOWN, 'Harvestable shares need vault reads this page does not make (previewWithdraw, convertToShares).');
+      row(ACTION.HARVEST_YIELD, ACTION_STATUS.UNKNOWN, 'Harvestable shares need vault reads (previewWithdraw, convertToShares) that could not be read and cross-checked.');
     }
   }
 
@@ -233,7 +235,7 @@ export function renderActions(view, ctx = {}) {
     head,
     el('ul', { class: 'act-list', 'aria-label': 'Actions for this bond' }, p.rows.map(renderRow)),
     p.missingReads.length
-      ? el('p', { class: 'muted', text: 'Not read by this page: vault ' + p.missingReads.join(', ') + '. Fee-share rounding and harvestable shares stay estimates or unknown until they are read.' })
+      ? el('p', { class: 'muted', text: 'Could not be read and cross-checked: vault ' + p.missingReads.join(', ') + '. Fee-share rounding and harvestable shares stay estimates or unknown until they are read.' })
       : null,
     el('div', { class: 'actions' }, btn),
   );
