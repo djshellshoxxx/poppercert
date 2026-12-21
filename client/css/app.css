@@ -159,3 +159,24 @@ footer { margin-top: 2rem; font-size: .85rem; }
   .actions > * { width: 100%; }
   .field { max-width: 100%; }
 }
+
+/* bond lifecycle / challenge timeline (views-timeline.js) */
+.timeline { margin-top: 1rem; }
+.tl-steps { list-style: none; margin: .5rem 0; padding: 0; }
+.tl-step { margin: 0; padding: .45rem .75rem .55rem; border-left: 4px solid var(--line); background: var(--panel); border-bottom: 1px solid var(--bg); }
+.tl-step-done { border-left-color: var(--ok-line); }
+.tl-step-active { border-left-color: var(--info-line); background: var(--info-bg); color: var(--info-fg); }
+.tl-step-pending, .tl-step-skipped { border-left-style: dashed; }
+.tl-step-skipped { color: var(--muted); }
+.tl-head { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
+.tl-when { margin-top: .2rem; }
+.tl-notes { margin: .25rem 0 0; padding-left: 1.1rem; font-size: .85rem; }
+.tl-step-active .tl-notes { color: inherit; }
+.tl-chip { background: transparent; border-color: var(--muted); color: var(--muted); }
+.tl-chip-done { background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-line); }
+.tl-chip-active { background: var(--bg); color: var(--info-fg); border-color: var(--info-line); }
+
+@media (max-width: 640px) {
+  .tl-step { padding: .4rem .55rem .5rem; }
+  .tl-notes { padding-left: .9rem; }
+}

@@ -20,6 +20,7 @@ import {
 import { bytesToHex, isHex } from './bytes.js';
 import { amountText, capitalDaysText, tierName } from './display.js';
 import { claimCaveat } from './claims.js';
+import { appendTimeline } from './views-timeline.js';
 import { STATE_FILTERS, FLAG_FILTERS, LIST_SORTS, filterAndSortViews } from './list-controls.js';
 import {
   buildBondActionCommands, validateCreateBondInput, buildCreateBondCommands, buildPullWithdrawCommands,
@@ -461,6 +462,7 @@ export function renderDetail(ctx, view) {
     add('Bond-state hash', shortHex(view.stateHash, 18, 8), el('div', { class: 'muted', text: partial ? 'identical on ' + view.sources + ' RPC endpoints for every part both could read; NOT compared: ' + view.unchecked.join(', ') + ' (retry by opening the bond again)' : view.sources > 1 ? 'identical on ' + view.sources + ' independent RPC endpoints' : 'one RPC endpoint only (single source)' }));
   }
   root.append(el('dl', { class: 'summary' }, kv));
+  appendTimeline(root, view, ctx);
   root.append(verifierSection(ctx, view));
 
   const comps = REGISTRY_ABI.find((i) => i.name === 'getBond').outputs[0].components;
