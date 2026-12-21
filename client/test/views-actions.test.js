@@ -39,13 +39,13 @@ test('ACTIVE bond with unskimmed yield: skim ready (estimate), initiateUnbond cl
   assert.equal(r.skimYield.who, 'anyone');
   // exact floor arithmetic of PopperRegistry._skim at 30 days: cap 82191, fee 8219 (read from actions.js, not re-derived here)
   assert.match(r.skimYield.reason, /^Fee 8219 raw units .* on 82191 raw units .* recognised yield \(rate-capped\); last skim 30d 00h 00m ago\./);
-  assert.match(r.skimYield.reason, /Estimate: the vault share rounding of the fee is not read by this page\./);
+  assert.match(r.skimYield.reason, /Estimate: the vault share rounding of the fee could not be read and cross-checked\./);
   assert.equal(r.initiateUnbond.status, ACTION_STATUS.CLAIMANT_ONLY);
   assert.equal(r.initiateUnbond.chip, 'CLAIMANT ONLY');
   assert.equal(r.initiateUnbond.who, 'claimant only (0x0101...0101)');
   assert.match(r.initiateUnbond.reason, /^Irreversible: starts the 14d 00h 00m unbonding clock/);
   assert.equal(r.harvestYield.status, ACTION_STATUS.UNKNOWN);
-  assert.match(r.harvestYield.reason, /vault reads this page does not make/);
+  assert.match(r.harvestYield.reason, /vault reads .* that could not be read and cross-checked/);
   assert.equal(r.settle.status, ACTION_STATUS.UNAVAILABLE);
   assert.equal(r.settle.chip, 'NOT AVAILABLE');
   assert.deepEqual(p.missingReads, ['convertToShares']);

@@ -8,6 +8,7 @@ import { RegistryReader, describeFailure } from './registry.js';
 import { Sources, SourceDisagreement, assessConnection, hostKey } from './sources.js';
 import { loadTiers, EMPTY_TIERS, classifyRpcTrust, claimLoadOpts } from './tiers.js';
 import { assessRegistry } from './assess.js';
+import { yieldLoadOpts } from './yield-reads.js';
 import { validateSettings, paramsFromLocation, loadSaved, save, clearSaved, isFramed } from './config.js';
 import { installReevaluation, nowSecondsOf, verdictSignature, registryReadFlags } from './status.js';
 import { toChecksumAddress } from './address.js';
@@ -343,7 +344,7 @@ async function renderRoute() {
     } else if (route.name === 'bond') {
       if (route.id === null) page.append(el('p', { class: 'banner banner-amber', text: 'Invalid bond id in the URL.' }));
       else {
-        const [view] = decorate(ctx, await state.sources.loadBonds([route.id], loadOpts()));
+        const [view] = decorate(ctx, await state.sources.loadBonds([route.id], { ...loadOpts(), ...yieldLoadOpts(state.info) }));
         if (stale()) return;
         page.append(renderDetail(ctx, view));
       }

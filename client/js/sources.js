@@ -23,6 +23,7 @@ import { MSG } from './tiers.js';
 import { keccak256 } from './keccak.js';
 import { bytesToHex, utf8ToBytes } from './bytes.js';
 import { formatDuration, sanitizeText } from './format.js';
+import { agreeYieldReads } from './yield-reads.js';
 
 /** Maximum distance in blocks between the heads of two endpoints before they are considered inconsistent. */
 export const MAX_BLOCK_SKEW = 12n;
@@ -357,6 +358,7 @@ export class Sources {
         }
         for (const part of cmp.unavailable) unchecked.add(part);
       }
+      agreeYieldReads(primary[i], settled.slice(1).map((s) => (s.status === 'fulfilled' ? s.value[i] : null))); // vault reads must agree on every endpoint or are dropped
       primary[i].unchecked = [...unchecked];
     }
     return primary;

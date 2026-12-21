@@ -11,6 +11,7 @@ import { validDecimals, sanitizeLine, safeSymbol } from './format.js';
 import { shortAddress } from './address.js';
 import { computeMetrics } from './metrics.js';
 import { decodeClaim } from './claims.js';
+import { attachYieldReads } from './yield-reads.js';
 
 const fnOf = (abi, name) => {
   const f = abi.find((i) => i.type === 'function' && i.name === name);
@@ -321,6 +322,7 @@ export class RegistryReader {
       v.metrics = computeMetrics(v.bond, this.block.timestamp, !!(sl && sl.ok), sl ? sl.assets : 0n);
     }
     if (typeof opts.claimKindOf === 'function') await this._attachClaims(live, opts.claimKindOf);
+    if (opts.yieldReads) await attachYieldReads(this, live, opts.yieldReads); // bond detail only: exact skim / harvest inputs at this pinned block
     return views;
   }
 
