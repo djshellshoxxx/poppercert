@@ -413,6 +413,8 @@ async function main() {
       return text();
     };
     const verdictText = async () => text('.verdict');
+    // the settings form folds after a successful connection (layout.js); open it before touching the form
+    const openSettings = async () => { await page.evaluate(() => { document.getElementById('settings-panel').open = true; }); };
     const badge = async (host, bond, opts = {}) => {
       await page.goto(`http://127.0.0.1:${host}/badge.html${q({ ...opts, bond })}`);
       await page.waitForFunction(() => document.documentElement.hasAttribute('data-ready'), null, { timeout: 25000 });
@@ -430,6 +432,7 @@ async function main() {
     check(!t.includes('UNKNOWN REGISTRY BYTECODE') && /Known registry "PopperRegistry \(local e2e\)"/.test(t), 'known registry: no red banner, note shown');
     check(t.includes(rpcUrl) && t.includes(`${honest2Url}/...`) && t.includes('31337'), 'RPC hosts and chain shown prominently');
     check(!t.includes('secret-key-123') && !t.includes('apikey') && !t.includes('hunter2'), 'RPC URL path and query are redacted everywhere on the page');
+    await openSettings();
     check((await page.locator('.prefill-note').allInnerTexts()).filter((x) => /from link, not yet saved/.test(x)).length === 4, 'values taken from the link are marked "from link, not yet saved" (4 fields)');
     check((await page.evaluate(() => localStorage.getItem('popper-client/v1/settings'))) === null, 'link values are NOT silently saved to localStorage');
     check(/Settings source from the page URL \(a link\): used for this visit, NOT saved/.test(t), 'status says the settings came from a link and are not saved');
@@ -477,6 +480,7 @@ async function main() {
       await mine();
       const nb = `http://127.0.0.1:${ports.norpcs}`; // registry pinned, rpcs[] EMPTY
       await loadList(`${nb}/index.html${q(two)}`);
+      await openSettings();
       t = await text();
       const vt = await verdictText();
       check(/CONNECTION: AMBER/.test(vt) && /RPCs come from the link: not verified by you; save them or add them to tiers.json rpcs\[\] to trust/.test(vt), 'R1: two agreeing RPCs from the LINK on a pinned registry: AMBER, headline says they come from the link', vt);
@@ -488,6 +492,7 @@ async function main() {
       check((await page.evaluate(() => localStorage.getItem('popper-client/v1/settings'))) === null, 'R1: the badge page never saves its RPCs either');
       // save them: now they are the user's own and the very same view is GREEN
       await loadList(`${nb}/index.html${q(two)}`);
+      await openSettings();
       await page.getByRole('button', { name: 'Connect and save' }).click();
       await page.waitForFunction(() => /CONNECTION: GREEN/.test(document.querySelector('.verdict')?.innerText || ''), null, { timeout: 25000 });
       check(/SAVED by you/.test(await text('.inuse')) && !/RPCs come from the link/.test(await text()), 'R1: after "Connect and save" the same two RPCs are GREEN ("SAVED by you")', await verdictText());
@@ -847,6 +852,8 @@ async function main() {
     await page.goto(`${base}/index.html${q(two)}`);
     await page.waitForSelector('table.bonds', { timeout: 25000 });
     check((await page.evaluate(() => localStorage.getItem('popper-client/v1/settings'))) === null, 'before submit: nothing saved');
+    check(/from link, not yet saved/.test(await text('#settings-brief')), 'link settings: the folded settings line says "from link, not yet saved"');
+    await openSettings();
     await page.getByRole('button', { name: 'Connect and save' }).click();
     await page.waitForFunction(() => document.querySelectorAll('.prefill-note .chip').length === 0, null, { timeout: 10000 });
     check((await page.evaluate(() => localStorage.getItem('popper-client/v1/settings'))) !== null && (await page.locator('.prefill-note .chip').count()) === 0, 'after "Connect and save": saved, and the "from link" marks are gone');
@@ -868,6 +875,7 @@ async function main() {
     await p2.fill('#in-chain', '31337');
     await p2.getByRole('button', { name: 'Connect and save' }).click();
     await p2.waitForSelector('table.bonds tbody tr', { timeout: 25000 });
+    await p2.evaluate(() => { document.getElementById('settings-panel').open = true; }); // folded after the connect
     check(/Browser storage is unavailable or blocked/.test((await p2.locator('#form-errors').innerText()).replace(/\s+/g, ' ')), 'blocked localStorage: says the settings are kept for this tab only', await p2.locator('#form-errors').innerText());
     check(errors2.length === 0, 'blocked localStorage: no page errors while connecting', errors2.join('|'));
     await ctx2.close();

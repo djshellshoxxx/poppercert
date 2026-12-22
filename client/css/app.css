@@ -144,9 +144,17 @@ footer { margin-top: 2rem; font-size: .85rem; }
 .claimant-actions, .claimant-section { border-top: 1px solid var(--line); padding-top: .5rem; margin-top: 1rem; }
 .claimant-cmd-item { margin-top: .75rem; }
 .claimant-cmd-title { font-weight: 600; }
+.sum-title { font-weight: 600; }
+.sum-brief { display: block; margin-top: .15rem; font-weight: 400; overflow-wrap: anywhere; }
+.sum-brief:empty { display: none; }
+.sum-brief .chip { white-space: normal; }
+#settings-panel > summary { display: list-item; }
+.conn-details { background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 0 .75rem; margin: .6rem 0; }
+.conn-details > dl.inuse { border: 0; padding: 0 0 .5rem; background: transparent; }
 .section-nav { display: flex; flex-wrap: wrap; gap: .35rem .6rem; align-items: center; margin: .5rem 0; }
 
-@media (max-width: 640px) {
+/* "Compact" = phones in portrait AND in landscape (coarse pointer, up to 932px). Keep this query identical to COMPACT_QUERY in js/layout.js. */
+@media (max-width: 640px), (pointer: coarse) and (max-width: 932px) {
   body { padding: .65rem; overflow-wrap: anywhere; } /* long unbroken strings (hex, formulas, URLs) wrap instead of widening the page */
   .kv { grid-template-columns: minmax(0, 1fr); gap: .15rem; } /* 1fr alone would grow to a long unbreakable child */
   .kv .chip, .banner .chip { white-space: normal; }
@@ -183,7 +191,7 @@ footer { margin-top: 2rem; font-size: .85rem; }
 .tl-chip-done { background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-line); }
 .tl-chip-active { background: var(--bg); color: var(--info-fg); border-color: var(--info-line); }
 
-@media (max-width: 640px) {
+@media (max-width: 640px), (pointer: coarse) and (max-width: 932px) {
   .tl-step { padding: .4rem .55rem .5rem; }
   .tl-notes { padding-left: .9rem; }
 }

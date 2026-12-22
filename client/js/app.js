@@ -16,6 +16,7 @@ import { formatTimestamp, formatDuration, formatNative, formatPercent, rawUnits,
 import { BPS } from './metrics.js';
 import { redactRpcUrl } from './display.js';
 import { renderList, renderListSkeleton, renderDetail, renderHunt, renderClaimant, decorate, PAGE_SIZE } from './views.js';
+import { isCompact, settingsOpen, detailsOpen, settingsBrief } from './layout.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -40,6 +41,9 @@ const state = {
   connSeq: 0, // bumped by every (re)connect: invalidates everything in flight
   renderSeq: 0, // bumped at the top of every renderRoute (hashchange included): only the newest render may touch the page
 };
+
+/** The user's own open/close choices (undefined = no choice: layout.js decides). Reset on every (re)connect. */
+const ui = { settingsOverride: undefined, detailsOverride: undefined };
 
 /* ------------------------------------------------------------------ settings form */
 
@@ -134,6 +138,9 @@ async function startConnect(settings, source) {
   state.sources = null;
   state.info = null;
   state.regAssess = null;
+  ui.settingsOverride = undefined;
+  ui.detailsOverride = undefined;
+  setChildren($('settings-brief')); // no stale verdict chip while connecting
   const urlBanner = urlErrorsBanner();
   setChildren($('status'), urlBanner, el('p', { role: 'status', text: 'Connecting to ' + redactRpcUrl(settings.rpc) + (settings.rpc2 ? ' and ' + redactRpcUrl(settings.rpc2) : '') + ' ...' }));
   setChildren($('main'));
@@ -151,7 +158,35 @@ async function startConnect(settings, source) {
   } catch (e) {
     if (conn !== state.connSeq) return;
     setChildren($('status'), urlErrorsBanner(), el('div', { class: 'banner banner-red', role: 'alert' }, el('strong', { text: 'Could not connect: ' }), describeFailure(e)));
+    applySettingsPanel(); // not connected: the form must be open
   }
+}
+
+/**
+ * Fold the settings form once a connection succeeded and the data is shown; keep it open when not connected, when the
+ * connection failed and when it is blocked (chain mismatch, endpoints disagree). The decision is layout.js settingsOpen;
+ * this only applies it. The verdict and the banners live in #status, OUTSIDE this panel, so folding never hides them.
+ */
+function applySettingsPanel() {
+  const panel = $('settings-panel');
+  const connected = !!(state.sources && state.info);
+  const open = settingsOpen({ connected, blocked: connected && !!blocked(), override: ui.settingsOverride });
+  if (panel.open === open) return;
+  const hadFocus = panel.contains(document.activeElement);
+  panel.open = open;
+  if (!open && hadFocus) panel.querySelector('summary').focus(); // focus was on a control that just left the page
+}
+
+/** The line that stays visible while the form is folded: verdict chip, RPC origins, chain, "from link, not yet saved". */
+function renderSettingsBrief(verdict) {
+  const { settings, info, source } = state;
+  const b = settingsBrief({ verdictLevel: verdict.level, rpcs: [settings.rpc, settings.rpc2], chainId: settings.chainId, reportedChainId: info.chainId, source });
+  setChildren($('settings-brief'),
+    chip(b.chipText, b.chipKind), ' ',
+    el('span', { class: 'mono wrap', text: b.hosts.join(' + ') }), ' ',
+    el('span', { text: b.chain }),
+    b.unsaved ? [' ', chip(b.unsaved, 'amber')] : '',
+  );
 }
 
 function chainMismatch() {
@@ -243,6 +278,12 @@ function renderStatus() {
   const headline = verdict.level === 'green'
     ? '2 independent RPC endpoints, saved by you or allow-listed, agree on headers, registry code and registry constants (bond data is checked per bond when opened); the registry is pinned and recognised; the data is fresh'
     : verdict.headline; // the first RED reason when red (never an amber one listed above it), else the first reason
+  // The long list is folded on a compact screen (the verdict, the banners and the settings line above carry what matters);
+  // the user's own toggle is remembered across the re-draws this panel gets (every route change, every verdict change).
+  const detailsPanel = el('details', { class: 'conn-details', open: detailsOpen({ compact: isCompact(), override: ui.detailsOverride }) },
+    el('summary', { text: 'Connection details: RPCs, registry, block, sources', on: { click: () => { ui.detailsOverride = !detailsPanel.open; } } }),
+    inUse,
+  );
   const paramRows = [];
   const addParam = (k, val) => {
     if (val !== null && val !== undefined) paramRows.push(kv(k, val));
@@ -263,10 +304,12 @@ function renderStatus() {
     : null;
   setChildren($('status'),
     el('p', { class: 'verdict verdict-' + verdict.level, role: 'status' }, chip('CONNECTION: ' + verdict.level.toUpperCase(), verdict.level === 'green' ? 'ok' : verdict.level === 'red' ? 'red' : 'amber'), ' ' + headline),
-    inUse,
+    detailsPanel,
     paramsPanel,
     ...banners(flags),
   );
+  renderSettingsBrief(verdict);
+  applySettingsPanel();
 }
 
 /**
@@ -400,6 +443,7 @@ function navLink(text, href) {
 async function main() {
   const { form, inputs, notes } = buildForm();
   setChildren($('settings-host'), form);
+  $('settings-panel').querySelector('summary').addEventListener('click', () => { ui.settingsOverride = !$('settings-panel').open; });
   $('refresh').addEventListener('click', () => state.settings && startConnect(state.settings, state.source));
   window.addEventListener('hashchange', () => renderRoute());
 
