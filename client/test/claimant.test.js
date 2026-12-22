@@ -105,6 +105,18 @@ test('validateCreateBondInput: metadata refs that the printed `cast` tuple liter
   }
 });
 
+test('buildCreateBondCommands: an empty (optional) metadata ref is printed as an empty string literal, never as an empty tuple slot', () => {
+  const parsed = validateCreateBondInput({
+    vault: VAULT, verifier: VERIFIER, claimParams: '0x', specHash: SPEC_HASH, metadataRef: '',
+    unbondingDays: '14', trancheBps: '0', commitDepositWei: '5000000000000000', assets: '1',
+  });
+  assert.equal(parsed.ok, true);
+  const { createCmd } = buildCreateBondCommands({ registry: REG, validated: parsed.value });
+  // `cast` cannot parse `a,,b` ("parser error") after the approve was already sent; an empty string must be spelled `""`.
+  assert.ok(!/,,/.test(createCmd), 'no empty tuple slot');
+  assert.ok(createCmd.includes(`${SPEC_HASH},"",1209600,`), 'the empty string is spelled "" in the string slot');
+});
+
 test('buildCreateBondCommands and buildPullWithdrawCommands use safe placeholders and no private keys', () => {
   const parsed = validateCreateBondInput({
     vault: VAULT,

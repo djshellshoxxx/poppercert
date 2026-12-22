@@ -236,8 +236,10 @@ export function buildCreateBondCommands({ registry, validated }) {
   const reg = regParsed.checksum;
   const v = validated;
   const rpcFlags = ` --rpc-url ${PLACEHOLDER_RPC} --account <keystore>`;
+  // An empty slot (`,,`) is a cast parser error that only shows after the approve was sent: spell the empty string out.
+  const metadataSlot = v.metadataRef === '' ? '""' : v.metadataRef;
   const tuple =
-    `(${v.vault},${v.verifier},${v.claimParams},${v.specHash},${v.metadataRef},` +
+    `(${v.vault},${v.verifier},${v.claimParams},${v.specHash},${metadataSlot},` +
     `${v.unbondingPeriod},${v.trancheBps},${v.commitDepositWei},${v.assets},${v.minSharesOut})`;
   const approveCmd =
     `# 1. Read vault.asset() and approve exact collateral amount\n` +

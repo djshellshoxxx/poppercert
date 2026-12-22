@@ -317,6 +317,36 @@ test('popper-cli live E2E: every printed claimant and hunter command works on a 
       }
     });
 
+    await t.test('hunter resolve refund path: a commit landing after unbondReadyAt adds no holdback, and once settle closes the bond inside its window the deposit is refunded', async () => {
+      mustSucceed(ok([
+        'claimant', 'create', ...NET, '--vault', seed.vaultA, '--verifier', seed.honestVerifier,
+        '--spec-hash', keccak256Hex(utf8ToBytes('refund spec')), '--claim-params', claimParams,
+        '--unbonding-days', '14', '--commit-deposit-wei', DEPOSIT, '--assets', String(100n * ONE),
+      ]), PK_CLAIMANT);
+      const id = Number(bondCount());
+      mustSucceed(ok(['claimant', 'unbond', ...NET, '--bond', String(id)]), PK_CLAIMANT);
+      const ready = BigInt(status(id).unbondReadyAt);
+      const latest = BigInt((await rpc(url, 'eth_getBlockByNumber', ['latest', false])).timestamp);
+      await warp(Number(ready - latest) + 5); // the next block is now strictly after unbondReadyAt
+
+      const junk = join(workDir, 'refund-junk.bin');
+      writeFileSync(junk, 'a proof that never gets revealed');
+      const refundBackup = join(workDir, 'refund-backup.json');
+      mustSucceed(ok(['hunter', 'commit', ...NET, '--bond', String(id), '--hunter', seed.hunter, '--proof-file', junk, '--out', refundBackup]), PK_HUNTER);
+      assert.equal(status(id).holdUntil, '0', 'a commit at or after unbondReadyAt does not extend holdUntil');
+      refused(['hunter', 'resolve', '--backup', refundBackup, '--rpc', url, '--chain', '31337']); // bond still open, window live
+      mustRevert(ok(['hunter', 'resolve', '--backup', refundBackup, '--rpc', url, '--chain', '31337', '--force']), PK_KEEPER);
+
+      mustSucceed(ok(['claimant', 'settle', ...NET, '--bond', String(id)]), PK_KEEPER); // closes the bond inside the hunter's window
+      const before = ethCredit(seed.hunter);
+      const burn = ethCredit(BURN);
+      mustSucceed(ok(['hunter', 'resolve', '--backup', refundBackup, '--rpc', url, '--chain', '31337']), PK_KEEPER);
+      assert.equal(ethCredit(seed.hunter), before + BigInt(DEPOSIT), 'the deposit is refunded to the hunter');
+      assert.equal(ethCredit(BURN), burn, 'nothing is burned on a refund');
+      mustSucceed(ok(['claimant', 'withdraw-eth', ...NET, '--to', seed.hunter, '--amount', 'all', '--from', seed.hunter]), PK_HUNTER);
+      assert.equal(ethCredit(seed.hunter), 0n);
+    });
+
     /* ------------------------------------------------------------ keeper scanner */
 
     await t.test('keeper: every due action runs verbatim, skim predictions match the real YieldSkimmed event (uncapped and rate-capped), and a rescan converges', async () => {
