@@ -10,14 +10,14 @@ import { isHexN } from './bytes.js';
 import { parseBondId, formatDuration, formatTimestamp, formatNative, rawUnits } from './format.js';
 import { parseCommitLookupInput, classifyCommitStatus } from './commit.js';
 import { stateName } from './metrics.js';
-import { PLACEHOLDER_RPC } from './claimant.js';
+import { PLACEHOLDER_RPC, GAS_REVEAL } from './claimant.js';
 
 /**
  * Gas limit printed with the reveal command. The registry needs about 315,000 gas left at the verifier call (300k * 64/63 +
  * 10k) and a verifier that burns its whole 300,000 cap needs about 465,000 in total, so 500,000 (review 2 C2). Every text
  * and command built from it uses this one constant, so a panel can never disagree with the printed command.
  */
-export const REVEAL_GAS = 500000;
+export const REVEAL_GAS = GAS_REVEAL;
 
 /** Chip level for each classification. */
 export const COMMIT_STATUS_LEVEL = Object.freeze({

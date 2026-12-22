@@ -9,6 +9,8 @@ export const GAS_CREATE_OR_VAULT = 3_000_000;
 export const GAS_UNBOND = 500_000;
 export const GAS_WITHDRAW_SHARES = 1_000_000;
 export const GAS_WITHDRAW_ETH = 300_000;
+/** Reveal + falsify: ~315k left at the verifier call (300k * 64/63 + 10k) and ~465k total when the verifier burns its cap (review 2 C2). */
+export const GAS_REVEAL = 500_000;
 export const MIN_UNBONDING_DAYS = 14n;
 export const SECONDS_PER_DAY = 86_400n;
 export const PLACEHOLDER_RPC = 'https://rpc.example.org';

@@ -10,6 +10,7 @@ import {
   GAS_UNBOND,
   GAS_WITHDRAW_SHARES,
   GAS_WITHDRAW_ETH,
+  GAS_REVEAL,
   PLACEHOLDER_RPC,
   buildCreateBondCommands,
   validateCreateBondInput,
@@ -22,13 +23,11 @@ export {
   GAS_UNBOND,
   GAS_WITHDRAW_SHARES,
   GAS_WITHDRAW_ETH,
+  GAS_REVEAL,
   PLACEHOLDER_RPC,
   buildCreateBondCommands,
   validateCreateBondInput,
 };
-
-/** NOTES.md: the reveal floor check needs ~315k left at the verifier call and a verifier burning its 300k cap needs ~465k total. */
-export const GAS_REVEAL = 500_000;
 
 /** Contract constants mirrored for input validation only (src/PopperRegistry.sol MIN_/MAX_UNBONDING, MAX_AMOUNT). */
 export const MAX_UNBONDING_SECONDS = 365n * 86_400n;
