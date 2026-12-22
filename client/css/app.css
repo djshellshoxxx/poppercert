@@ -91,6 +91,7 @@ dl.inuse, dl.summary { margin: 0; padding: .5rem .75rem; background: var(--panel
 .kv { display: grid; grid-template-columns: minmax(9rem, 14rem) minmax(0, 1fr); gap: .5rem; padding: .2rem 0; border-bottom: 1px dotted var(--line); }
 .kv:last-child { border-bottom: 0; }
 .kv dt { font-weight: 600; }
+.kv dt, .kv dd { min-width: 0; overflow-wrap: anywhere; }
 .kv dd { margin: 0; }
 
 .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 4px; }
@@ -143,11 +144,21 @@ footer { margin-top: 2rem; font-size: .85rem; }
 .claimant-actions, .claimant-section { border-top: 1px solid var(--line); padding-top: .5rem; margin-top: 1rem; }
 .claimant-cmd-item { margin-top: .75rem; }
 .claimant-cmd-title { font-weight: 600; }
+.sum-title { font-weight: 600; }
+.sum-brief { display: block; margin-top: .15rem; font-weight: 400; overflow-wrap: anywhere; }
+.sum-brief:empty { display: none; }
+.sum-brief .chip { white-space: normal; }
+#settings-panel > summary { display: list-item; }
+.conn-details { background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 0 .75rem; margin: .6rem 0; }
+.conn-details > dl.inuse { border: 0; padding: 0 0 .5rem; background: transparent; }
 .section-nav { display: flex; flex-wrap: wrap; gap: .35rem .6rem; align-items: center; margin: .5rem 0; }
 
-@media (max-width: 640px) {
-  body { padding: .65rem; }
-  .kv { grid-template-columns: 1fr; gap: .15rem; }
+/* "Compact" = phones in portrait AND in landscape (coarse pointer, up to 932px). Keep this query identical to COMPACT_QUERY in js/layout.js. */
+@media (max-width: 640px), (pointer: coarse) and (max-width: 932px) {
+  body { padding: .65rem; overflow-wrap: anywhere; } /* long unbroken strings (hex, formulas, URLs) wrap instead of widening the page */
+  .kv { grid-template-columns: minmax(0, 1fr); gap: .15rem; } /* 1fr alone would grow to a long unbreakable child */
+  .kv .chip, .banner .chip { white-space: normal; }
+  .wrap { word-break: normal; } /* wrap at spaces, not mid-word (break-all splits "chang/ed"); a token too long for a line still breaks via overflow-wrap */
   table.fields th, .claim table.fields th { width: auto; }
   .list-controls { flex-direction: column; align-items: stretch; }
   .list-ctrl, .list-ctrl-grow { min-width: 0; width: 100%; }
@@ -158,6 +169,10 @@ footer { margin-top: 2rem; font-size: .85rem; }
   .actions { flex-direction: column; align-items: stretch; }
   .actions > * { width: 100%; }
   .field { max-width: 100%; }
+  button { min-width: 2.75rem; }
+  .pager a, .table-wrap tbody th a { display: inline-flex; align-items: center; min-height: 2.75rem; min-width: 2.75rem; }
+  /* keep the bond id in view while the wide list table scrolls sideways */
+  .table-wrap thead th:first-child, .table-wrap tbody th[scope="row"] { position: sticky; left: 0; z-index: 1; background: var(--panel); box-shadow: 1px 0 0 var(--line); }
 }
 
 /* bond lifecycle / challenge timeline (views-timeline.js) */
@@ -176,7 +191,7 @@ footer { margin-top: 2rem; font-size: .85rem; }
 .tl-chip-done { background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-line); }
 .tl-chip-active { background: var(--bg); color: var(--info-fg); border-color: var(--info-line); }
 
-@media (max-width: 640px) {
+@media (max-width: 640px), (pointer: coarse) and (max-width: 932px) {
   .tl-step { padding: .4rem .55rem .5rem; }
   .tl-notes { padding-left: .9rem; }
 }
