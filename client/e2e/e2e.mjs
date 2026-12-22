@@ -1179,6 +1179,10 @@ async function main() {
     const frameText = async () => norm(await fr.locator('body').innerText());
     t = await frameText();
     check(/running inside a frame/.test(t) && /Saving settings is disabled/.test(t), 'DCO-7: a framed page shows the FRAMED warning and says saving is disabled', t.slice(0, 200));
+    // the link auto-connects inside the frame and the settings fold once that connect finishes (layout.js): let it finish, THEN open
+    // the form, or the late fold would close it again under us
+    await fr.waitForSelector('table.bonds tbody tr', { timeout: 25000 });
+    await fr.evaluate(() => { document.getElementById('settings-panel').open = true; });
     check(/Connect \(not saved: this page is framed\)/.test(norm(await fr.locator('#settings button[type=submit]').innerText())), 'DCO-7: the submit button says "not saved: this page is framed"');
     await fr.locator('#settings button[type=submit]').click();
     await fr.waitForSelector('table.bonds tbody tr', { timeout: 25000 });
