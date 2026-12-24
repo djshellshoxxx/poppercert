@@ -23,6 +23,7 @@ import { createServer as createNetServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isMain } from './lib/is-main.mjs';
 import { hexToBytes } from '../client/js/bytes.js';
 import { commitHashLocal, proofDigestOf } from '../client/js/commit.js';
 import { revealGasLimit } from '../client/js/claimant.js';
@@ -432,7 +433,7 @@ export async function rehearse({ host = '127.0.0.1', log = () => {} } = {}) {
       set(`${name} address & cast codehash`, `${verifier[name]} / ${h}`);
     }
     runbookNotes.push('Signing here uses anvil unlocked accounts (--unlocked --sender/--from) where the runbook uses --account or --ledger.',
-      'forge script is run with --slow here: without it, concurrent submission to anvil intermittently left a transaction queued and forge waiting. This is an anvil observation only.');
+      'forge script is run with --slow, as in the runbook: without it, forge 1.5.1 on anvil recorded transaction hashes under the wrong contract in run-latest.json, and sometimes left a transaction queued.');
     step('Step 2: wrong-chain guard refused, dry run sent nothing, Deploy.s.sol broadcast; verifier codehashes match client/tiers.json');
 
     /* Step 3: strict verification */
@@ -672,6 +673,6 @@ export async function main(argv) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   main(process.argv.slice(2)).then((code) => void (process.exitCode = code));
 }

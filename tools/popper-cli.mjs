@@ -16,6 +16,7 @@ import { readFileSync, writeFileSync, chmodSync, statSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isMain } from './lib/is-main.mjs';
 import { RpcClient, RpcError, validateRpcUrl } from '../client/js/rpc.js';
 import { RegistryReader, describeFailure, uncheckedReads, verifierCodeProblem } from '../client/js/registry.js';
 import { Sources, SourceDisagreement, hostKey } from '../client/js/sources.js';
@@ -1275,7 +1276,7 @@ export async function main(argv, io = {}) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   main(process.argv.slice(2)).then(
     (code) => void (process.exitCode = code),
     (e) => {

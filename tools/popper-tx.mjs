@@ -9,8 +9,7 @@
 // too few confirmations, or not confirmed by both endpoints), 4 = final and failed. Licence: MIT.
 
 import { readFileSync, writeFileSync, chmodSync, openSync, fstatSync, readSync, closeSync, constants } from 'node:fs';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { isMain } from './lib/is-main.mjs';
 import { parseArgs } from 'node:util';
 import { RpcClient, RpcError, validateRpcUrl } from '../client/js/rpc.js';
 import { hostKey } from '../client/js/sources.js';
@@ -290,6 +289,6 @@ export async function main(argv, io = {}) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
 }

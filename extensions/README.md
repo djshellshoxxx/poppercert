@@ -17,7 +17,7 @@ These contracts are unaudited.
 
 - [`script/DeployExtensions.s.sol`](../script/DeployExtensions.s.sol) deploys `RegistrySolvencyFalsifier`,
   `PopperTrustGate` (`DEPLOY_TRUST_GATE=1`) and, with `--sig "runHuntPool()"`, one `HuntPool`. It does not cover
-  `CoUnderwritingPool`. Run it with `FOUNDRY_PROFILE=extensions`, without `--broadcast` first.
+  `CoUnderwritingPool`. Run it with `FOUNDRY_PROFILE=extensions`, without `--broadcast --slow` first.
 - [`script/DeployTestVault.s.sol`](../script/DeployTestVault.s.sol) deploys a worthless token and vault for testnet
   rehearsals (chain IDs 31337 and 84532 only).
 - [`tools/popper-pools.mjs`](../tools/popper-pools.mjs) reads pool and gate state and prints `cast` commands for

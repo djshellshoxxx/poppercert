@@ -75,11 +75,40 @@ Each run deploys a new token and vault. Run it twice: record the first pair as `
 target the same addresses and fail.
 
 ```bash
-# Dry run; after authorization run the same command twice with --broadcast
+# Dry run; after authorization run the same command twice with --broadcast --slow
 env -u DEPLOY_SALT forge script script/DeployTestVault.s.sol:DeployTestVault \
   --rpc-url "$RPC_URL" \
   --account "$DEPLOYER_ACCOUNT" \
   -vvv
+```
+
+Every broadcast in this runbook uses `--slow`: without it `forge` v1.5.1 can write a transaction hash next to the wrong
+contract of the same run in `run-latest.json`. Confirm the recorded hashes on chain all the same before one goes into the
+evidence. Define this check once per shell and run it after **each** broadcast (the next run overwrites the record):
+
+```bash
+# check_run <script file>: for each recorded hash, did that transaction create the recorded address? Asks the second endpoint.
+check_run() (
+  run="broadcast/$1/84532/run-latest.json"; n=0; bad=0
+  while read -r hash want name; do
+    n=$((n + 1)); got=
+    read -r ok to created < <(cast receipt "$hash" --json --rpc-url "$RPC_URL_2" < /dev/null | jq -r '"\(.status) \(.to) \(.contractAddress)"')
+    if [ "$ok" = 0x1 ] && [ "$created" != null ]; then
+      got="$created"
+    elif [ "$ok" = 0x1 ] && [ "$to" = 0x4e59b44847b379578588920ca78fbf26c0b4956c ]; then
+      # CREATE2 mode: the receipt names no contract; the address follows from the salt and init code sent to the deployer
+      input="$(cast tx "$hash" input --rpc-url "$RPC_URL_2" < /dev/null)"
+      got="$(cast create2 --salt "0x${input:2:64}" --init-code-hash "$(cast keccak "0x${input:66}")" < /dev/null)"
+    fi
+    if [ -n "$got" ] && [ "$(echo "$got" | tr A-F a-f)" = "$(echo "$want" | tr A-F a-f)" ]; then echo "ok $name $want $hash"; else bad=1; echo "WRONG HASH $name $want $hash"; fi
+  done < <(jq -r '.transactions[] | select(.transactionType | startswith("CREATE")) | "\(.hash) \(.contractAddress) \(.contractName)"' "$run")
+  if [ "$n" -gt 0 ] && [ "$bad" = 0 ]; then echo "ALL $n HASHES CONFIRMED"; else echo "DO NOT RECORD THESE HASHES"; exit 1; fi
+)
+```
+
+```bash
+# after each of the two broadcasts
+check_run DeployTestVault.s.sol
 ```
 
 After the two broadcasts, export the addresses from the `WorthlessTestVault (TEST_VAULT)` line of each log:
@@ -169,8 +198,15 @@ forge script script/Deploy.s.sol:Deploy \
 forge script script/Deploy.s.sol:Deploy \
   --rpc-url "$RPC_URL" \
   --account "$DEPLOYER_ACCOUNT" \
-  --broadcast \
+  --broadcast --slow \
   -vvv
+```
+
+Record only hashes that `check_run` (defined under Test vaults above) reports as `ok`. For a `WRONG HASH` line, find the
+transaction that created that address in a block explorer and record its hash instead:
+
+```bash
+check_run Deploy.s.sol
 ```
 
 Record the deployed addresses from `broadcast/Deploy.s.sol/84532/run-latest.json` and export them for Steps 3–6:
@@ -358,11 +394,16 @@ would be paid in credits on the short ledger, which may be worth nothing. So the
 bond deposits `COLLATERAL_VAULT`.
 
 ```bash
-# Dry run; add --broadcast after authorization. Deploys RegistrySolvencyFalsifier (DEPLOY_TRUST_GATE unset).
+# Dry run; add --broadcast --slow after authorization. Deploys RegistrySolvencyFalsifier (DEPLOY_TRUST_GATE unset).
 FOUNDRY_PROFILE=extensions forge script script/DeployExtensions.s.sol:DeployExtensions \
   --rpc-url "$RPC_URL" \
   --account "$DEPLOYER_ACCOUNT" \
   -vvv
+```
+
+```bash
+# after the broadcast, as in Step 2c
+check_run DeployExtensions.s.sol
 ```
 
 ```bash

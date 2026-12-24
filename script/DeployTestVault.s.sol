@@ -201,7 +201,7 @@ contract WorthlessTestVault is WorthlessERC20 {
 /// @title DeployTestVault
 /// @notice Deploys the worthless test asset and vault for the testnet soak. Reverts on any chain but 31337 and 84532.
 /// @dev `forge script script/DeployTestVault.s.sol:DeployTestVault --rpc-url "$RPC_URL" --account "$DEPLOYER_ACCOUNT"`
-///      (dry run; add --broadcast to send). EXPECTED_CHAIN_ID and DEPLOY_SALT behave as in Deploy.s.sol.
+///      (dry run; add --broadcast --slow to send). EXPECTED_CHAIN_ID and DEPLOY_SALT behave as in Deploy.s.sol.
 ///      Author: Popper protocol contributors. Licence: MIT.
 contract DeployTestVault is Script {
     function run() external returns (WorthlessTestToken token, WorthlessTestVault vault) {

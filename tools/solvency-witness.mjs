@@ -18,8 +18,7 @@
 // Licence: MIT.
 
 import { writeFileSync, chmodSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { isMain } from './lib/is-main.mjs';
 import { RpcClient, RpcError, validateRpcUrl, parseQuantity } from '../client/js/rpc.js';
 import { REGISTRY_ABI } from '../client/js/registry-abi.js';
 import { encode, encodeCall, decodeOutputs, decode, topic0 } from '../client/js/abi.js';
@@ -841,6 +840,6 @@ export async function main(argv, io = {}) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   main(process.argv.slice(2)).then((code) => void (process.exitCode = code));
 }

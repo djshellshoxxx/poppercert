@@ -17,8 +17,7 @@
 
 import { closeSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { isMain } from './lib/is-main.mjs';
 import { UsageError, CliError, knownVerifier } from './popper-cli.mjs';
 import { readFlags, same, agreedChainId, agreedBlockHash } from './popper-cert.mjs';
 import { decodeOutputs, encodeCall } from '../client/js/abi.js';
@@ -419,6 +418,6 @@ export async function main(argv, io = {}) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   main(process.argv.slice(2)).then((code) => void (process.exitCode = code));
 }

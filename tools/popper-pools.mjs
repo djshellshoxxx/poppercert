@@ -16,7 +16,7 @@
 
 import { readFileSync, writeFileSync, chmodSync, statSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { resolve } from 'node:path';
+import { isMain } from './lib/is-main.mjs';
 import { fileURLToPath } from 'node:url';
 import { UsageError, CliError, enforce, isRereadable } from './popper-cli.mjs';
 import { judgeReveal, revealModeProblem, revealRiskHelp, REVEAL_NOT_CHECKED } from './lib/reveal-rule.mjs';
@@ -1631,7 +1631,7 @@ export async function main(argv, io = {}) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   main(process.argv.slice(2)).then(
     (code) => void (process.exitCode = code),
     (e) => {

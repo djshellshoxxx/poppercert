@@ -16,8 +16,7 @@
 // Licence: MIT.
 
 import { createReadStream, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { isMain } from './lib/is-main.mjs';
 import { RpcClient, RpcError, validateRpcUrl, parseQuantity } from '../client/js/rpc.js';
 import { describeFailure } from '../client/js/registry.js';
 import { hostKey } from '../client/js/sources.js';
@@ -434,6 +433,6 @@ export async function main(argv, io = {}) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   main(process.argv.slice(2)).then((code) => void (process.exitCode = code));
 }

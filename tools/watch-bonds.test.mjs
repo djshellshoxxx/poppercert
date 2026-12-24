@@ -407,6 +407,40 @@ test('parseArgs & validateConfig: rejects invalid flags/addresses/schemes, harde
   assert.match(errLines.join('\n'), /unknown argument/);
 });
 
+test('an unknown argument is named by its position and a short flag name at most, and an endpoint host is not printed', async () => {
+  const secret = 'k3y-PASTED-by-mistake';
+  const lower = 'abcdefghijklmnopqrstuvwxyz'; // passes for a flag name but for its length
+  for (const [argv, message] of [
+    [['--once', secret], 'unknown argument at position 2'],
+    [['--rpc', 'https://a.example', lower], 'unknown argument at position 3'],
+    [['-k'], 'unknown argument at position 1'],
+    [['-' + secret], 'unknown argument at position 1'],
+    [[''], 'unknown argument at position 1'],
+    [['--'], 'unknown argument at position 1'],
+    [['--' + secret], 'unknown argument at position 1'],
+    [['--' + lower], 'unknown argument at position 1'],
+    [['--' + lower + '=1'], 'unknown argument at position 1'],
+    [['--once', '--api-key=' + secret], 'unknown argument: --api-key (position 2)'],
+    [['--rpc=' + secret], 'unknown argument: --rpc (position 1)'],
+    [['--from-blok', '5'], 'unknown argument: --from-blok (position 1)'],
+    [['--https://a.example/' + secret], 'unknown argument at position 1'],
+    [['--rpc\u0000' + secret], 'unknown argument at position 1'],
+  ]) {
+    assert.throws(() => parseArgs(argv), (e) => e.message === message, `${JSON.stringify(argv)} must say: ${message}`);
+    const printed = [];
+    const io = { writeOut: (l) => printed.push(l), writeErr: (l) => printed.push(l) };
+    assert.equal(await main(argv, io), 2);
+    assert.equal(await main([...argv, '--json'], io), 2);
+    assert.ok(!printed.join('\n').includes(secret) && !printed.join('\n').includes(lower), printed.join('\n'));
+  }
+  // some providers put the key into the host name
+  const printed = [];
+  const io = { writeOut: (l) => printed.push(l), writeErr: (l) => printed.push(l) };
+  assert.equal(await main(['--rpc', 'https://s3cretkey.base.example/a', '--rpc2', 'https://S3cretKey.base.example/b', '--registry', REG_ADDR], io), 2);
+  assert.match(printed.join('\n'), /--rpc2 shares the same host as --rpc: two URLs on the same host are one source/);
+  assert.doesNotMatch(printed.join('\n'), /s3cretkey/i);
+});
+
 /* ------------------------------------------------------------------ 2. Event ABI parity, decoding & URI sanitization */
 
 test('WATCHED_EVENTS: exact ABI parity with compiled PopperRegistry Foundry artifact for all 7 lifecycle events', () => {

@@ -70,20 +70,27 @@ the browser can detect that, so the connection verdict is **amber "single source
    loaded: chain id, registry runtime code, `bondCount`, `COMMIT_MATURITY`, `REVEAL_WINDOW`, `FEE_SINK`,
    `MIN_COMMIT_DEPOSIT`, `MAX_COMMIT_DEPOSIT`, `SLASH_FEE_BPS`, `YIELD_FEE_BPS`, `MAX_TRANCHE_BPS` and the full
    bond-state hash of the **last bond** (if there is one).
-   Any difference is red. **Only an answer can be a lie**: a read that *failed* with a transport or RPC error on either
+   Any difference is red, with one exception that is explained in point 4: what contracts chosen by the creator of that
+   bond answer. **Only an answer can be a lie**: a read that *failed* with a transport or RPC error on either
    endpoint (timeout, HTTP error, malformed envelope, a node-side error such as "rate limited" or "header not found";
    everything except an EVM revert) says nothing about the chain, so that value is amber "could not cross-check ...
    retry", never red. This covers the registry code fetch, each registry constant, and every read of the last bond (the
    bond struct, `survivalCapitalSeconds`, `slashableAssets`, `isChallenged`, the verifier and vault code fetches, the
-   vault's `asset()` and the token's `decimals()` / `symbol()`). An answer that differs is still red, a revert on one
+   vault's `asset()` and the token's `decimals()` / `symbol()`). When both endpoints fail to read nothing but the token,
+   because its contract returns too much data, runs out of gas or does not answer in time, the status line says so and
+   the verdict is not lowered: that is a fact about that bond. An answer that differs is still red, a revert on one
    endpoint against a value on the other included, and a part that could not be read never hides a difference in a part
    that was compared. The status line says what was compared: "headers, registry code and registry constants agree, and
    so does the last bond (#N); bond data is checked per bond when opened" (the last bond is not claimed when part of it
    could not be read). Per bond, when you open it, the two bond-state hashes must still be identical (point 4);
 4. every other bond is fetched from both when it is opened and compared by a keccak "bond-state hash" over all
-   decoded fields, vault values, code hashes and token info; any difference is red `SOURCES DISAGREE` and **nothing
-   from either endpoint is shown**. The comparison is per part (bond struct, survival capital, slashable assets,
-   challenged flag, verifier code, vault code, token info, claim check). A part that **differs** is red; a part one
+   decoded fields, vault values, code hashes and token info; a difference in anything the registry itself answers, or in
+   code, is red `SOURCES DISAGREE` and **nothing from either endpoint is shown**. The creator of a bond chooses its vault
+   and token, and such a contract can answer two honest endpoints differently (by the base fee a node shows in an
+   `eth_call`, for one), so a difference in the live vault value or in the token info is kept to that bond: neither value
+   is shown, the bond carries a red `ENDPOINTS_DIFFER` flag, and other bonds are not affected; if it is the last bond, the
+   connection is amber and names it. Token reads carry the same explicit gas on both endpoints. The comparison is per part (bond struct, survival capital, slashable assets,
+   challenged flag, verifier code, vault code, token info, claim check). A part that **differs** is red as above; a part one
    endpoint merely **failed to read** (timeout, HTTP error, node-side error, anything except an EVM revert) is amber
    `NOT CROSS-CHECKED` with the parts named, is **not cached**, and is read again the next time the bond (or the list
    page) is loaded. A transient failure can never turn a real disagreement green: parts that were read on both

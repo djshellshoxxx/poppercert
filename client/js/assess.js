@@ -48,6 +48,8 @@ export const FLAGS = deepFreeze({
   // activity
   CHALLENGED: { level: 'info', badge: 'CHALLENGED' },
   UNBONDING_SOON: { level: 'amber', badge: 'UNBONDING SOON' },
+  // both RPC endpoints answered a part of this bond that a contract of its creator answers, and differently (sources.js `disputed`)
+  ENDPOINTS_DIFFER: { level: 'red', badge: 'RPC ENDPOINTS DIFFER ABOUT THIS BOND' },
   // the two RPC endpoints could not be compared on every part of this bond (a read failed on one of them: not a lie, so amber)
   PARTIAL_CROSS_CHECK: { level: 'amber', badge: 'NOT FULLY CROSS-CHECKED' },
 });
@@ -162,7 +164,11 @@ export function assessBond(tiers, chainId, view, opts = {}) {
   }
 
   const open = bond.state === STATE.ACTIVE || bond.state === STATE.UNBONDING;
-  if (open && !metrics.liveKnown) flags.push(flag('VAULT_VIEW_FAILED', 'VAULT VALUE UNAVAILABLE - the vault reverted on convertToAssets; slashable value unknown'));
+  const disputed = view.disputed ?? [];
+  if (open && !metrics.liveKnown) {
+    const why = disputed.includes('slashable') ? 'the two RPC endpoints report different values' : 'the vault reverted on convertToAssets';
+    flags.push(flag('VAULT_VIEW_FAILED', `VAULT VALUE UNAVAILABLE - ${why}; slashable value unknown`));
+  }
   if (metrics.drawdownBps !== null) {
     const pct = formatRatio(metrics.drawdownBps, 100n, 2) + '%';
     flags.push(flag('DRAWDOWN', `DRAWDOWN: live slashable value is ${pct} below nominal principal`, drawdownLevel(metrics.drawdownBps)));
@@ -182,8 +188,12 @@ export function assessBond(tiers, chainId, view, opts = {}) {
   }
   if (view.tokenProblem) flags.push(flag('TOKEN_METADATA', view.tokenProblem));
   // Parts that a second endpoint could not read (transport / RPC error) were NOT compared: amber, never green, retried on the next load.
-  if (Array.isArray(view.unchecked) && view.unchecked.length) {
-    flags.push(flag('PARTIAL_CROSS_CHECK', `NOT FULLY CROSS-CHECKED: ${view.unchecked.join(', ')} of this bond could not be read from one of the two RPC endpoints (network or RPC error), so ${view.unchecked.length > 1 ? 'they were' : 'it was'} not compared; open the bond again to retry`));
+  if (disputed.length) {
+    flags.push(flag('ENDPOINTS_DIFFER', `THE TWO RPC ENDPOINTS DIFFER ABOUT THIS BOND: ${disputed.join(', ')} not shown. Contracts that the creator of this bond chose answer it and can answer each node differently, or one endpoint is wrong or lying. Do not rely on this bond.`));
+  }
+  const unread = (view.unchecked ?? []).filter((k) => !disputed.includes(k));
+  if (unread.length) {
+    flags.push(flag('PARTIAL_CROSS_CHECK', `NOT FULLY CROSS-CHECKED: ${unread.join(', ')} of this bond could not be read from one of the two RPC endpoints (network or RPC error), so ${unread.length > 1 ? 'they were' : 'it was'} not compared; open the bond again to retry`));
   }
 
   return { verifier, vault, flags };

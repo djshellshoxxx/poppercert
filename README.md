@@ -132,7 +132,7 @@ export MIN_COMMIT_DEPOSIT=...    # wei, per chain
 export MAX_COMMIT_DEPOSIT=...    # wei, per chain
 export EXPECTED_CHAIN_ID=...     # optional guard: reverts if RPC chain id mismatches
 forge script script/Deploy.s.sol --rpc-url "$RPC_URL"                         # simulation only
-forge script script/Deploy.s.sol --rpc-url "$RPC_URL" --account <keystore> --broadcast   # real
+forge script script/Deploy.s.sol --rpc-url "$RPC_URL" --account <keystore> --broadcast --slow   # real
 ```
 
 After `--broadcast`, verify the deployed bytecode, immutables, constants, zero proxy/delegation slots, and absence of

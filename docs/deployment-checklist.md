@@ -138,6 +138,11 @@ Run target-specific checks in an environment that executes with the target chain
 
 - [ ] Dry run first (no `--broadcast`) with `EXPECTED_CHAIN_ID` set. Require explicit signing and broadcast
   authorization before using a keystore or hardware wallet. Never put a private key in the environment.
+- [ ] **Broadcast with `--broadcast --slow`**: without `--slow`, `forge script` v1.5.1 can write a transaction hash next to the
+  wrong contract of the same run in `run-latest.json`. Before a hash goes into the evidence, check it on chain: the
+  `contractAddress` in its receipt equals the recorded address (`check_run` in the
+  [runbook](base-sepolia-runbook.md#test-vaults-after-step-1-before-the-vault-probe-in-step-4-broadcast-only-after-authorization)
+  does this, for CREATE2 as well, where the receipt names no contract).
 - [ ] **Verify deployed bytecode and immutability.** Run `node tools/verify-deployment.mjs --rpc "$RPC_URL" --rpc2
   "$RPC_URL_2" --registry "$REG" --chain "$EXPECTED_CHAIN_ID" --fee-sink "$FEE_SINK" --min-deposit
   "$MIN_COMMIT_DEPOSIT" --max-deposit "$MAX_COMMIT_DEPOSIT" --verifiers ... --strict` and cross-check

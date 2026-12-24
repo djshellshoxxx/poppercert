@@ -17,8 +17,7 @@
 // Exit codes: 0 = clean pass / clean shutdown, 1 = runtime / RPC / disagreement error, 2 = CLI usage error.
 // Licence: MIT.
 
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { isMain } from './lib/is-main.mjs';
 import { RpcClient, RpcError, validateRpcUrl, parseQuantity } from '../client/js/rpc.js';
 import { REGISTRY_ABI } from '../client/js/registry-abi.js';
 import { encodeCall, decodeOutputs, decode, topic0, AbiError } from '../client/js/abi.js';
@@ -243,14 +242,13 @@ function sanitizeErrorMessage(err, maxLen = 240) {
   return sanitizeUntrustedString(raw, maxLen).value;
 }
 
-function redactUnknownToken(token) {
-  const s = typeof token === 'string' ? token : String(token ?? '');
-  const eq = s.indexOf('=');
-  const head = eq >= 0 ? s.slice(0, eq) : s;
-  if (head.includes('://')) {
-    return '<redacted-url>';
-  }
-  return sanitizeUntrustedString(head, 80).value;
+/**
+ * What an error may say about an argument the parser does not know. It can be a pasted secret, so its text is never repeated: only its
+ * position and, for a flag, a short lower-case name (the part before "=").
+ */
+function redactUnknownToken(token, position) {
+  const name = /^--([a-z][a-z-]{0,19})(?:=|$)/.exec(String(token ?? ''));
+  return name ? `: --${name[1]} (position ${position})` : ` at position ${position}`;
 }
 
 function parseDecimalNonNegInt(raw, label, { min = 0n, max = MAX_UINT64, allowHex = false } = {}) {
@@ -270,7 +268,7 @@ function parseDecimalNonNegInt(raw, label, { min = 0n, max = MAX_UINT64, allowHe
  * Parse CLI arguments strictly:
  *  - trims all flag values and rejects empty values;
  *  - rejects unknown flags, positional arguments, missing values, and duplicate flags;
- *  - strips `=...` values from unknown-argument error messages so `--rpc=https://.../SECRET` never leaks.
+ *  - an error about an unknown argument never repeats it (redactUnknownToken), so `--rpc=https://.../SECRET` never leaks.
  */
 export function parseArgs(argv) {
   const valueFlags = new Set([
@@ -301,7 +299,7 @@ export function parseArgs(argv) {
       continue;
     }
     if (!token.startsWith('--')) {
-      throw new Error(`unknown argument: ${redactUnknownToken(token)}`);
+      throw new Error(`unknown argument${redactUnknownToken(token, i + 1)}`);
     }
     const key = token.slice(2);
     if (boolFlags.has(key)) {
@@ -311,7 +309,7 @@ export function parseArgs(argv) {
       continue;
     }
     if (!valueFlags.has(key)) {
-      throw new Error(`unknown argument: ${redactUnknownToken(token)}`);
+      throw new Error(`unknown argument${redactUnknownToken(token, i + 1)}`);
     }
     if (seen.has(key)) {
       throw new Error(`duplicate flag: --${key}`);
@@ -363,9 +361,8 @@ export function validateConfig(raw) {
     const rpc2 = validateRpcUrl(rpc2Raw).toString();
     const host2 = normalizedHostKey(rpc2);
     if (rpc2 === rpc1 || host2 === rpcHosts[0]) {
-      throw new Error(
-        `--rpc2 shares the same host as --rpc (${host2}): two URLs on the same host are one source, not two independent endpoints`,
-      );
+      // the host is not named: some providers put the key into it
+      throw new Error('--rpc2 shares the same host as --rpc: two URLs on the same host are one source, not two independent endpoints');
     }
     rpcs.push(rpc2);
     rpcHosts.push(host2);
@@ -2395,7 +2392,7 @@ export async function main(argv, io = {}) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   main(process.argv.slice(2)).then(
     (code) => void (process.exitCode = code),
     (e) => {
