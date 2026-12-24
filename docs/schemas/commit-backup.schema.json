@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:commit-backup",
+  "title": "popper-commit-backup/v1",
+  "description": "This file is SECRET: keep it private, never upload it, paste it or send it to an RPC. The hunter commit backup built by buildCommitBackup (client/js/commit.js:109) and read back by popper-cli (tools/popper-cli.mjs:833). proofHex, salt and proofDigest are the secret members. Passing this schema means the file is well formed, it is NOT verification; popper-cli recomputes proofDigest and commitHash from the other members and refuses a file that does not match itself. The schema lists what the builder writes, so extra members fail here even though the loader ignores them.",
+  "$defs": {
+    "addressAnyCase": {
+      "type": "string",
+      "pattern": "^0x[0-9a-fA-F]{40}$"
+    },
+    "hashAnyCase": {
+      "type": "string",
+      "pattern": "^0x[0-9a-fA-F]{64}$"
+    }
+  },
+  "type": "object",
+  "required": [
+    "schema",
+    "warning",
+    "chainId",
+    "registry",
+    "bondId",
+    "hunter",
+    "proofHex",
+    "salt",
+    "proofDigest",
+    "commitHash"
+  ],
+  "properties": {
+    "schema": {
+      "const": "popper-commit-backup/v1"
+    },
+    "warning": {
+      "type": "string"
+    },
+    "chainId": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]{0,19}$"
+    },
+    "registry": {
+      "$ref": "#/$defs/addressAnyCase"
+    },
+    "bondId": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]{0,77}$"
+    },
+    "hunter": {
+      "$ref": "#/$defs/addressAnyCase"
+    },
+    "proofHex": {
+      "type": "string",
+      "pattern": "^0x(?:[0-9a-fA-F]{2})*$",
+      "maxLength": 2097154,
+      "description": "SECRET until the reveal is mined."
+    },
+    "salt": {
+      "$ref": "#/$defs/hashAnyCase",
+      "description": "SECRET until the reveal is mined."
+    },
+    "proofDigest": {
+      "$ref": "#/$defs/hashAnyCase",
+      "description": "SECRET until the reveal is mined."
+    },
+    "commitHash": {
+      "$ref": "#/$defs/hashAnyCase"
+    }
+  },
+  "additionalProperties": false
+}

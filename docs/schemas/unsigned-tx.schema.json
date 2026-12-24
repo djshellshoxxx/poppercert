@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:unsigned-tx",
+  "title": "Popper unsigned transaction",
+  "description": "The unsigned transaction built by buildUnsignedTx (client/js/tx-export.js:208), as popper-tx export and the client print or save it. Nothing in it is signed. When secret is true (revealAndFalsify) the data member carries the proof and salt, so keep the file private until it is mined. Passing this schema means the file is well formed, it is NOT verification; the calldata is not decoded or compared with action, description, to or value here. Review it in your wallet before signing; it was built by client/js/tx-export.js.",
+  "$defs": {
+    "addressAnyCase": {
+      "type": "string",
+      "pattern": "^0x[0-9a-fA-F]{40}$"
+    }
+  },
+  "type": "object",
+  "required": [
+    "chainId",
+    "to",
+    "value",
+    "data",
+    "gas",
+    "description",
+    "action",
+    "secret",
+    "warnings"
+  ],
+  "properties": {
+    "chainId": {
+      "type": "string",
+      "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+      "maxLength": 20
+    },
+    "to": {
+      "$ref": "#/$defs/addressAnyCase"
+    },
+    "value": {
+      "type": "string",
+      "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+    },
+    "data": {
+      "type": "string",
+      "pattern": "^0x(?:[0-9a-f]{2})*$"
+    },
+    "gas": {
+      "type": "string",
+      "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+    },
+    "description": {
+      "type": "string"
+    },
+    "action": {
+      "enum": [
+        "createBond",
+        "approve",
+        "topUp",
+        "harvestYield",
+        "skimYield",
+        "initiateUnbond",
+        "settle",
+        "withdrawShares",
+        "withdrawEth",
+        "sweepFees",
+        "commitChallenge",
+        "resolveCommit",
+        "revealAndFalsify"
+      ]
+    },
+    "secret": {
+      "type": "boolean"
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "additionalProperties": false
+}

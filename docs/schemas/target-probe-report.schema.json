@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:target-probe-report",
+  "title": "target-probe --json evidence record",
+  "description": "The evidence record printed by target-probe --json (tools/target-probe.mjs: runProbe at line 663, record at line 749). The top level and block are closed; items stay open because each check attaches its own evidence members (readings, value, gas and so on). Passing this schema means the file is well formed, it is NOT verification; it records what your RPC endpoints answered; items with result \"open\" are still open gates, and ok true with exit code 0 never means the target is cleared for deployment.",
+  "$defs": {
+    "hash": {
+      "type": "string",
+      "pattern": "^0x[0-9a-f]{64}$"
+    },
+    "dec": {
+      "type": "string",
+      "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+    }
+  },
+  "type": "object",
+  "required": [
+    "tool",
+    "generatedAt",
+    "chainId",
+    "block",
+    "sources",
+    "independentSources",
+    "items",
+    "counts",
+    "ok",
+    "exitCode"
+  ],
+  "properties": {
+    "tool": {
+      "const": "target-probe"
+    },
+    "generatedAt": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$"
+    },
+    "chainId": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/dec"
+        }
+      ]
+    },
+    "block": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "required": [
+            "number",
+            "hash",
+            "timestamp"
+          ],
+          "properties": {
+            "number": {
+              "$ref": "#/$defs/dec"
+            },
+            "hash": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "$ref": "#/$defs/hash"
+                }
+              ]
+            },
+            "timestamp": {
+              "$ref": "#/$defs/dec"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "sources": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 2,
+      "items": {
+        "type": "string"
+      }
+    },
+    "independentSources": {
+      "type": "boolean"
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "status",
+          "result",
+          "detail"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "confirmed",
+              "single-source",
+              "disagree",
+              "unsupported",
+              "needs-operator"
+            ]
+          },
+          "result": {
+            "enum": [
+              "pass",
+              "fail",
+              "info",
+              "open"
+            ]
+          },
+          "detail": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "counts": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer"
+      }
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "exitCode": {
+      "enum": [
+        0,
+        1
+      ]
+    }
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,552 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:watcher-record",
+  "title": "watch-bonds NDJSON record",
+  "description": "One line of watch-bonds --json output (tools/watch-bonds.mjs: watchBonds at line 1667, records emitted from there and from main); validate each line on its own. One branch per record type. Integers that can be large are decimal strings. Known alert names: BLOCK_DATA_OMITTED, HEAD_BEHIND, REORG_DEEPER_THAN_HISTORY, REORG_DETECTED, UNBONDING_SEED_CAPPED, UNBONDING_SEED_FAILED, UNBONDING_SOON, UNBONDING_TRACKING_CAPPED (more may be added). event args, enrichment and verifierInfo are only checked loosely. Passing this schema means the file is well formed, it is NOT verification; a record is what the watcher read from your RPC endpoints (decodeEventLog, verifyStartup and the two-source agreement checks in that file); confirm anything that matters on chain yourself. The watcher can miss events, so silence is not proof of anything.",
+  "$defs": {
+    "dec": {
+      "type": "string",
+      "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+    },
+    "address": {
+      "type": "string",
+      "pattern": "^0x[0-9a-f]{40}$"
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^0x[0-9a-f]{64}$"
+    },
+    "addressAnyCase": {
+      "type": "string",
+      "pattern": "^0x[0-9a-fA-F]{40}$"
+    }
+  },
+  "oneOf": [
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "chainId",
+        "registry",
+        "registryCodehash",
+        "blockNumber",
+        "blockHash",
+        "blockTimestamp",
+        "sources",
+        "rpcHosts",
+        "constants",
+        "forcedInclusionSeconds",
+        "unbondWarnWindowSeconds",
+        "fromBlock",
+        "toBlock",
+        "once"
+      ],
+      "properties": {
+        "type": {
+          "const": "startup"
+        },
+        "chainId": {
+          "$ref": "#/$defs/dec"
+        },
+        "registry": {
+          "$ref": "#/$defs/addressAnyCase"
+        },
+        "registryCodehash": {
+          "$ref": "#/$defs/hash"
+        },
+        "blockNumber": {
+          "$ref": "#/$defs/dec"
+        },
+        "blockHash": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/hash"
+            }
+          ]
+        },
+        "blockTimestamp": {
+          "$ref": "#/$defs/dec"
+        },
+        "sources": {
+          "type": "integer"
+        },
+        "rpcHosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "constants": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/dec"
+          }
+        },
+        "forcedInclusionSeconds": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/dec"
+            }
+          ]
+        },
+        "unbondWarnWindowSeconds": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/dec"
+            }
+          ]
+        },
+        "fromBlock": {
+          "$ref": "#/$defs/dec"
+        },
+        "toBlock": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/dec"
+            }
+          ]
+        },
+        "once": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "event",
+        "bondId",
+        "blockNumber",
+        "blockHash",
+        "transactionHash",
+        "transactionIndex",
+        "logIndex",
+        "args",
+        "alerts"
+      ],
+      "properties": {
+        "type": {
+          "const": "event"
+        },
+        "event": {
+          "enum": [
+            "BondCreated",
+            "BondMetadata",
+            "ToppedUp",
+            "UnbondingStarted",
+            "ChallengeCommitted",
+            "BondFalsified",
+            "BondWithdrawn"
+          ]
+        },
+        "bondId": {
+          "$ref": "#/$defs/dec"
+        },
+        "blockNumber": {
+          "$ref": "#/$defs/dec"
+        },
+        "blockHash": {
+          "$ref": "#/$defs/hash"
+        },
+        "transactionHash": {
+          "$ref": "#/$defs/hash"
+        },
+        "transactionIndex": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/dec"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "logIndex": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/dec"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "args": {
+          "type": "object",
+          "required": [
+            "bondId"
+          ],
+          "properties": {
+            "bondId": {
+              "$ref": "#/$defs/dec"
+            }
+          },
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "boolean"
+            ]
+          }
+        },
+        "alerts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "verifierInfo": {
+          "type": "object"
+        },
+        "enrichment": {
+          "type": "object"
+        },
+        "scanBlockNumber": {
+          "$ref": "#/$defs/dec"
+        },
+        "scanBlockTimestamp": {
+          "$ref": "#/$defs/dec"
+        },
+        "unbondRemainingSeconds": {
+          "$ref": "#/$defs/dec"
+        },
+        "unbondWarnWindowSeconds": {
+          "$ref": "#/$defs/dec"
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "alert"
+      ],
+      "properties": {
+        "type": {
+          "const": "alert"
+        },
+        "alert": {
+          "type": "string",
+          "pattern": "^[A-Z0-9_]+$"
+        },
+        "transient": {
+          "type": "boolean"
+        },
+        "message": {
+          "type": "string"
+        },
+        "blockNumber": {
+          "$ref": "#/$defs/dec"
+        },
+        "omittedEvent": {
+          "type": "string"
+        },
+        "dropped": {
+          "type": "integer"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "previousBlock": {
+          "$ref": "#/$defs/dec"
+        },
+        "previousHash": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "observedBlock": {
+          "$ref": "#/$defs/dec"
+        },
+        "observedHash": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rewindToBlock": {
+          "$ref": "#/$defs/dec"
+        },
+        "depth": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "$ref": "#/$defs/dec"
+            }
+          ]
+        },
+        "bondId": {
+          "$ref": "#/$defs/dec"
+        },
+        "blockTimestamp": {
+          "$ref": "#/$defs/dec"
+        },
+        "unbondReadyAt": {
+          "$ref": "#/$defs/dec"
+        },
+        "unbondRemainingSeconds": {
+          "$ref": "#/$defs/dec"
+        },
+        "unbondWarnWindowSeconds": {
+          "$ref": "#/$defs/dec"
+        },
+        "hunterNetShares": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/dec"
+            }
+          ]
+        },
+        "hunterNetAssets": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/dec"
+            }
+          ]
+        },
+        "trancheBps": {
+          "$ref": "#/$defs/dec"
+        },
+        "verifierCodeMatch": {
+          "type": "boolean"
+        },
+        "alerts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "blockNumber",
+        "bondCount",
+        "checked",
+        "unbonding"
+      ],
+      "properties": {
+        "type": {
+          "const": "seed"
+        },
+        "blockNumber": {
+          "$ref": "#/$defs/dec"
+        },
+        "bondCount": {
+          "$ref": "#/$defs/dec"
+        },
+        "checked": {
+          "$ref": "#/$defs/dec"
+        },
+        "unbonding": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "blockNumber",
+        "blockHash",
+        "blockTimestamp",
+        "scannedFrom",
+        "scannedTo",
+        "eventsFound"
+      ],
+      "properties": {
+        "type": {
+          "const": "heartbeat"
+        },
+        "blockNumber": {
+          "$ref": "#/$defs/dec"
+        },
+        "blockHash": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/hash"
+            }
+          ]
+        },
+        "blockTimestamp": {
+          "$ref": "#/$defs/dec"
+        },
+        "scannedFrom": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/dec"
+            }
+          ]
+        },
+        "scannedTo": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/dec"
+            }
+          ]
+        },
+        "eventsFound": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "chainId",
+        "registry",
+        "blockNumber",
+        "blockHash",
+        "blockTimestamp",
+        "scannedFrom",
+        "scannedTo",
+        "chunksScanned",
+        "eventsFound"
+      ],
+      "properties": {
+        "type": {
+          "const": "summary"
+        },
+        "chainId": {
+          "$ref": "#/$defs/dec"
+        },
+        "registry": {
+          "$ref": "#/$defs/addressAnyCase"
+        },
+        "blockNumber": {
+          "$ref": "#/$defs/dec"
+        },
+        "blockHash": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/hash"
+            }
+          ]
+        },
+        "blockTimestamp": {
+          "$ref": "#/$defs/dec"
+        },
+        "scannedFrom": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/dec"
+            }
+          ]
+        },
+        "scannedTo": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/dec"
+            }
+          ]
+        },
+        "chunksScanned": {
+          "type": "integer"
+        },
+        "eventsFound": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "code",
+        "message"
+      ],
+      "properties": {
+        "type": {
+          "const": "error"
+        },
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "object"
+        },
+        "transient": {
+          "type": "boolean"
+        },
+        "resumeFromBlock": {
+          "$ref": "#/$defs/dec"
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "reason"
+      ],
+      "properties": {
+        "type": {
+          "const": "shutdown"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "resumeFromBlock": {
+          "$ref": "#/$defs/dec"
+        }
+      },
+      "additionalProperties": false
+    }
+  ]
+}

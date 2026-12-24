@@ -1,0 +1,486 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:keeper-record",
+  "title": "popper-keeper NDJSON record",
+  "description": "One line of popper-keeper --json output (tools/popper-keeper.mjs: reportRecords at line 480, error and shutdown records in runKeeper and main; actions come from client/js/actions.js); validate each line on its own. One branch per record type. An action record may carry an optional tx member holding an unsigned transaction (same shape as unsigned-tx.schema.json). The cast member is text for a person to review, not something to pipe into a shell. Passing this schema means the file is well formed, it is NOT verification; the keeper decides what is due from reads of your RPC endpoints at one block (scanKeeper, client/js/actions.js), and the chain decides at inclusion time whether a call still succeeds.",
+  "$defs": {
+    "dec": {
+      "type": "string",
+      "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+    },
+    "address": {
+      "type": "string",
+      "pattern": "^0x[0-9a-f]{40}$"
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^0x[0-9a-f]{64}$"
+    },
+    "addressAnyCase": {
+      "type": "string",
+      "pattern": "^0x[0-9a-fA-F]{40}$"
+    },
+    "unsignedTx": {
+      "type": "object",
+      "required": [
+        "chainId",
+        "to",
+        "value",
+        "data",
+        "gas",
+        "description",
+        "action",
+        "secret",
+        "warnings"
+      ],
+      "properties": {
+        "chainId": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 20
+        },
+        "to": {
+          "$ref": "#/$defs/addressAnyCase"
+        },
+        "value": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+        },
+        "data": {
+          "type": "string",
+          "pattern": "^0x(?:[0-9a-f]{2})*$"
+        },
+        "gas": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+        },
+        "description": {
+          "type": "string"
+        },
+        "action": {
+          "enum": [
+            "createBond",
+            "approve",
+            "topUp",
+            "harvestYield",
+            "skimYield",
+            "initiateUnbond",
+            "settle",
+            "withdrawShares",
+            "withdrawEth",
+            "sweepFees",
+            "commitChallenge",
+            "resolveCommit",
+            "revealAndFalsify"
+          ]
+        },
+        "secret": {
+          "type": "boolean"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "chainId",
+        "block",
+        "registry",
+        "range",
+        "counts"
+      ],
+      "properties": {
+        "type": {
+          "const": "scan"
+        },
+        "chainId": {
+          "$ref": "#/$defs/dec"
+        },
+        "block": {
+          "type": "object",
+          "required": [
+            "number",
+            "timestamp",
+            "hash"
+          ],
+          "properties": {
+            "number": {
+              "$ref": "#/$defs/dec"
+            },
+            "timestamp": {
+              "$ref": "#/$defs/dec"
+            },
+            "hash": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "$ref": "#/$defs/hash"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "registry": {
+          "$ref": "#/$defs/addressAnyCase"
+        },
+        "range": {
+          "type": "object",
+          "required": [
+            "from",
+            "to",
+            "bondCount"
+          ],
+          "properties": {
+            "from": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "$ref": "#/$defs/dec"
+                }
+              ]
+            },
+            "to": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "$ref": "#/$defs/dec"
+                }
+              ]
+            },
+            "bondCount": {
+              "$ref": "#/$defs/dec"
+            }
+          },
+          "additionalProperties": false
+        },
+        "counts": {
+          "type": "object",
+          "required": [
+            "scanned",
+            "open",
+            "closed"
+          ],
+          "properties": {
+            "scanned": {
+              "type": "integer"
+            },
+            "open": {
+              "type": "integer"
+            },
+            "closed": {
+              "type": "integer"
+            },
+            "commitsSeen": {
+              "type": "integer"
+            },
+            "commitsLive": {
+              "type": "integer"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "action",
+        "role",
+        "kind",
+        "bondId",
+        "signer",
+        "exact",
+        "reason",
+        "signature",
+        "args",
+        "gasLimit",
+        "cast",
+        "details"
+      ],
+      "properties": {
+        "type": {
+          "const": "action"
+        },
+        "action": {
+          "enum": [
+            "settle",
+            "skimYield",
+            "harvestYield",
+            "initiateUnbond",
+            "resolveCommit",
+            "sweepFees",
+            "withdrawShares",
+            "withdrawEth"
+          ]
+        },
+        "role": {
+          "enum": [
+            "anyone",
+            "claimant",
+            "holder"
+          ]
+        },
+        "kind": {
+          "enum": [
+            "due",
+            "optional"
+          ]
+        },
+        "bondId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+        },
+        "signer": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/addressAnyCase"
+            }
+          ]
+        },
+        "exact": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "signature": {
+          "type": "string"
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "gasLimit": {
+          "type": "integer"
+        },
+        "cast": {
+          "type": "string"
+        },
+        "details": {
+          "type": "object"
+        },
+        "tx": {
+          "$ref": "#/$defs/unsignedTx"
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "action",
+        "bondId",
+        "atSec",
+        "reason"
+      ],
+      "properties": {
+        "type": {
+          "const": "upcoming"
+        },
+        "action": {
+          "enum": [
+            "settle",
+            "skimYield",
+            "harvestYield",
+            "initiateUnbond",
+            "resolveCommit",
+            "sweepFees",
+            "withdrawShares",
+            "withdrawEth"
+          ]
+        },
+        "bondId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+        },
+        "atSec": {
+          "$ref": "#/$defs/dec"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "action",
+        "bondId",
+        "reason"
+      ],
+      "properties": {
+        "type": {
+          "const": "blocked"
+        },
+        "action": {
+          "enum": [
+            "settle",
+            "skimYield",
+            "harvestYield",
+            "initiateUnbond",
+            "resolveCommit",
+            "sweepFees",
+            "withdrawShares",
+            "withdrawEth"
+          ]
+        },
+        "bondId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "message"
+      ],
+      "properties": {
+        "type": {
+          "const": "note"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "feature",
+        "reason"
+      ],
+      "properties": {
+        "type": {
+          "const": "unsupported"
+        },
+        "feature": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "due",
+        "optional",
+        "upcoming",
+        "blocked"
+      ],
+      "properties": {
+        "type": {
+          "const": "summary"
+        },
+        "due": {
+          "type": "integer"
+        },
+        "optional": {
+          "type": "integer"
+        },
+        "upcoming": {
+          "type": "integer"
+        },
+        "blocked": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "code",
+        "message"
+      ],
+      "properties": {
+        "type": {
+          "const": "error"
+        },
+        "code": {
+          "enum": [
+            "RPC_ERROR",
+            "DISAGREEMENT",
+            "ERROR"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "transient": {
+          "type": "boolean"
+        },
+        "retryInMs": {
+          "type": "integer"
+        },
+        "kind": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "reason"
+      ],
+      "properties": {
+        "type": {
+          "const": "shutdown"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  ]
+}
