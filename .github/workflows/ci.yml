@@ -142,6 +142,8 @@ jobs:
         run: |
           set -euo pipefail
           node client/tools/gen-abi.mjs --check
+          node client/tools/gen-storage-layout.mjs --check
+          node client/tools/gen-extensions-abi.mjs --check
           node client/tools/verifier-codehashes.mjs --check
           (cd client && CI_REQUIRE_BUILD=1 node --test test/*.test.js)
 
