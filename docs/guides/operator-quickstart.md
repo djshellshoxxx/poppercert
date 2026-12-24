@@ -4,7 +4,7 @@ Watch bonds, follow transactions, and check that a deployment is the code you th
 
 Everything below ran on a local anvil chain (chain id 31337) seeded by `script/SeedLocal.s.sol`. It is not a deployment guide: for a public testnet go to the [Base Sepolia runbook](../base-sepolia-runbook.md). A bond that has not been falsified so far is not proof its claim is true, and nothing here is a security review.
 
-Commands use the placeholder RPC `https://rpc.example.org`. Printed transactions use `--account <keystore>`: review each one and sign it yourself. `popper-track`, `build-manifest` and `deploy-evidence` are in no audit wave and need an owner decision before real use.
+Commands use the placeholder RPC `https://rpc.example.org`. Printed transactions use `--account <keystore>`: review each one and sign it yourself. `popper-doctor`, `popper-config-check`, `popper-track`, `popper-pool-keeper`, `popper-ext-tx`, `verify-extension`, `build-manifest` and `deploy-evidence` are in no audit wave and need an owner decision before real use.
 
 ## Setup
 
@@ -15,11 +15,49 @@ clear
 export REGISTRY=<registry address>
 export FEE_SINK=<fee sink address>
 export BOND=<bond id>
+export POOL=<hunt pool address, only for the pool section>
+export HUNTER=<hunt pool committer address, only for the pool section>
 export TX=<transaction hash>
 export VERIFIERS=<CanaryPreimageFalsifier=0x..,KeyCompromiseFalsifier=0x..,SignedReleaseFalsifier=0x..,OnChainInvariantFalsifier=0x..>
 export WORK=<private directory outside the checkout>
 mkdir -p "$WORK"
 chmod 700 "$WORK"
+```
+
+## Before you start
+
+`popper-doctor` says whether this checkout and toolchain are ready. It installs, builds and changes nothing, and it runs no tests.
+
+Check the checkout:
+
+```bash
+clear
+node tools/popper-doctor.mjs
+```
+
+```text
+...
+PASS    build-manifest        node tools/build-manifest.mjs --check is clean
+PASS    gen-cli-docs          node tools/gen-cli-docs.mjs --check is clean
+SKIPPED frozen-sources        no --base given
+        fix: node tools/popper-doctor.mjs --base origin/main
+17 passed, 0 failed, 1 skipped.
+```
+
+`popper-config-check` says whether a file is well formed. It is offline, and "valid" is about the file only, not about any chain. The example deployment config fails on purpose until you put your own fee sink in it:
+
+```bash
+clear
+node tools/popper-config-check.mjs tiers client/tiers.json
+node tools/popper-config-check.mjs deploy deploy/base-sepolia.example.json
+```
+
+```text
+valid: tiers
+  registries: 0
+  ...
+invalid deploy:
+  - feeSink: must be a 0x address (40 hex characters)
 ```
 
 ## Monitoring
@@ -37,27 +75,25 @@ node tools/popper-keeper.mjs --rpc https://rpc.example.org --registry "$REGISTRY
 node tools/popper-keeper.mjs --rpc https://rpc.example.org --registry "$REGISTRY" --once --commits-from-block 0
 ```
 
-Trimmed output, two weeks after an unbond, with some yield in the mock vault (so most bonds have a skim due):
+Trimmed output, thirty days after unbonding a seed bond, with some yield in the mock vault (so most bonds have a skim due):
 
 ```text
+DUE      settle bond=1 [anyone]
+  why: unbonding finished: now 1800716251 > unbondReadyAt 1800716249 and > holdUntil 0; settle credits 1000000000000000 shares to the claimant (tolerant final skim runs first)
+  $ cast send 0x5FbDB2315678afecb367f032d93F642f64180aa3 "settle(uint256)" 1 --gas-limit 3000000 --chain 31337 --rpc-url https://rpc.example.org --account <keystore>
 DUE      skimYield bond=2 [anyone]
-  why: fee 467989517 assets (10% of 4679895171 recognised yield); 14d 00h 14m since last skim (routine); credits 437514219179 shares to FEE_SINK
+  why: fee 477099236 assets (10% of 4770992367 recognised yield); 30d 00h 00m since last skim (routine); credits 445871231788 shares to FEE_SINK
   $ cast send 0x5FbDB2315678afecb367f032d93F642f64180aa3 "skimYield(uint256)" 2 --gas-limit 3000000 --chain 31337 --rpc-url https://rpc.example.org --account <keystore>
 ...
-DUE      settle bond=12 [anyone]
-  why: unbonding finished: now 1799331660 > unbondReadyAt 1799330858 and > holdUntil 0; settle credits 48571408917440 shares to the claimant (tolerant final skim runs first)
-  $ cast send 0x5FbDB2315678afecb367f032d93F642f64180aa3 "settle(uint256)" 12 --gas-limit 3000000 --chain 31337 --rpc-url https://rpc.example.org --account <keystore>
-DUE      sweepFees [anyone]
-...
-LATER    settle bond=2 from t=1805897221: settle is legal from timestamp 1805897221 (strict > unbondReadyAt 1805897220); 75d 23h 46m to go
+LATER    settle bond=2 from t=1805900249: settle is legal from timestamp 1805900249 (strict > unbondReadyAt 1805900248); 59d 23h 59m to go
 UNSUPPORTED resolveCommit: commits are stored under keccak(hunter, commitHash) and cannot be enumerated from state; pass --commits-from-block <n> to read ChallengeCommitted logs (eth_getLogs)
-summary: 11 due, 0 optional, 1 upcoming, 0 blocked
+summary: 9 due, 0 optional, 1 upcoming, 0 blocked
 ```
 
 The `--unsigned --json` records carry a `tx` field:
 
 ```text
-{"type":"action","action":"settle",...,"tx":{"chainId":"31337","to":"0x5FbDB2315678afecb367f032d93F642f64180aa3","value":"0","data":"0x8df82800...000c","gas":"3000000",...}}
+{"type":"action","action":"settle",...,"tx":{"chainId":"31337","to":"0x5FbDB2315678afecb367f032d93F642f64180aa3","value":"0","data":"0x8df82800...0001","gas":"3000000",...}}
 ```
 
 Without `--once` it polls. `--accounts <your addresses>` and `--include-optional` add your own claimant actions and credits, and `--rpc2` cross-checks every read against a second endpoint.
@@ -75,11 +111,45 @@ node tools/watch-bonds.mjs --rpc https://rpc.example.org --registry "$REGISTRY"
 ```
 
 ```text
-[block 40] | UnbondingStarted | bond=#12 | readyAt=1799330435 | remaining=14d 00h 00m | state=UNBONDING | hunterNetShares=47114272750895 | hunterNetAssets=51308335939
-[DONE] block=40 | range=0..40 | chunks=1 | events=31
+[block 17] | UnbondingStarted | bond=#2 | readyAt=1805900248 | remaining=59d 23h 59m | state=UNBONDING | hunterNetShares=230952380952392 | hunterNetAssets=247127862596
+[DONE] block=32 | range=0..32 | chunks=1 | events=26
 ```
 
 In follow mode you also get `[STARTUP]`, `[SEED]` (bonds already unbonding) and `[HEARTBEAT]` lines. For your own commits and deadlines use `popper-journal`, see the [hunter quickstart](hunter-quickstart.md). A watcher that isn't running warns nobody.
+
+### Hunt pools
+
+If you run or use `HuntPool` instances, `popper-pool-keeper` reads what is due on them and finds your commits from the pool's logs. It doesn't check the pool's code, so do that first with `verify-extension` (see the [extensions guide](extensions-guide.md), which also shows how to deploy a practice pool).
+
+Check the pool's code, scan it, and look up one committer:
+
+```bash
+clear
+node tools/verify-extension.mjs --kind hunt-pool --address "$POOL" --registry "$REGISTRY" --rpc https://rpc.example.org
+node tools/popper-pool-keeper.mjs scan --pools "$POOL" --registry "$REGISTRY" --rpc https://rpc.example.org --from-block 0 --accounts "$HUNTER"
+node tools/popper-pool-keeper.mjs commits --pool "$POOL" --committer "$HUNTER" --from-block 0 --rpc https://rpc.example.org
+```
+
+Trimmed scan output, right after a commit on a fresh pool:
+
+```text
+The code at these pool addresses was NOT checked: run node tools/verify-extension.mjs --kind hunt-pool first.
+...
+  bond #3 OPEN: the deadline has not passed. Deadline 2027-01-30 14:57:37 UTC, pledged 0 raw units.
+LATER    commit of 0x70997970C51812dc3A010C7d01b50e0d17dc79C8 is maturing until 2027-01-23 15:08:18 UTC
+  nothing is due
+```
+
+The scan prints `cast` commands when something is due, and `--unsigned` adds the unsigned transaction. It never prints a reveal. `commits` cannot recover a proof or a salt.
+
+For a single pool or escrow call as unsigned data (a hardware wallet or a Safe), use `popper-ext-tx`. It reads no network, and it has no reveal and nothing for co-underwriting or the trust gate:
+
+```bash
+clear
+node tools/popper-ext-tx.mjs export hunt.refund --contract "$POOL" --chain 31337 --to "$HUNTER"
+```
+
+It reverts on chain until the pool allows refunds, and the tool cannot know that.
 
 ## Following a transaction you sent
 
@@ -96,7 +166,7 @@ With too few confirmations and a short timeout:
 
 ```text
 MINED: Succeeded, 1 of 12 confirmations.
-  call: settle to 0x5FbDB2315678afecb367f032d93F642f64180aa3 bondId=12
+  call: settle to 0x5FbDB2315678afecb367f032d93F642f64180aa3 bondId=1
 ...
 RESULT: timed out: mined, not yet final (exit 1)
 ```
@@ -105,7 +175,7 @@ Once final:
 
 ```text
 FINAL: Succeeded, 13 of 12 confirmations.
-  call: settle to 0x5FbDB2315678afecb367f032d93F642f64180aa3 bondId=12
+  call: settle to 0x5FbDB2315678afecb367f032d93F642f64180aa3 bondId=1
   The bond is closed and the shares are credited to the claimant. Ending unfalsified does not prove the claim was true.
 RESULT: succeeded and final (exit 0)
 ```
@@ -146,6 +216,8 @@ Trimmed strict output on the local chain:
 
 Result: FAIL (8 passed, 0 failed, 1 warning(s))
 ```
+
+The plain check also passes, with eight warnings (missing verifiers and expected values, one endpoint) and exit 0. That is why strict mode exists.
 
 That `FAIL` is expected: `--strict` refuses any warning, and one RPC is a warning. Give it a second, independent endpoint with `--rpc2`. A pass says the bytes match, not that they are safe.
 

@@ -11,7 +11,7 @@ You find a bonded claim, show it is false, and take the stake. You commit to the
 > - A passing local check is not acceptance by the on-chain verifier.
 > - A bond that has not been falsified so far is not evidence its claim is true.
 
-Everything below ran on a local anvil chain (chain id 31337) seeded by `script/SeedLocal.s.sol` with mock vaults. It is not a deployment guide. The tools never sign or send: you sign every transaction in your own wallet, and printed commands use the placeholder RPC `https://rpc.example.org` and `--account <keystore>`. Never put a raw private key on a command line. `popper-hunt` and `popper-journal` are in no audit wave and need an owner decision before real use.
+Everything below ran on a local anvil chain (chain id 31337) seeded by `script/SeedLocal.s.sol` with mock vaults. It is not a deployment guide. The tools never sign or send: you sign every transaction in your own wallet, and printed commands use the placeholder RPC `https://rpc.example.org` and `--account <keystore>`. Never put a raw private key on a command line. `popper-hunt`, `popper-journal` and `popper-bond` are in no audit wave and need an owner decision before real use.
 
 The walkthrough falsifies a `canary` bond (bond #13, created for this run, see the [claimant quickstart](claimant-quickstart.md)). The "leaked secret" is the bond's own test secret.
 
@@ -48,7 +48,7 @@ Trimmed `list` output:
 ```text
 #13 ACTIVE  kind canary  verifier 0x0165878A594ca255338adfa4d48449f69242Eb8F (CanaryPreimageFalsifier)
     tier: Phase 1: warrant canary (secret preimage); verifier code matches creation codehash: yes; validateClaim: true
-    slashable: 20,743.218134 mUSD [asset 0xe7f1...0512]; estimated hunter payout (paid in vault shares): 20,120.92159 mUSD [asset 0xe7f1...0512]
+    slashable: 19,999.999999 mUSD [asset 0xe7f1...0512]; estimated hunter payout (paid in vault shares): 19,400 mUSD [asset 0xe7f1...0512]
     commit deposit: 0.01 (native token); challenged: no; unbondReadyAt: not unbonding
 ...
 A bond that has not been falsified is not evidence its claim is true; listed tiers are unaudited; commit-reveal does not remove sequencer censorship, ordering risk or state-only front-running.
@@ -104,7 +104,13 @@ node tools/popper-claim.mjs proof signedRelease --claim-params "$CLAIM" --manife
 node tools/popper-claim.mjs proof onChainInvariant --claim-params "$CLAIM" --out "$WORK/proof.hex"
 ```
 
-A local check (the commit step runs one when you pass `--rpc`) says the proof looks right for the claim. It is not acceptance by the on-chain verifier: that happens only when your reveal is mined.
+A local check (the commit step runs one when you pass `--rpc`) says the proof looks right for the claim. It is not acceptance by the on-chain verifier: that happens only when your reveal is mined. The check covers the known verifier kinds only. With `--rpc`, a proof that fails it is refused:
+
+```text
+error: the proof fails the local check, its reveal would revert and publish it (keccak256(proof) does not equal the canary hash) (use --force to print the command anyway)
+```
+
+For a verifier the tool doesn't know, nothing is checked, so a wrong proof is not caught here.
 
 ## 4. Commit
 
@@ -120,11 +126,12 @@ node tools/popper-cli.mjs hunter commit --registry "$REGISTRY" --rpc https://rpc
 Trimmed output:
 
 ```text
-# commitHash 0xcd85fcfdc432188f76d37ccc4588ee557e3900bb192c0dd70a1a6b7004a85d5f  (bond #13, hunter 0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc, chain 31337)
+# commitHash 0x2e37b300e9b959eaee7de862e911211d94019b8b6c538fb5b3e5b1188e167ab9  (bond #13, hunter 0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc, chain 31337)
 # backup written to $WORK/backup.json (mode 0600; KEEP SECRET UNTIL REVEAL - never upload or send to an RPC)
 # local proof check: OK: keccak256(proof) equals the canary hash
 # next: wait 600 s (COMMIT_MATURITY), then within 24 h run: node tools/popper-cli.mjs hunter reveal --backup $WORK/backup.json --rpc <url>
-cast send 0x5FbDB2315678afecb367f032d93F642f64180aa3 "commitChallenge(uint256,bytes32)" 13 0xcd85fcfd...85d5f --value 10000000000000000 --rpc-url https://rpc.example.org --account <keystore> --chain 31337
+# next: send the reveal it prints only when it reports the commit REVEALABLE: a reveal that reverts still publishes the proof
+cast send 0x5FbDB2315678afecb367f032d93F642f64180aa3 "commitChallenge(uint256,bytes32)" 13 0x2e37b300...67ab9 --value 10000000000000000 --rpc-url https://rpc.example.org --account <keystore> --chain 31337
 ```
 
 Before you send it and pay the deposit, check the backup file offline and copy it somewhere safe:
@@ -135,7 +142,8 @@ node tools/popper-journal.mjs verify --backup "$WORK/backup.json"
 ```
 
 ```text
-backup OK: commit 0xcd85fcfdc432188f76d37ccc4588ee557e3900bb192c0dd70a1a6b7004a85d5f  bond #13  chain 31337
+backup OK: commit 0x2e37b300e9b959eaee7de862e911211d94019b8b6c538fb5b3e5b1188e167ab9  bond #13  chain 31337
+  registry 0x5FbDB2315678afecb367f032d93F642f64180aa3  hunter 0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc
   the stored digest and commit hash match the file's own proof, salt and addresses. Nothing was checked on chain, and this says nothing about whether the proof falsifies the bond.
 ```
 
@@ -158,22 +166,36 @@ Trimmed output, right after the commit:
 
 ```text
   phase MATURING  (bond ACTIVE)
-  reveal opens    2026-12-24 14:10:42 UTC (in 10m 00s)
-  reveal deadline 2026-12-25 14:10:42 UTC (inclusive), 1d 00h 10m left
+  reveal opens    2027-01-07 15:07:45 UTC (in 9m 59s)
+  reveal deadline 2027-01-08 15:07:45 UTC (inclusive), 1d 00h 09m left
   WARNING: a reveal publishes the proof. Commit-reveal does not remove sequencer censorship, transaction ordering risk or state-only verifier front-running, and nothing here says the verifier will accept your proof.
 ```
 
 After 10 minutes `watch --once` prints:
 
 ```text
-REVEALABLE  bond #13  $WORK/backup.json  23h 58m left
+REVEALABLE  bond #13  $WORK/backup.json  23h 59m left
 ```
 
 Without `--once` it keeps polling. It remembers nothing between runs, and it can't alert you if it isn't running.
 
 ## 6. Reveal
 
-Do this only when the phase is `REVEALABLE`, and early rather than late. **The command this prints contains your proof. Once sent, it is public.** Use a private relay where you can. Don't paste it anywhere.
+Do this only when the phase is `REVEALABLE`, and early rather than late. **Once you send the reveal, your proof is public.** Use a private relay where you can.
+
+`hunter reveal` will not print a reveal without looking at the chain first. Leave out `--rpc` and you get:
+
+```text
+error: hunter reveal needs --rpc <url> (checks the commit is revealable) or an explicit --offline: a reveal publishes the proof
+```
+
+With `--rpc` it checks that the commit exists, is mined, is mature and is still inside its window, and that the bond is open. Run too early, it refuses:
+
+```text
+error: commit MATURING: Commit is maturing (9m 59s left until 2027-01-07 15:07:45 UTC). Wait until maturity before revealing. (use --force to print the command anyway)
+```
+
+`--offline` is the other way, for when you have no RPC. It prints the command with a `NOT CHECKED (--offline)` warning: nothing was read, so a reveal that is early, late or against a closed bond is on you.
 
 Print the reveal transaction:
 
@@ -182,15 +204,15 @@ clear
 node tools/popper-cli.mjs hunter reveal --backup "$WORK/backup.json" --rpc https://rpc.example.org
 ```
 
-Trimmed output (the `cast send` line with the proof is left out here on purpose):
+With `--backup`, the printed `cast send` reads the proof and the salt from your backup file with `jq`, so neither is in the printed text. They do end up on the `cast` command line when you run it, which other users of your machine may see. The command line is left out here on purpose:
 
 ```text
-# WARNING: the printed command contains the proof: once sent it is public. Sign it with the keystore of 0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc, the address the commit is bound to.
-# commit REVEALABLE: Reveal window is open (23h 58m left until 2026-12-25 14:10:42 UTC). Reveal promptly through a private relay or private mempool where available.
+# WARNING: the printed command reads the proof and the salt from the backup file: once sent it is public. Sign it with the keystore of 0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc, the address the commit is bound to.
+# commit REVEALABLE: Reveal window is open (23h 59m left until 2027-01-08 15:07:45 UTC). Reveal promptly through a private relay or private mempool where available.
 # local proof check: OK: keccak256(proof) equals the canary hash
 ```
 
-The first valid reveal wins. If the reveal reverts (bond already closed, settled first, verifier returns false, outside the window), your proof is still out there.
+The local proof check there is the same offline check as at commit time. Passing it does not mean the on-chain verifier will accept the proof. The first valid reveal wins. If the reveal reverts (bond already closed, settled first, verifier returns false, outside the window), your proof is still out there.
 
 ## 7. Resolve an unrevealed commit
 
@@ -201,6 +223,7 @@ In the local run a second commit was made on the same bond, then the first one w
 ```text
   phase REFUNDABLE  (bond FALSIFIED)
   WARNING: do not reveal: it would revert and publish the proof. The deposit comes back only after someone calls resolveCommit and you then withdraw it.
+  WARNING: the bond is FALSIFIED
 ```
 
 Print the resolve transaction:
@@ -225,8 +248,8 @@ node tools/popper-cli.mjs status "$BOND" --registry "$REGISTRY" --rpc https://rp
 ```
 
 ```text
-  ready   claimant withdraw-shares  credit holder share credit 18476190476191 available
-  ready   claimant withdraw-eth     credit holder ETH credit 20000000000000000 available
+  ready   claimant withdraw-shares  credit holder share credit 18469275734244 available
+  ready   claimant withdraw-eth     credit holder ETH credit 10000000000000000 available
 ```
 
 (The `claimant` group name is just where `popper-cli` keeps these pull payments. Hunters use it too.)
@@ -255,7 +278,9 @@ The backup file is all you need. It has the registry, chain id, bond, hunter, pr
 ```text
   phase NOT_FOUND  (bond FALSIFIED)
   WARNING: no record of this commit on chain. Either the commit transaction was not sent or is not mined yet, or it was already revealed or resolved (refunded or forfeited). The journal does not read event logs, so check your own transaction history.
-  WARNING: the hunter address has 18476190476191 vault shares credited in the registry (a successful falsification pays in shares)
+  WARNING: the bond is FALSIFIED: if your reveal was the one mined, your deposit and payout are credited to you in the registry; if someone else won and your commit was mined, its record would normally still be there until resolved
+  WARNING: the hunter address has 0.01 (native token) credited in the registry. A mined reveal or a refunding resolve credits the deposit, but credits are per address and not per commit, so this does not prove it came from this one.
+  WARNING: the hunter address has 18469275734244 vault shares credited in the registry (a successful falsification pays in shares)
 ```
 
 Lose the file and there is nothing to recover from: the chain holds only the hash.

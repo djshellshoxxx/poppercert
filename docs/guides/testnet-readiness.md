@@ -50,8 +50,8 @@ Its `open` items stay open whatever the exit code says.
 
 - `--deploy-tx` and `--fee-sink-kind` of `verify-deployment` are not in runbook Step 3 yet.
 - `--report` of `pin-registry` is not in runbook Step 6b yet. Without it the tool still prints an entry, with a warning.
-- `build-manifest`, `deploy-plan`, `target-probe`, `deploy-evidence` and `verify-extension` are not runbook steps yet. The
-  runbook's own manual checks remain the procedure.
+- `build-manifest`, `deploy-plan`, `deploy-evidence` and `verify-extension` are not runbook steps yet. The runbook's own
+  manual checks remain the procedure. (`target-probe` is in it, at Step 4.)
 
 The commands `deploy-plan` prints do carry them: the broadcast command ends in `--broadcast --slow`, the verify command
 has `--deploy-tx "$DEPLOY_TX"` and `--fee-sink-kind`, sends its report to `deployment-report.json`, and the pin command
@@ -128,6 +128,7 @@ Deployment plan: Local rehearsal (chainId 84532, CREATE)
   export FEE_SINK=0xa0Ee7A142d267C1f36714E4a8F75612F20a79720
   unset DEPLOY_SALT
   # set manually: DEPLOYER_ACCOUNT (keystore name, or use --ledger)
+  # set manually: RPC_URL (RPC URL, not committed)
 ```
 
 ### 4. Dry run, then deploy to the local node

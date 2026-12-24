@@ -4,6 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -70,7 +71,7 @@ function fakeVariables(work, argvText) {
   const kind = Object.keys(CLAIMS).find((k) => new RegExp(`\\b(proof|digest) ${k}\\b`).test(argvText)) || 'canary';
   return {
     REGISTRY: addr('aa'), VAULT: addr('bb'), VERIFIER: addr('cc'), ME: addr('dd'), KEY: addr('22'), TARGET: addr('22'),
-    FEE_SINK: addr('ee'), TARGET_CODEHASH: word('33'), SPEC: word('44'), SIGNED_HASH: word('55'), TX: word('66'),
+    FEE_SINK: addr('ee'), HUNTER: addr('dd'), POOL: addr('99'), ASSET: addr('77'), TARGET_CODEHASH: word('33'), SPEC: word('44'), SIGNED_HASH: word('55'), TX: word('66'),
     BOND: '1', CLAIM: CLAIMS[kind], WORK: work, META: 'https://example.org/claim-doc.json', MIN_SHARES: '1',
     VERIFIERS: ['CanaryPreimageFalsifier', 'KeyCompromiseFalsifier', 'SignedReleaseFalsifier', 'OnChainInvariantFalsifier']
       .map((n, i) => `${n}=${addr(`0${i + 1}`)}`).join(','),
@@ -87,6 +88,7 @@ function argvFor(line, work) {
     });
   const [node, script, ...argv] = split(text);
   assert.equal(node, 'node');
+  for (const [i, a] of argv.entries()) if (/^(deploy|client)\//.test(a)) argv[i] = join(ROOT, a);
   return { script, argv };
 }
 
@@ -97,10 +99,12 @@ const PARSE_ONLY = {
   'tools/popper-keeper.mjs': (m, argv) => m.validateConfig(m.parseArgs(argv)),
   'tools/watch-bonds.mjs': (m, argv) => m.validateConfig(m.parseArgs(argv)),
   'tools/verify-deployment.mjs': (m, argv) => m.parseArgs(argv),
+  'tools/verify-extension.mjs': (m, argv) => m.parseCli(argv),
 };
 const MAIN = [
   'popper-backup', 'popper-bond', 'popper-claim', 'popper-claim-doc', 'popper-cli', 'popper-hunt', 'popper-journal',
-  'popper-release', 'popper-track', 'popper-tx', 'build-manifest', 'deploy-evidence',
+  'popper-release', 'popper-track', 'popper-tx', 'build-manifest', 'deploy-evidence', 'popper-config-check', 'popper-doctor',
+  'popper-ext-tx', 'popper-pool-keeper',
 ].map((n) => `tools/${n}.mjs`);
 
 const offline = (url) => new RpcClient(url, { fetch: async () => { throw new Error('offline test'); } });
@@ -110,6 +114,9 @@ const EXPECTED_STOP = new RegExp([
   'could not reach the RPC', 'cannot read (--backup|--manifest|the backup) \\(ENOENT\\)', 'timed out',
   'signature was not made by', 'refused as deployment-report: ', 'the file already exists and is not overwritten',
   'cannot read the Foundry artifact', // build-manifest without a forge build
+  'invalid (deploy|evidence):', // the example config still has its placeholder; no bundle was made here
+  'passed, \\d+ failed', // popper-doctor on the stubbed, empty checkout below
+  'not everything could be checked', // popper-pool-keeper with no network
 ].join('|'));
 
 /** code 0 = the arguments were accepted, 1 = accepted, then stopped (see EXPECTED_STOP), 2 = usage error. */
@@ -132,6 +139,8 @@ async function run(script, argv) {
     mkClient: offline,
     // popper-track polls until its timeout: let fake time run out at once
     ...(script === 'tools/popper-track.mjs' ? { now: () => (clock += 1e9), sleep: async () => {} } : {}),
+    // popper-doctor would run forge and every generator: give it an empty checkout and a child runner that fails
+    ...(script === 'tools/popper-doctor.mjs' ? { root: tmpdir(), run: async () => ({ code: 1, stdout: '', stderr: '' }) } : {}),
   });
   return { code, said: lines.join('\n') };
 }
@@ -234,4 +243,48 @@ test('the hunter guide states its limits before the first command', () => {
   const text = readFileSync(GUIDES[1], 'utf8');
   const head = text.slice(0, text.indexOf('```'));
   for (const phrase of [/censorship/, /ordering/, /front-run/, /publishes your proof/, /forfeited/]) assert.match(head, phrase);
+});
+
+/** Run a real CLI in a child process, offline. */
+const cli = (script, ...args) => spawnSync(process.execPath, [join(ROOT, script), ...args], { cwd: ROOT, encoding: 'utf8', timeout: 60_000 });
+
+test('the hunter guide quotes the real refusal of a reveal without --rpc, and never says the text holds the proof', () => {
+  const text = readFileSync(GUIDES[1], 'utf8');
+  const r = cli('tools/popper-cli.mjs', 'hunter', 'reveal', '--backup', '/nonexistent');
+  assert.equal(r.status, 2);
+  const refusal = r.stderr.split('\n').find((l) => l.startsWith('error: '));
+  assert.ok(refusal && text.includes(refusal), `the guide does not quote: ${refusal}`);
+  assert.match(text, /reads the proof and the salt from your backup file with `jq`, so neither is in the printed text/);
+});
+
+test('the operator guide quotes what the config check really says about the example file', () => {
+  const text = readFileSync(GUIDES[2], 'utf8');
+  const line = commandsIn(text).find((l) => /popper-config-check\.mjs .*base-sepolia\.example\.json/.test(l));
+  assert.ok(line, 'no config check of the deploy example');
+  const r = cli(...split(line).slice(1));
+  assert.equal(r.status, 1);
+  for (const out of (r.stdout + r.stderr).split('\n').filter(Boolean)) assert.ok(text.includes(out), `not in the guide: ${out}`);
+});
+
+test('each quickstart names every tool it runs that is in no audit wave', () => {
+  for (const path of GUIDES) {
+    const text = readFileSync(path, 'utf8');
+    const statement = text.split('\n').find((l) => l.includes('no audit wave'));
+    for (const script of new Set(commandsIn(text).map((l) => split(l)[1]))) {
+      if (/no audit wave/i.test(cli(script, '--help').stdout)) assert.ok(statement.includes(`\`${/([a-z-]+)\.mjs$/.exec(script)[1]}\``), `${path}: ${script}`);
+    }
+  }
+});
+
+test('the operator guide names the new tools as being in no audit wave', () => {
+  const intro = readFileSync(GUIDES[2], 'utf8').split('\n').find((l) => l.includes('no audit wave'));
+  for (const tool of ['popper-doctor', 'popper-config-check', 'popper-track', 'popper-pool-keeper', 'popper-ext-tx']) {
+    assert.ok(intro.includes(`\`${tool}\``), tool);
+    assert.match(cli(`tools/${tool}.mjs`, '--help').stdout, /no audit wave/i, `${tool} no longer says it: update the guide`);
+  }
+});
+
+test('the claimant guide funds a fresh account, so that the approval it warns about is true', () => {
+  const text = readFileSync(GUIDES[0], 'utf8');
+  assert.match(text, /cast send "\$ASSET" "mint\(address,uint256\)" "\$ME" \d+ --rpc-url https:\/\/rpc\.example\.org --account <keystore>/);
 });

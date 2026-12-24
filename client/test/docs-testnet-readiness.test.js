@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -257,4 +257,30 @@ test('wording: no em dash, strong words only when negated, and the two plain sta
   assert.match(flat, /Nothing was deployed to any public network by this work, and no registry address is pinned/);
   assert.match(flat, /Signing, broadcasting and a real testnet deployment each need separate, explicit authorization from the repository owner/);
   assert.match(flat, /## What still needs the owner/);
+});
+
+test('what the guide says the planner prints is what it prints', () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'popper-docs-readiness-'));
+  try {
+    const config = JSON.parse(readFileSync(resolve(ROOT, 'deploy/base-sepolia.example.json'), 'utf8'));
+    writeFileSync(join(cwd, 'config.json'), JSON.stringify({ ...config, feeSink: '0xa0Ee7A142d267C1f36714E4a8F75612F20a79720', name: 'Local rehearsal' }));
+    const r = spawnSync(process.execPath, [join(ROOT, 'tools/deploy-plan.mjs'), '--config', join(cwd, 'config.json')], { cwd, encoding: 'utf8', timeout: 60_000 });
+    assert.equal(r.status, 0, r.stderr);
+    const lines = r.stdout.split('\n').map((l) => l.trim());
+    assert.ok(lines.some((l) => l.startsWith('forge script ') && l.endsWith('--broadcast --slow')), 'broadcast command');
+    const verify = lines.find((l) => l.startsWith(VERIFY));
+    for (const part of ['--deploy-tx "$DEPLOY_TX"', '--fee-sink-kind ', '> deployment-report.json']) assert.ok(verify.includes(part), part);
+    assert.ok(lines.some((l) => l.startsWith('node client/tools/pin-registry.mjs ') && l.includes('--report deployment-report.json')));
+    // every "set manually" line the guide pastes is a line the planner prints
+    for (const [line] of DOC.matchAll(/# set manually: .*/g)) assert.ok(lines.includes(line), line);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('the tools said to be missing from the runbook are missing, and target-probe is in it', () => {
+  const runbook = readFileSync(resolve(ROOT, 'docs/base-sepolia-runbook.md'), 'utf8');
+  const [, named] = /- (`build-manifest`[^.]*) are not runbook steps yet/.exec(DOC.replace(/\n +/g, ' '));
+  for (const [, tool] of named.matchAll(/`([a-z-]+)`/g)) assert.ok(!runbook.includes(`tools/${tool}.mjs`), `the runbook now runs ${tool}`);
+  assert.ok(runbook.includes('tools/target-probe.mjs'));
 });

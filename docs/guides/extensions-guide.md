@@ -3,13 +3,13 @@
 **Read this first.**
 
 - The extensions are separate contracts, outside the frozen registry. Nothing here changes the registry.
-- They are not audited. They are in no audit wave and need an owner decision before real use.
+- They are not audited. They are planned for human audits that have not happened (`PopperTrustGate` with the core, the others in a second wave), so don't use them for real value.
 - This project has not deployed them anywhere. Any instance you find was deployed by somebody else, so check it (see [Check an instance first](#check-an-instance-first)).
 - An open bond is only **not falsified so far**. That is never proof that its claim is true.
 
-This guide covers [pledging](#pledge-to-a-hunt-pool), [hunting through a pool](#hunt-through-a-pool), [recovering a deposit](#recover-a-deposit-or-a-pledge), [unsigned transactions](#unsigned-transactions-for-a-hardware-wallet-or-a-safe) and the [solvency witness](#the-solvency-falsifier-witness). Co-underwriting and the trust gate are [pending](#counderwritingpool-participation-pending). Contract behaviour is described in [extensions/README.md](../../extensions/README.md), and the states and timings of the registry in [lifecycles.md](lifecycles.md).
+This guide covers [pledging](#pledge-to-a-hunt-pool), [hunting through a pool](#hunt-through-a-pool), [recovering a deposit](#recover-a-deposit-or-a-pledge), [unsigned transactions](#unsigned-transactions-for-a-hardware-wallet-or-a-safe), [co-underwriting](#underwrite-a-co-pool), the [trust gate](#gate-an-integration-on-a-bond) and the [solvency witness](#the-solvency-falsifier-witness). Contract behaviour is described in [extensions/README.md](../../extensions/README.md), and the states and timings of the registry in [lifecycles.md](lifecycles.md).
 
-The tools hold no key and send nothing. They print `cast` commands or write unsigned transaction data, and you do the signing.
+The tools hold no key and send nothing. They print `cast` commands or write unsigned transaction data, and you do the signing. `popper-ext-tx`, `popper-pool-keeper` and `verify-extension` are in no audit wave and need an owner decision before real use.
 
 ## How to run the examples
 
@@ -118,7 +118,9 @@ The order is commit, wait, reveal. The pool creates a one-use **escrow** contrac
 
 **Back up the file.** `hunt commit` writes a backup (mode 0600) holding the proof and salt. It is the only copy of the salt. Lose it and the commit cannot be revealed. It is secret until the reveal.
 
-**Not checked:** `popper-pools hunt commit` cannot tell whether your proof falsifies the claim, so test it offline first. `hunt reveal` cannot tell whether the verifier will accept it. The printed reveal passes the proof and salt on a command line, which other users of your machine may see.
+**Not checked:** `popper-pools hunt commit` cannot tell whether your proof falsifies the claim, so test it offline first (`popper-cli hunter commit` has a local check for the known verifier kinds, `popper-pools` has none). A proof that passes any local check is still not a proof the on-chain verifier has accepted. `hunt reveal` cannot tell whether the verifier will accept it. The printed reveal reads the proof and salt from your backup file with `jq`, so the printed text holds neither, but they end up on a command line, which other users of your machine may see.
+
+**A gap to know about:** `popper-pools hunt reveal` does not use the shared reveal rule that `popper-cli hunter reveal` uses. `popper-cli` refuses to print a reveal unless you give `--rpc` or say `--offline`. `popper-pools` has no `--offline`, and without `--rpc` it prints the reveal having looked at nothing, with only a warning. So always pass `--rpc`: then it refuses a commit that is not revealable (unless you add `--force`). Even with `--rpc` it does not apply the other checks of the shared rule, such as how old the endpoint's newest block is.
 
 Commit, check the new escrow, wait 10 minutes (warped here), then reveal. A second hunter, the pledger account, commits too and will lose.
 
@@ -171,7 +173,16 @@ node tools/popper-ext-tx.mjs export escrow.withdrawEth --contract "$LOSER_ESCROW
 cast send "$(jq -r .to "$WORK/escrow.json")" "$(jq -r .data "$WORK/escrow.json")" --gas-limit "$(jq -r .gas "$WORK/escrow.json")" --rpc-url "$RPC" --unlocked --from "$PLEDGER" >/dev/null
 ```
 
-Lost the backup? You can still resolve and withdraw if you know the pool, your address and the nonce (`hunt resolve --pool ... --from ... --nonce ...`). The nonce is the third indexed field of the `ChallengeCommitted` log that the **pool** emitted in your commit transaction. The registry emits another event with the same name in the same transaction, and that one has no nonce. Proof and salt cannot be recovered.
+Lost the backup? You can still resolve and withdraw if you know the pool, your address and the nonce (`hunt resolve --pool ... --from ... --nonce ...`). `popper-pool-keeper commits` finds the nonce and the escrow in the pool's logs and prints both follow-up commands. On a real chain, start at the block the pool was deployed in.
+
+Look up the commits of one address:
+
+```sh
+clear
+node tools/popper-pool-keeper.mjs commits --pool "$POOL" --committer "$PLEDGER" --from-block 0 --rpc "$RPC"
+```
+
+By hand, the nonce is the third indexed field of the `ChallengeCommitted` log that the **pool** emitted in your commit transaction. The registry emits another event with the same name in the same transaction, and that one has no nonce. Proof and salt cannot be recovered.
 
 The sequence above calls `withdrawEth` straight on the escrow, which works even if the pool is the problem. `hunt withdraw-eth` through the pool does the same job. Either way the escrow only pays out credit the registry already holds for it, so resolve first. The file format is described [below](#unsigned-transactions-for-a-hardware-wallet-or-a-safe).
 
@@ -217,6 +228,172 @@ node tools/popper-pools.mjs hunt refund --pool "$POOL2" --to "$PLEDGER" --from "
 ```
 
 The `cast call` prints `0`: the forfeited deposit was credited to the registry's burn address, not to you.
+
+## Underwrite a co-pool
+
+A `CoUnderwritingPool` posts one bond with several people's money. A **sponsor** puts in first-loss collateral and a premium, **underwriters** add senior capital, and once the sponsor launches, the pool itself is the bond's claimant. The vault, verifier, claim hash, spec hash, limits, deadline, term, tranche, unbonding period and commit deposit are fixed when the pool is deployed.
+
+**What you can lose, as an underwriter:**
+
+- All of your stake if the bond is falsified. You keep only your share of the premium. How much premium you earn is known only at launch: anyone, the sponsor included, can fill the pool just before it and dilute your share. The first-loss money does not protect you: in a slash it goes too.
+- If the claim is insider-provable, the sponsor can do this on purpose through a second address, and a sponsor who can produce the proof can launch after learning the claim is false and take the stake back through a second address. `launchBond` never checks the claim.
+- A share of any vault loss. Seniority is counted in vault shares, not in asset value, so a drop in the vault price hits underwriters and sponsor alike.
+
+**What you can lose, as a sponsor:** all of your first loss if the bond is falsified. The premium is spent either way: it goes to the underwriters whether or not the bond is falsified, and comes back to you only if nobody underwrote or the pool is canceled. The registry's yield skim fee comes out of your shares first. Your money is locked from `fundSponsor` until the pool is finalized or, if you never launch, until the funding deadline passes (at most 180 days after deployment).
+
+**A launch someone can make fail:** any underwriter, or the sponsor in that role, can show a large stake and take it back just before the launch. With `minUnderwritten` set, the launch then reverts and costs the sponsor gas. It can be repeated. With `minUnderwritten` at 0, one base unit left behind collects the whole premium.
+
+`popper-pools` does not check the pool's code. Run `verify-extension` first. There are no unsigned files or Safe batches for the co-pool in `popper-ext-tx`, only the printed `cast` commands below.
+
+Deploy a practice pool (no script covers this contract), check it, and mint mock tokens to an underwriter. The sponsor is the seed's claimant, the claim is one the seed's test verifier accepts (`underwritten proof`), and the premium minimum is 100 mock USD (6 decimals).
+
+```sh
+clear
+UW=0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65
+VERIFIER=$(echo "$SEED" | jq -r .honestVerifier)
+CO_CLAIM=$(cast keccak "underwritten proof")
+CLAIM_HASH=$(cast keccak "$CO_CLAIM")
+SPEC=$(cast keccak "underwritten spec")
+deploy_copool() {
+  args=$(cast abi-encode "f((address,address,address,address,bytes32,bytes32,uint256,uint256,uint256,uint40,uint40,uint16,uint40,uint96))" \
+    "($REG,$VAULT,$CLAIMANT,$VERIFIER,$CLAIM_HASH,$SPEC,1000000000,10000000000,100000000,$(( $(now) + $1 )),2592000,500,1209600,10000000000000000)")
+  cast send --rpc-url "$RPC" --unlocked --from "$CLAIMANT" --json --create "$(jq -r .bytecode.object out-extensions/CoUnderwritingPool.sol/CoUnderwritingPool.json)${args#0x}" | jq -r .contractAddress
+}
+CO=$(cast to-check-sum-address "$(deploy_copool 604800)")
+node tools/verify-extension.mjs --kind co-underwriting --address "$CO" --registry "$REG" --rpc "$RPC" --expect SPONSOR="$CLAIMANT"
+cast send "$TOKEN" "mint(address,uint256)" "$UW" 30000000000 --rpc-url "$RPC" --unlocked --from "$UW" >/dev/null
+cast send "$TOKEN" "mint(address,uint256)" "$CLAIMANT" 10000000000 --rpc-url "$RPC" --unlocked --from "$CLAIMANT" >/dev/null
+```
+
+Fund as sponsor, deposit as underwriter, take some back, and deposit again. `underwrite status` shows where the pool stands, and `--from` adds your own stake.
+
+```sh
+clear
+node tools/popper-pools.mjs underwrite fund --pool "$CO" --first-loss 1000000000 --premium 100000000 --from "$CLAIMANT" --rpc "$RPC" --json | run_printed "$CLAIMANT"
+node tools/popper-pools.mjs underwrite deposit --pool "$CO" --amount 5000000000 --claim-params "$CO_CLAIM" --from "$UW" --rpc "$RPC" --json | run_printed "$UW"
+node tools/popper-pools.mjs underwrite withdraw --pool "$CO" --amount 1000000000 --to "$UW" --from "$UW" --rpc "$RPC" --json | run_printed "$UW"
+node tools/popper-pools.mjs underwrite deposit --pool "$CO" --amount 1000000000 --from "$UW" --rpc "$RPC" --json | run_printed "$UW"
+node tools/popper-pools.mjs underwrite status --pool "$CO" --from "$UW" --rpc "$RPC"
+```
+
+`withdrawUnderwriting` works only while the pool is `FUNDING`. A sponsor who sees your withdrawal waiting in the mempool can launch first. The sponsor's first loss and premium cannot leave this way.
+
+Launch as the sponsor. `--min-underwritten` is the smallest underwriting you accept, and `--min-shares` should be quoted for your first loss plus that number, not for the total on display.
+
+```sh
+clear
+MIN_SHARES=$(( $(cast call "$VAULT" "previewDeposit(uint256)(uint256)" 6000000000 --rpc-url "$RPC" | awk '{print $1}') * 995 / 1000 ))
+node tools/popper-pools.mjs underwrite launch --pool "$CO" --claim-params "$CO_CLAIM" --min-underwritten 5000000000 --min-shares "$MIN_SHARES" --uri ipfs://practice-claim --from "$CLAIMANT" --rpc "$RPC" --json | run_printed "$CLAIMANT"
+node tools/popper-pools.mjs underwrite status --pool "$CO" --from "$CLAIMANT" --rpc "$RPC"
+```
+
+From now on nothing leaves until the pool is finalized. The sponsor may start unbonding at any time, anyone may after the term (30 days here). The unbonding period (14 days here) then runs, and the bond stays fully slashable until `finalize` settles it.
+
+Unbond, wait, finalize, and each party claims once.
+
+```sh
+clear
+node tools/popper-pools.mjs underwrite unbond --pool "$CO" --from "$CLAIMANT" --rpc "$RPC" --json | run_printed "$CLAIMANT"
+warp 1209601
+node tools/popper-pools.mjs underwrite finalize --pool "$CO" --rpc "$RPC" --json | run_printed "$UW"
+node tools/popper-pools.mjs underwrite claim --pool "$CO" --to "$UW" --from "$UW" --rpc "$RPC" --json | run_printed "$UW"
+node tools/popper-pools.mjs underwrite claim --pool "$CO" --to "$CLAIMANT" --from "$CLAIMANT" --rpc "$RPC" --json | run_printed "$CLAIMANT"
+```
+
+Claims are paid as vault shares (and the premium as tokens), not as the underlying asset. A sponsor who also underwrote claims twice, with `--role underwriter` and `--role sponsor`.
+
+Now the bad case. A second pool is launched and then falsified. Note that the underwriter gets only the premium back.
+
+```sh
+clear
+CO2=$(cast to-check-sum-address "$(deploy_copool 604800)")
+node tools/popper-pools.mjs underwrite fund --pool "$CO2" --first-loss 1000000000 --premium 100000000 --from "$CLAIMANT" --rpc "$RPC" --json | run_printed "$CLAIMANT"
+node tools/popper-pools.mjs underwrite deposit --pool "$CO2" --amount 5000000000 --from "$UW" --rpc "$RPC" --json | run_printed "$UW"
+node tools/popper-pools.mjs underwrite launch --pool "$CO2" --claim-params "$CO_CLAIM" --min-underwritten 5000000000 --from "$CLAIMANT" --rpc "$RPC" --json | run_printed "$CLAIMANT"
+BOND=$(cast call "$CO2" "bondId()(uint256)" --rpc-url "$RPC")
+printf 'underwritten proof' > "$WORK/co.bin"
+node tools/popper-cli.mjs hunter commit --registry "$REG" --bond "$BOND" --hunter "$HUNTER" --proof-file "$WORK/co.bin" --out "$WORK/co-backup.json" --rpc "$RPC" --json | run_printed "$HUNTER"
+warp 601
+node tools/popper-cli.mjs hunter reveal --backup "$WORK/co-backup.json" --rpc "$RPC" --json | run_printed "$HUNTER"
+node tools/popper-pools.mjs underwrite finalize --pool "$CO2" --rpc "$RPC" --json | run_printed "$UW"
+node tools/popper-pools.mjs underwrite status --pool "$CO2" --from "$UW" --rpc "$RPC"
+node tools/popper-pools.mjs underwrite claim --pool "$CO2" --to "$UW" --from "$UW" --rpc "$RPC" --json | run_printed "$UW"
+```
+
+And the launch that fails. The underwriter shows a large stake, the sponsor asks for at least that much, and the underwriter leaves. The sponsor's launch is refused (the same call sent anyway would revert), and after the funding deadline everyone takes back exactly what they put in. `underwrite refund` prints `cancelFunding` first when nobody has sent it yet.
+
+```sh
+clear
+CO3=$(cast to-check-sum-address "$(deploy_copool 86400)")
+node tools/popper-pools.mjs underwrite fund --pool "$CO3" --first-loss 1000000000 --premium 100000000 --from "$CLAIMANT" --rpc "$RPC" --json | run_printed "$CLAIMANT"
+node tools/popper-pools.mjs underwrite deposit --pool "$CO3" --amount 5000000000 --from "$UW" --rpc "$RPC" --json | run_printed "$UW"
+node tools/popper-pools.mjs underwrite withdraw --pool "$CO3" --amount all --to "$UW" --from "$UW" --rpc "$RPC" --json | run_printed "$UW"
+node tools/popper-pools.mjs underwrite launch --pool "$CO3" --claim-params "$CO_CLAIM" --min-underwritten 5000000000 --from "$CLAIMANT" --rpc "$RPC" || true
+warp 86401
+node tools/popper-pools.mjs underwrite refund --pool "$CO3" --to "$CLAIMANT" --from "$CLAIMANT" --rpc "$RPC" --json | run_printed "$CLAIMANT"
+```
+
+An underwriter whose pool was canceled uses `underwrite refund` in the same way. If you are still `FUNDING` past the deadline, `underwrite withdraw` works too, without canceling.
+
+## Gate an integration on a bond
+
+`PopperTrustGate` is a stateless view: give it a registry, a bond id and a policy, and `evaluate` returns `(ok, failMask)`. The `enforce` form reverts instead. It holds nothing and keeps nothing, so there is nothing to lose in the gate itself. What you can lose is whatever you let through because of a weak policy.
+
+**A pass is a statement about one bond at one block by an unaudited contract.** It is not about the claim: it does not say the claim is true, that anyone has tried to falsify it, or that the bond will still be there in the next block. The claimant can start unbonding right after your check, a hunter can falsify it, and the vault can lose value.
+
+`gate check` reads the policy from a JSON file (`--policy`) or from flags, not both. Unset fields are no check, except `requireActive`, `requireUnchallenged` and `requireVerifierIntact`, which default to true. The tool warns when the vault, the verifier code or the claim is left open, and says nothing about an open spec hash, claimant or commit deposit.
+
+Deploy the gate, check it, create a bond to look at, and write a policy that pins the vault, the verifier code and the claim.
+
+```sh
+clear
+GATE=$(DEPLOY_TRUST_GATE=1 FOUNDRY_PROFILE=extensions forge script script/DeployExtensions.s.sol:DeployExtensions --rpc-url "$RPC" --unlocked --sender "$CLAIMANT" --broadcast | sed -n 's/^ *PopperTrustGate \(0x[0-9a-fA-F]*\)$/\1/p')
+node tools/verify-extension.mjs --kind trust-gate --address "$GATE" --registry "$REG" --rpc "$RPC"
+cat > "$WORK/policy.json" <<POLICY
+{
+  "requiredVault": "$VAULT",
+  "expectedVerifierCodehash": "$(cast keccak "$(cast code "$VERIFIER" --rpc-url "$RPC")")",
+  "expectedClaimHash": "$(cast keccak "$(cast keccak 'proof one')")",
+  "minPrincipalAssets": "1000000000",
+  "minUnbondingPeriod": "1209600",
+  "maxTrancheBps": "1000"
+}
+POLICY
+node tools/popper-pools.mjs gate check --gate "$GATE" --registry "$REG" --bond 1 --policy "$WORK/policy.json" --rpc "$RPC"
+```
+
+The seed's bond 1 passes. A failing check exits 1 and names every bit that failed. In the next block a minimum is set without a vault, so the gate fails with `FAIL_VAULT_UNPINNED` no matter what the bond holds. A bond that does not exist fails too, with `FAIL_NOT_OPEN` among others.
+
+```sh
+clear
+node tools/popper-pools.mjs gate check --gate "$GATE" --registry "$REG" --bond 1 --min-principal 1 --rpc "$RPC" || true
+node tools/popper-pools.mjs gate check --gate "$GATE" --registry "$REG" --bond 999 --policy "$WORK/policy.json" --rpc "$RPC" || true
+node tools/popper-pools.mjs gate decode --mask 65536
+```
+
+The bits of `failMask`, in order. Zero means every check passed.
+
+| Bit (value) | Name | Fails when |
+|---|---|---|
+| 0 (1) | `FAIL_NOT_ACTIVE` | the policy requires `ACTIVE` and the bond is not |
+| 1 (2) | `FAIL_NOT_OPEN` | the bond does not exist or is closed: nothing is at stake |
+| 2 (4) | `FAIL_VAULT_MISMATCH` | the bond uses another vault than `requiredVault` |
+| 3 (8) | `FAIL_VERIFIER_CODEHASH` | the pinned verifier code hash is not the expected one |
+| 4 (16) | `FAIL_VERIFIER_CHANGED` | the verifier code no longer matches the hash in the bond, or there is none |
+| 5 (32) | `FAIL_PRINCIPAL_LOW` | nominal principal below `minPrincipalAssets` |
+| 6 (64) | `FAIL_LIVE_UNAVAILABLE` | the live value could not be read from the vault |
+| 7 (128) | `FAIL_LIVE_LOW` | live slashable value below `minLiveSlashableAssets` |
+| 8 (256) | `FAIL_SCD_LOW` | survival capital-seconds below `minSurvivalCapitalSeconds` |
+| 9 (512) | `FAIL_UNBONDING_LOW` | unbonding period shorter than `minUnbondingPeriod` |
+| 10 (1024) | `FAIL_TRANCHE_HIGH` | burned tranche above `maxTrancheBps` |
+| 11 (2048) | `FAIL_CHALLENGED` | a commit is inside its reveal window |
+| 12 (4096) | `FAIL_CLAIM_HASH` | `keccak256` of the bonded `claimParams` differs from `expectedClaimHash` |
+| 13 (8192) | `FAIL_SPEC_HASH` | the spec hash differs from `expectedSpecHash` |
+| 14 (16384) | `FAIL_CLAIMANT_MISMATCH` | the claimant differs from `requiredClaimant` |
+| 15 (32768) | `FAIL_COMMIT_DEPOSIT_HIGH` | the hunter deposit is above `maxCommitDepositWei` |
+| 16 (65536) | `FAIL_VAULT_UNPINNED` | an economic minimum is set without `requiredVault` |
+
+Three things to know before you wire it into anything. A claimant can bond any amount of a worthless token it made itself, so a minimum means something only with a vault you chose, and the gate does not judge that vault either. Without `expectedClaimHash`, the policy accepts any claim that uses the verifier, including one nobody can ever falsify, so never take a bond id from the caller on the other fields alone. And `requireUnchallenged` can be held failed by anyone for one commit deposit per reveal window, so leave it off on a path that must stay up. With `minLiveSlashableAssets` set, forward at least 800,000 gas to `evaluate`. More in [extensions/README.md](../../extensions/README.md).
 
 ## The solvency falsifier witness
 
@@ -270,16 +447,8 @@ node tools/popper-cli.mjs hunter reveal --backup "$WORK/witness-backup.json" --r
 kill "$ANVIL_PID"
 ```
 
-## CoUnderwritingPool participation: pending
-
-Not written yet. The other engineering work in progress is changing `CoUnderwritingPool` right now, so steps written today would likely be wrong. What exists to read is section 4 of [extensions/README.md](../../extensions/README.md): a sponsor posts first-loss collateral and a premium, underwriters add senior capital, the pool launches one bond, and if that bond is falsified underwriters lose their principal and still claim the premium. Read its threat-model notes before you treat this as a plan for money. `popper-pools.mjs` has `underwrite` subcommands; this guide does not walk through them.
-
-## PopperTrustGate integration: pending
-
-Not written yet, for the same reason. Section 1 of [extensions/README.md](../../extensions/README.md) says it is a stateless policy evaluator: `evaluate` returns `(ok, failMask)`, and there is a form that reverts instead. A passing policy checks on-chain bond depth and the identities the policy pins, never that a claim is true. Read its threat-model notes, in particular on binding the claim and pinning the vault. `popper-pools.mjs` has `gate` subcommands; this guide does not walk through them.
-
 ## What is not here
 
+- No unsigned transaction files or Safe batches for `CoUnderwritingPool` or the gate.
 - No browser page for pools. `client/js/ext-read.js` is a read model that no page uses yet.
-- No tool finds your commits for you if you lost the nonce; read the logs.
-- No tool watches a pool and resolves or refunds for you.
+- Nothing resolves or refunds for you. `popper-pool-keeper scan` lists what is due on a pool when you run it (see the [operator quickstart](operator-quickstart.md#hunt-pools)), and you sign.

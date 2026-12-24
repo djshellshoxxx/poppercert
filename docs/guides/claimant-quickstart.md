@@ -22,9 +22,19 @@ export REGISTRY=<registry address>
 export VAULT=<vault address>
 export VERIFIER=<canary verifier address>
 export ME=<your address>
+export ASSET=<mock token address, `asset` on the SEED_JSON line>
 export WORK=<private directory outside the checkout>
 mkdir -p "$WORK"
 chmod 700 "$WORK"
+```
+
+On the local chain, `$ME` was a fresh anvil account (account 4), not the seed's claimant, so it starts with no tokens and no allowance. The mock token has a public mint, a real token does not.
+
+Mint mock tokens to your address (local chain only):
+
+```bash
+clear
+cast send "$ASSET" "mint(address,uint256)" "$ME" 100000000000 --rpc-url https://rpc.example.org --account <keystore>
 ```
 
 ## Who signs what
@@ -156,6 +166,7 @@ Create a manifest from a file, check the file against it, and print its Merkle r
 
 ```bash
 clear
+printf 'v1\n' > "$WORK/app.bin"
 node tools/popper-release.mjs create --algorithm sha256 --entry app@1.0.0="$WORK/app.bin" --out "$WORK/release-manifest.json"
 node tools/popper-release.mjs check --manifest "$WORK/release-manifest.json" --entry app@1.0.0="$WORK/app.bin"
 node tools/popper-claim.mjs manifest root --manifest "$WORK/release-manifest.json"
@@ -163,7 +174,7 @@ node tools/popper-claim.mjs manifest root --manifest "$WORK/release-manifest.jso
 
 ```text
 app 1.0.0: MATCH
-Manifest root: 0x9a9e2b52a212c735dcd2e95bb59702fdc683c21b9b43e365501651e0c329b9cb  (compare it with the root in the bonded claim)
+Manifest root: 0x5575366bb8af36f27daa93de3fb3b03ae228fb07c7331cc934192e905cc0ff1e  (compare it with the root in the bonded claim)
 ```
 
 A match says the file is the listed one, not that it is safe.
@@ -247,7 +258,7 @@ node tools/popper-cli.mjs status "$BOND" --registry "$REGISTRY" --rpc https://rp
 Trimmed output of `terms`:
 
 ```text
-Bond #12: ACTIVE (chain 31337, block 34)
+Bond #12: ACTIVE (chain 31337, block 32)
 Terms:
   - The stake is slashable now. Starting to unbond does not end that: it stays slashable through UNBONDING (at least 14d 00h 00m) until settle actually executes.
   - The claimant cannot cancel the bond or take the stake back early. The only way out is initiateUnbond (irreversible), waiting the unbonding period, then settle.
@@ -295,7 +306,20 @@ node tools/popper-cli.mjs claimant skim --registry "$REGISTRY" --rpc https://rpc
 node tools/popper-cli.mjs claimant harvest --registry "$REGISTRY" --rpc https://rpc.example.org --bond "$BOND"
 ```
 
-Don't expect much right after creation. Recognised yield is rate-capped by elapsed time (at most 100% a year), so a price jump in a mock vault a few seconds after creation is recognised in tiny amounts. In the local run the harvest moved practically nothing. Harvest reverts with `NothingToHarvest` when there is nothing recognised. A vault whose price can be pushed up for a moment is a real risk, see [the trust model](trust-model.md).
+With no yield, the harvest command is refused and nothing is printed:
+
+```text
+error: bond #12: recognised yield is 0 (baseline <= principal) (NothingToHarvest) (use --force to print the command anyway)
+```
+
+To see it work on the local chain, give the mock vault some yield first (`simulateYield` is a mock-only function):
+
+```bash
+clear
+cast send "$VAULT" "simulateYield(uint256)" 1000000000 --rpc-url https://rpc.example.org --account <keystore>
+```
+
+Don't expect much right after creation. Recognised yield is rate-capped by elapsed time (at most 100% a year), so a price jump a few seconds after creation is recognised in tiny amounts. A vault whose price can be pushed up for a moment is a real risk, see [the trust model](trust-model.md).
 
 ## 10. Start unbonding
 
@@ -319,7 +343,7 @@ cast send 0x5FbDB2315678afecb367f032d93F642f64180aa3 "initiateUnbond(uint256)" 1
 Ask too early and the tool refuses:
 
 ```text
-error: bond #12 cannot be settled yet: block.timestamp must be strictly greater than unbondReadyAt (1799330435) and holdUntil (0); earliest 2027-01-07 14:00:36 UTC (14d 00h 00m after the pinned block) (use --force to print the command anyway)
+error: bond #12 cannot be settled yet: block.timestamp must be strictly greater than unbondReadyAt (1799333736) and holdUntil (0); earliest 2027-01-07 14:55:37 UTC (14d 00h 00m after the pinned block) (use --force to print the command anyway)
 ```
 
 On the local chain you can jump ahead with `cast rpc evm_increaseTime` and `cast rpc evm_mine`. On a real chain you wait. A hunter's commit made during `UNBONDING` but before `unbondReadyAt` sets `holdUntil` to 24 hours and 10 minutes after that commit, so settling can slip by up to that much.
@@ -353,8 +377,10 @@ node tools/popper-bond.mjs redeem --vault "$VAULT" --owner "$ME" --rpc https://r
 
 ```text
 warning [NoMinimum] ERC-4626 redeem has no minimum amount: you get what the vault gives at execution time, which may be less than the preview
-owner holds 48397399805778 shares; redeeming 48397399805778 (preview 52705685619 raw asset units)
-cast send 0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0 "redeem(uint256,address,address)" 48397399805778 <your address> <your address> --gas-limit 1000000 --rpc-url https://rpc.example.org --account <keystore> --chain 31337
+owner holds 48569610779615 shares; redeeming 48569610779615 (preview 51017184576 raw asset units)
+cast send 0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0 "redeem(uint256,address,address)" 48569610779615 <your address> <your address> --gas-limit 1000000 --rpc-url https://rpc.example.org --account <keystore> --chain 31337
 ```
+
+It also prints the same call as unsigned transaction data, for a hardware wallet or a Safe.
 
 What can go wrong: the vault may gate, delay or refuse the redeem, and the shares may be worth less than you expect. The registry can't help with either.
