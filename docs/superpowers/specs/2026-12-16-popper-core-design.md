@@ -436,12 +436,16 @@ deploying with real value.
     OECD CARF notes are not required to block engineering or audits.
 12. **External audits & scope — DECIDED; EXECUTION OPEN (pre-mainnet):** All in-repo reviews are AI-assisted prep
     ([`docs/review-2.md`](../../review-2.md), [`docs/audit-prep.md`](../../audit-prep.md)), not independent human audits.
-    - **Audit Wave 1:** `src/` (1,212 LOC) + `extensions/PopperTrustGate.sol` (245 LOC) + `script/Deploy.s.sol` +
+    - **Audit Wave 1:** `src/` (1,203 LOC) + `extensions/PopperTrustGate.sol` (245 LOC) + `script/Deploy.s.sol` +
       `tools/verify-deployment.mjs` + `client/`.
     - **Audit Wave 2:** `extensions/HuntPool.sol` + `extensions/HuntCommitEscrow.sol` (518 LOC) +
       `extensions/RegistrySolvencyFalsifier.sol` (544 LOC) + `extensions/CoUnderwritingPool.sol` (722 LOC) before
-      promoting those extensions for real value; and, since 2026-12-24 (item 19), `tools/popper-cli.mjs` (1,207 LOC),
-      `tools/popper-keeper.mjs` (698 LOC), `tools/deploy-plan.mjs` (258 LOC) and `tools/lib/cli-builders.mjs` (302 LOC).
+      promoting those extensions for real value; and, since 2026-12-24 (item 19), `tools/popper-cli.mjs` (1,219 LOC),
+      `tools/popper-keeper.mjs` (698 LOC), `tools/deploy-plan.mjs` (258 LOC), `tools/lib/cli-builders.mjs` (299 LOC),
+      `tools/popper-claim.mjs` (417 LOC), `tools/popper-cert.mjs` (420 LOC), `tools/popper-tx.mjs` (224 LOC),
+      `tools/popper-pools.mjs` (1,491 LOC), `tools/solvency-witness.mjs` (843 LOC), `tools/target-probe.mjs` (839 LOC),
+      `tools/rehearse-local.mjs` (586 LOC), `script/DeployExtensions.s.sol` (87 LOC) and
+      `script/DeployTestVault.s.sol` (230 LOC).
 13. **Q12 skim constants — DECIDED:** Keep `MAX_SKIM_ELAPSED = 90 days` and `MAX_YIELD_BPS_PER_YEAR = 10_000` (zero
     core bytecode change; matches blue-chip ERC-4626 vaults with ~90-day keeper cadence).
 14. **Research-note fidelity — UNVERIFIED (non-blocking):** Notes in `docs/research/` remain paraphrased summaries with
@@ -466,6 +470,6 @@ deploying with real value.
     set. Bits 0 to 15 and the policy tuple are unchanged, and a policy without economic minimums may still leave the
     vault open. What remains: the gate does not judge the vault a policy pins.
 19. **Audit scope of the operator tools (2026-12-24, DECIDED):** Audit Wave 2 also covers `tools/popper-cli.mjs`,
-    `tools/popper-keeper.mjs`, `tools/deploy-plan.mjs` and `tools/lib/cli-builders.mjs` (item 12). Not covered by this
-    decision: the operator tools and extension deploy scripts added on 2026-12-24, listed in `docs/audit-prep.md`
-    section 7.
+    `tools/popper-keeper.mjs`, `tools/deploy-plan.mjs` and `tools/lib/cli-builders.mjs`, and by a second decision of the
+    same day the seven operator tools and two extension deploy scripts added on 2026-12-24 (item 12 has the full list).
+    Not covered by either decision: `tools/watch-bonds.mjs`.
