@@ -44,7 +44,9 @@ test('valid Base Sepolia config yields env, dry run without --broadcast, and a b
   assert.match(p.dryRun.command, /^forge script script\/Deploy\.s\.sol:Deploy --rpc-url "\$RPC_URL" --account "\$DEPLOYER_ACCOUNT"/);
   assert.ok(!p.dryRun.command.includes('--broadcast'));
   assert.equal(p.broadcast.allowed, true);
-  assert.match(p.broadcast.command, /--broadcast$/);
+  // --slow keeps forge's run record right: the hash filed for the registry is the one DEPLOY_TX must name
+  assert.match(p.broadcast.command, /--broadcast --slow$/);
+  assert.equal(p.broadcast.command, `${p.dryRun.command} --broadcast --slow`);
 });
 
 test('example config fails validation because the placeholder sink is not an address', () => {

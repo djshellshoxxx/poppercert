@@ -172,7 +172,10 @@
             ]
           },
           "code": {
-            "const": "EXTRA_FILE"
+            "enum": [
+              "EXTRA_FILE",
+              "UNPARSABLE_FILE"
+            ]
           }
         },
         "additionalProperties": false

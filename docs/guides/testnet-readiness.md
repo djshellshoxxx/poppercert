@@ -53,8 +53,10 @@ Its `open` items stay open whatever the exit code says.
 - `build-manifest`, `deploy-plan`, `target-probe`, `deploy-evidence` and `verify-extension` are not runbook steps yet. The
   runbook's own manual checks remain the procedure.
 
-The commands `deploy-plan` prints do not use `--deploy-tx`, `--fee-sink-kind`, `--report` or forge's `--slow` either. Add
-them yourself, as the walk-through below does.
+The commands `deploy-plan` prints do carry them: the broadcast command ends in `--broadcast --slow`, the verify command
+has `--deploy-tx "$DEPLOY_TX"` and `--fee-sink-kind`, sends its report to `deployment-report.json`, and the pin command
+reads that file with `--report`. You fill in `DEPLOY_TX`, the hash of the transaction whose receipt created the registry.
+The walk-through below types the same options by hand, with its own file names.
 
 ## Local rehearsal, step by step
 

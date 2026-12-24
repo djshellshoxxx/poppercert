@@ -275,7 +275,7 @@ OK: authentic manifest, every listed certificate is there and PROVEN
 ...
 ```
 
-The manifest itself is `AUTHENTIC` (the id matches yours) or `MISMATCH` (another manifest than you expected). The library also has `UNTRUSTED` (no id to compare with) and `INVALID` (not a manifest); the command insists on an id and prints an error for a file that is not a manifest. Each listed entry is `OK`, `MISSING_FILE` (ask for the file), `SWAPPED_FILE` (another certificate in its place, do not accept), `EXTRA_FILE` (you supplied one that is not listed), `NOT_PROVEN` (the file is there but does not verify) or `ENTRY_MISMATCH` (the entry describes the file wrongly). In the report this shows as `LISTED`, `NOT_LISTED` or `NOT_AUTHENTIC`. The last two fail the report.
+The manifest itself is `AUTHENTIC` (the id matches yours) or `MISMATCH` (another manifest than you expected). The library also has `UNTRUSTED` (no id to compare with) and `INVALID` (not a manifest); the command insists on an id and prints an error for a file that is not a manifest. Each listed entry is `OK`, `MISSING_FILE` (ask for the file), `SWAPPED_FILE` (another certificate in its place, do not accept), `EXTRA_FILE` (you supplied one that is not listed), `UNPARSABLE_FILE` (you supplied a file that is not a certificate at all, so it matches no entry), `NOT_PROVEN` (the file is there but does not verify) or `ENTRY_MISMATCH` (the entry describes the file wrongly). In the report this shows as `LISTED`, `NOT_LISTED` or `NOT_AUTHENTIC`. The last two fail the report.
 
 ### Verifier labels
 

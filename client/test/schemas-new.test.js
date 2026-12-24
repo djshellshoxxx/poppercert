@@ -128,7 +128,9 @@ test('constants copied into the schemas still match the code', () => {
   const verdict = SCHEMAS['manifest-verdict'].properties;
   assert.equal(verdict.format.const, MANIFEST_VERDICT_FORMAT);
   assert.deepEqual(verdict.status.enum, Object.values(MANIFEST_STATUS));
-  assert.deepEqual([...verdict.entries.items.properties.code.enum, verdict.extra.items.properties.code.const].sort(), Object.values(ENTRY_CODE).sort());
+  // a listed entry and a supplied file that matches no entry have separate code lists; together they are ENTRY_CODE
+  assert.deepEqual([...verdict.entries.items.properties.code.enum, ...verdict.extra.items.properties.code.enum].sort(), Object.values(ENTRY_CODE).sort());
+  assert.deepEqual(verdict.entries.items.properties.code.enum.filter((c) => verdict.extra.items.properties.code.enum.includes(c)), []);
   assert.deepEqual(verdict.entries.items.properties.verdict.anyOf[1].properties.status.enum, Object.values(STATUS));
   const anchor = SCHEMAS['block-anchor'].properties;
   assert.equal(anchor.format.const, ANCHOR_FORMAT);
@@ -190,6 +192,13 @@ test('certificate-manifest and manifest-verdict: buildManifest and verifyManifes
   assert.deepEqual(verdicts.map((v) => v.status), ['AUTHENTIC', 'UNTRUSTED', 'MISMATCH', 'INVALID']);
   assert.ok(verdicts[2].extra.length > 0 && verdicts[2].failures.includes('MISSING_FILE'));
   for (const v of verdicts) valid('manifest-verdict', JSON.parse(JSON.stringify(v)), v.status);
+  // a supplied file that did not parse as a certificate (the caller passes null for it) gets its own result, and the set does not verify
+  const withJunk = verifyManifest(manifest, [...certs, null], trusted);
+  assert.equal(withJunk.ok, false);
+  assert.deepEqual(withJunk.extra.map((x) => x.code), [ENTRY_CODE.UNPARSABLE_FILE]);
+  assert.deepEqual(withJunk.entries.map((e) => e.code), ['OK', 'OK']);
+  valid('manifest-verdict', JSON.parse(JSON.stringify(withJunk)), 'with a file that is not a certificate');
+  invalid('manifest-verdict', { ...JSON.parse(JSON.stringify(withJunk)), extra: [{ ...withJunk.extra[0], code: 'OK' }] }, 'an entry code is not an extra-file code');
   const printed = JSON.parse(JSON.stringify(good));
   negatives('manifest-verdict', printed, { drop: 'statement', mistype: 'ok', closed: (v) => v.entries[0] });
   invalid('manifest-verdict', { ...printed, status: 'PROVEN' }, 'a certificate status is not a manifest status');

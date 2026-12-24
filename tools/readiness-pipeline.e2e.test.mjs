@@ -90,14 +90,39 @@ function startForwarder(target) {
   });
 }
 
-/** Turn a command line printed by deploy-plan into argv: quoted words stay together, $NAMES are filled in. */
+/**
+ * Turn a command line printed by deploy-plan into argv: quoted words stay together, $NAMES are filled in. A trailing
+ * `> file` is returned apart as `redirect`: the test captures stdout itself instead of running a shell.
+ */
 function argvOfPrinted(command, vars) {
   const words = command.match(/"[^"]*"|\S+/g).map((w) => w.replace(/^"|"$/g, '').replace(/\$([A-Z_][A-Z0-9_]*)/g, (_, n) => {
     assert.ok(Object.hasOwn(vars, n), `the printed command uses $${n}, which the plan does not list`);
     return vars[n];
   }));
   assert.equal(words[0], 'node');
-  return words.slice(1);
+  const at = words.indexOf('>');
+  if (at >= 0) assert.equal(words.length, at + 2, 'a redirection ends the command');
+  return { argv: words.slice(1, at < 0 ? undefined : at), redirect: at < 0 ? null : words[at + 1] };
+}
+
+/**
+ * The two commands the plan prints for after a deployment, as argv. The verify command sends its report to a file and
+ * the pin command reads that same file with --report. Here the report lives in the temp directory, so its path is put in.
+ */
+function followUps(planned, vars) {
+  const verify = argvOfPrinted(planned.followUp.verify, vars);
+  const pin = argvOfPrinted(planned.followUp.pin, vars);
+  assert.equal(verify.argv[0], 'tools/verify-deployment.mjs');
+  assert.equal(pin.argv[0], 'client/tools/pin-registry.mjs');
+  assert.ok(verify.redirect, 'the printed verify command writes its report to a file');
+  assert.equal(pin.argv[pin.argv.indexOf('--report') + 1], verify.redirect, 'both printed commands name the same report file');
+  const swap = (argv, over) => argv.slice(1).map((w, i, all) => (Object.hasOwn(over, all[i - 1]) ? over[all[i - 1]] : w));
+  return {
+    reportName: verify.redirect,
+    /** argv of the printed verify command; `over` replaces the value of the named options */
+    verifyArgs: (over = {}) => swap(verify.argv, over),
+    pinArgs: (report) => swap(pin.argv, { '--report': report }),
+  };
 }
 
 test('live: the readiness tools accept each other\'s output on one local chain', { skip: !ready && !process.env.CI_REQUIRE_BUILD && 'needs forge, anvil and out/' }, async (t) => {
@@ -173,6 +198,7 @@ test('live: the readiness tools accept each other\'s output on one local chain',
     let dryRunLog;
     let core;
     let vars;
+    let follow;
     let strictArgs;
     let goodReport;
     let reportFile;
@@ -195,7 +221,7 @@ test('live: the readiness tools accept each other\'s output on one local chain',
       core = await deploy(env);
       note('plan env', JSON.stringify(env));
       note('deployed', [...core.made].map(([n, d]) => `${n} ${d.address}`).join(', '));
-      vars = { RPC_URL: url, RPC_URL_2: url2, REGISTRY: core.registry.address };
+      vars = { RPC_URL: url, RPC_URL_2: url2, REGISTRY: core.registry.address, DEPLOY_TX: core.registry.hash };
       PHASE1.forEach((n, i) => (vars[VERIFIER_ENV[i]] = core.made.get(n).address));
     });
 
@@ -207,9 +233,12 @@ test('live: the readiness tools accept each other\'s output on one local chain',
     });
 
     await t.test('b. the verify command printed by the plan, with --deploy-tx and --fee-sink-kind, is strictOk', async () => {
-      strictArgs = argvOfPrinted(planned.followUp.verify, vars);
-      assert.equal(strictArgs.shift(), 'tools/verify-deployment.mjs');
-      const r = await toolJson('tools/verify-deployment.mjs', [...strictArgs, '--deploy-tx', core.registry.hash, '--fee-sink-kind', 'eoa']);
+      follow = followUps(planned, vars);
+      strictArgs = follow.verifyArgs();
+      // run as printed: the plan itself must carry the strict flags, nothing is added here
+      for (const flag of ['--deploy-tx', '--fee-sink-kind', '--strict', '--json']) assert.ok(strictArgs.includes(flag), `the printed verify command has no ${flag}`);
+      assert.equal(strictArgs[strictArgs.indexOf('--fee-sink-kind') + 1], 'eoa');
+      const r = await toolJson('tools/verify-deployment.mjs', strictArgs);
       goodReport = r.json;
       assert.equal(goodReport.strictOk, true);
       assert.deepEqual(goodReport.warnings, []);
@@ -221,7 +250,7 @@ test('live: the readiness tools accept each other\'s output on one local chain',
       assert.equal(goodReport.summary.feeSink.kind, 'eoa');
       assert.equal(goodReport.summary.deployment.mode, 'CREATE');
       assert.equal(goodReport.summary.artifacts.pinned, true);
-      reportFile = file('deployment.json', r.stdout);
+      reportFile = file(follow.reportName, r.stdout);
       note('verify-deployment', `strictOk=${goodReport.strictOk} checks=${goodReport.checks.map((c) => `${c.id}:${c.ok}`).join(' ')}`);
     });
 
@@ -265,9 +294,7 @@ test('live: the readiness tools accept each other\'s output on one local chain',
     });
 
     await t.test('d. pin-registry accepts that report and refuses a failed one; the client parses the entry', async () => {
-      const pinArgs = argvOfPrinted(planned.followUp.pin, vars);
-      assert.equal(pinArgs.shift(), 'client/tools/pin-registry.mjs');
-      const r = await node('client/tools/pin-registry.mjs', [...pinArgs, '--report', reportFile]);
+      const r = await node('client/tools/pin-registry.mjs', follow.pinArgs(reportFile));
       assert.equal(r.code, 0, r.stderr);
       pinEntry = JSON.parse(r.stdout);
       assert.equal(pinEntry.address, core.registry.address);
@@ -291,7 +318,7 @@ test('live: the readiness tools accept each other\'s output on one local chain',
       // one failed check in an otherwise clean-looking report
       const doctored = structuredClone(goodReport);
       doctored.checks[doctored.checks.length - 1].ok = false;
-      const bad = await node('client/tools/pin-registry.mjs', [...pinArgs, '--report', file('one-failed.json', JSON.stringify(doctored))]);
+      const bad = await node('client/tools/pin-registry.mjs', follow.pinArgs(file('one-failed.json', JSON.stringify(doctored))));
       assert.equal(bad.code, 1);
       assert.equal(bad.stdout, '');
       assert.match(bad.stderr, /it has a failed check/);
@@ -329,14 +356,13 @@ test('live: the readiness tools accept each other\'s output on one local chain',
     });
 
     await t.test('g. a wrong --deploy-tx fails the strict run, and pin-registry refuses that report', async () => {
-      const pinArgs = argvOfPrinted(planned.followUp.pin, vars).slice(1);
       const wrong = [['another real transaction', core.made.get(PHASE1[0]).hash], ['an unknown hash', '0x' + '11'.repeat(32)]];
       for (const [label, hash] of wrong) {
-        const r = await toolJson('tools/verify-deployment.mjs', [...strictArgs, '--deploy-tx', hash, '--fee-sink-kind', 'eoa'], 1);
+        const r = await toolJson('tools/verify-deployment.mjs', follow.verifyArgs({ '--deploy-tx': hash }), 1);
         assert.equal(r.json.strictOk, false, label);
         assert.deepEqual(r.json.checks.filter((c) => !c.ok).map((c) => c.id), ['deploy_tx'], label);
         note(`wrong tx (${label})`, r.json.checks.find((c) => c.id === 'deploy_tx').detail);
-        const pinned = await node('client/tools/pin-registry.mjs', [...pinArgs, '--report', file('wrong-tx.json', r.stdout)]);
+        const pinned = await node('client/tools/pin-registry.mjs', follow.pinArgs(file('wrong-tx.json', r.stdout)));
         assert.equal(pinned.code, 1);
         assert.equal(pinned.stdout, '');
         assert.match(pinned.stderr, /strictOk is not true/);
@@ -346,28 +372,25 @@ test('live: the readiness tools accept each other\'s output on one local chain',
     await t.test('g. a second registry with another fee sink does not pass anything pinned to the first', async () => {
       const second = await deploy({ ...planned.env, ...planned.neutralEnv, FEE_SINK: otherSink });
       assert.notEqual(second.registry.address, core.registry.address);
-      const secondVars = { ...vars, REGISTRY: second.registry.address };
+      const secondVars = { ...vars, REGISTRY: second.registry.address, DEPLOY_TX: second.registry.hash };
       PHASE1.forEach((n, i) => (secondVars[VERIFIER_ENV[i]] = second.made.get(n).address));
 
       // the approved plan still names the first sink, so the strict run of the second deployment fails
-      const planArgs = argvOfPrinted(planned.followUp.verify, secondVars).slice(1);
-      const against = await toolJson('tools/verify-deployment.mjs', [...planArgs, '--deploy-tx', second.registry.hash], 1);
+      const followSecond = followUps(planned, secondVars);
+      const against = await toolJson('tools/verify-deployment.mjs', followSecond.verifyArgs(), 1);
       assert.equal(against.json.strictOk, false);
       assert.deepEqual(against.json.checks.filter((c) => !c.ok).map((c) => c.id), ['constants_and_immutables', 'deploy_tx']);
       note('second registry vs the plan', against.json.checks.filter((c) => !c.ok).map((c) => `${c.id}: ${c.detail}`).join(' | '));
 
       // the first report does not pin the second address
-      const pinArgs = argvOfPrinted(planned.followUp.pin, secondVars).slice(1);
-      const pinned = await node('client/tools/pin-registry.mjs', [...pinArgs, '--report', reportFile]);
+      const pinned = await node('client/tools/pin-registry.mjs', followSecond.pinArgs(reportFile));
       assert.equal(pinned.code, 1);
       assert.equal(pinned.stdout, '');
       assert.match(pinned.stderr, /different deployment \(registry address, registry code hash mismatch\)/);
       note('second registry pin', pinned.stderr);
 
       // even a clean report of the second one (verified against its own sink) does not fit the first one's bundle
-      const own = argvOfPrinted(planned.followUp.verify, secondVars).slice(1);
-      own[own.indexOf('--fee-sink') + 1] = otherSink;
-      const clean = await toolJson('tools/verify-deployment.mjs', own);
+      const clean = await toolJson('tools/verify-deployment.mjs', followSecond.verifyArgs({ '--fee-sink': otherSink }));
       assert.equal(clean.json.strictOk, true);
       const refused = await toolJson('tools/deploy-evidence.mjs', ['add', '--dir', join(tmp, 'bundle'), '--role', 'deployment-report',
         file('second.json', clean.stdout), '--json'], 1);

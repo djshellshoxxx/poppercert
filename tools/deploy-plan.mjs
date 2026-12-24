@@ -155,7 +155,9 @@ export function buildPlan(config) {
   const broadcastAllowed = BROADCAST_TESTNET_CHAIN_IDS.includes(chainId);
   if (!broadcastAllowed) warnings.push(BLOCKED_MESSAGE);
   const broadcast = broadcastAllowed
-    ? { allowed: true, command: `${base} --broadcast`, reason: 'testnet chain on allowlist; explicit operator approval still required' }
+    // --slow: forge then waits for each transaction before it sends the next. Without it forge 1.5.1 sends them side by
+    // side and can file a transaction hash under the wrong contract in its run record, which the DEPLOY_TX check reads.
+    ? { allowed: true, command: `${base} --broadcast --slow`, reason: 'testnet chain on allowlist; explicit operator approval still required' }
     : { allowed: false, command: null, reason: BLOCKED_MESSAGE };
 
   const verifiers = 'CanaryPreimageFalsifier=$CANARY_VERIFIER,KeyCompromiseFalsifier=$KEY_VERIFIER,' +
