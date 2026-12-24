@@ -8,8 +8,9 @@ about one bond at the end of one block. It is a set of Merkle proofs, not a sign
 need to trust its author.
 
 It proves chain state. It does not prove the claim behind the bond, and no certificate ever can. Section 9 lists what a
-passing certificate leaves open. No audit wave covers this format or its verifiers, so using them for real decisions needs an
-owner decision first.
+passing certificate leaves open. Nothing here has had an audit. `certificate.js` and the other files under `client/` are in the
+scope of a planned audit wave that has not happened. The Python verifier below and `popper-verify.mjs` are in no audit wave, so
+using them for real decisions needs an owner decision first.
 
 The words MUST, MUST NOT and MAY are normative. The reference implementation is
 [certificate.js](../../client/js/certificate.js), with [mpt.js](../../client/js/mpt.js), [rlp.js](../../client/js/rlp.js) and
@@ -18,7 +19,9 @@ the generated [storage-layout.js](../../client/js/storage-layout.js).
 
 [popper_cert_verify.py](../../tools/py/popper_cert_verify.py) is a second verifier in Python that was written from this page and
 shares no code with the first. [popper-verify-py.test.mjs](../../tools/popper-verify-py.test.mjs) feeds both the same good and
-hostile files and requires the same answers.
+hostile files and requires the same answers. Use it when you do not want to rest on one implementation. What the two share is
+this page, so a mistake in the specification would sit in both, and their agreement is not an audit.
+[Its README](../../tools/py/README.md) says how to run it.
 
 ## 1. Conventions
 
@@ -753,4 +756,8 @@ has to be one you trust.
 - Verify the finished file by section 5 before you hand it out.
 - Put nothing in it about yourself, your RPC or the time of the export. There is no member for it, and the schema refuses it.
 
-Tooling in this repository: `node tools/popper-cert.mjs --help`.
+Tooling in this repository: `tools/popper-cert.mjs` exports and verifies. The client page `#/certificate`
+([views-cert.js](../../client/js/views-cert.js)) verifies in a browser. `tools/popper-verify.mjs` adds a report
+format and optional evidence on top of the same verifier; its report codes, such as `FORMAT` and `UNSUPPORTED_VERSION`, belong
+to that report and are not codes of this format. [The certificate guide](../guides/certificate-verification.md) walks through all
+of them.

@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -15,7 +15,12 @@ import { main as verifyCert } from '../../examples/verify-certificate.mjs';
 import { main as buildTx } from '../../examples/build-unsigned-tx.mjs';
 import { main as monitor } from '../../examples/monitor-due-actions.mjs';
 import { KEEPER_ABI } from '../../tools/popper-keeper.mjs';
+import { foundryTestEnv } from '../../tools/lib/test-env.mjs';
 import { selector } from '../js/abi.js';
+import { buildCanaryBackup, parseCanaryBackup } from '../js/claim-build.js';
+import { buildCommitBackup } from '../js/commit.js';
+import { parseCommitBackup } from '../js/commit-backup.js';
+import { classifyFailure } from '../js/cert-report.js';
 import { RpcClient } from '../js/rpc.js';
 import { fakeNode, strWord, word, REG, VAULT } from './helpers/fake-node.js';
 
@@ -193,22 +198,39 @@ test('statements about reveals, routes, schemas and deployment match the code th
   const refused = spawnSync(process.execPath, [resolve(ROOT, 'tools/popper-cli.mjs'), 'hunter', 'reveal', '--backup', 'none.json'], { encoding: 'utf8', timeout: 20_000 });
   assert.equal(refused.status, 2, refused.stderr);
   assert.match(INTEGRATION, /`tools\/popper-cli\.mjs hunter reveal --backup <file> --rpc <url>`/);
+  // popper-tx follows the same rule, popper-pools does not: both guides say so
+  const tx = spawnSync(process.execPath, [resolve(ROOT, 'tools/popper-tx.mjs'), 'export', 'revealAndFalsify', '--backup', 'none.json', '--out', join(tmpdir(), 'popper-docs-never-written.json'), '--registry', REG, '--chain', '1'], { encoding: 'utf8', timeout: 20_000 });
+  assert.equal(tx.status, 2, tx.stderr);
+  assert.match(tx.stderr, /--offline/);
+  // --force overrides a failed check, it does not replace saying --rpc or --offline
+  const forced = spawnSync(process.execPath, [resolve(ROOT, 'tools/popper-cli.mjs'), 'hunter', 'reveal', '--backup', 'none.json', '--force'], { encoding: 'utf8', timeout: 20_000 });
+  assert.equal(forced.status, 2, forced.stderr);
+  for (const doc of DOCS) assert.match(doc.text, /`--force`\s+turns\s+a\s+failed\s+check\s+into\s+a\s+warning/, doc.path);
+  assert.match(ARCHITECTURE, /in `tools\/` are Node 22 programs [^.]*, plus one Python script/); // tools/py is not
+  for (const doc of DOCS) assert.match(doc.text, /popper-tx\.mjs export revealAndFalsify`[\s\S]{0,20}follows the same rule/, doc.path);
+  const pools = read('tools/popper-pools.mjs');
+  assert.match(pools, /async function huntReveal[\s\S]{0,400}maybeSession/, 'popper-pools hunt reveal changed: update the architecture guide');
+  assert.doesNotMatch(spawnSync(process.execPath, [resolve(ROOT, 'tools/popper-pools.mjs'), '--help'], { encoding: 'utf8' }).stdout, /--offline/);
+  assert.match(ARCHITECTURE, /popper-pools\.mjs hunt reveal` is different/);
   for (const doc of DOCS) assert.match(doc.text, /`--offline`/, `${doc.path}: --offline and --force skip the timing check`);
 
   const routes = read('client/js/routes.js');
   const unlinked = /Some more views exist[\s\S]*?\n\n/.exec(ARCHITECTURE)[0];
-  const [registered, unregistered] = unlinked.split('registers the first four');
-  assert.ok(unregistered, 'the guide says which views routes.js registers');
-  const named = [...registered.matchAll(/\[(views-[a-z]+\.js)\]/g)].map((m) => m[1]).filter((v) => v !== 'views-cert.js');
-  assert.deepEqual(named.map((v) => routes.includes(`from './${v}'`)), [true, true, true, true, false], named.join(' '));
-  assert.match(unregistered, /does not import it yet/);
+  // every view routes.js registers is one the guide names as built but not linked; the count is left to routes.js
+  const registered = [...routes.matchAll(/from '\.\/(views-[a-z]+\.js)'/g)].map((m) => m[1]);
+  assert.ok(registered.length >= 4, registered.join(' '));
+  const named = [...unlinked.matchAll(/\[(views-[a-z]+\.js)\]/g)].map((m) => m[1]);
+  for (const view of registered) assert.ok(named.includes(view), `${view} is registered but not named in the guide`);
+  for (const view of named) assert.ok(existsSync(resolve(ROOT, 'client/js', view)), view);
+  assert.match(unlinked, /does not import it yet/);
   assert.ok(!read('client/js/app.js').includes("'./routes.js'"), 'app.js uses the route registry now: update the guide');
   assert.ok(read('client/js/app.js').includes("'./views-cert.js'"), 'the guide names views-cert.js as a reachable page');
 
   // not every format has a schema (the pool keeper's report is one without), so "each file" would be false
   const schemas = read('docs/schemas/README.md');
   assert.ok(schemas.includes('popper-verification-report/v1'));
-  assert.ok(!schemas.includes('pool-keeper'), 'the pool keeper report has a schema now: pick another example');
+  assert.ok(!readdirSync(resolve(ROOT, 'docs/schemas')).some((f) => f.includes('pool-keeper')), 'the pool keeper report has a schema now');
+  assert.match(schemas, /has no schema here:[^\n]*`popper-pool-keeper --json`/);
   for (const doc of DOCS) assert.doesNotMatch(doc.text, /for (each file|the files) the tools write/i, doc.path);
 
   // rehearse-local runs the deployment script against its own node
@@ -266,7 +288,126 @@ test('the Solidity snippet names every Policy field of PopperTrustGateLib, and p
   }
   assert.match(gate, /library PopperTrustGateLib \{/);
   assert.match(gate, /function enforce\(IPopperRegistry registry, uint256 bondId, Policy memory policy\) internal view/);
-  assert.match(INTEGRATION, /Pending re-check/);
+  assert.doesNotMatch(INTEGRATION, /Pending re-check|is still being changed/);
+});
+
+test('the Solidity snippet compiles against the gate with the extensions profile settings', (t) => {
+  const required = process.env.CI_REQUIRE_BUILD === '1';
+  const env = foundryTestEnv();
+  const skip = (why) => {
+    assert.ok(!required, why);
+    t.skip(why);
+  };
+  if (spawnSync('forge', ['--version'], { env }).status !== 0) return skip('forge is not installed');
+  const modules = resolve(ROOT, 'node_modules');
+  if (!existsSync(join(modules, '@openzeppelin'))) return skip('node_modules is not installed');
+  const dir = mkdtempSync(join(tmpdir(), 'popper-docs-sol-'));
+  try {
+    mkdirSync(join(dir, 'extensions'));
+    cpSync(resolve(ROOT, 'src/interfaces'), join(dir, 'src', 'interfaces'), { recursive: true });
+    cpSync(resolve(ROOT, 'extensions/PopperTrustGate.sol'), join(dir, 'extensions', 'PopperTrustGate.sol'));
+    cpSync(resolve(ROOT, 'remappings.txt'), join(dir, 'remappings.txt'));
+    symlinkSync(modules, join(dir, 'node_modules'), 'dir');
+    writeFileSync(join(dir, 'extensions', 'GatedByBond.sol'), blocks(INTEGRATION, 'solidity')[0]);
+    const config = read('foundry.toml');
+    const setting = (name) => {
+      const value = new RegExp(`^${name} *= *(.+)$`, 'm').exec(config)?.[1];
+      assert.ok(value, `foundry.toml has no ${name}`);
+      return `${name} = ${value}`;
+    };
+    const settings = ['solc_version', 'evm_version', 'optimizer', 'optimizer_runs', 'bytecode_hash', 'cbor_metadata'].map(setting);
+    writeFileSync(join(dir, 'foundry.toml'), ['[profile.default]', 'src = "extensions"', 'out = "out"', 'libs = []', ...settings, ''].join('\n'));
+    const r = spawnSync('forge', ['build', '--offline', '--root', dir], { cwd: dir, env: { ...env, FOUNDRY_PROFILE: 'default' }, encoding: 'utf8', timeout: 300_000 });
+    if (r.status !== 0 && /solc|offline|compiler version/i.test(r.stderr) && !/Error \(\d+\)/.test(r.stderr + r.stdout)) return skip('the pinned solc is not installed');
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.ok(existsSync(join(dir, 'out', 'GatedByBond.sol', 'GatedByBond.json')), 'the snippet was not compiled');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the schema list says who writes and reads each file, and what the schemas do not cover', () => {
+  const schemas = read('docs/schemas/README.md');
+  for (const name of readdirSync(resolve(ROOT, 'docs/schemas')).filter((f) => f.endsWith('.schema.json'))) assert.ok(schemas.includes(`\`${name}\``), name);
+  const row = (name) => schemas.split('\n').find((l) => l.startsWith(`| \`${name}.schema.json\``));
+  // every tool a row names exists and names the flag or format it is listed for
+  const reads = { 'block-anchor': '--anchor', 'verify-current-report': '--current', 'certificate-manifest': '--manifest' };
+  const report = spawnSync(process.execPath, [resolve(ROOT, 'tools/popper-verify.mjs'), '--help'], { encoding: 'utf8' }).stdout;
+  for (const [name, flag] of Object.entries(reads)) {
+    assert.match(row(name), new RegExp(`popper-verify report ${flag}`), name);
+    assert.ok(report.includes(flag), flag);
+  }
+  for (const [name, tool, flag] of [['safe-batch', 'popper-ext-tx', '--safe'], ['safe-batch', 'popper-bond', '--safe-out']]) {
+    assert.ok(row(name).includes(tool), `${name}: ${tool}`);
+    assert.ok(spawnSync(process.execPath, [resolve(ROOT, `tools/${tool}.mjs`), '--help'], { encoding: 'utf8' }).stdout.includes(flag), `${tool} ${flag}`);
+  }
+  const verdict = read('docs/schemas/manifest-verdict.schema.json');
+  const result = read('docs/schemas/verification-report.schema.json');
+  for (const code of ['EVIDENCE_INVALID', 'EVIDENCE_CONTRADICTS']) assert.ok(schemas.includes(code) && result.includes(`"${code}"`), code);
+  // unusable is not the same as speaking against the report, and a registry code mismatch is neither of the two
+  assert.equal(classifyFailure('EVIDENCE_OTHER_CERTIFICATE'), 'EVIDENCE_INVALID');
+  assert.equal(classifyFailure('REGISTRY_CODE'), 'IDENTITY_MISMATCH');
+  assert.match(schemas, /`EVIDENCE_INVALID` means [^.]*could not be used[^.]*, `EVIDENCE_CONTRADICTS` [^.]*speaks against the report\. [^.]*`IDENTITY_MISMATCH`/);
+  assert.ok(schemas.includes('UNPARSABLE_FILE') && verdict.includes('UNPARSABLE_FILE'));
+});
+
+test('popper-ext-tx output fails the unsigned-tx schema and its Safe batch passes, as the schema list says', async () => {
+  const { validate } = await import('../js/json-schema.js');
+  const args = ['export', 'escrow.withdrawEth', '--contract', '0x' + '11'.repeat(20), '--chain', '31337', '--to', '0x' + '22'.repeat(20), '--amount', '1'];
+  const help = spawnSync(process.execPath, [resolve(ROOT, 'tools/popper-ext-tx.mjs'), '--help'], { encoding: 'utf8' }).stdout;
+  assert.match(help, /^\s+escrow\.withdrawEth\s/m);
+  const run_ = (extra) => {
+    const r = spawnSync(process.execPath, [resolve(ROOT, 'tools/popper-ext-tx.mjs'), ...args, ...extra, '--json'], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  const schema = (name) => JSON.parse(read(`docs/schemas/${name}.schema.json`));
+  const plain = run_([]);
+  const refused = validate(schema('unsigned-tx'), plain);
+  assert.equal(refused.ok, false);
+  assert.deepEqual([...new Set(refused.errors.map((e) => e.path))], ['/action'], 'only the action value is the reason');
+  const safe = run_(['--safe']);
+  assert.equal(validate(schema('safe-batch'), safe).ok, true);
+});
+
+test('the backup readers treat extra members as the schema list says', () => {
+  const backup = { ...buildCommitBackup({ chainId: 31337n, registry: REG, bondId: 1n, hunter: VAULT, proof: Uint8Array.of(1, 2, 3), salt: '0x' + '5a'.repeat(32) }), extra: 'x' };
+  assert.throws(() => parseCommitBackup(JSON.stringify(backup)), /unknown field/);
+  const canary = { ...buildCanaryBackup(new Uint8Array(32).fill(7)), extra: 'x' };
+  assert.equal(parseCanaryBackup(JSON.stringify(canary)).length, 32);
+  const dir = mkdtempSync(join(tmpdir(), 'popper-docs-'));
+  try {
+    const file = join(dir, 'backup.json');
+    writeFileSync(file, JSON.stringify(backup), { mode: 0o600 });
+    const node = (tool, ...args) => spawnSync(process.execPath, [resolve(ROOT, `tools/${tool}.mjs`), ...args], { encoding: 'utf8', timeout: 20_000 });
+    const reveal = node('popper-cli', 'hunter', 'reveal', '--backup', file, '--offline');
+    assert.equal(reveal.status, 0, reveal.stderr);
+    const tx = node('popper-tx', 'export', 'revealAndFalsify', '--backup', file, '--offline', '--registry', REG, '--chain', '31337', '--out', join(dir, 'tx.json'));
+    assert.equal(tx.status, 0, tx.stderr);
+    assert.equal(node('popper-config-check', 'commit-backup', file).status, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the fail bit table is the one in PopperTrustGateLib', () => {
+  const gate = read('extensions/PopperTrustGate.sol');
+  const inSource = [...gate.matchAll(/uint256 internal constant (FAIL_\w+) = 1 << (\d+);/g)].map((m) => `${m[2]} ${m[1]}`);
+  const inGuide = [...INTEGRATION.matchAll(/^\| (\d+) \| `(FAIL_\w+)` \|/gm)].map((m) => `${m[1]} ${m[2]}`);
+  assert.equal(inSource.length, 17);
+  assert.deepEqual(inGuide, inSource);
+  assert.match(INTEGRATION, /gate decode --mask <n>/);
+  const help = spawnSync(process.execPath, [resolve(ROOT, 'tools/popper-pools.mjs'), '--help'], { encoding: 'utf8' }).stdout;
+  assert.match(help, /gate check --gate/);
+  assert.match(help, /gate decode --mask/);
+  // the documented check command has everything the tool insists on: it gets as far as the network
+  const documented = /`gate check (--gate <address>[^`]*)`/.exec(INTEGRATION)[1];
+  const values = { '--gate': VAULT, '--registry': REG, '--bond': '1', '--rpc': 'http://127.0.0.1:1' };
+  const argv = documented.split(' ').filter((w) => w.startsWith('--')).flatMap((flag) => [flag, values[flag]]);
+  const check = spawnSync(process.execPath, [resolve(ROOT, 'tools/popper-pools.mjs'), 'gate', 'check', ...argv], { encoding: 'utf8', timeout: 20_000 });
+  assert.equal(check.status, 1, check.stderr);
+  assert.match(INTEGRATION, /FAIL_VAULT_UNPINNED/);
+  assert.ok(existsSync(resolve(ROOT, 'client/js/extensions-abi.js')));
 });
 
 /* ------------------------------------------------------------------ diagrams and wording */

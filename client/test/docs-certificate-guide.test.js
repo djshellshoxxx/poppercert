@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { CLAIM_STATEMENT, STATUS, buildCertificate, canonicalJson, certificateSlots } from '../js/certificate.js';
+import { CLAIM_STATEMENT, MAX_CERTIFICATE_CHARS, STATUS, buildCertificate, canonicalJson, certificateSlots } from '../js/certificate.js';
 import { FAILURE_CLASS, classifyFailure } from '../js/cert-report.js';
 import { COMPARE_STATUS } from '../js/cert-compare.js';
 import { ENTRY_CODE, MANIFEST_STATUS } from '../js/cert-manifest.js';
@@ -21,6 +21,8 @@ import { main as manifestMain } from '../../tools/popper-cert-manifest.mjs';
 import { main as currentMain } from '../../tools/popper-verify-current.mjs';
 import { main as exampleMain } from '../../examples/verify-certificate.mjs';
 import { REGISTRY, VERIFIER, makeChain } from './helpers/fake-chain.js';
+import { withFakeDom, textOf, findAll, fire } from './helpers/fake-dom.js';
+import { certConnection, renderCertificate, resetCertDraft } from '../js/views-cert.js';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const DOC_URL = new URL('../../docs/guides/certificate-verification.md', import.meta.url);
@@ -114,7 +116,7 @@ test('every command line in the guide is accepted by the real tool', async () =>
 });
 
 test('every option named in the guide is in the help of one of the tools', () => {
-  const help = Object.keys(TOOLS).map((t) => execFileSync(process.execPath, [t, '--help'], { cwd: ROOT, encoding: 'utf8' })).join('\n') + '\n--input-type --rpc-url --block';
+  const help = Object.keys(TOOLS).map((t) => execFileSync(process.execPath, [t, '--help'], { cwd: ROOT, encoding: 'utf8' })).join('\n') + '\n--input-type --rpc-url --block --bind --directory';
   for (const [flag] of doc.matchAll(/(?<![-\w])--[a-z][a-z0-9-]*/g)) assert.ok(help.includes(flag), flag);
 });
 
@@ -207,10 +209,93 @@ test('the sample outputs that need a chain still use the wording of the tools', 
   }
 });
 
+/* ------------------------------------------------------------------ the browser page and the Python verifier */
+
+test('the browser steps use the labels, headlines and limits of views-cert.js', () => {
+  const view = source('client/js/views-cert.js');
+  const part = doc.slice(doc.indexOf('## In the browser'), doc.indexOf('## A second verifier'));
+  assert.ok(part.length > 500);
+  for (const label of [
+    'Certificate file', 'Or paste the certificate', 'Expected registry address', 'Use the connected registry',
+    'Trusted block hash (of the block the certificate is for)', 'Read the hash from both endpoints', 'Check certificate', 'Reason:',
+    'PROVEN: CHAIN STATE', 'NOT PROVEN', 'INVALID',
+  ]) {
+    assert.ok(part.includes(label), `guide: ${label}`);
+    assert.ok(view.includes(label), `views-cert.js: ${label}`);
+  }
+  const app = source('client/js/app.js');
+  assert.ok(app.includes("navLink('Check a certificate', '#/certificate')"));
+  assert.equal(MAX_CERTIFICATE_CHARS, 4 * 1024 * 1024);
+  assert.match(part, /over 4 MiB are refused/);
+  // "what the page leaves to the command line": it imports none of the modules that would do those checks
+  const imports = [...view.matchAll(/from '\.\/([a-z-]+)\.js'/g)].map((m) => m[1]);
+  assert.ok(imports.includes('certificate'));
+  for (const name of ['cert-report', 'code-check', 'block-anchor', 'cert-compare', 'cert-manifest', 'tiers']) assert.ok(!imports.includes(name), 'the page imports ' + name + ' now: update the guide');
+  assert.ok(existsSync(join(ROOT, 'client/index.html')));
+});
+
+test('the page, driven as the guide says: typed values prove the demo file, and a changed input removes the answer', async () => {
+  await withFakeDom(async () => {
+    resetCertDraft();
+    const page = renderCertificate(certConnection({ connected: false }));
+    const byId = (id) => findAll(page, (n) => n.attrs.id === id)[0];
+    const type = (id, value) => {
+      byId(id).value = value;
+      fire(byId(id), 'input');
+    };
+    type('cert-paste', canonicalJson(fixture.certificate));
+    type('cert-registry', fixture.registry);
+    type('cert-hash', fixture.blockHash);
+    await fire(findAll(page, (n) => n.tag === 'form')[0], 'submit');
+    const out = textOf(byId('cert-out'));
+    for (const part of ['PROVEN: CHAIN STATE', 'What you relied on', 'vault', 'Factual truth', 'What this does not prove', fixture.certificateId, CLAIM_STATEMENT]) {
+      assert.ok(out.includes(part), part);
+    }
+    type('cert-registry', fixture.registry + ' ');
+    assert.equal(textOf(byId('cert-out')), '');
+
+    // a wrong hash is a verdict with a code; text that cannot be read as a certificate gets one line, no verdict and no code
+    type('cert-hash', '0x' + 'ab'.repeat(32));
+    await fire(findAll(page, (n) => n.tag === 'form')[0], 'submit');
+    assert.match(textOf(byId('cert-out')), /^INVALID[\s\S]*Reason: BLOCK_HASH: /);
+    type('cert-paste', 'not a certificate');
+    await fire(findAll(page, (n) => n.tag === 'form')[0], 'submit');
+    assert.equal(textOf(byId('cert-out')), '');
+    assert.equal(textOf(byId('cert-live')), 'not valid JSON');
+    assert.match(doc, /no verdict and no code[^\n]*That is not a pass/);
+  });
+});
+
+const python = spawnSync('python3', ['--version']).status === 0;
+
+test('the Python command in the guide gives PROVEN for the demo certificate', { skip: !python && 'python3 is not on PATH' }, () => {
+  const line = shell.find((l) => l.startsWith('python3 -I tools/py/popper_cert_verify.py '));
+  assert.ok(line);
+  writeFileSync(demo, canonicalJson(fixture.certificate));
+  const run_ = (argv) => spawnSync('python3', argv, { cwd: ROOT, encoding: 'utf8' });
+  const argv = ['-I', ...argvOf(line).slice(1)];
+  const good = run_(argv);
+  assert.equal(good.status, 0, good.stdout + good.stderr);
+  assert.match(good.stdout, /^PROVEN\n/);
+  assert.equal(run_(argv.map((a) => (a === fixture.blockHash ? '0x' + 'ab'.repeat(32) : a))).status, 1);
+  // exit 2 is for what the reader typed; a malformed certificate file is INVALID and exits 1
+  assert.equal(run_(argv.map((a) => (a === fixture.blockHash ? '0x12' : a))).status, 2);
+  writeFileSync(demo, 'not a certificate');
+  const junk = run_(argv);
+  writeFileSync(demo, canonicalJson(fixture.certificate));
+  assert.equal(junk.status, 1);
+  assert.match(junk.stdout, /^INVALID /);
+  for (const text of [doc, source('tools/py/README.md')]) assert.match(text.replace(/\s+/g, ' '), /malformed certificate file (?:included|is INVALID and exits 1)/);
+  const help = run_(['-I', 'tools/py/popper_cert_verify.py', '--help']).stdout;
+  for (const flag of ['--registry', '--block-hash', '--registry-codehash', '--chain', '--json']) assert.ok(help.includes(flag), flag);
+  assert.ok(!/--anchor|--current|--manifest/.test(help), 'the Python verifier takes evidence now: update the guide');
+});
+
 /* ------------------------------------------------------------------ names, claim statement, limits */
 
-test('the claim statement is the one in the code', () => {
+test('the claim statement is the one in the code, wherever it is quoted', () => {
   assert.ok(doc.includes(`> ${CLAIM_STATEMENT}\n`), 'update the quoted sentence in the guide');
+  for (const [line] of doc.matchAll(/^.*This is about what a contract stored.*$/gm)) assert.ok(line.includes(CLAIM_STATEMENT), line);
 });
 
 test('every status and failure class of the code is in the guide', () => {

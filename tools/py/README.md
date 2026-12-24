@@ -7,6 +7,13 @@ of them or the specification is wrong, and that is worth a bug report.
 
 Unaudited. In no audit wave: needs an owner decision before real use.
 
+## When to use it
+
+Use it when you do not want to rest on one implementation, or when you have Python and no Node. It answers the offline question
+only: it takes no anchor, no current state, no manifest and no registry code, so for those use `tools/popper-verify.mjs` (the
+[certificate guide](../../docs/guides/certificate-verification.md) walks through both). What the two share is the specification,
+so agreement between them does not rule out a mistake in it, and it is not an audit.
+
 ## Run it
 
 Python 3.8 or newer, standard library only, nothing to install. It opens no network connection and writes no file.
@@ -31,7 +38,8 @@ to the script.
 Get the block hash and the address from anywhere but the file and whoever sent it. Anyone can invent a chain and prove whatever
 they like on it.
 
-Exit codes: 0 for `PROVEN`, 1 for every other answer and for a file that cannot be read, 2 for wrong usage or a malformed input.
+Exit codes: 0 for `PROVEN`, 1 for every other answer and for a file that cannot be read, 2 for wrong usage or a malformed option
+value. A malformed certificate file is INVALID and exits 1.
 `--help` works only on its own, so 0 from a call with a file always means `PROVEN`.
 
 ## What it shows and what it does not

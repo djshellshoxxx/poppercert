@@ -136,9 +136,9 @@ text badge for one bond. [pages.yml](../../.github/workflows/pages.yml) publishe
 | Encoding and hashing | [abi.js](../../client/js/abi.js), [bytes.js](../../client/js/bytes.js), [keccak.js](../../client/js/keccak.js), [address.js](../../client/js/address.js), [format.js](../../client/js/format.js), [rlp.js](../../client/js/rlp.js), [mpt.js](../../client/js/mpt.js) |
 | Reading the chain | [rpc.js](../../client/js/rpc.js), [registry.js](../../client/js/registry.js), [sources.js](../../client/js/sources.js), [yield-reads.js](../../client/js/yield-reads.js), [tx-status.js](../../client/js/tx-status.js), [ext-read.js](../../client/js/ext-read.js) |
 | Trust labels and warnings | [tiers.js](../../client/js/tiers.js), [phase1.js](../../client/js/phase1.js), [assess.js](../../client/js/assess.js), [claims.js](../../client/js/claims.js) |
-| Lifecycle logic | [actions.js](../../client/js/actions.js), [timeline.js](../../client/js/timeline.js), [metrics.js](../../client/js/metrics.js), [preflight.js](../../client/js/preflight.js), [conditions.js](../../client/js/conditions.js), [deadlines.js](../../client/js/deadlines.js) |
+| Lifecycle logic | [actions.js](../../client/js/actions.js), [timeline.js](../../client/js/timeline.js), [metrics.js](../../client/js/metrics.js), [preflight.js](../../client/js/preflight.js), [conditions.js](../../client/js/conditions.js), [deadlines.js](../../client/js/deadlines.js), [account.js](../../client/js/account.js), [discover.js](../../client/js/discover.js), [prepare.js](../../client/js/prepare.js) |
 | Claim and hunt | [claim-build.js](../../client/js/claim-build.js), [claim-doc.js](../../client/js/claim-doc.js), [release-manifest.js](../../client/js/release-manifest.js), [proof-check.js](../../client/js/proof-check.js), [commit.js](../../client/js/commit.js), [commit-backup.js](../../client/js/commit-backup.js), [commit-lookup.js](../../client/js/commit-lookup.js), [hunt-journal.js](../../client/js/hunt-journal.js) |
-| Unsigned output | [claimant.js](../../client/js/claimant.js), [tx-export.js](../../client/js/tx-export.js), [ext-tx-export.js](../../client/js/ext-tx-export.js) |
+| Unsigned output | [claimant.js](../../client/js/claimant.js), [tx-export.js](../../client/js/tx-export.js), [ext-tx-export.js](../../client/js/ext-tx-export.js), [create-tx.js](../../client/js/create-tx.js), [extensions-abi.js](../../client/js/extensions-abi.js) (generated) |
 | Certificates | see [the pipeline](#the-certificate-pipeline) |
 
 The pages you can reach today, from [app.js](../../client/js/app.js): the bond list, a bond's detail, the claimant command
@@ -147,8 +147,8 @@ Some more views exist as modules but no page links to them:
 [views-account.js](../../client/js/views-account.js), [views-deadlines.js](../../client/js/views-deadlines.js),
 [views-discover.js](../../client/js/views-discover.js), [views-prepare.js](../../client/js/views-prepare.js) and
 [views-create.js](../../client/js/views-create.js).
-[routes.js](../../client/js/routes.js) is the registry meant for extra pages. It registers the first four so far, and `app.js`
-does not import it yet, so none of them has a link.
+[routes.js](../../client/js/routes.js) is the registry meant for extra pages: it registers those of them that have been wired
+in, and `app.js` does not import it yet, so none of them has a link.
 
 **The two-source read rule** ([sources.js](../../client/js/sources.js)). With two endpoints the client pins both to one block
 and compares what it decoded. Different answers are shown as an error and no data. A read that failed on either side is "could
@@ -165,7 +165,7 @@ nothing about a modified copy on somebody else's host.
 
 ## The operator tools
 
-All are Node 22 programs with no npm dependencies. `verify-deployment.mjs`, `verify-extension.mjs` and `build-manifest.mjs` compare against your own `forge build`, and `rehearse-local.mjs` needs Foundry
+The programs in `tools/` are Node 22 programs with no npm dependencies, plus one Python script in `tools/py`. `verify-deployment.mjs`, `verify-extension.mjs` and `build-manifest.mjs` compare against your own `forge build`, and `rehearse-local.mjs` needs Foundry
 itself. None of them takes a private key, and none sends a transaction on a network you point it at. The one that sends,
 [rehearse-local.mjs](../../tools/rehearse-local.mjs), only talks to a throwaway local node it starts itself.
 Run any of them with `--help`.
@@ -176,8 +176,12 @@ Run any of them with `--help`.
 | Hunter | [popper-hunt.mjs](../../tools/popper-hunt.mjs), [popper-cli.mjs](../../tools/popper-cli.mjs), [popper-journal.mjs](../../tools/popper-journal.mjs), [popper-pools.mjs](../../tools/popper-pools.mjs) |
 | Keeper and watcher | [popper-keeper.mjs](../../tools/popper-keeper.mjs), [watch-bonds.mjs](../../tools/watch-bonds.mjs), [solvency-witness.mjs](../../tools/solvency-witness.mjs) |
 | Transaction hand-off | [popper-tx.mjs](../../tools/popper-tx.mjs), [popper-track.mjs](../../tools/popper-track.mjs) |
+| Extension calls | [popper-ext-tx.mjs](../../tools/popper-ext-tx.mjs), [popper-pool-keeper.mjs](../../tools/popper-pool-keeper.mjs) |
+| Checking your setup | [popper-doctor.mjs](../../tools/popper-doctor.mjs), [popper-config-check.mjs](../../tools/popper-config-check.mjs) |
 | Certificates | [popper-cert.mjs](../../tools/popper-cert.mjs), [popper-verify.mjs](../../tools/popper-verify.mjs), [popper-verify-current.mjs](../../tools/popper-verify-current.mjs), [popper-anchor.mjs](../../tools/popper-anchor.mjs), [popper-cert-manifest.mjs](../../tools/popper-cert-manifest.mjs) |
 | Deployment and evidence | [deploy-plan.mjs](../../tools/deploy-plan.mjs), [deploy-plan-extensions.mjs](../../tools/deploy-plan-extensions.mjs), [verify-deployment.mjs](../../tools/verify-deployment.mjs), [verify-extension.mjs](../../tools/verify-extension.mjs), [target-probe.mjs](../../tools/target-probe.mjs), [build-manifest.mjs](../../tools/build-manifest.mjs), [deploy-evidence.mjs](../../tools/deploy-evidence.mjs) |
+
+Flags and exit codes are in [tools/README.md](../../tools/README.md) and the generated [reference/cli.md](../reference/cli.md).
 
 Deployment itself is a Foundry script, [Deploy.s.sol](../../script/Deploy.s.sol), which creates the registry and the four
 verifiers. On a real network a person runs it. Of the tools, only `rehearse-local.mjs` runs it, against its own local node.
@@ -208,6 +212,11 @@ flowchart LR
   from a newer block hash back to an older one.
 
 The reader has to bring the block hash and the registry address. Without them the verdict is not `PROVEN`.
+
+The same `verifyCertificate` runs behind `popper-cert verify`, `popper-verify report` and the `#/certificate` page.
+[popper_cert_verify.py](../../tools/py/popper_cert_verify.py) is a second verifier in Python that shares no code with it, only
+the format specification. [popper-verify-current.mjs](../../tools/popper-verify-current.mjs) asks a node what the bond looks
+like now, which a certificate cannot say. See [the certificate guide](certificate-verification.md).
 
 ## SDK and schemas
 
@@ -277,8 +286,11 @@ sequenceDiagram
 References: [proof-check.js](../../client/js/proof-check.js) (a local pass is not acceptance on chain),
 [commit.js](../../client/js/commit.js), [popper-cli.mjs](../../tools/popper-cli.mjs),
 [revealAndFalsify L296](../../src/PopperRegistry.sol#L296), [_slash L327](../../src/PopperRegistry.sol#L327). Use `popper-cli`
-with `--rpc` for the reveal: it checks the timing before it prints. With `--offline` or `--force` that check does not hold it
-back. The proof must not reach an RPC before the reveal itself.
+with `--rpc` for the reveal: it checks the timing before it prints. Without `--rpc` it refuses unless you add `--offline`, and
+`--force` turns a failed check into a warning. `popper-tx.mjs export revealAndFalsify` follows the same rule
+([reveal-rule.mjs](../../tools/lib/reveal-rule.mjs)). The pooled `popper-pools.mjs hunt reveal` is different: without `--rpc`
+it still prints, with an "offline ... not checked" warning, and it has no `--offline` flag. The proof must not reach an RPC
+before the reveal itself.
 
 ## Trust boundaries
 

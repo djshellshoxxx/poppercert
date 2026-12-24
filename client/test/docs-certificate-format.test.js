@@ -56,11 +56,21 @@ const names = (rows) => rows.map((r) => r[0]);
 test('no em dash, no assurance words, the notes a reader must see are there', () => {
   assert.ok(!/[\u2013\u2014]/.test(doc));
   assert.ok(!/\baudited\b|risk-free|production-ready|battle-tested|trustless/i.test(doc));
-  assert.match(doc, /No audit wave covers this format/);
+  assert.match(doc, /Nothing here has had an audit/);
+  assert.match(doc, /are in no audit wave, so\s+using them for real decisions needs an owner decision/);
   assert.match(section('9'), /not falsified so far/);
   assert.match(section('9'), /not an\s+assurance/);
   for (const what of ['The chain id', 'canonical deployment', 'frozen build', 'Finality', 'Anything after that block', 'That the claim is true']) assert.ok(section('9').includes(what), what);
   for (const [, body] of doc.matchAll(/```sh\n([\s\S]*?)```/g)) assert.ok(!/private-key|mnemonic|cast (send|wallet|publish|mktx)/.test(body));
+});
+
+test('the other verifiers it names exist, and the report codes it mentions are the report ones', () => {
+  const report = source('cert-report');
+  for (const code of ['FORMAT', 'UNSUPPORTED_VERSION']) assert.ok(section('12').includes(`\`${code}\``) && report.includes(`'${code}'`), code);
+  for (const code of ['FORMAT', 'UNSUPPORTED_VERSION']) assert.ok(!sourceCodes().has(code), `${code} is a code of the format now`);
+  const py = readFileSync(new URL('../../tools/py/popper_cert_verify.py', import.meta.url), 'utf8');
+  assert.ok(!/^\s*(from|import)\s+(subprocess|socket|urllib|http)\b/m.test(py), 'the Python verifier gained a process or network import');
+  assert.match(readFileSync(new URL('../js/routes.js', import.meta.url), 'utf8'), /'certificate'/);
 });
 
 test('relative links resolve, section references exist', () => {

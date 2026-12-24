@@ -2,9 +2,9 @@
 
 This is for someone who got a `popper-certificate/v1` file and wants to check it. It covers what the file can show, what you have to bring yourself, every command, every answer you can get, and where it stops.
 
-The tools named here are in no audit wave: they need an owner decision before real use. Everything below is read-only. No tool here takes a key, signs or sends anything.
+None of this has had an audit. `popper-cert.mjs` and `client/` (the certificate page and `certificate.js`) are in the scope of planned audit waves that have not happened. `popper-verify.mjs`, `popper-verify-current.mjs`, `popper-anchor.mjs`, `popper-cert-manifest.mjs` and the Python verifier are in no audit wave: they need an owner decision before real use. Everything below is read-only. No tool here takes a key, signs or sends anything.
 
-You need Node 22 or later and a checkout of this repository. No install step. Run commands from the repository root. `cast` (from Foundry) is only needed for a few optional lookups.
+You need Node 22 or later and a checkout of this repository. No install step. Run commands from the repository root. `cast` (from Foundry) is only needed for a few optional lookups. There is also [a page in the browser client](#in-the-browser) and [a second verifier in Python](#a-second-verifier-in-python).
 
 ## What a certificate is
 
@@ -169,6 +169,47 @@ node tools/popper-cert.mjs id demo.cert.json
 0x146710a6cf4c61754ad4693c9f32dbbb207b6e77ea7fc68f6b5b029232424f5b
 ```
 
+## In the browser
+
+The client has a certificate page, `#/certificate` (the code is [views-cert.js](../../client/js/views-cert.js)). It runs the same `certificate.js` as `popper-cert verify`, in your browser, and the file is not uploaded. Serve your own copy, because whoever hosts the page controls what it tells you:
+
+```sh
+python3 -m http.server 8080 --bind 127.0.0.1 --directory client
+```
+
+Open `http://localhost:8080/#/certificate` (the nav link is "Check a certificate"). Then:
+
+1. Choose the file under "Certificate file", or paste it under "Or paste the certificate". Files over 4 MiB are refused.
+2. Fill in "Expected registry address" from your own source. "Use the connected registry" copies the one in your connection settings, and is only offered when you typed or saved it yourself, not when a link brought it.
+3. Fill in "Trusted block hash (of the block the certificate is for)". "Read the hash from both endpoints" asks two endpoints on different hosts, both saved by you or listed in `tiers.json`, for their chain id and for that block, and fills the field only if they agree. You are then trusting those two.
+4. Press "Check certificate".
+
+No connection is needed if you type both values. The answer is `PROVEN: CHAIN STATE`, `NOT PROVEN` (no block hash, or no registry address) or `INVALID` with a "Reason:" line that carries the same codes as `popper-cert`. Text that cannot be read as a certificate at all, or a mistyped address or hash, gives one line under the button instead, with no verdict and no code. That is not a pass. Only a proven file has its contents shown. The page then lists what you relied on, the proven state (every stored field of the bond, the vault address among them), what the registry rules made of it at that block, the standing of the claim, a line saying factual truth is not something a certificate can settle, what is not proven, and the certificate id. Changing any input removes the answer.
+
+The chain id in the file is only compared when the hash came from the endpoints, or the registry from your connection. If you type both, nothing checks it.
+
+What the page leaves to the command line:
+
+- whether the registry code is the frozen build (`--registry-code`); the page shows the code hash and compares it with nothing
+- a newer block you trust instead of the block's own hash (`popper-anchor.mjs`, `--anchor`)
+- the state now (`popper-verify-current.mjs`, `--current`)
+- manifests (`popper-cert-manifest.mjs`, `--manifest`)
+- the verifier label (`PINNED`, `LISTED_BY_HOST`, `UNKNOWN`), the expected chain id as an input of its own, and the JSON report
+
+Like `popper-cert`, the page shows `principalAssets` for a closed bond too, although nothing is at stake then. The form at the bottom of the page only prints the `export` command for a bond id. It runs nothing.
+
+## A second verifier, in Python
+
+[popper_cert_verify.py](../../tools/py/popper_cert_verify.py) is one file, Python 3.8 or newer, standard library only, no network. Use it when you do not want to rest on one implementation, for example before you act on a certificate that matters, or when you have Python and no Node:
+
+```sh
+python3 -I tools/py/popper_cert_verify.py verify demo.cert.json --registry $REGISTRY --block-hash $BLOCK_HASH
+```
+
+For the demo certificate it starts with `PROVEN` and four numbered statements, and exits 0. Every other answer exits 1, a malformed certificate file included. Exit 2 is wrong usage or a malformed `--block-hash`, `--registry` or other value you typed. `--json` prints its own object, not `popper-verification-report/v1`.
+
+It shares no code with the JavaScript verifier: Keccak-256, RLP and the trie walk are written again. It does share the [format specification](../reference/certificate-format.md) and the project that wrote both, so a mistake in the specification would sit in both, and two matching answers are not an audit. It takes `--registry`, `--block-hash`, `--registry-codehash` and `--chain`, and none of the optional evidence below. It cannot help with question 3 either. See [its README](../../tools/py/README.md).
+
 ## Optional evidence
 
 `popper-verify report` takes extra files. Each fills one section. The anchor supplies the block hash; the others are only held against a certificate that is already PROVEN. Evidence can make a report fail. It can never rescue a failing certificate. Make these files yourself: the current state file in particular is not authenticated, so one sent along with the certificate is worth nothing.
@@ -240,6 +281,7 @@ SAME_STATE: the stored bond is identical at both blocks (time still passes: a re
   current block  50 0x0228f8555f0b25a6f4de7a7c0a09ac6224b3bb99de17417b0d86a2739ebb7d65
   age            1 seconds (2026-12-24 14:08:06 UTC)
   warning        one endpoint only, not cross-checked
+...
 ```
 
 | Status | Meaning | What to do |
@@ -362,7 +404,7 @@ Check the status text, not only the exit code. An exit 0 from `popper-cert verif
 
 ## For integrators
 
-**In the browser.** There is no certificate page wired into the client in this checkout, so this guide has no browser steps. The verifier modules under `client/js` are plain ES modules that run in a browser.
+**In the browser.** Point your readers at [the certificate page](#in-the-browser) of a copy you host, and tell them where to get the registry address and block hash, not what they are. To build your own page instead, the verifier modules under `client/js` are plain ES modules that run in a browser.
 
 **From the SDK.** `sdk/index.mjs` re-exports `certificate` (parse and verify). It does not re-export the report, anchor or manifest modules. See [the SDK notes](../../sdk/README.md). The example script:
 
@@ -372,6 +414,6 @@ node examples/verify-certificate.mjs --cert demo.cert.json --trusted-block-hash 
 
 It exits 0 for `PROVEN`, 1 for anything else, 2 for usage. Note that it takes `--trusted-block-hash`, not `--block-hash`.
 
-**Your own verifier.** [certificate-format.md](../reference/certificate-format.md) is written so you can build one from that page alone. If your checkout has `tools/py`, that is a separate implementation which this guide does not cover.
+**Your own verifier.** [certificate-format.md](../reference/certificate-format.md) is written so you can build one from that page alone. [The Python verifier](#a-second-verifier-in-python) was built that way and its README says how it is compared with the JavaScript one.
 
 **The report format.** [verification-report.schema.json](../schemas/verification-report.schema.json), checked with `client/js/json-schema.js`. See [the schema notes](../schemas/README.md). A usage error prints `{"ok":false,"error":...}` instead of a report, and that object does not match.

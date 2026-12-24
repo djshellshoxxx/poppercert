@@ -230,6 +230,37 @@ test('the tool commands in the documents exist', () => {
 
 /* ------------------------------------------------------------------ links */
 
+test('the reveal paragraph matches the rule in the tools', () => {
+  const rule = readFileSync(new URL('../../tools/lib/reveal-rule.mjs', import.meta.url), 'utf8');
+  assert.match(rule, /offline/);
+  const doc = readFileSync(new URL('../../docs/guides/lifecycles.md', import.meta.url), 'utf8');
+  assert.match(doc, /Without `--rpc` it refuses unless you say\n`--offline`/);
+  assert.match(doc, /`popper-tx export revealAndFalsify` follows the same rule/);
+  for (const tool of ['popper-cli', 'popper-tx']) assert.match(readFileSync(new URL(`../../tools/${tool}.mjs`, import.meta.url), 'utf8'), /revealModeProblem/, tool);
+  assert.match(doc, /None of\nthis removes sequencer censorship/);
+});
+
+test('the trust model rows about the extensions match their sources', () => {
+  const trust = read('docs/guides/trust-model.md');
+  assert.match(read('extensions/PopperTrustGate.sol'), /FAIL_VAULT_UNPINNED/);
+  assert.match(trust, /A policy with a minimum amount and no pinned vault fails every bond/);
+  const pool = read('extensions/CoUnderwritingPool.sol');
+  assert.ok(trust.includes('`withdrawUnderwriting`') && pool.includes('function withdrawUnderwriting('));
+  assert.match(pool, /constant MAX_FUNDING_PERIOD = /);
+  assert.ok(trust.includes('`tools/verify-extension.mjs`') && existsSync(resolve(ROOT, 'tools/verify-extension.mjs')));
+  assert.ok(trust.includes('#/certificate') && read('client/js/app.js').includes("'#/certificate'"));
+});
+
+test('the audit wave row does not claim more tools than design section 12 lists', () => {
+  const design = read('docs/superpowers/specs/2026-12-16-popper-core-design.md');
+  const wave2 = /\*\*Audit Wave 2:\*\*([\s\S]*?)\n13\./.exec(design)[1];
+  const trust = read('docs/guides/trust-model.md');
+  assert.match(trust, /It also lists some of the operator tools/);
+  for (const tool of ['popper-cli', 'popper-cert']) assert.ok(wave2.includes(`tools/${tool}.mjs`), tool);
+  assert.ok(!wave2.includes('popper-verify.mjs') && !design.includes('popper-ext-tx.mjs'), 'the scope grew: update the row');
+  assert.match(trust, /`popper-verify\.mjs` and `popper-ext-tx\.mjs` are in no wave/);
+});
+
 test('every relative link resolves inside the repository, anchors included', () => {
   for (const { path, text } of DOCS) {
     const all = links(text);

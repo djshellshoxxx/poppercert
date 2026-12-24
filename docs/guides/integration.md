@@ -110,6 +110,9 @@ A second verifier, written from [the format specification](../reference/certific
 compares it with the JavaScript verifier on a few thousand good and bad files. Both follow the same specification, so a
 mistake in the specification would sit in both. The two verifiers are not audited.
 
+For readers without a command line, the client has a certificate page, `#/certificate`. It runs the same verifier and leaves
+the optional evidence to `popper-verify`. [The certificate guide](certificate-verification.md) has the steps and the limits.
+
 ## Building unsigned transactions
 
 [examples/build-unsigned-tx.mjs](../../examples/build-unsigned-tx.mjs) covers `settle`, `skimYield`, `harvestYield` and
@@ -136,10 +139,14 @@ Things to know:
 - `createBond` and `topUp` need a token `approve` first. [popper-bond.mjs](../../tools/popper-bond.mjs) `preflight` says what
   the registry would refuse today.
 - Do not assemble a reveal yourself. Use `tools/popper-cli.mjs hunter reveal --backup <file> --rpc <url>`, which checks the
-  timing on chain first. `--offline` and `--force` skip or override that check. The SDK's
+  timing on chain first. Without `--rpc` it refuses unless you say `--offline`, which checks nothing, and `--force` turns a
+  failed check into a warning. `popper-tx.mjs export revealAndFalsify` follows the same rule. The SDK's
   builder accepts `revealAndFalsify` but does not check timing, and a reveal publishes the proof.
 - A Safe or smart wallet that commits is the hunter, and must also be the one that reveals.
-- Extension calls are built by [ext-tx-export.js](../../client/js/ext-tx-export.js), which the SDK does not re-export.
+- Extension calls are built by [ext-tx-export.js](../../client/js/ext-tx-export.js), which the SDK does not re-export. On the
+  command line, [popper-ext-tx.mjs](../../tools/popper-ext-tx.mjs) writes unsigned `HuntPool` and `HuntCommitEscrow` calls
+  (no reveal, nothing for `CoUnderwritingPool` or the trust gate). It does not check the contract you point it at, so run
+  [verify-extension.mjs](../../tools/verify-extension.mjs) first.
 - After you send, [popper-track.mjs](../../tools/popper-track.mjs) waits for the transaction and exits 0 only when it is final.
 
 ## Monitoring due actions
@@ -179,18 +186,18 @@ certificate, `parseCertificate`). Backups that hold a proof, salt or secret must
   [KeyCompromiseFalsifier](../reference/abi/KeyCompromiseFalsifier.abi.json),
   [SignedReleaseFalsifier](../reference/abi/SignedReleaseFalsifier.abi.json),
   [OnChainInvariantFalsifier](../reference/abi/OnChainInvariantFalsifier.abi.json).
-- Extension ABIs are not covered there.
+- Extension ABIs are not covered there. The client keeps the fragments it uses in
+  [extensions-abi.js](../../client/js/extensions-abi.js).
 
 Units trip people up: `assets` are base units of the underlying token, shares and payouts are ERC-4626 vault shares, deposits
 are wei, and survival capital-seconds are asset base units times seconds.
 
 ## Gating a contract on a bond
 
-> **Pending re-check.** [PopperTrustGate.sol](../../extensions/PopperTrustGate.sol) is still being changed. Compare this
-> snippet with the file in the commit you pin before you use it. The extensions are unaudited.
-
-A consumer contract inlines the library and reverts unless the bond meets a policy. This is a sketch, not a file this
-repository compiles or tests on chain. Adjust the import paths to your remappings.
+A consumer contract inlines the library from [PopperTrustGate.sol](../../extensions/PopperTrustGate.sol) and reverts unless
+the bond meets a policy. A test compiles this snippet with the repository's compiler settings. Compiling is all it checks: the
+contract below is not deployed or tested against a chain, and the extensions are unaudited. Put it next to the library (the
+import paths assume that) or adjust them to your remappings, and compare it with the file in the commit you pin.
 
 ```solidity
 // SPDX-License-Identifier: MIT
@@ -247,12 +254,42 @@ Why those pins matter (the full list is in [extensions/README.md](../../extensio
 
 - **Claim.** A verifier code hash says how a claim is checked, not what is claimed. Without `expectedClaimHash` the gate
   accepts any claim using that verifier, including one nobody can falsify.
-- **Vault.** With `requiredVault` at zero, the three minimum amounts prove nothing: anyone can bond a worthless token they made.
+- **Vault.** The three minimum amounts count units of the bond's own vault asset, and anyone can bond a worthless token they
+  made. So with `requiredVault` at zero, setting any of them fails every bond (`FAIL_VAULT_UNPINNED`).
 - **Bond id and registry.** Hard-code them. Never take a bond id from the caller.
 - **`requireUnchallenged`** is off because any commit, even a random hash, sets it for a day. Turn it on only if a stall is
   acceptable.
 - **Gas.** With `minLiveSlashableAssets` set, forward at least 800,000 gas. Below a floor that grows with the length of the
   bond's `claimParams`, the call reverts for lack of gas instead of answering.
 - **Reentrancy.** Do not call the gate from inside a vault or asset callback during a registry write.
+
+### Reading a failure mask
+
+`evaluate` returns a mask and `enforce` reverts with `TrustGateFailed(bondId, failMask)`. Every bit that is set failed:
+
+| Bit | Name | Set when |
+|---|---|---|
+| 0 | `FAIL_NOT_ACTIVE` | the policy wants an `ACTIVE` bond (`requireActive`) and it is not |
+| 1 | `FAIL_NOT_OPEN` | the bond is neither `ACTIVE` nor `UNBONDING` |
+| 2 | `FAIL_VAULT_MISMATCH` | the vault is not `requiredVault` |
+| 3 | `FAIL_VERIFIER_CODEHASH` | the pinned verifier code hash is not `expectedVerifierCodehash` |
+| 4 | `FAIL_VERIFIER_CHANGED` | the verifier code is not what the bond pinned (`requireVerifierIntact`) |
+| 5 | `FAIL_PRINCIPAL_LOW` | principal below `minPrincipalAssets` |
+| 6 | `FAIL_LIVE_UNAVAILABLE` | the live vault value could not be read |
+| 7 | `FAIL_LIVE_LOW` | the live vault value is below `minLiveSlashableAssets` |
+| 8 | `FAIL_SCD_LOW` | survival capital-seconds below `minSurvivalCapitalSeconds` |
+| 9 | `FAIL_UNBONDING_LOW` | the unbonding period is below `minUnbondingPeriod` |
+| 10 | `FAIL_TRANCHE_HIGH` | the burned tranche is above `maxTrancheBps` |
+| 11 | `FAIL_CHALLENGED` | a reveal window is open (`requireUnchallenged`) |
+| 12 | `FAIL_CLAIM_HASH` | the claim is not `expectedClaimHash` |
+| 13 | `FAIL_SPEC_HASH` | the spec hash is not `expectedSpecHash` |
+| 14 | `FAIL_CLAIMANT_MISMATCH` | the claimant is not `requiredClaimant` |
+| 15 | `FAIL_COMMIT_DEPOSIT_HIGH` | the commit deposit is above `maxCommitDepositWei` |
+| 16 | `FAIL_VAULT_UNPINNED` | the policy itself: a minimum amount is set while `requiredVault` is zero |
+
+`node tools/popper-pools.mjs gate decode --mask <n>` prints the names for a number, and
+`gate check --gate <address> --registry <address> --bond <id> --rpc <url>` asks a deployed gate about one bond. The second one
+only reads. Give it your policy too, with `--policy <file>` or the policy flags in its `--help`: what you leave out is not
+pinned, and it warns about an open vault, verifier or claim.
 
 A pass does not say the claim is true. It says the bond you named meets the numbers you chose, at that moment.

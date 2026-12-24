@@ -8,23 +8,23 @@ Shapes for the files PopperCert tools write and read, so you can check a file wi
 
 | Schema | What it is | Written by | Read by |
 |---|---|---|---|
-| `certificate.schema.json` | `popper-certificate/v1` bond certificate | `popper-cert export` | `popper-cert verify` |
+| `certificate.schema.json` | `popper-certificate/v1` bond certificate | `popper-cert export` | `popper-cert verify` / `id`, `popper-verify report`, `popper-verify-current`, `popper-cert-manifest`, the Python verifier, the `#/certificate` page |
 | `certificate-verdict.schema.json` | `popper-certificate-verdict/v1` | `popper-cert verify --json` | you |
-| `release-manifest.schema.json` | `popper-release-manifest/v1` | `serializeManifest`, or you by hand | `popper-claim manifest root` / `verify`, the claim builder |
-| `commit-backup.schema.json` | hunter commit backup, **secret** | `popper-cli hunter commit`, the client hunt panel | `popper-cli hunter reveal` / `resolve`, `popper-tx export revealAndFalsify` |
+| `release-manifest.schema.json` | `popper-release-manifest/v1` | `serializeManifest`, or you by hand | `popper-claim manifest root` / `verify`, `popper-release`, `popper-config-check`, the claim builder |
+| `commit-backup.schema.json` | hunter commit backup, **secret** | `popper-cli hunter commit`, the client hunt panel | `popper-cli hunter reveal` / `resolve`, `popper-tx export revealAndFalsify`, `popper-journal`, `popper-config-check` |
 | `hunt-backup.schema.json` | pooled hunt commit backup, **secret** | `popper-pools hunt commit` | `popper-pools hunt reveal` and friends |
-| `canary-backup.schema.json` | canary secret backup, **secret** | `popper-claim --generate-secret`, the claim builder | `popper-claim proof canary` |
+| `canary-backup.schema.json` | canary secret backup, **secret** | `popper-claim --generate-secret`, the claim builder | `popper-claim proof canary`, `popper-backup`, `popper-config-check` |
 | `unsigned-tx.schema.json` | unsigned transaction (secret if it is a reveal) | `popper-tx export`, the client | you, then your wallet |
-| `safe-batch.schema.json` | Safe Transaction Builder batch | `popper-tx export --safe`, the client | the Safe app |
+| `safe-batch.schema.json` | Safe Transaction Builder batch | `popper-tx export --safe`, `popper-ext-tx export --safe`, `popper-bond preflight --safe-out`, the client | the Safe app |
 | `watcher-record.schema.json` | one NDJSON line | `watch-bonds --json` | your scripts |
 | `keeper-record.schema.json` | one NDJSON line | `popper-keeper --json` | your scripts |
 | `deployment-report.schema.json` | deployment check report | `verify-deployment --json` | you, your CI |
 | `target-probe-report.schema.json` | chain evidence record | `target-probe --json` | you |
 | `deploy-config.schema.json` | deployment config | you (see `deploy/README.md`) | `deploy-plan --config` |
 | `claim-doc.schema.json` | `popper-claim-doc/v1`, which claim text a `specHash` stands for | `popper-claim-doc`, `serializeClaimDoc` | `parseClaimDoc` |
-| `certificate-manifest.schema.json` | `popper-certificate-manifest/v1` | `popper-cert-manifest`, `buildManifest` | `parseManifest` / `verifyManifest` (`client/js/cert-manifest.js`) |
+| `certificate-manifest.schema.json` | `popper-certificate-manifest/v1` | `popper-cert-manifest`, `buildManifest` | `parseManifest` / `verifyManifest` (`client/js/cert-manifest.js`), `popper-verify report --manifest`, `popper-config-check` |
 | `manifest-verdict.schema.json` | `popper-certificate-manifest-verdict/v1` | `verifyManifest` | you |
-| `block-anchor.schema.json` | `popper-block-anchor/v1`, a run of block headers | `popper-anchor collect` | `popper-anchor verify` |
+| `block-anchor.schema.json` | `popper-block-anchor/v1`, a run of block headers | `popper-anchor collect` | `popper-anchor verify`, `popper-verify report --anchor` |
 | `deploy-evidence.schema.json` | `popper-deploy-evidence/v1`, the `manifest.json` of an evidence bundle | `deploy-evidence` | `deploy-evidence` |
 | `build-manifest.schema.json` | `popper-build-manifest/v1`, `deploy/build-manifest.json` | `build-manifest --write` | `build-manifest --check`, `verify-deployment --strict` |
 | `journal-record.schema.json` | one JSON line | `popper-journal --json` | your scripts |
@@ -33,8 +33,12 @@ Shapes for the files PopperCert tools write and read, so you can check a file wi
 | `extension-report.schema.json` | extension check report | `verify-extension --json` | you, your CI |
 | `track-record.schema.json` | `popper-track/v1`, one NDJSON line | `popper-track wait --json` | your scripts |
 | `deadlines-export.schema.json` | `popper-deadlines/v1` download | `buildDeadlinesExport` (`client/js/deadlines.js`) | you |
-| `verify-current-report.schema.json` | certificate against the bond as it is now | `popper-verify-current --json` | you, your scripts |
+| `verify-current-report.schema.json` | certificate against the bond as it is now | `popper-verify-current --json` | you, your scripts, `popper-verify report --current` |
 | `verification-report.schema.json` | `popper-verification-report/v1` | `popper-verify report --json` | you, your scripts |
+
+In the verification report, `manifest` is the result of the manifest check and `evidenceProblems` lists supplied evidence that was not used, with the reason. The failure class `EVIDENCE_INVALID` means a supplied piece could not be used (unreadable, or made for another certificate), `EVIDENCE_CONTRADICTS` that it was used and speaks against the report. Registry code that does not match is `IDENTITY_MISMATCH`. A manifest verdict marks a supplied file that is not a certificate with `UNPARSABLE_FILE`.
+
+Any output that is not in the list has no schema here: for example `popper-anchor --json`, `popper-pool-keeper --json`, `popper-doctor --json`, `popper-config-check --json`, the Python verifier's `--json`, and `popper-ext-tx export`. The last one prints a transaction object with other `action` values, so `unsigned-tx.schema.json` rejects it (its Safe batch does pass `safe-batch.schema.json`).
 
 The three backup files marked **secret** must stay private: never commit them, upload them, paste them or send them to an RPC.
 
@@ -74,7 +78,7 @@ Most objects refuse unknown members. Exceptions, on purpose:
 
 `journal-record` closes every object on purpose, so a proof, salt or digest member cannot slip into the journal output unnoticed. It does not look inside strings.
 
-For the backups, the schema describes what the producer writes. The loaders currently ignore extra members that a schema rejects.
+For the backups, the schema describes what the producer writes. Readers differ on extra members, which the schemas reject: the backup loaders of `popper-cli`, `popper-pools`, `popper-tx` and the canary reader ignore them, while `client/js/commit-backup.js` (used by `popper-journal` and `popper-config-check`) refuses them for a commit backup.
 
 ## Status
 

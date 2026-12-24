@@ -195,7 +195,9 @@ sequenceDiagram
 
 The matching commands are `popper-claim proof`, `popper-cli hunter commit`, `popper-cli hunter reveal` and
 `popper-cli hunter resolve`. For the reveal use the backup file and
-`--rpc`: the tool then checks the state of the commit before it prints anything.
+`--rpc`: the tool then checks the state of the commit before it prints anything. Without `--rpc` it refuses unless you say
+`--offline`, and `--force` turns a failed check into a warning. `popper-tx export revealAndFalsify` follows the same rule. None of
+this removes sequencer censorship, transaction-ordering risk or front-running of state-only verifiers.
 
 ## A certificate, from export to offline check
 
@@ -227,7 +229,8 @@ sequenceDiagram
 The block hash and the address must come from somewhere other than the file or its author. The chain id is only declared by the file.
 The block's finality, anything that happened later, and the truth of the claim are outside what a certificate can show. The code is
 `verifyCertificate` in [certificate.js](../../client/js/certificate.js), the commands are `popper-cert export` and
-`popper-cert verify`. Verifying with `--block-hash` needs no network. More on this in
+`popper-cert verify`. Verifying with `--block-hash` needs no network. `popper-verify report` and the client page
+`#/certificate` run the same verifier, and [the certificate guide](certificate-verification.md) walks through them. More on this in
 [the trust model](trust-model.md#i-verify-a-certificate).
 
 ## Every timing constant and bound

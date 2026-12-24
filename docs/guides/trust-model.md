@@ -80,7 +80,11 @@ function name.
 ## I verify a certificate
 
 A certificate is a file with Merkle proofs. The verifier is `verifyCertificate` in
-[certificate.js](../../client/js/certificate.js); `tools/popper-cert.mjs` is the command line around it.
+[certificate.js](../../client/js/certificate.js). `tools/popper-cert.mjs` and `tools/popper-verify.mjs` are command lines
+around it, and the client page `#/certificate` runs it in your browser.
+[A second verifier in Python](../../tools/py/popper_cert_verify.py) shares no code with it, only
+[the format specification](../reference/certificate-format.md), so a mistake there would sit in both. In the browser you also
+trust whoever hosts the page.
 
 | Property | How it holds | Evidence | What would break it |
 |---|---|---|---|
@@ -119,10 +123,10 @@ notes in [extensions/README.md](../../extensions/README.md) before you put anyth
 | Property | How it holds | Evidence | What would break it |
 |---|---|---|---|
 | A bug in an extension cannot change the registry's rules or reach bonds that do not belong to that extension | Contract code | Nothing in `src/` refers to an extension, and every permission in the registry follows from the caller's address, [NotClaimant L187](../../src/PopperRegistry.sol#L187), [NotClaimant L225](../../src/PopperRegistry.sol#L225), [withdrawShares L380-L383](../../src/PopperRegistry.sol#L380-L383); [design section 4a](../superpowers/specs/2026-12-16-popper-core-design.md#4a-who-owns-the-collateral-inside-a-bond) | A bug in the core itself. Your deposit inside the extension is a separate matter: an extension bug can lose it |
-| The extensions have no owner, pause or upgrade path | Contract code | [extensions/README.md](../../extensions/README.md). `tools/verify-deployment.mjs` covers the registry and the four phase-1 verifiers, not the extensions | A deployment that is not this code. Check its bytecode yourself |
-| `PopperTrustGate`: a passing policy means a good bond | Unresolved risk | Its notes in [extensions/README.md](../../extensions/README.md) | It checks only the fields you set. Without a pinned claim hash and vault it accepts a claim nobody can falsify, or collateral that is worthless |
+| The extensions have no owner, pause or upgrade path | Contract code | [extensions/README.md](../../extensions/README.md). `tools/verify-deployment.mjs` covers the registry and the four phase-1 verifiers; `tools/verify-extension.mjs` compares one deployed extension with your own build | A deployment that is not this code. A match says it is the local build, which is unaudited, not that the constructor or the pointed-at token, vault or bond are good |
+| `PopperTrustGate`: a passing policy means a good bond | Unresolved risk | Its notes in [extensions/README.md](../../extensions/README.md) | It checks only the fields you set. Without a pinned claim hash it accepts a claim nobody can falsify. A policy with a minimum amount and no pinned vault fails every bond, and the gate does not judge the vault you do pin |
 | `HuntPool`: your pledge rewards an honest hunter | Unresolved risk | Its notes in [extensions/README.md](../../extensions/README.md) | On an insider-provable claim the claimant can collect it through a burner address. Pledges have no early exit |
-| `CoUnderwritingPool`: the first-loss part protects you | Unresolved risk | Its notes in [extensions/README.md](../../extensions/README.md) | It covers the yield fee only, neither a slash nor a vault loss. A sponsor who can falsify the claim can take the pool's collateral |
+| `CoUnderwritingPool`: the first-loss part protects you | Unresolved risk | Its notes in [extensions/README.md](../../extensions/README.md) | It covers the yield fee only, neither a slash nor a vault loss. A sponsor who can falsify the claim can take the pool's collateral. Until the launch an underwriter can take its stake back with `withdrawUnderwriting`, and the funding period has a fixed maximum, but the sponsor picks the launch moment |
 | `RegistrySolvencyFalsifier`: no slash means the registry is solvent | Unresolved risk | Its notes in [extensions/README.md](../../extensions/README.md) | A witness has a size limit, so a shortfall can be too spread out to show. A failed witness is not proof of solvency |
 
 ## Checking a deployment
@@ -145,7 +149,7 @@ value until every gate is closed.
 | Gate | State |
 |---|---|
 | Two independent human audits of the final bytecode | Open. The reviews in this repository are AI-assisted preparation, not audits |
-| Second audit wave, for the pools and `RegistrySolvencyFalsifier`, before they hold real value | Open. `PopperTrustGate` belongs to the first wave, with the core ([design section 12](../superpowers/specs/2026-12-16-popper-core-design.md#12-owner-decisions-and-remaining-pre-mainnet-gates)) |
+| Second audit wave, for the pools and `RegistrySolvencyFalsifier`, before they hold real value | Open. It also lists some of the operator tools and two deploy scripts. The rest are not in it: `popper-verify.mjs` and `popper-ext-tx.mjs` are in no wave. `PopperTrustGate` belongs to the first wave, with the core and `client/` ([design section 12](../superpowers/specs/2026-12-16-popper-core-design.md#12-owner-decisions-and-remaining-pre-mainnet-gates)) |
 | Invariant campaign: at least 1,000,000 runs per property on the audit-freeze revision | Open. A run on an earlier snapshot does not count |
 | Public testnet soak and bounty | Open |
 | Reproducible build evidence for a deployed instance | Open. There is no deployed instance |
