@@ -22,8 +22,8 @@
 | Scope Tier | Files | Purpose |
 |---|---|---|
 | **In-Scope Core (`src/`)** | `src/PopperRegistry.sol` (615 LOC)<br>`src/interfaces/IPopperRegistry.sol` (193 LOC)<br>`src/interfaces/IFalsifier.sol` (16 LOC)<br>`src/libraries/SafeCalls.sol` (51 LOC)<br>`src/libraries/StrictSig.sol` (29 LOC)<br>`src/libraries/MerkleLib.sol` (33 LOC)<br>`src/falsifiers/CanaryPreimageFalsifier.sol` (44 LOC)<br>`src/falsifiers/KeyCompromiseFalsifier.sol` (49 LOC)<br>`src/falsifiers/SignedReleaseFalsifier.sol` (81 LOC)<br>`src/falsifiers/OnChainInvariantFalsifier.sol` (101 LOC) | Frozen v1 immutable core (1,212 LOC total). Target for primary human audits. |
-| **In-Scope Ops & Client** | `script/Deploy.s.sol` (86 LOC)<br>`tools/verify-deployment.mjs`<br>`tools/watch-bonds.mjs`<br>`client/js/*`, `client/tools/*`, `client/tiers.json` | Deterministic deployment, reproducible immutability verification (SPEC §9.3), read-only Hunter Watcher CLI (SPEC §7.3), and zero-backend static client (unit tests and real Chrome E2E checks in CI `client-e2e`, including non-authoritative `RegistrySolvencyFalsifier` claim decoding). |
-| **Isolated Extensions (`extensions/`)** | `extensions/PopperTrustGate.sol` (184 LOC)<br>`extensions/HuntPool.sol` (442 LOC)<br>`extensions/HuntCommitEscrow.sol` (65 LOC)<br>`extensions/RegistrySolvencyFalsifier.sol` (524 LOC)<br>`extensions/CoUnderwritingPool.sol` (626 LOC) | Second-order permissionless primitives (SPEC §6, Research A18(2), Design §11b dogfood solvency verifier, Design §12 D1 co-underwriting), compiled under `[profile.extensions]`. Strictly outside `src/` v1 core bytecode; Wave 1 includes `PopperTrustGate`, Wave 2 covers `HuntPool`/`HuntCommitEscrow`, `RegistrySolvencyFalsifier`, and `CoUnderwritingPool`. |
+| **In-Scope Ops & Client** | `script/Deploy.s.sol` (162 LOC)<br>`tools/verify-deployment.mjs`<br>`tools/watch-bonds.mjs`<br>`client/js/*`, `client/tools/*`, `client/tiers.json` | Deterministic deployment, reproducible immutability verification (SPEC §9.3), read-only Hunter Watcher CLI (SPEC §7.3), and zero-backend static client (unit tests and real Chrome E2E checks in CI `client-e2e`, including non-authoritative `RegistrySolvencyFalsifier` claim decoding). |
+| **Isolated Extensions (`extensions/`)** | `extensions/PopperTrustGate.sol` (233 LOC)<br>`extensions/HuntPool.sol` (453 LOC)<br>`extensions/HuntCommitEscrow.sol` (65 LOC)<br>`extensions/RegistrySolvencyFalsifier.sol` (544 LOC)<br>`extensions/CoUnderwritingPool.sol` (658 LOC) | Second-order permissionless primitives (SPEC §6, Research A18(2), Design §11b dogfood solvency verifier, Design §12 D1 co-underwriting), compiled under `[profile.extensions]`. Strictly outside `src/` v1 core bytecode; Wave 1 includes `PopperTrustGate`, Wave 2 covers `HuntPool`/`HuntCommitEscrow`, `RegistrySolvencyFalsifier`, and `CoUnderwritingPool`. |
 | **Out of Scope (Test/Dev Only)** | `test/`, `test-realvault/`, `test-extensions/`, `test-fork/`, `script/SeedLocal.s.sol`, `client/test/`, `client/e2e/`, `lib/forge-std/`, `node_modules/@openzeppelin/` | Test harnesses (including local Shanghai tests over optional forked state), vendored `forge-std v1.12.0`, and pinned OpenZeppelin `5.6.1`. |
 
 ### Pinned Toolchain & Build Instructions
@@ -39,9 +39,10 @@ forge fmt --check src test script test-realvault extensions test-extensions test
 forge build --sizes
 FOUNDRY_PROFILE=extensions forge build --sizes
 node client/tools/gen-abi.mjs --check
+node client/tools/gen-storage-layout.mjs --check
+node client/tools/gen-extensions-abi.mjs --check
 node client/tools/verifier-codehashes.mjs --check
-node --test tools/verify-deployment.test.mjs
-node --test tools/watch-bonds.test.mjs
+CI_REQUIRE_BUILD=1 node --test tools/*.test.mjs   # operator tools (some need anvil)
 (cd client && CI_REQUIRE_BUILD=1 node --test test/*.test.js)
 node client/e2e/e2e.mjs   # automated in CI job `client-e2e` with headless Chrome
 forge test
@@ -63,21 +64,36 @@ build checks, target execution, authorization and release evidence.
 | `KeyCompromiseFalsifier` | default (`src/`) | 1,501 | 24,576 | 23,075 | 1,529 |
 | `OnChainInvariantFalsifier` | default (`src/`) | 2,305 | 24,576 | 22,271 | 2,333 |
 | `SignedReleaseFalsifier` | default (`src/`) | 2,889 | 24,576 | 21,687 | 2,917 |
-| `PopperTrustGate` | `extensions` | 3,232 | 24,576 | 21,344 | 3,260 |
+| `PopperTrustGate` | `extensions` | 3,706 | 24,576 | 20,870 | 3,734 |
 | `HuntCommitEscrow` | `extensions` | 2,701 | 24,576 | 21,875 | 3,068 |
 | `HuntPool` | `extensions` | 17,477 | 24,576 | 7,099 | 19,694 |
 | `RegistrySolvencyFalsifier` | `extensions` | 4,764 | 24,576 | 19,812 | 4,792 |
-| `CoUnderwritingPool` | `extensions` | 15,181 | 24,576 | 9,395 | 17,876 |
+| `CoUnderwritingPool` | `extensions` | 15,181 | 24,576 | 9,395 | 17,981 |
 
 All 5 core contracts (plus `RegistrySolvencyFalsifier`) contain **zero** `SELFDESTRUCT` (`0xff`), `DELEGATECALL`
 (`0xf4`), `CALLCODE` (`0xf2`), `CREATE` (`0xf0`), and `CREATE2` (`0xf5`) opcodes (verified statically by
 `tools/verify-deployment.test.mjs` and `test-extensions/RegistrySolvencyFalsifier.t.sol`).
 
+### `PopperTrustGate.Policy` fields added at the end of the tuple
+
+The `evaluate` and `enforce` selectors changed with the tuple type. Bits 0 to 11 are unchanged. Zero skips a field.
+
+| Field | Fail bit | Check |
+|---|---|---|
+| `bytes32 expectedClaimHash` | 12 `FAIL_CLAIM_HASH` | `keccak256(bond.claimParams)` |
+| `bytes32 expectedSpecHash` | 13 `FAIL_SPEC_HASH` | `bond.specHash` |
+| `address requiredClaimant` | 14 `FAIL_CLAIMANT_MISMATCH` | `bond.claimant` |
+| `uint96 maxCommitDepositWei` | 15 `FAIL_COMMIT_DEPOSIT_HIGH` | `bond.commitDepositWei` upper bound |
+
 ## 3. Measured Test Coverage (`forge coverage`)
 
-Measured against deterministic unit/boundary/commit/adversarial/accounting/token-quirk/hold-boundary/deploy/falsifier
-suites (excluding `test/invariant/*` for non-IR coverage compatibility and gas-floor suites whose exact gas assertions
-are invalidated by coverage instrumentation):
+Measured on Foundry v1.5.1, without the invariant suites (they do not compile for coverage, which turns the optimizer
+off) and without the gas-floor and gas-benchmark suites (instrumentation changes gas):
+
+```bash
+forge coverage --skip 'test/invariant/*' --no-match-contract 'GasFloor|VerifierGasBenchmark' --report summary   # src/, script/
+FOUNDRY_PROFILE=extensions forge coverage --report summary                                                      # extensions/
+```
 
 | File | Lines | Statements | Branches | Functions |
 |---|---:|---:|---:|---:|
@@ -89,14 +105,15 @@ are invalidated by coverage instrumentation):
 | `src/libraries/MerkleLib.sol` | 100.00% (11/11) | 100.00% (13/13) | 100.00% (1/1) | 100.00% (3/3) |
 | `src/libraries/SafeCalls.sol` | 100.00% (12/12) | 100.00% (23/23) | 100.00% (3/3) | 100.00% (2/2) |
 | `src/libraries/StrictSig.sol` | 100.00% (11/11) | 100.00% (19/19) | 100.00% (3/3) | 100.00% (1/1) |
-| `script/Deploy.s.sol` | 100.00% (36/36) | 100.00% (42/42) | 82.35% (14/17)* | 100.00% (1/1) |
-| `extensions/PopperTrustGate.sol` | 100.00% (41/41) | 100.00% (52/52) | 100.00% (17/17) | 100.00% (4/4) |
+| `script/Deploy.s.sol` | 98.48% (65/66) | 98.84% (85/86) | 87.88% (29/33)* | 100.00% (4/4) |
+| `extensions/PopperTrustGate.sol` | 100.00% (49/49) | 100.00% (69/69) | 100.00% (21/21) | 100.00% (4/4) |
 | `extensions/HuntCommitEscrow.sol` | 100.00% (23/23) | 100.00% (32/32) | 100.00% (8/8) | 100.00% (6/6) |
 | `extensions/HuntPool.sol` | 100.00% (146/146) | 99.57% (231/232) | 97.87% (46/47) | 100.00% (16/16) |
 | `extensions/RegistrySolvencyFalsifier.sol` | 100.00% (215/215) | 100.00% (310/310) | 100.00% (51/51) | 100.00% (17/17) |
-| `extensions/CoUnderwritingPool.sol` | 100.00% (247/247) | 100.00% (356/356) | 100.00% (83/83) | 100.00% (17/17) |
+| `extensions/CoUnderwritingPool.sol` | 100.00% (255/255) | 100.00% (365/365) | 100.00% (85/85) | 100.00% (18/18) |
 
-\*The 3 unhit branches in `script/Deploy.s.sol` are the unreachable false paths of the post-constructor echo `require`s.
+\*The 4 unhit branches in `script/Deploy.s.sol` are the unreachable false paths of the three post-constructor echo
+`require`s and the warning for `ALLOW_CONTRACT_SINK=1` with a sink that has no code (the one unhit line).
 
 ## 4. Cold-State Verifier Gas Benchmarks (Design Q2 / Research A8)
 
@@ -140,7 +157,7 @@ Precompile pricing (`0x01`, `0x06`, `0x07`, `0x08`) must still be verified on th
 |---|---|---|---|
 | Low | `reentrancy-benign` | `HuntPool.revealAndFalsify`, `CoUnderwritingPool.launchBond` / `finalize` | **Benign by design.** `nonReentrant`, state written before external calls to immutable `PopperRegistry`, and exact credit/balance-delta accounting. |
 | Low | `timestamp` | `HuntPool` deadline / `holdUntil`, `CoUnderwritingPool` funding/term/finalize checks | **Accepted by design.** Mirrors `PopperRegistry` D7/D16 timestamp semantics. |
-| Info | `assembly`, `cyclomatic-complexity`, `naming-convention`, `too-many-digits` | `RegistrySolvencyFalsifier` scratch-space `staticcall` helpers, `PopperTrustGateLib.evaluate`, `CoUnderwritingPool` constructor/`finalize`, `HuntPool`/`HuntCommitEscrow`/`CoUnderwritingPool` immutables, `predictCommitter` | **Intentional.** Memory-safe return-bomb-proof raw `staticcall`s; flat policy evaluator; explicit validation/waterfall; `SCREAMING_SNAKE_CASE` immutables; `type(HuntCommitEscrow).creationCode` literal inside `CREATE2` initcode hash. |
+| Info | `assembly`, `cyclomatic-complexity`, `naming-convention`, `too-many-digits` | `RegistrySolvencyFalsifier` scratch-space `staticcall` helpers, `PopperTrustGateLib.evaluate`, `CoUnderwritingPool` constructor/`finalize`, `HuntPool`/`HuntCommitEscrow`/`CoUnderwritingPool` immutables, `CoUnderwritingPool._isDelegated`, `predictCommitter` | **Intentional.** Memory-safe return-bomb-proof raw `staticcall`s; flat policy evaluator; explicit validation/waterfall; `SCREAMING_SNAKE_CASE` immutables; `type(HuntCommitEscrow).creationCode` literal inside `CREATE2` initcode hash. |
 
 ## 6. Architecture, State Machine & Actor Privilege Matrix
 
@@ -200,7 +217,7 @@ See `docs/superpowers/specs/2026-12-16-popper-core-design.md` section 12 for ful
 - **Q3 (`FEE_SINK` & legal counsel — DEFERRED TO PRE-MAINNET):** Planned Gnosis Safe multisig (or immutable splitter to Safes) passed at deploy time via `FEE_SINK` env var (`ALLOW_CONTRACT_SINK=1`); no real ETH address committed in-repo. Final multisig address and legal counsel review (SPEC §5.8) are pre-mainnet gates, not blockers for code freeze, testnet soak, or external audits.
 - **D1 / Q4 / Q5 / Q6 / Q7 / Q8 / Q10 / Q12 — DECIDED:** Single-claimant core; insider-provable framing accepted; keep `MAX_TRANCHE_BPS = 1500`, `MIN_UNBONDING = 14d`, `MAX_SKIM_ELAPSED = 90d`, `MAX_YIELD_BPS_PER_YEAR = 10000`; physical goods out of v1; `extensions/` as MIT public-good reference wrappers; `docs/SPEC.md` preserved as historical brief.
 - **Audit Scope (DECIDED):**
-  - **Wave 1:** `src/` (1,212 LOC) + `extensions/PopperTrustGate.sol` (184 LOC) + `script/Deploy.s.sol` + `tools/verify-deployment.mjs` + `client/`.
-  - **Wave 2:** `extensions/HuntPool.sol` + `extensions/HuntCommitEscrow.sol` (507 LOC) + `extensions/RegistrySolvencyFalsifier.sol` (524 LOC) + `extensions/CoUnderwritingPool.sol` before promoting those extensions for real value.
+  - **Wave 1:** `src/` (1,212 LOC) + `extensions/PopperTrustGate.sol` (233 LOC) + `script/Deploy.s.sol` + `tools/verify-deployment.mjs` + `client/`.
+  - **Wave 2:** `extensions/HuntPool.sol` + `extensions/HuntCommitEscrow.sol` (518 LOC) + `extensions/RegistrySolvencyFalsifier.sol` (544 LOC) + `extensions/CoUnderwritingPool.sol` before promoting those extensions for real value.
 - **Frozen Core Boundary Note (Low):** `src/PopperRegistry.sol:287` (`commitChallenge`) checks `block.timestamp < b.unbondReadyAt` while `settle` (`src/PopperRegistry.sol:240`) checks `<=`; a commit landing at exact `unbondReadyAt` does not extend `holdUntil`, and its ETH deposit is refunded via `resolveCommit` once `settle` closes the bond.
 - **Remaining Pre-Mainnet Gates (§11b):** Two independent human audits of final bytecode, `>= 10^6` invariant runs per property on the audit-freeze commit, public testnet soak + bounty (Base Sepolia), dogfood solvency bond, per-chain execution of `docs/deployment-checklist.md`, and Q3 multisig + legal counsel sign-off.

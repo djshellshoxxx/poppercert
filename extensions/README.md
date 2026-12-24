@@ -11,6 +11,21 @@ FOUNDRY_PROFILE=extensions forge build --sizes
 FOUNDRY_PROFILE=extensions forge test -vv
 ```
 
+## Deploy and operate
+
+These contracts are unaudited.
+
+- [`script/DeployExtensions.s.sol`](../script/DeployExtensions.s.sol) deploys `RegistrySolvencyFalsifier`,
+  `PopperTrustGate` (`DEPLOY_TRUST_GATE=1`) and, with `--sig "runHuntPool()"`, one `HuntPool`. It does not cover
+  `CoUnderwritingPool`. Run it with `FOUNDRY_PROFILE=extensions`, without `--broadcast` first.
+- [`script/DeployTestVault.s.sol`](../script/DeployTestVault.s.sol) deploys a worthless token and vault for testnet
+  rehearsals (chain IDs 31337 and 84532 only).
+- [`tools/popper-pools.mjs`](../tools/popper-pools.mjs) reads pool and gate state and prints `cast` commands for
+  `HuntPool`, `CoUnderwritingPool` and `PopperTrustGate`. It never signs or sends, and it does not verify the pool or
+  gate bytecode.
+- [`tools/solvency-witness.mjs`](../tools/solvency-witness.mjs) builds the witness for `RegistrySolvencyFalsifier`
+  (exit 3 means a shortfall was found). A clean result covers only the accounts it enumerated, at one block.
+
 ## Primitives
 
 ### 1. `PopperTrustGate.sol` — Composable Trust Gate (SPEC §6)
@@ -94,7 +109,7 @@ Stateless, immutable, zero-admin, zero-storage `IFalsifier` (`4,764 B` runtime, 
 - **Commit-maturity balance-padding residual:** during `COMMIT_MATURITY` (10 min), a defender watching `ChallengeCommitted` can create a new liability outside the hunter's frozen proof (`createBond` on the same vault or `commitChallenge` on a dummy bond) at temporary capital-lockup cost, raising balance above the witness's sum. Only shortfalls above the omitted tail plus defending liquidity are detectable.
 - **Witness-building rule:** always list `FEE_SINK`, `BURN_ADDRESS`, the claimant of every listed bond and every hunter with a live commit on one as `creditHolders`, even at zero credit (~4k gas each); in ETH mode list `BURN_ADDRESS` and the hunter of every listed commit. Otherwise anyone can defeat a frozen witness for gas only, because `skimYield`, `settle`, `revealAndFalsify` and `resolveCommit` move liabilities from listed items to those credits while the registry is still short.
 - **The witness is public:** the proof is built from public state, so a blinded commitment (D23) protects nothing here. Anyone, the claimant's burner included, can keep a mature commit standing on a predictable witness and reveal first when a shortfall appears. The bond is still slashed, but the hunter who found the shortfall gets nothing unless it kept a standing commit too (core T5).
-- **Use uncorrelated collateral:** if the dogfood bond is held in the same vault its claim covers, the hunter wins a credit on the insolvent ledger, paid first come, first served and worth nothing after a total loss.
+- **Use uncorrelated collateral:** if the dogfood bond is held in the same vault its claim covers, the hunter wins a credit on the insolvent ledger, paid first come, first served and worth nothing after a total loss. A hunter who wins shares of a vault that is under stress should withdraw them at once.
 - **`validateClaim` does not identify a registry:** any contract passes as `registry`, and a claim that names something else can never be falsified. Compare the decoded address with the registry that holds the bond.
 - **ETH-mode commit-deposit floor:** on a dogfood bond hosted by the *same* `PopperRegistry`, the hunter's revealing deposit sits in `registry.balance` during `isFalsified` and cannot be included in its own pre-committed `proof`, so an ETH shortfall must exceed `commitDepositWei` (use `MIN_COMMIT_DEPOSIT`). Share solvency has no such floor.
 - **Vault assumptions:** `vault.balanceOf(registry)` is capped at `BALANCE_CALL_GAS = 50_000` (ample for standard ERC-4626 vaults, fails closed on heavier custom chains) and assumes the pinned vault does not unilaterally rebase down or confiscate shares.

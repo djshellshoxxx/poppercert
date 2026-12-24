@@ -33,13 +33,16 @@ does not count. Keep all real-value gates open pending the [§11b requirements](
 ## Prerequisites & Environment Setup
 
 - Pinned toolchain: Foundry `v1.5.1`, `solc 0.8.28`, `evm_version = shanghai`, `optimizer = true`,
-  `optimizer_runs = 20000`, `bytecode_hash = none`, `cbor_metadata = false`, Node.js `>= 22`, `jq`, `sha256sum`.
+  `optimizer_runs = 20000`, `bytecode_hash = none`, `cbor_metadata = false`, Node.js `>= 22`, `jq`, `sha256sum`,
+  `openssl`, `python3`.
 - Two **independent** Base Sepolia JSON-RPC endpoints (distinct providers / normalized hostnames) and an Ethereum
   Sepolia L1 RPC (for reading L1 OP Stack `OptimismPortal` / `SystemConfig` parameters).
 - Encrypted Foundry keystores (`cast wallet import <name> --interactive`) or a hardware wallet (`--ledger`). Never
   export raw private keys into shell history or environment variables.
-- Small Base Sepolia ETH balances on the deployer and hunter accounts, plus a testnet ERC-4626 vault (or an audited
-  OpenZeppelin 5.6.1 test vault deployed separately for the soak) and underlying test ERC-20 tokens for Step 5.
+- Small Base Sepolia ETH balances on the deployer and hunter accounts, plus **two** testnet ERC-4626 vaults over test
+  ERC-20 tokens for Step 5: `TEST_VAULT`, which the dogfood claim insures and Bonds #2 and #3 use, and
+  `COLLATERAL_VAULT`, which holds the dogfood bond's own collateral. `script/DeployTestVault.s.sol` deploys a
+  worthless token and vault with a public faucet (chain IDs 31337 and 84532 only); see below.
 
 ```bash
 export PATH="$HOME/.foundry/bin:$PATH"
@@ -59,8 +62,31 @@ export EXPECTED_CHAIN_ID=84532
 export FEE_SINK="0x<THROWAWAY_BASE_SEPOLIA_FEE_SINK>"
 export MIN_COMMIT_DEPOSIT=5000000000000000        # 0.005 ether (design §12 Q1)
 export MAX_COMMIT_DEPOSIT=1000000000000000000     # 1 ether     (design §12 Q1)
-# Optional: set DEPLOY_SALT (bytes32) to deploy via CREATE2; leave UNSET for plain CREATE.
-# export DEPLOY_SALT=0x0000000000000000000000000000000000000000000000000000000000000001
+# Deploy mode. Plain CREATE needs DEPLOY_SALT unset. For CREATE2 use a fresh random salt and record it.
+# Foundry also loads a project .env file, so check the printed "deploy mode" line in every dry run.
+unset DEPLOY_SALT
+# export DEPLOY_SALT="0x$(openssl rand -hex 32)"
+```
+
+### Test vaults (after Step 1, before the vault probe in Step 4; broadcast only after authorization)
+
+Each run deploys a new token and vault. Run it twice: record the first pair as `TEST_VAULT`, the second as
+`COLLATERAL_VAULT`. `DEPLOY_SALT` is removed for this script because a second CREATE2 run with the same salt would
+target the same addresses and fail.
+
+```bash
+# Dry run; after authorization run the same command twice with --broadcast
+env -u DEPLOY_SALT forge script script/DeployTestVault.s.sol:DeployTestVault \
+  --rpc-url "$RPC_URL" \
+  --account "$DEPLOYER_ACCOUNT" \
+  -vvv
+```
+
+After the two broadcasts, export the addresses from the `WorthlessTestVault (TEST_VAULT)` line of each log:
+
+```bash
+export TEST_VAULT="0x<first_vault>"
+export COLLATERAL_VAULT="0x<second_vault>"
 ```
 
 ---
@@ -100,6 +126,14 @@ Expected checkpoints:
   `1d2c8a76443d2a871ee7fa77e67d76f20dcf96856e46f04b56ccbd77de8504ae`).
 - Four Phase-1 verifiers match both tables. The unaudited solvency extension matches only `client/tiers.json`.
   The template digest above precedes immutable substitution. Record the deployed Keccak codehash separately.
+
+Optional local pre-flight. It runs the flow of this runbook on its own loopback anvil (no keys, no real RPC) and
+writes `rehearsal.json` and `rehearsal.md` to `--out`. It is **not testnet evidence**, and it still uses one vault for
+both the dogfood bond and its claim, so follow Step 5a here for the two vaults.
+
+```bash
+node tools/rehearse-local.mjs --out "$(mktemp -d)"
+```
 
 ---
 
@@ -149,6 +183,10 @@ cast codehash "$REGISTRY" --rpc-url "$RPC_URL"
 cast codehash "$REGISTRY" --rpc-url "$RPC_URL_2"
 ```
 
+In CREATE2 mode a verifier that already exists at its address is reused. The log says
+`reusing existing <Name> <address>`, and that contract is **not** in `run-latest.json`: use the logged address. A
+registry that already exists at its CREATE2 address stops the run; choose a new salt.
+
 Verify source on Sourcify / Base Sepolia Blockscout with the pinned compiler settings (`solc 0.8.28`, `shanghai`,
 optimizer `20000` runs, `bytecode_hash = none`, `cbor_metadata = false`):
 
@@ -157,7 +195,16 @@ forge verify-contract "$REGISTRY" src/PopperRegistry.sol:PopperRegistry \
   --chain-id 84532 \
   --verifier sourcify \
   --constructor-args "$(cast abi-encode 'constructor(address,uint256,uint256)' "$FEE_SINK" "$MIN_COMMIT_DEPOSIT" "$MAX_COMMIT_DEPOSIT")"
+
+# The four Phase-1 verifiers have no constructor arguments
+for entry in "$CANARY_VERIFIER CanaryPreimageFalsifier" "$KEY_VERIFIER KeyCompromiseFalsifier" \
+  "$RELEASE_VERIFIER SignedReleaseFalsifier" "$INVARIANT_VERIFIER OnChainInvariantFalsifier"; do
+  read -r address name <<<"$entry"
+  forge verify-contract "$address" "src/falsifiers/$name.sol:$name" --chain-id 84532 --verifier sourcify
+done
 ```
+
+The solvency verifier is verified in Step 5a. Record each verification result with the deployment evidence.
 
 ---
 
@@ -201,38 +248,42 @@ Archive the report with Step 7. Distinct hostnames alone cannot establish indepe
 
 ## Step 4: Live Target-L2 Precompile Gas & OP Stack Forced-Inclusion Checks
 
-### 4a. Target-L2 Precompile Gas (`0x01` `ecrecover`, `0x06`/`0x07`/`0x08` BN254 Groth16)
+### 4a. Target probe and Target-L2 Precompile Gas (`0x01` `ecrecover`, `0x06`/`0x07`/`0x08` BN254 Groth16)
 
-The fork command below loads remote state into Foundry's local Shanghai EVM. Treat it as a local baseline.
-Direct RPC estimates are preliminary and include transaction overhead. Neither establishes full verifier or
-reveal costs. Measure opcode support and pricing using Base Sepolia's own execution engine (`VERIFIER_GAS = 300,000`, documented reveal tx budget `500,000`;
-design §12 Q2 / `docs/deployment-checklist.md` §1–§2):
+Start with `tools/target-probe.mjs`. It is read-only and measures on the target's own execution engine: Shanghai
+opcodes, the four precompiles with good and bad inputs, block cadence, the `L1Block` predeploy, vault view gas against
+`VAULT_VIEW_GAS`, proxy slots and EIP-7702 delegation. Item ids are listed next to the items of
+[the checklist](deployment-checklist.md). Add `--forced-inclusion-s` once Step 4b has established `F`, and
+`--registry "$REGISTRY"` after Step 2.
 
 ```bash
-# 1. Run the full cold-state Phase-1 + BN254 Groth16 (1/2/5 pubInputs) benchmark suite against a live Base Sepolia fork
+PROBE_ARGS=(--rpc "$RPC_URL" --rpc2 "$RPC_URL_2" --chain 84532
+  --vault "$TEST_VAULT" --vault "$COLLATERAL_VAULT"
+  --account "$(cast wallet address --account "$DEPLOYER_ACCOUNT")"
+  --account "$(cast wallet address --account "$HUNTER_ACCOUNT")")
+PROBE_DIR="$(mktemp -d)"   # outside the checkout, so Step 1's clean-tree check still passes
+node tools/target-probe.mjs "${PROBE_ARGS[@]}" --json > "$PROBE_DIR/probe.json"
+
+# After Step 4b, run it again with F
+export VERIFIED_F_SECONDS="<F_from_step_4b>"
+node tools/target-probe.mjs "${PROBE_ARGS[@]}" \
+  --forced-inclusion-s "$VERIFIED_F_SECONDS" --forced-inclusion-source "<where F was read, date>" \
+  --json > "$PROBE_DIR/probe-f.json"
+```
+
+Move both reports into the private evidence directory. Exit 0 means no item failed. Items that are not `confirmed`
+(for example `needs-operator`) remain open gates, and two hostnames do not prove two independent providers.
+
+The fork command below loads remote state into Foundry's local Shanghai EVM. Treat it as a local baseline.
+Neither it nor the probe establishes full verifier or reveal costs (`VERIFIER_GAS = 300,000`, documented reveal tx
+budget `500,000`; design §12 Q2 / `docs/deployment-checklist.md` §1–§2):
+
+```bash
+# Full cold-state Phase-1 + BN254 Groth16 (1/2/5 pubInputs) benchmark suite against a Base Sepolia fork
 forge test \
   --match-path test/Registry.VerifierGasBenchmark.t.sol \
   --fork-url "$RPC_URL" \
   -vv
-
-# 2. Direct live RPC gas probe against Base Sepolia precompiles:
-#    0x01 ecrecover (32B hash + 32B v + 32B r + 32B s)
-cast estimate 0x0000000000000000000000000000000000000001 \
-  "0x$(printf '%064x%064x%064x%064x' 1 27 1 1)" \
-  --rpc-url "$RPC_URL"
-
-#    0x06 ecAdd (G1 + G1) and 0x07 ecMul (2 * G1)
-cast estimate 0x0000000000000000000000000000000000000006 \
-  "0x$(printf '%064x%064x%064x%064x' 1 2 1 2)" \
-  --rpc-url "$RPC_URL"
-cast estimate 0x0000000000000000000000000000000000000007 \
-  "0x$(printf '%064x%064x%064x' 1 2 2)" \
-  --rpc-url "$RPC_URL"
-
-#    0x08 ecPairing (1-pair 192-byte input — invokes ecPairing, ~100.8k gas; the local 4-pair benchmark is separate)
-cast estimate 0x0000000000000000000000000000000000000008 \
-  "0x$(printf '%0384x' 0)" \
-  --rpc-url "$RPC_URL"
 ```
 
 Record a target-side Shanghai `PUSH0` execution, correct and incorrect signature cases, precompile outputs and
@@ -286,41 +337,55 @@ continuing. If IDs differ, substitute the observed IDs everywhere, including the
 
 `extensions/RegistrySolvencyFalsifier.sol` is stateless, zero-admin, and proves `PopperRegistry` share or ETH
 insolvency (`claimParams = abi.encode(address registry, address vault)`, exact 64 bytes; use `address(0)` as `vault`
-for ETH-only solvency, or a vetted non-rebasing ERC-4626 vault address for share + ETH solvency):
+for ETH-only solvency, or a vetted non-rebasing ERC-4626 vault address for share + ETH solvency).
+
+The bond's collateral must **not** be the vault named in `claimParams`. A hunter who proves a shortfall in that vault
+would be paid in credits on the short ledger, which may be worth nothing. So the claim names `TEST_VAULT` and the
+bond deposits `COLLATERAL_VAULT`.
 
 ```bash
-# Deploy RegistrySolvencyFalsifier under [profile.extensions] (zero constructor args)
-FOUNDRY_PROFILE=extensions forge create \
-  extensions/RegistrySolvencyFalsifier.sol:RegistrySolvencyFalsifier \
+# Dry run; add --broadcast after authorization. Deploys RegistrySolvencyFalsifier (DEPLOY_TRUST_GATE unset).
+FOUNDRY_PROFILE=extensions forge script script/DeployExtensions.s.sol:DeployExtensions \
   --rpc-url "$RPC_URL" \
   --account "$DEPLOYER_ACCOUNT" \
-  --broadcast
+  -vvv
+```
 
-export SOLVENCY_VERIFIER="0x<RegistrySolvencyFalsifier>"
+```bash
+export SOLVENCY_VERIFIER="$(jq -er '.transactions[] | select(.contractName == "RegistrySolvencyFalsifier") | .contractAddress' \
+  broadcast/DeployExtensions.s.sol/84532/run-latest.json)"
 # Compare the extension separately against the drift-checked, non-authoritative table.
 EXPECTED_SOLVENCY_HASH="$(jq -er '.verifiers[] | select(.claimKind == "registrySolvency" and .audited == false) | .codehash' client/tiers.json)"
 for endpoint in "$RPC_URL" "$RPC_URL_2"; do
   test "$(cast codehash "$SOLVENCY_VERIFIER" --rpc-url "$endpoint")" = "$EXPECTED_SOLVENCY_HASH"
 done
-export TEST_VAULT="0x<BaseSepolia_ERC4626_Vault>"
+FOUNDRY_PROFILE=extensions forge verify-contract "$SOLVENCY_VERIFIER" \
+  extensions/RegistrySolvencyFalsifier.sol:RegistrySolvencyFalsifier --chain-id 84532 --verifier sourcify
+
 export TEST_ASSET="$(cast call "$TEST_VAULT" "asset()(address)" --rpc-url "$RPC_URL")"
+export COLLATERAL_ASSET="$(cast call "$COLLATERAL_VAULT" "asset()(address)" --rpc-url "$RPC_URL")"
+export CLAIMANT_ADDR="$(cast wallet address --account "$DEPLOYER_ACCOUNT")"
 
 # Encode & validate canonical 64-byte claimParams = abi.encode(registry, vault)
 export SOLVENCY_CLAIM_PARAMS="$(cast abi-encode 'f(address,address)' "$REGISTRY" "$TEST_VAULT")"
 cast call "$SOLVENCY_VERIFIER" "validateClaim(bytes)(bool)" "$SOLVENCY_CLAIM_PARAMS" --rpc-url "$RPC_URL"
 # Expected: true
 
-# Approve underlying asset and create the dogfood solvency bond (Bond #1, 30-day unbond, 0% tranche)
-# Explicit --gas-limit 3000000 ensures SafeCalls receives its full vault-view gas floor.
+# Get test tokens, approve and create the dogfood solvency bond (Bond #1, 30-day unbond, 0% tranche)
+# The faucet mints at most 1e24 base units per call. Explicit --gas-limit 3000000 ensures SafeCalls receives its full
+# vault-view gas floor.
 export DOGFOOD_ASSETS="<small_amount_in_asset_units>"
 export DOGFOOD_SPEC_HASH="$(cast keccak "PopperRegistry Base Sepolia solvency invariant (design §11b)")"
 
-cast send "$TEST_ASSET" "approve(address,uint256)" "$REGISTRY" "$DOGFOOD_ASSETS" \
+cast send "$COLLATERAL_ASSET" "faucet(address,uint256)" "$CLAIMANT_ADDR" "$DOGFOOD_ASSETS" \
+  --rpc-url "$RPC_URL" --account "$DEPLOYER_ACCOUNT"
+
+cast send "$COLLATERAL_ASSET" "approve(address,uint256)" "$REGISTRY" "$DOGFOOD_ASSETS" \
   --rpc-url "$RPC_URL" --account "$DEPLOYER_ACCOUNT"
 
 cast send "$REGISTRY" \
   "createBond((address,address,bytes,bytes32,string,uint40,uint16,uint96,uint256,uint256))" \
-  "($TEST_VAULT,$SOLVENCY_VERIFIER,$SOLVENCY_CLAIM_PARAMS,$DOGFOOD_SPEC_HASH,ipfs://base-sepolia-dogfood-solvency,2592000,0,$MIN_COMMIT_DEPOSIT,$DOGFOOD_ASSETS,0)" \
+  "($COLLATERAL_VAULT,$SOLVENCY_VERIFIER,$SOLVENCY_CLAIM_PARAMS,$DOGFOOD_SPEC_HASH,ipfs://base-sepolia-dogfood-solvency,2592000,0,$MIN_COMMIT_DEPOSIT,$DOGFOOD_ASSETS,0)" \
   --gas-limit 3000000 \
   --rpc-url "$RPC_URL" --account "$DEPLOYER_ACCOUNT"
 ```
@@ -331,8 +396,24 @@ Create two small rehearsal bonds with `CanaryPreimageFalsifier`:
 - **Bond #2 (slash dry run):** 30-day unbond, `500` bps (`5%`) burn tranche, known test canary preimage.
 - **Bond #3 (unbond + `settle` dry run):** 14-day (`1209600` s) unbond, `0` bps tranche, initiate unbond immediately.
 
+**Start the continuous watcher first**, before Bond #3 is created, and keep it running through the whole 14 days.
+`UNBONDING_SOON` is printed only while a bond is still `UNBONDING`, so a watcher started after `settle` never shows it.
+Run it in a second terminal with the same variables, under `tmux` or a service manager:
+
 ```bash
-export CLAIMANT_ADDR="$(cast wallet address --account "$DEPLOYER_ACCOUNT")"
+node tools/watch-bonds.mjs \
+  --rpc "$RPC_URL" \
+  --rpc2 "$RPC_URL_2" \
+  --registry "$REGISTRY" \
+  --from-block "$DEPLOY_BLOCK" \
+  --forced-inclusion-s "${VERIFIED_F_SECONDS:?set from Step 4b}" \
+  --json | tee -i -a "${EVIDENCE:?set in Step 3}/watcher.ndjson"
+```
+
+If it stops, restart it with `--from-block "$DEPLOY_BLOCK"`, or with `resumeFromBlock` if the last record has one (a
+killed or crashed watcher leaves none). `tee -i` ignores Ctrl-C, so that the watcher can still write its `shutdown` record.
+
+```bash
 export HUNTER_ADDR="$(cast wallet address --account "$HUNTER_ACCOUNT")"
 export TEST_ASSETS="<small_amount_in_asset_units>"
 
@@ -343,6 +424,8 @@ export CANARY_CLAIM_PARAMS="$(cast abi-encode 'f(bytes32)' "$CANARY_HASH")"
 export CANARY_SPEC_HASH="$(cast keccak "Base Sepolia hunter dry-run canary")"
 
 APPROVE_TOTAL="$(python3 -c 'import os; print(int(os.environ["TEST_ASSETS"]) * 2)')"
+cast send "$TEST_ASSET" "faucet(address,uint256)" "$CLAIMANT_ADDR" "$APPROVE_TOTAL" \
+  --rpc-url "$RPC_URL" --account "$DEPLOYER_ACCOUNT"
 cast send "$TEST_ASSET" "approve(address,uint256)" "$REGISTRY" "$APPROVE_TOTAL" \
   --rpc-url "$RPC_URL" --account "$DEPLOYER_ACCOUNT"
 
@@ -419,9 +502,11 @@ cast send "$REGISTRY" "withdrawShares(address,address,uint256)" "$TEST_VAULT" "$
 
 ---
 
-## Step 6: Start Hunter Watcher & Pin Testnet Registry in Local Client Copy
+## Step 6: Check Hunter Watcher & Pin Testnet Registry in Local Client Copy
 
-### 6a. Run `tools/watch-bonds.mjs` Against Two Independent Base Sepolia RPCs
+### 6a. Check `tools/watch-bonds.mjs` Against Two Independent Base Sepolia RPCs
+
+The continuous watcher was started in Step 5b. After the 14 days, run a one-shot historical pass and read its log:
 
 ```bash
 # One-shot historical verification from deployment block
@@ -433,18 +518,20 @@ node tools/watch-bonds.mjs \
   --forced-inclusion-s "${VERIFIED_F_SECONDS:?set from Step 4b}" \
   --once
 
-# Continuous live soak watcher (append --json for NDJSON logs)
-node tools/watch-bonds.mjs \
-  --rpc "$RPC_URL" \
-  --rpc2 "$RPC_URL_2" \
-  --registry "$REGISTRY" \
-  --from-block "$DEPLOY_BLOCK" \
-  --forced-inclusion-s "${VERIFIED_F_SECONDS:?set from Step 4b}"
+# The continuous log must show UNBONDING_SOON for Bond #3
+grep UNBONDING_SOON "${EVIDENCE:?set in Step 3}/watcher.ndjson"
 ```
 
 Confirm startup prints matching constants (`SLASH_FEE_BPS=300`, `YIELD_FEE_BPS=1000`, `MAX_TRANCHE_BPS=1500`,
-`COMMIT_MATURITY=600`, `REVEAL_WINDOW=86400`), two-RPC agreement, and zero disagreement alerts, and emits
-`UNBONDING_SOON` when Bond #3 enters its final verified F + 1h window.
+`COMMIT_MATURITY=600`, `REVEAL_WINDOW=86400`), two-RPC agreement and no disagreement. `UNBONDING_SOON` is expected when
+Bond #3 enters its final verified F + 1h window. Investigate and record any of these:
+
+| Alert | Meaning |
+|---|---|
+| `VERIFIER_CODE_CHANGED`, `INVALID_PAYOUT_BPS` | a bond's verifier code or payout figures are wrong |
+| `REORG_DETECTED`, `REORG_DEEPER_THAN_HISTORY`, `HEAD_BEHIND` | the chain view changed; after a deep reorg, rescan from an earlier block |
+| `BLOCK_DATA_OMITTED` | one block could not be read in full; its `BondMetadata` was left out |
+| `UNBONDING_SEED_CAPPED`, `UNBONDING_SEED_FAILED`, `UNBONDING_TRACKING_CAPPED` | the list of unbonding bonds is incomplete |
 
 ### 6b. Pin Testnet Registry into a Local (Uncommitted) Client Copy & Verify Green Verdict
 
@@ -465,7 +552,8 @@ LOCAL_CLIENT="$(mktemp -d)"
 cp -r client/* "$LOCAL_CLIENT/"
 # Paste the generated entry into "$LOCAL_CLIENT/tiers.json" -> registries[], adding:
 #   "forcedInclusionSeconds": <verified numeric F from Step 4b>
-# Optionally add both Base Sepolia RPC origins under rpcs[] (origin only, no path/API keys) and TEST_VAULT under vaults[].
+# Optionally add both Base Sepolia RPC origins under rpcs[] (origin only, no path/API keys) and both test vaults
+# under vaults[].
 
 # 3. Serve locally on loopback only
 python3 -m http.server 8080 --bind 127.0.0.1 --directory "$LOCAL_CLIENT"

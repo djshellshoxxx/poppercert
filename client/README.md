@@ -4,7 +4,9 @@ A static, read-only browser client for the Popper registry (Standing Falsificati
 HTML pages, one CSS file. **No build step, no bundler, no npm or CDN dependency, no backend.** The only network
 traffic is JSON-RPC reads to the URLs you type in, plus one same-origin fetch of `tiers.json`.
 
-The client **never sends a transaction** and has no wallet code. The "How to hunt" panel computes the blinded proof
+The client **never sends a transaction** and has no wallet code. The only RPC methods it issues are `eth_chainId`,
+`eth_call`, `eth_getBlockByNumber` and `eth_getCode`, plus `eth_getTransactionReceipt` and `eth_getTransactionByHash`
+on the transaction status page (`js/tx-status.js` only). `test/security.test.js` enforces that list. The "How to hunt" panel computes the blinded proof
 digest and the commitment hash **locally** (your proof and salt are never sent to an RPC) and prints `cast send`
 commands; you sign with your own tools. It never reads event logs and never follows or
 renders a bond's `uri` (that field exists only in the `BondMetadata` event, not in storage); `specHash` is displayed
@@ -52,7 +54,7 @@ or add them to tiers.json rpcs[] to trust` and the verdict can be at most amber.
 endpoints yours (the same view is then green); they are never saved for you, and your saved settings do not vouch for
 other RPCs that arrive in a link.
 
-Views: bond list (`#/`, 10 per page, loaded lazily per page, with client-side search, state/flag filters, exact `BigInt` sorting, and Jump-to-Bond-ID), bond detail (`#/bond/<id>`, every field of the 22-field `Bond` struct, yield/fee summary vs `baselineAssets` high-water mark, collapsible read-only claimant/keeper CLI commands, `claimParams` as inert hex plus a decoded form for the four Phase-1 verifiers), Claimant CLI (`#/claimant`, read-only `createBond` and pull-withdrawal `cast` command builder), and How to hunt (`#/hunt`). The header includes a collapsible **Quick start** guide and the status box includes a collapsible **Verified registry parameters** panel displaying the cross-checked immutable constants. Bond detail also shows a lifecycle **timeline** (unbond, hold/challenge window and the `unbondReadyAt` boundary second) and a **What can happen now** panel (settle, skim, harvest and unbond readiness; unknown inputs show UNKNOWN, never a guess). The `#/hunt` commit lookup reports reveal and resolve eligibility for a hunter's commit and prints the matching `cast` command. Operator CLIs that share this logic live in `tools/` (`popper-cli.mjs`, `popper-keeper.mjs`, `deploy-plan.mjs`); all are read-only and never sign.
+Views: bond list (`#/`, 10 per page, loaded lazily per page, with client-side search, state/flag filters, exact `BigInt` sorting, and Jump-to-Bond-ID), bond detail (`#/bond/<id>`, every field of the 22-field `Bond` struct, yield/fee summary vs `baselineAssets` high-water mark, collapsible read-only claimant/keeper CLI commands, `claimParams` as inert hex plus a decoded form for the four Phase-1 verifiers), Claimant CLI (`#/claimant`, read-only `createBond` and pull-withdrawal `cast` command builder, with the claim builder panel), How to hunt (`#/hunt`), and Transaction status (`#/tx`). The header includes a collapsible **Quick start** guide and the status box includes a collapsible **Verified registry parameters** panel displaying the cross-checked immutable constants. Bond detail also shows a lifecycle **timeline** (unbond, hold/challenge window and the `unbondReadyAt` boundary second) and a **What can happen now** panel (settle, skim, harvest and unbond readiness; unknown inputs show UNKNOWN, never a guess). The `#/hunt` commit lookup reports reveal and resolve eligibility for a hunter's commit and prints the matching `cast` command. Operator CLIs that share this logic live in `tools/` (`popper-cli.mjs`, `popper-keeper.mjs`, `deploy-plan.mjs`); all are read-only and never sign.
 
 ### Two RPC endpoints (why a single one is never green)
 
@@ -151,6 +153,52 @@ Rendering the status stays a pure function of the connection state and `Date.now
 * one RPC endpoint is amber `single source`; stale data is amber; disagreeing endpoints are red and show nothing.
 * the bond detail view includes a collapsed **Embed verification badge** panel generating copyable relative path, HTML `<iframe>` embed, and Markdown link snippets (with `<your-static-mirror>` and placeholder public RPCs `https://rpc.example.org` / `https://rpc.example.net` — your saved/active RPC URLs are never embedded because provider URLs may contain API keys).
 
+## Claim builder panel and release manifest
+
+The "Build the claim parameters" panel of `#/claimant` encodes `claimParams` for the four Phase-1 verifiers and for
+`RegistrySolvencyFalsifier`, then fills the form field. It makes **no request**. A manifest file is read in the page and
+never uploaded. A generated canary secret is never shown in the document; it leaves only through the download button, and
+the panel keeps a red notice while the filled-in hash belongs to a secret that was not downloaded. The panel names the
+verifier contract the Verifier address field must point to: another verifier may accept the same bytes as a different
+claim. It does not ask the verifier `validateClaim` (`node tools/popper-claim.mjs claim ... --rpc` does).
+
+A `signedRelease` claim commits to the Merkle root of a release manifest:
+
+```json
+{ "schema": "popper-release-manifest/v1", "hashAlgorithm": "sha256",
+  "entries": [ { "name": "app-linux-x64", "version": "1.2.3", "hash": "0x<64 hex>" } ] }
+```
+
+* `hashAlgorithm` is `sha256` or `keccak256`. The root does **not** bind it; it tells a reader how to recompute a hash.
+* One entry per `(name, version)`. Labels are printable ASCII (name up to 200 characters, version up to 100). At most
+  4096 entries and 2 MiB. Duplicate or unknown JSON keys and a zero hash are refused.
+* Entries are ordered by `(name, version)`, so equal content gives equal canonical bytes and an equal root. Leaves and
+  nodes follow `src/libraries/MerkleLib.sol`.
+* Publish the canonical file (`popper-claim.mjs manifest root --out`) at the bond's `uri`. A hunter needs it to build
+  the proof, and a release that is not in the manifest cannot be proven to deviate.
+
+## Transaction status page
+
+`#/tx` or `#/tx/<hash>`: paste a transaction hash and pick a confirmation target (default 12, at most 256). The states
+are not found, pending, succeeded, reverted, endpoints disagree, reorged and wrong chain. Optional auto-refresh runs
+every 12 s, at most 50 times. With two endpoints a result is final only at the target and when both answered and agree,
+including the receipt logs. The hash is not stored by the page (a hash typed into the address bar stays in browser
+history).
+
+Limits: the endpoint is trusted for the transaction content (the hash is not recomputed from the fields); a Safe is
+recognised by its calldata and events only, other wrappers show as unrecognised; "reorged after vanishing" is seen only
+within one page session. A succeeded commit is not a falsification, and a succeeded `createBond` does not make the claim
+true. `js/tx-export.js` builds the unsigned transaction (and Safe batch) used by `node tools/popper-tx.mjs export`; no
+Safe batch is made for a reveal, because a proposal would publish the proof.
+
+## Certificate page
+
+<!-- reconcile with branch w3/shell: route, wording of the verdicts, file map entry js/views-cert.js -->
+`#/certificate` verifies a portable bond certificate file (made with `node tools/popper-cert.mjs export`) in the browser.
+The trusted block hash and the registry address are given by the reader and **never come from the file**. Without both, the
+result is not verified. A verified certificate proves what the registry stored about one bond at one block. It says
+nothing about later blocks, and it never means that the claim is true.
+
 ## Trust model
 
 * The core contract has no admin, so the client's job is to tell you *which* contract and *which* verifier you are
@@ -216,10 +264,12 @@ amounts are `BigInt` with exact decimal string math; `Number` is never used for 
   tranche recipient and no admin who can redirect anything. The Bond struct has 22 fields, including `lastSkimAt` and
   `asset`; `trancheRecipient` no longer exists.
 * A hunter commit must send exactly `commitDepositWei`. A reveal needs about 315,000 gas left at the verifier call
-  and a verifier that burns its whole 300,000 gas cap about 465,000 in total, so the panel says to set the gas limit
+  and a verifier that burns its whole 300,000 gas cap about 465,000 to 477,000 in total for short `claimParams`, so the panel says to set the gas limit
   explicitly to **500,000** and the printed `cast` command carries `--gas-limit 500000` (one constant, `REVEAL_GAS` in
   `js/views.js`, builds both the text and the command; an automatic estimate can fall short and the reveal then fails
-  with no state change).
+  with no state change). A longer claim needs more: against a verifier
+  that spends its whole cap the measured minimum was 477k, 545k and 615k at 32, 1,024 and 2,048 bytes
+  ([threat model T9](../docs/threat-model.md)). For a long claim raise the limit in the printed command.
 * `settle` needs `now > unbondReadyAt` **and** `now > holdUntil`, both strict: at exactly `unbondReadyAt` or at exactly
   `holdUntil` it is **not** ready yet (`metrics.js` `settleReady`; `test/registry.test.js` pins the boundary at `==` and
   at `+1`). A bond is slashable until its unbonding time T **and until `settle()` is actually called**: once T has
@@ -233,6 +283,13 @@ amounts are `BigInt` with exact decimal string math; `Number` is never used for 
   address with a bad EIP-55 checksum is rejected before any command is printed.
 
 ## The hunt panel: what the commit scheme stops, and what it does not
+
+<!-- reconcile with branch w3/ui: the three changes below and their wording -->
+Before it prints commands the panel checks the proof **locally** against the bond's claim (`js/proof-check.js`, the same
+check `popper-cli hunter commit` runs). A local pass is not a promise: signatures are checked for shape, not recovered,
+and an on-chain predicate is not evaluated. Printed `cast send` commands sign with `--account <keystore>`, never a raw
+private key, and the reveal command reads the proof and salt from your commitment backup file with `jq`, so they do not
+appear in the printed command or in shell history (they are still visible in the process list while `cast` runs).
 
 The panel computes `proofDigest = keccak256(salt ++ proof)` (the 32 salt bytes first, then the raw proof bytes) and
 `commitHash = keccak256(abi.encode(keccak256("POPPER/Commit/v1"), chainid, registry, bondId, hunter, proofDigest, salt))`
@@ -316,7 +373,8 @@ self-slash). The client cannot know who controls the target, so it does **not** 
 verifier by itself; it prints the sentence under `FLIP-CONTESTABLE` and tells you to read who can move the value.
 A **registrySolvency** dogfood claim (`abi.encode(address registry, address vault)`) proves share/ETH ledger insolvency
 within `VERIFIER_GAS = 300,000` (cold witness capacity: ~8 compact bonds, 1 max-2048B bond, or 64 credit holders);
-defenders can pad balance during `COMMIT_MATURITY`, ETH-mode shortfalls on the same registry must exceed
+the witness is built from public state, so anyone with a mature commit can reveal ahead of the hunter who found the
+shortfall; defenders can pad balance during `COMMIT_MATURITY`, ETH-mode shortfalls on the same registry must exceed
 `commitDepositWei`, and share mode assumes the pinned vault does not rebase down or confiscate registry shares.
 
 The four Phase-1 codehashes (with their claim kind, claim class, `needsPublicData`, and risk class) are also **hardcoded
@@ -440,13 +498,29 @@ js/phase1.js                  GENERATED: the four Phase-1 verifier codehashes, h
 js/claims.js                  claimParams decoders for the four Phase-1 verifiers + §11b RegistrySolvencyFalsifier
 js/metrics.js, format.js      days unbroken / countdown / drawdown; exact BigInt formatting; sanitiser
 js/display.js                 RPC URL redaction, amounts that always name their asset
+js/claim-build.js             pure encoders for claimParams, raw signing digests and proofs (also tools/popper-claim.mjs)
+js/release-manifest.js        popper-release-manifest/v1 parser, canonical bytes, Merkle root and path
+js/proof-check.js             local, advisory check that a proof can falsify a claim
+js/certificate.js             build and verify popper-certificate/v1 files (pure; also tools/popper-cert.mjs)
+js/rlp.js, mpt.js             RLP and Merkle-Patricia proof verification (EIP-1186) for certificates
+js/storage-layout.js          GENERATED registry storage layout (tools/gen-storage-layout.mjs)
+js/extensions-abi.js          GENERATED extension ABI (tools/gen-extensions-abi.mjs), used by tools/popper-pools.mjs
+js/tx-status.js, tx-export.js transaction tracking; unsigned transaction and Safe batch export
+js/actions.js, claimant.js    due actions; validation and cast command builders, gas limits
+js/commit-lookup.js           phase of an existing commit and its reveal / resolve commands
 js/commit.js                  local proofDigestOf / commitHashLocal (mirror the contract), throwaway cross-check vector, hunt input parsing
 js/dom.js, views.js, app.js   DOM builder (text nodes only), views, controller
+js/views-claim-builder.js     the claim builder panel of #/claimant
+js/views-tx.js                the #/tx page and the unsigned-transaction block
+js/views-commit.js, views-actions.js, views-timeline.js   commit lookup, "What can happen now", bond timeline
+js/list-controls.js, layout.js, timeline.js, yield-reads.js   list filters and sorting, layout, timeline and yield reads
 js/status.js                  re-evaluation of the connection verdict (15 s timer, visibilitychange, every route render); registry-read flags
 js/config.js, address.js, bytes.js   settings (blocked-storage safe, anti-framing), EIP-55 addresses, hex helpers
 js/boot.js                    classic script warning for file:// or blocked ES modules
 js/badge.js                   badge page logic
 tools/gen-abi.mjs             regenerate js/registry-abi.js from out/ (forge build first)
+tools/gen-storage-layout.mjs  regenerate js/storage-layout.js (--check in CI)
+tools/gen-extensions-abi.mjs  regenerate js/extensions-abi.js from out-extensions/ (--check in CI)
 tools/phase1.mjs              the four Phase-1 verifiers (out/) and extension verifiers (out-extensions/) runtime codehash helpers
 tools/verifier-codehashes.mjs print / check / write the tiers.json entries (out/ + out-extensions/) and the hardcoded js/phase1.js (out/)
 tools/pin-registry.mjs        print the pinned registry entry for a deployment, from an RPC

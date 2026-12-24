@@ -12,8 +12,12 @@ Pitfalls found
 - SPEC 4.4 skim as written lets permissionless callers re-charge the same yield; fixed with a high-water-mark baseline (design D4). Regression: `test_skim_isIdempotentAndChargesTenPercentOnce`.
 - SPEC says `previewWithdraw` "rounding down"; it rounds UP. Fee uses `convertToShares` (floor).
 - Commit scheme (design D23): `commitHashOf(bondId, hunter, proofDigest, salt)` takes `proofDigest = keccak256(abi.encodePacked(salt, proof))`, never the proof; `revealAndFalsify(bondId, proof, salt)` is unchanged. Never compute commit hashes by hand in tests (use the helpers in test/Base.t.sol) and never send a proof to an RPC before the reveal. The old `keccak256(proof)` form let a thief with no secret pre-commit a Canary reveal (review 2 C1/V1).
-- Reveal gas: use a 500,000 gas limit. The floor check needs ~315k left at the verifier call; a verifier that burns its whole 300k cap needs ~465k in total (review 2 C2).
+- Reveal gas: use a 500,000 gas limit. The floor check needs ~315k left at the verifier call; a verifier that burns its whole 300k cap needs ~465k to ~477k in total with short `claimParams` (review 2 C2, threat model T9). Longer `claimParams` or proofs need more (~615k measured at 2,048 bytes of `claimParams`), so raise the limit.
 - Review-2 ids (ACC-n, C1..C4, V1..V7, DCO-n, ...) are a different namespace from the older tags in the design (ZA-n, CR-n, H-n, ACC-2/ACC-6 of review 1). See docs/review-2.md.
+- A code hash never identifies a contract by itself, not even with storage proofs: init code can write any storage and then return the genuine runtime code. Always pin the address too.
+- anvil (v1.5.1) `eth_getProof`: a slot written to zero stays in the storage trie as a leaf holding `0x80`, which consensus clients would not keep. A proof verifier must accept it as zero.
+- `anvil_setCode` edits the state of the current head in place, so that block no longer matches its own header. Mine a block before taking proofs from it.
+- CI: a workflow skipped by a path filter never reports, so a required check stays pending and the pull request cannot merge. A job skipped by `if` counts as passed. Filter inside the workflow, not with `paths-ignore`, on `pull_request`.
 - Agent worktrees can start at the scaffold commit instead of the integration tip (review 2 PROC-1). Check `git log` and the presence of docs/threat-model.md before editing; fast-forward if the branch has no commits of its own.
 
 CI

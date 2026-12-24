@@ -25,9 +25,17 @@ Capital-Seconds*. There is no owner, proxy, pause switch, allowlist, oracle, gov
 | `test-realvault/` | real OpenZeppelin 5.6.1 ERC-4626 compatibility suite (`FOUNDRY_PROFILE=realvault`, Cancun) |
 | `test-extensions/` | unit, adversarial, fuzz, and stress suites for `extensions/` (`FOUNDRY_PROFILE=extensions`, Shanghai) |
 | `script/Deploy.s.sol` | deploy with env-supplied operational values, dry-run first; `script/SeedLocal.s.sol` seeds a local anvil |
+| `script/DeployExtensions.s.sol`, `script/DeployTestVault.s.sol` | deploy extension contracts; deploy a worthless test token and vault (31337 and 84532 only) |
 | `tools/verify-deployment.mjs` | reproducible deployment and immutability verifier (exact bytecode, zero proxy slots, opcode scan, constants) |
-| `tools/watch-bonds.mjs` | zero-dependency read-only Hunter Watcher CLI (SPEC §7.3: streams bond events, A10 payouts, A11 `UNBONDING_SOON`, 2-RPC checks) |
+| `tools/watch-bonds.mjs` | zero-dependency read-only Hunter Watcher CLI (SPEC §7.3: streams bond events, in follow mode watches bonds already unbonding at startup, A10 payouts, A11 `UNBONDING_SOON`, reorg and omitted-data alerts, 2-RPC checks) |
 | `tools/popper-cli.mjs` | non-custodial CLI: validates inputs, reads bond state, prints `cast` commands for claimant (create, topup, harvest, skim, unbond, settle, withdraw, sweep) and hunter (commit, reveal, resolve) flows; never signs or sends |
+| `tools/popper-claim.mjs` | encodes `claimParams` and proofs, raw signing digests and release manifest roots; never signs or sends |
+| `tools/popper-cert.mjs` | exports and verifies portable bond certificates (chain state of one bond at one block) |
+| `tools/popper-tx.mjs` | tracks a transaction, or exports an unsigned one (and a Safe batch) |
+| `tools/popper-pools.mjs` | reads `HuntPool`, `CoUnderwritingPool` and `PopperTrustGate` state and prints `cast` commands |
+| `tools/solvency-witness.mjs` | checks the registry's share or ETH ledger and builds a solvency proof on a shortfall |
+| `tools/target-probe.mjs` | read-only measurements on a target chain for the deployment checklist |
+| `tools/rehearse-local.mjs` | runs the runbook flow on a throwaway local anvil; not testnet evidence |
 | `tools/popper-keeper.mjs` | read-only keeper scanner: lists due `settle`, `skimYield`, `harvestYield`, `resolveCommit`, `sweepFees` and pull withdrawals with ready-to-run `cast` commands (`--json` for NDJSON) |
 | `tools/deploy-plan.mjs` | plan-only deploy config validator: prints env, dry-run `forge script` and verify steps; `--broadcast` command only for allow-listed testnets |
 | `client/` | static, zero-backend, read-only browser client (no build step, no third-party code; deployed to GitHub Pages via `.github/workflows/pages.yml`) |
@@ -52,11 +60,39 @@ forge test                                     # default profile (unit, adversar
 FOUNDRY_PROFILE=ci forge test                  # deep fuzz/invariant campaign (what CI runs on main and nightly)
 FOUNDRY_PROFILE=realvault forge test           # real OpenZeppelin ERC-4626 compatibility suite (Cancun)
 FOUNDRY_PROFILE=extensions forge test          # isolated primitives (PopperTrustGate, HuntPool, HuntCommitEscrow, CoUnderwritingPool, RegistrySolvencyFalsifier)
-node --test tools/verify-deployment.test.mjs   # deployment/immutability verifier tests (uses local anvil)
-node --test tools/watch-bonds.test.mjs         # Hunter Watcher CLI tests (uses local anvil)
-node --test tools/popper-cli.e2e.test.mjs      # popper-cli live E2E: runs every printed cast command on a seeded local anvil registry
+node --test tools/*.test.mjs                   # operator tool tests (forge build both profiles first; some start anvil)
 (cd client && CI_REQUIRE_BUILD=1 node --test test/*.test.js)  # client unit & contract-drift tests, zero dependencies
 ```
+
+## Operator tools
+
+All take `--help`. None signs or sends to a real network; the printed commands are
+yours to review and run. A surviving bond is "not falsified so far", never "true".
+
+```bash
+node tools/popper-claim.mjs claim canary --generate-secret canary.json      # secret goes only to a new 0600 file
+node tools/popper-cert.mjs export <bondId> --registry 0x.. --rpc "$RPC_URL" --out bond.json
+node tools/popper-cert.mjs verify bond.json --registry 0x.. --block-hash 0x..   # offline; both values from outside the file
+node tools/popper-tx.mjs status <txHash> --rpc "$RPC_URL" --registry 0x.. --chain <id>
+node tools/popper-pools.mjs gate check --gate 0x.. --registry 0x.. --bond <id> --rpc "$RPC_URL"
+node tools/solvency-witness.mjs --rpc "$RPC_URL" --registry 0x.. --vault 0x.. --from-block <deployBlock>
+node tools/target-probe.mjs --rpc "$RPC_URL" --rpc2 "$RPC_URL_2" --chain 84532
+node tools/rehearse-local.mjs --out "$(mktemp -d)"                            # local anvil only
+```
+
+Behaviour worth knowing:
+
+- `popper-cli hunter commit --rpc` checks the proof locally and refuses one that cannot falsify (`--force` overrides).
+  With `--rpc`, `claimant create` and `hunter commit` also refuse `claimParams` for which the verifier's `validateClaim`
+  returns false (`--force` overrides). Offline, or if the call cannot be read, this is only a warning.
+- `popper-cli hunter reveal` needs `--rpc` or an explicit `--offline`. Printed sends carry `--chain <id>` when the id is
+  known.
+- In follow mode, `watch-bonds` also watches bonds that were already unbonding at startup (newest 5000; the `seed` record
+  gives the count) and alerts when they enter the warning window. It reports `BLOCK_DATA_OMITTED`, reorg and capping alerts.
+- `popper-keeper` retries transient RPC failures after one good scan; watch for repeated `error` records. It still exits 1
+  on endpoint disagreement, a chain id mismatch, other HTTP 4xx and oversized replies.
+- `deploy-plan` also prints `unset DEPLOY_SALT` and `export ALLOW_CONTRACT_SINK=0` when the config does not set them, see
+  [deploy/README.md](deploy/README.md).
 
 ## Deploy (dry run first)
 
