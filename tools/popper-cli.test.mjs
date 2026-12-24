@@ -8,6 +8,7 @@ import { mkdtempSync, readFileSync, writeFileSync, statSync, existsSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
 import { parseArgs, main, USAGE, UsageError } from './popper-cli.mjs';
 import { GAS_REVEAL } from './lib/cli-builders.mjs';
 import { fakeNode, REG, VAULT, ASSET, VERIFIER, word } from '../client/test/helpers/fake-node.js';
@@ -20,6 +21,8 @@ import { bytesToHex, utf8ToBytes } from '../client/js/bytes.js';
 import { keccak256Hex } from '../client/js/keccak.js';
 import { commitHashLocal, proofDigestOf, COMMIT_BACKUP_WARNING } from '../client/js/commit.js';
 import { STATE } from '../client/js/metrics.js';
+import { buildCanaryBackup } from '../client/js/claim-build.js';
+import { shellQuote } from '../client/js/claimant.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'popper-cli-test-'));
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -97,6 +100,7 @@ async function run(argv, { nodes = {}, files = {} } = {}) {
   const code = await main(argv, {
     writeOut: (l) => out.push(l),
     writeErr: (l) => err.push(l),
+    now: () => NOW * 1000, // the clock of the fake chain: a reveal is refused on a stale block
     mkClient: (u) => {
       const key = u.replace(/\/$/, '');
       if (!nodes[key]) throw new Error('no mock node for ' + key);
@@ -497,12 +501,12 @@ async function makeBackup(extraNode = {}) {
   return { path: out, backup: JSON.parse(readFileSync(out, 'utf8')) };
 }
 
-test('hunter reveal from a backup prints revealAndFalsify with the proof, the salt and a sufficient gas limit; a tampered backup is refused', async () => {
+test('hunter reveal prints revealAndFalsify with the proof, the salt (read from a backup, or as given) and a sufficient gas limit; a tampered backup is refused', async () => {
   const { path, backup } = await makeBackup();
   const r = await run(['hunter', 'reveal', '--backup', path, '--offline']);
   assert.equal(r.code, 0, r.err);
   assert.equal(GAS_REVEAL, 500_000);
-  assert.ok(r.out.includes(`cast send ${REGISTRY} "revealAndFalsify(uint256,bytes,bytes32)" 1 ${backup.proofHex} ${backup.salt} --gas-limit 642000 --rpc-url ${PLACEHOLDER} --account <keystore>`), 'offline the claim length is unknown: the limit covers the longest one');
+  assert.ok(r.out.includes(`cast send ${REGISTRY} "revealAndFalsify(uint256,bytes,bytes32)" 1 "$(jq -r .proofHex ${path})" "$(jq -r .salt ${path})" --gas-limit 642000 --rpc-url ${PLACEHOLDER} --account <keystore>`), 'offline the claim length is unknown: the limit covers the longest one');
   assert.match(r.out, new RegExp(`Sign it with the keystore of ${HUNTER}`));
   const manual = await run(['hunter', 'reveal', ...withReg('--bond', '1', '--hunter', HUNTER, '--proof-file', writeProof('flow-proof-bytes'), '--salt', backup.salt), '--offline']);
   assert.equal(manual.code, 0);
@@ -536,6 +540,42 @@ test('hunter reveal from a backup prints revealAndFalsify with the proof, the sa
   assert.equal((await run(['hunter', 'reveal', '--backup', join(dir, 'nope.json'), '--offline'])).code, 1);
 });
 
+test('hunter reveal --backup: the command reads the file with jq, whatever its path; the proof and the salt are printed nowhere', { skip: spawnSync('jq', ['--version']).status !== 0 && !process.env.CI_REQUIRE_BUILD && 'needs jq' }, async () => {
+  const { path, backup } = await makeBackup();
+  const text = readFileSync(path, 'utf8');
+  for (const name of ['plain.json', 'my backup.json', "it's $(touch pwned) `x` \"q\".json", '-r.json', '--arg']) {
+    const where = mkdtempSync(join(dir, 'cwd-'));
+    writeFileSync(join(where, name), text);
+    const r = await run(['hunter', 'reveal', '--backup', name, '--offline', '--json'], { files: { readFile: (p, enc) => readFileSync(p === name ? join(where, p) : p, enc) } });
+    assert.equal(r.code, 0, r.err);
+    assert.ok(!(r.out + r.err).includes(backup.proofHex.slice(2)) && !(r.out + r.err).includes(backup.salt.slice(2)), name);
+    const [{ command, note }] = parseJson(r.out).commands;
+    assert.match(note, /needs jq/);
+    // run as printed; `cast` stands for a program that shows its arguments
+    const sh = spawnSync('bash', ['-c', `set -eu\ncast() { printf '%s\\n' "$@"; }\n${command.replace('<keystore>', 'k')}`], { cwd: where, encoding: 'utf8' });
+    assert.equal(sh.status, 0, sh.stderr);
+    assert.deepEqual(sh.stdout.split('\n').slice(0, 6), ['send', REGISTRY, 'revealAndFalsify(uint256,bytes,bytes32)', '1', backup.proofHex, backup.salt], name);
+    assert.deepEqual(readdirSync(where), [name], 'nothing in the path was executed');
+  }
+});
+
+test('hunter reveal --backup refuses a pipe or /dev/stdin, which the printed command could not read again; resolve prints no such command and takes one', async () => {
+  const { path, backup } = await makeBackup();
+  const cli = `node ${shellQuote(fileURLToPath(new URL('./popper-cli.mjs', import.meta.url)))} hunter`;
+  const file = shellQuote(path);
+  const sh = (line) => spawnSync('bash', ['-c', line], { encoding: 'utf8' });
+  for (const line of [`cat ${file} | ${cli} reveal --backup /dev/stdin --offline`, `${cli} reveal --backup <(cat ${file}) --offline`, `${cli} reveal --backup /dev/stdin --offline < ${file}`]) {
+    const r = sh(line);
+    assert.equal(r.status, 1, line);
+    assert.match(r.stderr, /^error: --backup must be a regular file.*reads this path again/, line);
+    assert.equal(r.stdout, '', line);
+  }
+  assert.equal(sh(`${cli} reveal --backup ${file} --offline`).status, 0);
+  const resolved = sh(`${cli} resolve --backup <(cat ${file})`);
+  assert.equal(resolved.status, 0, resolved.stderr);
+  assert.ok(resolved.stdout.includes(backup.commitHash));
+});
+
 test('hunter reveal with --rpc checks the commit window (maturing, revealable, forfeitable, unknown) using only public data', async () => {
   const { path, backup } = await makeBackup();
   const log = [];
@@ -554,8 +594,10 @@ test('hunter reveal with --rpc checks the commit window (maturing, revealable, f
   assert.match(maturing.err, /commit MATURING/);
   const edgeMature = await reveal({ commits: commitAt(NOW - 600) });
   assert.equal(edgeMature.code, 0, 'exactly at maturity (now == committedAt + 600) is revealable (inclusive)');
+  assert.equal((await reveal({ commits: commitAt(NOW - 600 - 86400 + 1) })).code, 0, 'one second before the deadline');
   const edgeDeadline = await reveal({ commits: commitAt(NOW - 600 - 86400) });
-  assert.equal(edgeDeadline.code, 0, 'exactly at the deadline is still revealable (inclusive)');
+  assert.equal(edgeDeadline.code, 1, 'the registry accepts a reveal in a block exactly at the deadline (inclusive), but that block is already mined');
+  assert.match(edgeDeadline.err, /reveal window closes at .*, which is now/);
   const expired = await reveal({ commits: commitAt(NOW - 600 - 86400 - 1) });
   assert.equal(expired.code, 1);
   assert.match(expired.err, /FORFEITABLE.*hunter resolve/s);
@@ -700,6 +742,49 @@ test('hunter commit refuses a proof that cannot falsify (no backup, no command),
   assert.ok(!/would revert this today/.test(forced.r.out), 'the registry would accept a commit: do not claim otherwise');
 });
 
+test('a canary secret backup given as the raw proof is refused, online and offline, with the exact popper-claim command; its bytes stay legal where they are the secret', async () => {
+  const secret = utf8ToBytes('correct horse battery staple');
+  const backupText = JSON.stringify(buildCanaryBackup(secret), null, 2) + '\n';
+  const secretFile = join(mkdtempSync(join(dir, 'it is ')), 'my canary.json'); // a path that needs quoting
+  writeFileSync(secretFile, backupText);
+  const claimParams = keccak256Hex(secret);
+  const commit = async (where, { proofFile = secretFile, extra = [], files = canaryFiles } = {}) => {
+    const out = tmpPath('canary-commit.json');
+    const net = where === 'offline' ? ['--chain', '31337', '--deposit-wei', '1'] : ['--rpc', RPC1];
+    const r = await run(['hunter', 'commit', ...withReg('--bond', '1', '--hunter', HUNTER, '--proof-file', proofFile, '--out', out, ...net, ...extra)], { nodes: one({ bondOverrides: { claimParams, ...where } }), files });
+    return { ...r, out: r.out, file: out };
+  };
+  const tool = 'node tools/popper-claim.mjs proof canary --claim-params';
+  for (const [name, where, files, claim] of [
+    ['a canary bond', {}, canaryFiles, claimParams], ['an unknown verifier', {}, {}, claimParams], ['offline', 'offline', {}, '<claimParams of the bond>'],
+  ]) {
+    const r = await commit(where, { files });
+    assert.equal(r.code, 1, name);
+    assert.ok(!existsSync(r.file) && !r.out.includes('cast send'), `${name}: no backup, no command`);
+    assert.ok(r.err.includes(`popper-canary-secret/v1 backup, not the secret in it: run ${tool} ${claim} --secret-file '${secretFile}' --secret-format json --out <new file>`), `${name}: ${r.err}`);
+    assert.ok(!r.err.includes(bytesToHex(secret).slice(2)), `${name}: the secret is not printed`);
+    const forced = await commit(where, { files, extra: ['--force'] });
+    assert.equal(forced.code, 0, forced.err);
+    assert.match(forced.out, /WARNING: .*popper-canary-secret\/v1 backup.*because of --force/);
+  }
+
+  // the named command, run as printed, gives a proof that is accepted
+  const fixed = tmpPath('proof.hex');
+  const command = /run (node tools\/popper-claim\.mjs .*?) and commit/.exec((await commit({})).err)[1].replace('<new file>', fixed);
+  const made = spawnSync('bash', ['-c', command], { cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8' });
+  assert.equal(made.status, 0, made.stderr);
+  const good = await commit({}, { proofFile: fixed, extra: ['--proof-format', 'hex'] });
+  assert.equal(good.code, 0, good.err);
+  assert.match(good.out, /local proof check: OK/);
+
+  // whoever bonded the hash of exactly this file reveals exactly this file
+  for (const files of [canaryFiles, {}]) {
+    const exact = await commit({ claimParams: keccak256Hex(utf8ToBytes(backupText)) }, { files });
+    assert.equal(exact.code, 0, exact.err);
+    assert.doesNotMatch(exact.out, /popper-claim/);
+  }
+});
+
 test('a proof too long for one shell argument: hunter commit refuses it, hunter reveal says that the command will not run and names the export', async () => {
   const commitSize = async (content, ...extra) => {
     const out = tmpPath('big.json');
@@ -717,7 +802,7 @@ test('a proof too long for one shell argument: hunter commit refuses it, hunter 
   assert.equal(forced.r.code, 0, forced.r.err);
   const reveal = await run(['hunter', 'reveal', '--backup', forced.out, '--offline']);
   assert.equal(reveal.code, 0, reveal.err);
-  assert.match(reveal.out, /WARNING: the proof is 65535 bytes.*Argument list too long.*up to 65536 bytes.*popper-tx\.mjs export revealAndFalsify --registry 0x\w{40} --chain 31337 --backup <commit backup json> --out <new file>/);
+  assert.match(reveal.out, /WARNING: the proof is 65535 bytes.*Argument list too long.*up to 65536 bytes.*popper-tx\.mjs export revealAndFalsify --registry 0x\w{40} --chain 31337 --backup <commit backup json> --out <new file> --rpc <url>/);
   assert.doesNotMatch((await run(['hunter', 'reveal', '--backup', (await commitSize('short')).out, '--offline'])).out, /Argument list too long/);
 });
 

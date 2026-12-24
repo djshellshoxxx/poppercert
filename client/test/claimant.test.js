@@ -12,6 +12,8 @@ import {
   validateCreateBondInput,
   buildCreateBondCommands,
   buildPullWithdrawCommands,
+  MAX_AMOUNT,
+  shellQuote,
 } from '../js/claimant.js';
 import { toChecksumAddress } from '../js/address.js';
 import { STATE } from '../js/metrics.js';
@@ -78,6 +80,25 @@ test('validateCreateBondInput accepts valid parameters and enforces bounds', () 
   assert.equal(validateCreateBondInput({ vault: VAULT, verifier: VERIFIER, specHash: '0x1234', unbondingDays: '30', commitDepositWei: '5000000000000000', assets: '1' }, bounds).ok, false);
   assert.equal(validateCreateBondInput({ vault: VAULT, verifier: VERIFIER, claimParams: '0x' + 'aa'.repeat(2049), specHash: SPEC_HASH, unbondingDays: '30', commitDepositWei: '5000000000000000', assets: '1' }, bounds).ok, false);
   assert.equal(validateCreateBondInput({ vault: VAULT, verifier: VERIFIER, metadataRef: 'bad\nline', specHash: SPEC_HASH, unbondingDays: '30', commitDepositWei: '5000000000000000', assets: '1' }, bounds).ok, false);
+});
+
+test('validateCreateBondInput refuses what createBond reverts on: over 365 days, over uint128 assets, over a uint96 deposit', () => {
+  const base = { vault: VAULT, verifier: VERIFIER, specHash: SPEC_HASH, unbondingDays: '30', commitDepositWei: '5000000000000000', assets: '1' };
+  const check = (over) => validateCreateBondInput({ ...base, ...over });
+  assert.equal(check({ unbondingDays: '365' }).ok, true);
+  assert.match(check({ unbondingDays: '366' }).error, /at most 365 days \(MAX_UNBONDING\)/);
+  assert.match(check({ unbondingDays: String(1n << 60n) }).error, /at most 365 days/);
+  assert.equal(check({ assets: String(MAX_AMOUNT) }).ok, true);
+  assert.match(check({ assets: String(MAX_AMOUNT + 1n) }).error, /exceed MAX_AMOUNT \(uint128 max\)/);
+  assert.equal(check({ commitDepositWei: String((1n << 96n) - 1n) }).ok, true);
+  assert.match(check({ commitDepositWei: String(1n << 96n) }).error, /exceeds uint96 max/);
+});
+
+test('shellQuote: bare only when every character is inert in a shell, else one single-quoted word', () => {
+  for (const s of ['a.json', '/tmp/x-1/b_2.json', '0xab']) assert.equal(shellQuote(s), s);
+  assert.equal(shellQuote(''), "''");
+  assert.equal(shellQuote('a b'), "'a b'");
+  assert.equal(shellQuote("it's $(id) `x`"), "'it'\\''s $(id) `x`'");
 });
 
 test('validateCreateBondInput warns on unchecksummed lowercase addresses', () => {

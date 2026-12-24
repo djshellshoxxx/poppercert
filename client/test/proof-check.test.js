@@ -1,8 +1,7 @@
 // proof-check.test.js - checkProofLocally (js/proof-check.js) differential-tested against the REAL verifiers on anvil: their
 // runtime code is placed with anvil_setCode and asked isFalsified(claimParams, proof) over eth_call. The rule under test: the
-// local check says 'bad' exactly when the verifier cannot accept, and 'ok' otherwise, with the one documented gap (a canonical
-// signature by the wrong key is 'ok': the signer is not recovered locally). Needs out/, out-extensions/, anvil and cast; skipped
-// without them unless CI_REQUIRE_BUILD is set.
+// local check says 'bad' exactly when the verifier cannot accept, and 'ok' otherwise; signatures are recovered locally, so the signer
+// counts. Needs out/, out-extensions/, anvil and cast; skipped without them unless CI_REQUIRE_BUILD is set.
 // Licence: MIT.
 
 import { test } from 'node:test';
@@ -17,6 +16,8 @@ import { checkProofLocally, rawProofMistakes, MAX_PREIMAGE_BYTES } from '../js/p
 import { encode, encodeCall, decodeOutputs } from '../js/abi.js';
 import { keccak256, keccak256Hex } from '../js/keccak.js';
 import { bytesToHex, hexToBytes, utf8ToBytes, concatBytes } from '../js/bytes.js';
+import { buildCanaryBackup } from '../js/claim-build.js';
+import { MAX_MERKLE_DEPTH } from '../js/release-manifest.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const ENV = { ...process.env, PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}` };
@@ -39,6 +40,8 @@ const N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
 const enc = (types, values) => encode(types.map((type) => ({ type })), values);
 const hex = (types, values) => bytesToHex(enc(types, values));
 const sign = (digest, pk) => hexToBytes(execFileSync('cast', ['wallet', 'sign', '--no-hash', digest, '--private-key', pk], { env: ENV, encoding: 'utf8' }).trim());
+/** What `cast wallet sign` does without --no-hash: the EIP-191 prefix is hashed in front of the digest. */
+const signPrefixed = (digest, pk) => hexToBytes(execFileSync('cast', ['wallet', 'sign', digest, '--private-key', pk], { env: ENV, encoding: 'utf8' }).trim());
 const patch = (b, at, value) => {
   const c = Uint8Array.from(b);
   c[at] = value;
@@ -115,7 +118,7 @@ test('checkProofLocally agrees with the real verifiers', { skip }, async (t) => 
       await agree('canary', '33 byte claim', claimOf(p) + '00', p, false);
     });
 
-    await t.test('keyCompromise: shape, v, low-s; the signer is not checked locally', async () => {
+    await t.test('keyCompromise: shape, v, low-s, and the signer over the raw digest', async () => {
       const tag = '0x' + '5a'.repeat(32);
       const claim = hex(['address', 'bytes32'], [KEY, tag]);
       const digest = keccak256Hex(enc(['bytes32', 'address', 'bytes32'], [keccak256Hex(utf8ToBytes('POPPER/KeyCompromise/v1')), KEY, tag]));
@@ -128,7 +131,23 @@ test('checkProofLocally agrees with the real verifiers', { skip }, async (t) => 
       await agree('keyCompromise', 'r = 0', claim, concatBytes(new Uint8Array(32), sig.subarray(32)), false);
       await agree('keyCompromise', 'zero key', hex(['address', 'bytes32'], ['0x' + '00'.repeat(20), tag]), sig, false);
       await agree('keyCompromise', 'dirty address', '0x01' + claim.slice(4), sig, false);
-      await agree('keyCompromise', 'wrong signer is the documented gap', claim, sign(digest, OTHER_PK), false, 'ok');
+      await agree('keyCompromise', 'wrong signer', claim, sign(digest, OTHER_PK), false);
+      await agree('keyCompromise', 'flipped v', claim, patch(sig, 64, 55 - sig[64]), false);
+      await agree('keyCompromise', 'r not on the curve or another key', claim, patch(sig, 5, sig[5] ^ 1), false);
+      await agree('keyCompromise', 'another tag', hex(['address', 'bytes32'], [KEY, '0x' + '5b'.repeat(32)]), sig, false);
+      const prefixed = signPrefixed(digest, PK);
+      await agree('keyCompromise', 'EIP-191 prefixed digest', claim, prefixed, false);
+      const reason = (proof) => checkProofLocally({ kind: 'keyCompromise', claimParams: claim, proof }).reason;
+      assert.match(reason(prefixed), /EIP-191.*cast wallet sign --no-hash/);
+      assert.match(reason(sign(digest, OTHER_PK)), new RegExp(`not made by ${KEY}`));
+      assert.doesNotMatch(reason(sign(digest, OTHER_PK)), /EIP-191/);
+      assert.doesNotMatch(reason(sig), /not checked/);
+      for (let i = 0; i < 12; i++) { // random tags: both parities of v, leading zero bytes
+        const tagN = keccak256Hex(Uint8Array.of(i));
+        const claimN = hex(['address', 'bytes32'], [KEY, tagN]);
+        const d = keccak256Hex(enc(['bytes32', 'address', 'bytes32'], [keccak256Hex(utf8ToBytes('POPPER/KeyCompromise/v1')), KEY, tagN]));
+        await agree('keyCompromise', `random tag ${i}`, claimN, sign(d, i % 3 ? PK : OTHER_PK), i % 3 !== 0);
+      }
     });
 
     await t.test('signedRelease: canonical ABI, mismatch, Merkle path, signature shape', async () => {
@@ -152,7 +171,15 @@ test('checkProofLocally agrees with the real verifiers', { skip }, async (t) => 
       await agree('signedRelease', 'high s', claim, proofOf({ sig: highS(sig) }), false);
       await agree('signedRelease', 'short sig', claim, proofOf({ sig: sig.subarray(0, 64) }), false);
       await agree('signedRelease', 'zero root', hex(['address', 'bytes32'], [KEY, '0x' + '00'.repeat(32)]), proofOf(), false);
-      await agree('signedRelease', 'wrong signer is the documented gap', claim, proofOf({ sig: sigFor(signed, OTHER_PK) }), false, 'ok');
+      await agree('signedRelease', 'wrong signer', claim, proofOf({ sig: sigFor(signed, OTHER_PK) }), false);
+      await agree('signedRelease', 'signature over the expected hash', claim, proofOf({ sig: sigFor(expected) }), false);
+      await agree('signedRelease', 'signature over another release', claim, proofOf({ sig: sign(keccak256Hex(enc(['bytes32', 'bytes32', 'bytes32', 'bytes32'], [domain, version, name, signed])), PK) }), false);
+      const prefixed = proofOf({ sig: signPrefixed(keccak256Hex(enc(['bytes32', 'bytes32', 'bytes32', 'bytes32'], [domain, name, version, signed])), PK) });
+      await agree('signedRelease', 'EIP-191 prefixed digest', claim, prefixed, false);
+      const reason = (proof) => checkProofLocally({ kind: 'signedRelease', claimParams: claim, proof }).reason;
+      assert.match(reason(prefixed), /EIP-191.*cast wallet sign --no-hash/);
+      assert.match(reason(proofOf({ sig: sigFor(signed, OTHER_PK) })), new RegExp(`not made by ${KEY}`));
+      assert.doesNotMatch(reason(proofOf()), /not checked/);
     });
 
     await t.test('onChainInvariant: the proof is ignored; a non-canonical claim is bad', async () => {
@@ -214,4 +241,32 @@ test('rawProofMistakes: trailing CR / LF and 0x hex text read as raw, naming the
     const [m, ...rest] = rawProofMistakes(utf8ToBytes('0x' + 'ab'.repeat(n)));
     assert.deepEqual([m.code, m.fixedProof.length, rest.length], ['HEX_TEXT', n, 0]);
   }
+});
+
+test('rawProofMistakes: a canary secret backup is not the secret; the exact popper-claim command is named', () => {
+  const secret = utf8ToBytes('correct horse battery staple');
+  const file = utf8ToBytes(JSON.stringify(buildCanaryBackup(secret), null, 2) + '\n');
+  const [m, ...rest] = rawProofMistakes(file, { proofFile: "'my canary.json'", claimParams: '0x' + 'ab'.repeat(32) });
+  assert.deepEqual([m.code, rest.length], ['CANARY_BACKUP', 0], 'its final line break is not a second mistake');
+  assert.deepEqual(m.fixedProof, secret);
+  assert.ok(m.fix.includes(`node tools/popper-claim.mjs proof canary --claim-params 0x${'ab'.repeat(32)} --secret-file 'my canary.json' --secret-format json --out <new file>`), m.fix);
+  assert.match(m.fix, /--proof-format hex/);
+  assert.ok(!(m.problem + m.fix).includes(bytesToHex(secret).slice(2)), 'the secret is never quoted');
+  assert.match(rawProofMistakes(file)[0].fix, /--claim-params <claimParams of the bond> --secret-file <this file>/);
+  // damaged or cut off: still not a proof, but there is no secret to try
+  for (const cut of [file.subarray(0, 60), utf8ToBytes(new TextDecoder().decode(file).replace('canaryHash": "0x', 'canaryHash": "0x0'))]) {
+    const [d] = rawProofMistakes(cut);
+    assert.deepEqual([d.code, d.fixedProof], ['CANARY_BACKUP', null]);
+  }
+  assert.deepEqual(rawProofMistakes(utf8ToBytes('{"schema":"something else"}')), []);
+});
+
+test('the signer check and the shared limits have one source', () => {
+  const source = (f) => readFileSync(new URL('../js/' + f, import.meta.url), 'utf8');
+  assert.equal(MAX_MERKLE_DEPTH, 32);
+  assert.doesNotMatch(source('proof-check.js'), /baaedce6af48a03b|MAX_MERKLE_DEPTH = |WHO signed/i);
+  assert.doesNotMatch(source('certificate.js'), /MAX_CLAIM_PARAMS = /);
+  assert.doesNotMatch(source('actions.js') + source('tx-export.js'), /MAX_AMOUNT = |MAX_UNBONDING_SECONDS = /);
+  assert.doesNotMatch(readFileSync(join(root, 'tools', 'lib', 'cli-builders.mjs'), 'utf8'), /MAX_AMOUNT = |MAX_UNBONDING_SECONDS = /);
+  assert.doesNotMatch(readFileSync(join(root, 'tools', 'popper-cli.mjs'), 'utf8'), /function shellQuote/);
 });

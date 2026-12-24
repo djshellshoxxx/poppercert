@@ -21,6 +21,10 @@ export const COMMIT_DOMAIN_HASH = bytesToHex(keccak256(utf8ToBytes('POPPER/Commi
 /** Warning embedded in local JSON commitment backup files (SPEC 8.2). */
 export const COMMIT_BACKUP_WARNING = 'KEEP SECRET UNTIL REVEAL - never upload or send to an RPC';
 
+/** Said wherever a reveal is handed over: exported files, printed commands and --help. The two times are COMMIT_MATURITY and REVEAL_WINDOW. */
+export const REVEAL_RISK = 'The registry accepts a reveal only from 600 s after the commit was mined (maturity) until 24 h later (the reveal window). '
+  + 'A reveal that reverts (too early, too late, bond closed, proof not accepted, too little gas) still publishes the proof and the salt.';
+
 /**
  * The salt-blinded proof digest the registry's commit hash binds: keccak256(salt ++ proof), i.e.
  * keccak256(abi.encodePacked(salt, proof)) with `salt` a fixed 32 bytes first, so the packing is unambiguous. Pure and
@@ -182,7 +186,7 @@ export function classifyCommitStatus({ commit, bond = null, commitMaturity, reve
       maturesAt,
       deadline,
       canResolve: true,
-      summary: 'Reveal window closed: anyone can call resolveCommit() to burn the forfeited deposit.',
+      summary: `Reveal window closed at ${formatTimestamp(deadline)} (${formatDuration(now - deadline)} ago): anyone can call resolveCommit() to burn the forfeited deposit.`,
     };
   }
   if (now < maturesAt) {

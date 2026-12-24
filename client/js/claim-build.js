@@ -209,9 +209,9 @@ export function buildClaimParams(kind, input = {}) {
 /* ------------------------------------------------------------------ signatures */
 
 /** KeyCompromiseFalsifier.digestOf(key, tag). */
-const keyCompromiseDigest = (key, tag) => keccak256Hex(encode(P(['bytes32', 'address', 'bytes32']), [KEY_COMPROMISE_DOMAIN, key, tag]));
+export const keyCompromiseDigest = (key, tag) => keccak256Hex(encode(P(['bytes32', 'address', 'bytes32']), [KEY_COMPROMISE_DOMAIN, key, tag]));
 /** SignedReleaseFalsifier.digestOf(nameHash, versionHash, signedHash). */
-const releaseDigest = (nameHash, versionHash, signedHash) =>
+export const releaseDigest = (nameHash, versionHash, signedHash) =>
   keccak256Hex(encode(P(['bytes32', 'bytes32', 'bytes32', 'bytes32']), [RELEASE_DOMAIN, nameHash, versionHash, signedHash]));
 
 /** Release names and versions follow the manifest rules; report a bad one as an input error of its own field. */
@@ -252,8 +252,9 @@ export function signingRequest(kind, input = {}) {
 }
 
 const FIELD_P = 2n ** 256n - 2n ** 32n - 977n;
-const ORDER_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
-const HALF_N = ORDER_N / 2n;
+/** Order of the secp256k1 group, and the largest s of a canonical (low-s) signature: StrictSig.HALF_N. */
+export const ORDER_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+export const HALF_N = ORDER_N / 2n;
 const G = [0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798n, 0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8n];
 const mod = (a, m) => ((a % m) + m) % m;
 
@@ -315,6 +316,19 @@ export function recoverSigner(digest, signature) {
   return bytesToHex(keccak256(concatBytes(bigintToBytes(q[0], 32), bigintToBytes(q[1], 32))).subarray(12));
 }
 
+/**
+ * Why a well-formed signature is not one by `signer` (lower-case address) over the raw `digest`, or null. The usual mistake is named: a
+ * wallet's "sign message", and `cast wallet sign` without --no-hash, sign the digest behind the EIP-191 prefix.
+ */
+export function signerProblem(digest, signature, signer) {
+  if (recoverSigner(digest, signature) === signer) return null;
+  const prefixed = keccak256Hex(concatBytes(utf8ToBytes('\x19Ethereum Signed Message:\n32'), hexToBytes(digest)));
+  if (recoverSigner(prefixed, signature) === signer) {
+    return 'was made with the EIP-191 "Ethereum Signed Message" prefix; the verifier needs the raw digest signed: use cast wallet sign --no-hash';
+  }
+  return `was not made by ${toChecksumAddress(signer)} over the raw digest`;
+}
+
 /** A signature as the verifier accepts it, made by `signer` over `digest`; otherwise an error that says what is wrong with it. */
 function checkedSignature(input, digest, signer) {
   const sig = text(input.signature).toLowerCase();
@@ -323,12 +337,9 @@ function checkedSignature(input, digest, signer) {
   const bytes = hexToBytes(sig);
   if (bytes[64] !== 27 && bytes[64] !== 28) throw refuse('must end in v = 27 (1b) or 28 (1c)');
   if (bytesToBigint(bytes.subarray(32, 64)) > HALF_N) throw refuse('has a high s value, which the verifier rejects; sign again with a tool that gives low-s signatures');
-  if (recoverSigner(digest, sig) === signer) return sig;
-  const prefixed = keccak256Hex(concatBytes(utf8ToBytes('\x19Ethereum Signed Message:\n32'), hexToBytes(digest)));
-  if (recoverSigner(prefixed, sig) === signer) {
-    throw refuse('was made with the EIP-191 "Ethereum Signed Message" prefix; the verifier needs the raw digest signed: use cast wallet sign --no-hash', 'EVIDENCE');
-  }
-  throw refuse(`was not made by ${toChecksumAddress(signer)} over the digest ${digest}`, 'EVIDENCE');
+  const why = signerProblem(digest, sig, signer);
+  if (why !== null) throw refuse(`${why} (digest ${digest})`, 'EVIDENCE');
+  return sig;
 }
 
 /* ------------------------------------------------------------------ proofs */

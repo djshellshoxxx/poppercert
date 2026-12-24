@@ -62,6 +62,8 @@ test('all actions export chain, target, value, data and gas', () => {
   assert.equal(make('revealAndFalsify', { ...cases.revealAndFalsify, claimParams: H }).gas, '500000');
   assert.throws(() => make('revealAndFalsify', { ...cases.revealAndFalsify, claimParams: 'x' }), TxError);
   assert.ok(make('revealAndFalsify', cases.revealAndFalsify).warnings.some((w) => /private mempool/.test(w)));
+  // the browser's lookup and popper-tx both show these: when a reveal is accepted, and that a failed one is public all the same
+  assert.ok(make('revealAndFalsify', cases.revealAndFalsify).warnings.some((w) => /600 s after the commit.*24 h.*reverts.*still publishes the proof and the salt/.test(w)));
 });
 
 test('invalid input fails closed', () => {

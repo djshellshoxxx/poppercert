@@ -22,10 +22,14 @@ export const MAX_CLAIM_PARAMS = 2048;
  */
 export const MAX_SHELL_PROOF_BYTES = 65_534;
 export const MIN_UNBONDING_DAYS = 14n;
+export const MAX_UNBONDING_DAYS = 365n;
+/** PopperRegistry.MAX_AMOUNT = type(uint128).max: the most assets one bond holds. */
+export const MAX_AMOUNT = (1n << 128n) - 1n;
+/** commitDepositWei is a uint96. */
+export const MAX_UINT96 = (1n << 96n) - 1n;
 export const SECONDS_PER_DAY = 86_400n;
 export const PLACEHOLDER_RPC = 'https://rpc.example.org';
 const MAX_UINT256 = (1n << 256n) - 1n;
-const MAX_UINT40 = (1n << 40n) - 1n;
 const UINT_RE = /^(?:0|[1-9][0-9]{0,77})$/;
 
 function parseUint(raw, label) {
@@ -82,8 +86,9 @@ export function chainFlag(chainId = null) {
 /** The flags every printed `cast send` ends with: placeholder RPC, keystore, and the chain id when it is known. */
 export const sendFlags = (chainId = null) => ` --rpc-url ${PLACEHOLDER_RPC} --account <keystore>${chainFlag(chainId)}`;
 
-function shellSingleQuote(s) {
-  return "'" + String(s).replace(/'/g, "'\\''") + "'";
+/** `s` as one word of a POSIX shell: bare when every character is inert there, else single-quoted. */
+export function shellQuote(s) {
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : "'" + String(s).replace(/'/g, "'\\''") + "'";
 }
 
 function safeAddrOrPlaceholder(addr, fallback) {
@@ -234,8 +239,10 @@ export function validateCreateBondInput(input = {}, bounds = {}) {
   if (unbondDaysParsed.value < MIN_UNBONDING_DAYS) {
     return { ok: false, error: 'Unbonding period must be at least 14 days (MIN_UNBONDING)' };
   }
+  if (unbondDaysParsed.value > MAX_UNBONDING_DAYS) {
+    return { ok: false, error: 'Unbonding period must be at most 365 days (MAX_UNBONDING)' };
+  }
   const unbondingPeriod = unbondDaysParsed.value * SECONDS_PER_DAY;
-  if (unbondingPeriod > MAX_UINT40) return { ok: false, error: 'Unbonding period exceeds uint40 max' };
 
   const maxTrancheBps = typeof bounds.maxTrancheBps === 'bigint' ? bounds.maxTrancheBps : DEFAULT_MAX_TRANCHE_BPS;
   const trancheParsed = parseUint(input.trancheBps === '' || input.trancheBps === undefined ? '0' : input.trancheBps, 'Burned tranche (bps)');
@@ -247,6 +254,7 @@ export function validateCreateBondInput(input = {}, bounds = {}) {
   const depParsed = parseUint(input.commitDepositWei, 'Commit deposit (wei)');
   if (!depParsed.ok) return depParsed;
   if (depParsed.value === 0n) return { ok: false, error: 'Commit deposit must be greater than 0 wei' };
+  if (depParsed.value > MAX_UINT96) return { ok: false, error: 'Commit deposit exceeds uint96 max' };
   if (typeof bounds.minCommitDeposit === 'bigint' && depParsed.value < bounds.minCommitDeposit) {
     return { ok: false, error: `Commit deposit (${depParsed.value}) is below MIN_COMMIT_DEPOSIT (${bounds.minCommitDeposit})` };
   }
@@ -257,6 +265,7 @@ export function validateCreateBondInput(input = {}, bounds = {}) {
   const assetsParsed = parseUint(input.assets, 'Collateral assets (raw units)');
   if (!assetsParsed.ok) return assetsParsed;
   if (assetsParsed.value === 0n) return { ok: false, error: 'Collateral assets must be greater than 0' };
+  if (assetsParsed.value > MAX_AMOUNT) return { ok: false, error: 'Collateral assets exceed MAX_AMOUNT (uint128 max)' };
 
   const minSharesParsed = parseUint(
     input.minSharesOut === '' || input.minSharesOut === undefined ? '0' : input.minSharesOut,
@@ -303,7 +312,7 @@ export function buildCreateBondCommands({ registry, validated, chainId = null })
     `cast send "$ASSET" "approve(address,uint256)" ${reg} ${v.assets}${rpcFlags}`;
   const createCmd =
     `# 2. Create bond (explicit --gas-limit ${GAS_CREATE_OR_VAULT} satisfies SafeCalls vault-view floor)\n` +
-    `cast send ${reg} "createBond((address,address,bytes,bytes32,string,uint40,uint16,uint96,uint256,uint256))" ${shellSingleQuote(tuple)} --gas-limit ${GAS_CREATE_OR_VAULT}${rpcFlags}`;
+    `cast send ${reg} "createBond((address,address,bytes,bytes32,string,uint40,uint16,uint96,uint256,uint256))" ${shellQuote(tuple)} --gas-limit ${GAS_CREATE_OR_VAULT}${rpcFlags}`;
   const note =
     'Review every parameter before broadcasting: vault, verifier, claimParams, unbondingPeriod, trancheBps, and commitDepositWei are immutable for the bond lifetime. Never pass raw private keys in environment variables.';
   return { approveCmd, createCmd, note };

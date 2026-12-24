@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, execFileSync, spawnSync } from 'node:child_process';
 import { createServer } from 'node:net';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -100,9 +100,15 @@ test('live: exported fields sign and confirm; reverts are reported as reverted',
       const backup = buildCommitBackup({ chainId: 31337n, registry: seed.registry, bondId, hunter: HUNTER, proof, salt: '0x' + 'cd'.repeat(32) });
       writeFileSync(join(dir, 'backup.json'), JSON.stringify(backup), { mode: 0o600 });
       send(exported('commitChallenge', '--bond', String(bondId), '--commit-hash', backup.commitHash, '--deposit-wei', '10000000000000000'), HUNTER_PK);
+      // before maturity the export refuses and leaves no file; after it the exported transaction falsifies the bond
+      const reveal = ['revealAndFalsify', '--backup', join(dir, 'backup.json'), '--out', join(dir, 'reveal.json'), '--rpc', url];
+      const early = spawnSync(process.execPath, [CLI, 'export', ...reveal, ...net], { encoding: 'utf8', env: ENV });
+      assert.equal(early.status, 1);
+      assert.match(early.stderr, /commit MATURING.*left until 20\d\d-/);
+      assert.equal(existsSync(join(dir, 'reveal.json')), false);
       cast('rpc', 'evm_increaseTime', '700');
       cast('rpc', 'evm_mine');
-      exported('revealAndFalsify', '--backup', join(dir, 'backup.json'), '--out', join(dir, 'reveal.json'));
+      assert.equal(exported(...reveal, '--bond', String(bondId)).checked.status, 'REVEALABLE');
       const revealed = status(send(JSON.parse(readFileSync(join(dir, 'reveal.json'), 'utf8')), HUNTER_PK), '--confirmations', '1');
       assert.deepEqual([revealed.state, revealed.revertReason, revealed.calls[0].args.proofBytes], ['succeeded', null, '10000']);
     } finally {
