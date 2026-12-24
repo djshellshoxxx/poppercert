@@ -18,6 +18,7 @@ import { KEEPER_ABI } from './popper-keeper.mjs';
 import { EXPECTED_CONSTANTS as WATCH_CONSTANTS, WATCHED_EVENTS } from './watch-bonds.mjs';
 import { EXPECTED_CONSTANTS as VERIFY_CONSTANTS } from './verify-deployment.mjs';
 import { FN_IS_FALSIFIED } from './solvency-witness.mjs';
+import { HUNT_COMMIT_EVENT } from './popper-pool-keeper.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 /** label -> artifact. Only contracts a tool can really be talking to (no adversarial test mocks). */
@@ -212,7 +213,8 @@ test('target-probe fnView calls', opts, (t) => {
     functionProblem(name === 'decimals' ? 'erc20' : 'erc4626', name, ins ? json(ins) : [], [out])]));
 });
 
-test('event fragments: watch-bonds, tx-status and solvency-witness', opts, (t) => {
+test('event fragments: watch-bonds, tx-status, solvency-witness and the pool keeper', opts, (t) => {
+  report(t, 'tools/popper-pool-keeper.mjs', [[HUNT_COMMIT_EVENT.name, eventProblem('huntPool', HUNT_COMMIT_EVENT, true)]]);
   report(t, 'tools/watch-bonds.mjs', WATCHED_EVENTS.map((e) => [e.name, eventProblem('registry', e, true)]));
   report(t, 'client/js/tx-status.js', Object.values(EFFECT_EVENTS).map((e) => [e.name, eventProblem(e.name === 'Approval' ? 'erc20' : 'registry', e, false)]));
   const local = [...src('tools/solvency-witness.mjs').matchAll(/^\s*ev\('(\w+)', (\[.*\])\),$/gm)]
@@ -267,6 +269,6 @@ test('every quoted signature string names a real function with that argument lis
 
 test('coverage: hand-written ABI fragments live only in the files checked above', () => {
   const withAbi = TOOL_FILES.filter((f) => /type: '(function|event)'/.test(src(f)));
-  const checked = ['popper-bond', 'popper-cli', 'popper-hunt', 'popper-journal', 'popper-keeper', 'popper-pools', 'solvency-witness', 'target-probe', 'verify-deployment', 'watch-bonds'].map((n) => `tools/${n}.mjs`);
+  const checked = ['popper-bond', 'popper-cli', 'popper-hunt', 'popper-journal', 'popper-keeper', 'popper-pool-keeper', 'popper-pools', 'solvency-witness', 'target-probe', 'verify-deployment', 'watch-bonds'].map((n) => `tools/${n}.mjs`);
   assert.deepEqual(withAbi.filter((f) => !checked.includes(f)), [], 'a tool declares its own ABI: add it to tools/abi-drift.test.mjs');
 });
