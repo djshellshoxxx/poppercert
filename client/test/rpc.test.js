@@ -1,6 +1,9 @@
 // rpc.test.js - JSON-RPC client against a scripted fake fetch: shape validation, limits, batch fallback.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { RpcClient, RpcError, validateRpcUrl, parseQuantity } from '../js/rpc.js';
 
 /** Build a fake fetch from a handler (body JSON -> response JSON | Response | throw). */
@@ -167,4 +170,50 @@ test('latestBlock rejects hostile shapes', async () => {
   for (const bad of [null, 'x', { number: '0x1' }, { number: '1', timestamp: '0x1' }, { number: '0x1', timestamp: '0x01' }]) {
     await assert.rejects(client((b) => ok(b.id, bad)).latestBlock(), { kind: 'shape' }, JSON.stringify(bad));
   }
+});
+
+test('per-call maxResponseBytes overrides the client limit for that request only', async () => {
+  const body = 'ab'.repeat(5000);
+  const c = client((b) => ok(b.id, '0x' + body), { maxResponseBytes: 1000 });
+  assert.equal(await c.request('eth_getLogs', [{}], { maxResponseBytes: 20_000 }), '0x' + body);
+  await assert.rejects(c.request('eth_getLogs', [{}]), { kind: 'size' });
+  await assert.rejects(client((b) => ok(b.id, '0x' + body)).request('eth_getLogs', [{}], { maxResponseBytes: 100 }), { kind: 'size' });
+});
+
+const stalled = () => ({ ok: true, status: 200, headers: { get: () => null }, body: { getReader: () => ({ read: () => new Promise(() => {}), cancel: async () => {} }) } });
+
+test('timeout fires while the body is streaming even if the abort does not reject read()', async () => {
+  const c = new RpcClient('https://rpc.example', { fetch: async () => stalled(), timeoutMs: 30 });
+  await assert.rejects(c.request('eth_getLogs', [{}]), { kind: 'timeout' });
+});
+
+test('timeout fires on a dripping HTTP body after a garbage collection', async () => {
+  setFlagsFromString('--expose-gc');
+  const gc = runInNewContext('gc');
+  const server = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    const drip = setInterval(() => res.write(' '), 50);
+    res.on('close', () => clearInterval(drip));
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const kick = setTimeout(gc, 100);
+  let guard;
+  try {
+    const c = new RpcClient(`http://127.0.0.1:${server.address().port}`, { timeoutMs: 400 });
+    const hung = new Promise((_, rej) => (guard = setTimeout(() => rej(new Error('still hanging')), 4_000)));
+    await assert.rejects(Promise.race([c.request('eth_getLogs', [{}]), hung]), { kind: 'timeout' });
+  } finally {
+    clearTimeout(kick);
+    clearTimeout(guard);
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test('request signal cancels a call in flight', async () => {
+  const c = new RpcClient('https://rpc.example', { fetch: async () => stalled(), timeoutMs: 60_000 });
+  const ctl = new AbortController();
+  setTimeout(() => ctl.abort(), 20);
+  await assert.rejects(c.request('eth_getLogs', [{}], { signal: ctl.signal }), { kind: 'aborted' });
+  await assert.rejects(c.request('eth_getLogs', [{}], { signal: AbortSignal.abort() }), { kind: 'aborted' });
 });
