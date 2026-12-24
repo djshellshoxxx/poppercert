@@ -377,31 +377,43 @@ In no audit wave: needs an owner decision before real use.
 ## tools/popper-ext-tx.mjs
 
 ```text
-popper-ext-tx: export an unsigned HuntPool or HuntCommitEscrow transaction. Never signs or sends, never reads a network.
+popper-ext-tx: export an unsigned HuntPool, HuntCommitEscrow or CoUnderwritingPool transaction. Never signs or sends, never reads a network.
 
   node tools/popper-ext-tx.mjs export <action> --contract <0x..> --chain <id> [fields] [--safe [--safe-address <0x..>]] [--out <new file>] [--json]
 
-  --contract      the pool (also for hunt.approve, where it is the spender) or, for escrow.*, the escrow
-  --safe          write a Safe Transaction Builder batch. For hunt.pledge it holds approve and pledge, so give --token too
+  --contract      the pool (also for hunt.approve and co.approve, where it is the spender) or, for escrow.*, the escrow
+  --safe          write a Safe Transaction Builder batch. For hunt.pledge, co.fundSponsor, co.underwrite
+                  it holds the exact approve and then the call, so give --token too (the BOUNTY_TOKEN or ASSET of the pool)
   --out <file>    write to a new file (mode 0600, never overwritten) instead of stdout
   --json          one JSON line
   actions and fields (amounts in raw token units, or wei):
-    hunt.approve        --token --amount
-    hunt.pledge         --amount
-    hunt.commit         --commit-nonce --commit-hash --deposit-wei
-    hunt.resolve        --committer --commit-nonce
-    hunt.claimBounty    --to
-    hunt.claimShares    --to --amount
-    hunt.withdrawEth    --commit-nonce --to --amount
-    hunt.refund         --to
-    escrow.withdrawEth  --to --amount
+    hunt.approve             --token --amount
+    hunt.pledge              --amount
+    hunt.commit              --commit-nonce --commit-hash --deposit-wei
+    hunt.resolve             --committer --commit-nonce
+    hunt.claimBounty         --to
+    hunt.claimShares         --to --amount
+    hunt.withdrawEth         --commit-nonce --to --amount
+    hunt.refund              --to
+    escrow.withdrawEth       --to --amount
+    co.approve               --token --amount
+    co.fundSponsor           --first-loss --premium
+    co.underwrite            --assets
+    co.withdrawUnderwriting  --assets --to
+    co.cancelFunding         (no fields)
+    co.launchBond            --verifier --claim-params --spec-hash --uri --min-shares --min-underwritten
+    co.initiateUnbond        (no fields)
+    co.finalize              (no fields)
+    co.claimUnderwriter      --to
+    co.claimSponsor          --to
 
 hunt.commit: take --commit-nonce and --commit-hash from the backup that `popper-pools hunt commit` writes. The hash is
 bound to the escrow of (signing account, nonce), the deposit must equal the bond commitDepositWei, and there is no --safe.
 No reveal: use node tools/popper-pools.mjs hunt reveal --backup <file>.
-No actions yet for CoUnderwritingPool or PopperTrustGate.
+co.launchBond: --uri and --min-shares may be left out (empty, 0). --min-underwritten must be given. 0 turns a bound off, with a warning.
+No action for PopperTrustGate: it has no state-changing call.
 Only the inputs are checked, not the chain state: the contract may still revert the call. The contract at --contract is
-NOT checked: run node tools/verify-extension.mjs --kind hunt-pool|hunt-escrow --address <0x..> --registry <0x..> --rpc <url> first.
+NOT checked: run node tools/verify-extension.mjs --kind hunt-pool|hunt-escrow|co-underwriting --address <0x..> --registry <0x..> --rpc <url> first.
 Commit-reveal does not remove sequencer censorship, transaction-ordering risk or state-only verifier front-running.
 Exit codes: 0 ok, 1 invalid input or unwritable file, 2 usage.
 In no audit wave: needs an owner decision before real use.

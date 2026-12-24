@@ -261,11 +261,13 @@
     "EXTENSION_ACTIONS",
     "EXTENSION_FIELDS",
     "EXTENSION_GAS",
+    "EXTENSION_PULLS",
     "HUNT_ESCROW_ABI",
     "HUNT_ESCROW_ERRORS",
     "HUNT_MAX_AMOUNT",
     "REVEAL_NOT_EXPORTED",
     "RevealNotExportedError",
+    "buildApprovedExtensionTxs",
     "buildExtensionTx",
     "extFunction",
     "isRevealAction"
