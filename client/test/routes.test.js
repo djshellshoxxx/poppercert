@@ -2,22 +2,117 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  registerRoute, matchExtraRoute, resolveRoute, renderRouted, renderNotFound, extraNavLinks, addExtraNav, stopExtraRoutes, RESERVED,
+  registerRoute, listExtraRoutes, matchExtraRoute, resolveRoute, renderRouted, renderNotFound, extraNavLinks, addExtraNav, stopExtraRoutes,
+  RESERVED,
 } from '../js/routes.js';
+import { route as discoverRoute } from '../js/views-discover.js';
+import { route as prepareRoute } from '../js/views-prepare.js';
+import { stopAccountViews } from '../js/views-account.js';
+import { stopDeadlinesViews } from '../js/views-deadlines.js';
 import { el } from '../js/dom.js';
-import { withFakeDom, textOf, findAll } from './helpers/fake-dom.js';
+import { EMPTY_TIERS } from '../js/tiers.js';
+import { withFakeDom, textOf, findAll, fire } from './helpers/fake-dom.js';
 
 const anchors = (n) => findAll(n, (x) => x.tag === 'a');
 const title = (n) => findAll(n, (x) => x.attrs.id === 'view-title')[0];
 let stopped = 0;
+// taken before the demo pages below are added: these are the pages the client really ships
+const REAL = listExtraRoutes();
 registerRoute({ path: '/demo', name: 'demo', title: 'Demo page', render: (ctx, m) => el('div', { text: 'demo ' + m.query.get('a') + ' ' + ctx.who }), stop: () => { stopped++; } });
 registerRoute({ path: '/demo/:item', name: 'demo-item', title: 'Demo item', render: (_c, m) => el('p', { text: 'item ' + m.params.item }), stop: () => { throw new Error('boom'); } });
 registerRoute({ path: '/broken', name: 'broken', title: 'Broken', render: () => { throw new Error('secret 0xdeadbeef'); } });
 registerRoute({ path: '/slow', name: 'slow', title: 'Slow', render: async () => el('div') });
 
-test('the two new pages are registered', () => {
-  assert.equal(matchExtraRoute('/account').route.name, 'account');
-  assert.equal(matchExtraRoute('/deadlines').route.name, 'deadlines');
+/** Only what app.js puts in ctx; every read through this reader fails. */
+function brokenCtx() {
+  const boom = async () => { throw new Error('endpoint down'); };
+  return {
+    reader: { active: [{}], agreement: { level: 'ok', text: '' }, loadBonds: boom, getCommit: boom, commitHashOnChain: boom, _agreeCall: boom },
+    info: { chainId: 31337n, bondCount: 3n, pinned: true, block: { number: 7n, timestamp: 1000n }, commitMaturity: 60n, revealWindow: 600n, unreadable: [] },
+    settings: { chainId: 31337n, registry: '0x' + '11'.repeat(20) },
+    tiers: EMPTY_TIERS,
+    regAssess: null,
+    onDisagreement: () => {},
+  };
+}
+const byId = (n, id) => findAll(n, (x) => x.attrs.id === id)[0];
+const settle = () => new Promise((r) => setImmediate(r));
+
+/** How to make each real page read, and what it must then say. A new route without an entry here fails the test below. */
+const ERROR_STATES = {
+  account: async (page) => {
+    byId(page, 'acct-address').value = '0x' + '12'.repeat(20);
+    await fire(findAll(page, (n) => n.tag === 'form')[0], 'submit');
+    assert.match(textOf(page), /UNKNOWN: the ETH credit could not be read/);
+  },
+  deadlines: async (page) => {
+    await settle(); // this page reads as soon as it is drawn
+    assert.match(textOf(page), /Not checked: /);
+    assert.match(textOf(page), /Could not read/);
+  },
+  discover: async (page) => {
+    await fire(findAll(page, (n) => n.tag === 'button' && n.text === 'Scan newest bonds')[0], 'click');
+    for (let i = 0; i < 100 && /Scanning/.test(textOf(page)); i++) await settle();
+    assert.match(textOf(page), /Load failed|Scan failed/);
+  },
+  prepare: async (page) => {
+    byId(page, 'prep-bondId').value = '3';
+    await fire(findAll(page, (n) => n.tag === 'form')[0], 'submit');
+    assert.match(textOf(page), /Not checked: a read failed/);
+  },
+};
+
+test('the shipped pages: unique paths and names, a title and a render function each', () => {
+  assert.deepEqual(REAL.map((r) => r.path), ['/account', '/deadlines', '/discover', '/prepare']);
+  for (const key of ['path', 'name']) assert.equal(new Set(REAL.map((r) => r[key])).size, REAL.length, key);
+  for (const r of REAL) {
+    assert.ok(typeof r.title === 'string' && r.title, r.path);
+    assert.ok(typeof r.navLabel === 'string' && r.navLabel, r.path);
+    assert.equal(typeof r.render, 'function', r.path);
+    assert.equal(typeof r.stop, 'function', r.path);
+    assert.equal(matchExtraRoute(r.path).route, r);
+  }
+  // each page is stopped by its own view's stop, not merely by some function
+  assert.equal(matchExtraRoute('/account').route.stop, stopAccountViews);
+  assert.equal(matchExtraRoute('/deadlines').route.stop, stopDeadlinesViews);
+  // the registry uses the views' own route objects, it does not restate them
+  for (const own of [discoverRoute, prepareRoute]) {
+    const got = matchExtraRoute(own.path).route;
+    for (const k of ['name', 'title', 'navLabel', 'render', 'stop']) assert.equal(got[k], own[k], own.path + ' ' + k);
+  }
+});
+
+test('every shipped page draws one title with a minimal ctx, shows its error state when the reader fails, and stops', async () => {
+  await withFakeDom(async () => {
+    for (const r of REAL) {
+      const page = renderRouted(resolveRoute(r.path, new URLSearchParams()), brokenCtx());
+      assert.doesNotMatch(textOf(page), /could not be drawn/, r.path);
+      const titles = findAll(page, (x) => x.attrs.id === 'view-title');
+      assert.equal(titles.length, 1, r.path);
+      assert.deepEqual([titles[0].tag, titles[0].attrs.tabindex], ['h2', '-1'], r.path);
+      assert.ok(ERROR_STATES[r.name], 'no error-state check for ' + r.name);
+      await ERROR_STATES[r.name](page);
+      stopExtraRoutes();
+    }
+  });
+});
+
+test('every shipped page with no usable ctx at all still draws a titled page, not an exception', async () => {
+  await withFakeDom(() => {
+    for (const r of REAL) {
+      const page = renderRouted(resolveRoute(r.path, new URLSearchParams()), {});
+      assert.ok(title(page), r.path);
+    }
+    stopExtraRoutes();
+  });
+});
+
+test('the query of the address reaches the prepare page', async () => {
+  await withFakeDom(() => {
+    const page = renderRouted(resolveRoute('/prepare', new URLSearchParams('action=skimYield&bond=2')), brokenCtx());
+    assert.equal(byId(page, 'prep-action').value, 'skimYield');
+    assert.equal(byId(page, 'prep-bondId').value, '2');
+  });
 });
 
 test('registerRoute refuses bad, built-in and duplicate routes', () => {
@@ -28,6 +123,7 @@ test('registerRoute refuses bad, built-in and duplicate routes', () => {
   assert.throws(() => registerRoute({ ...ok, path: '/demo' }), /already registered/);
   assert.throws(() => registerRoute({ ...ok, path: '/other', name: 'demo' }), /already registered/);
   assert.throws(() => registerRoute({ path: '/other', name: 'o', title: 't' }), TypeError);
+  for (const navLabel of ['', 7]) assert.throws(() => registerRoute({ ...ok, path: '/other', name: 'o', navLabel }), /navLabel/);
   assert.ok(RESERVED.includes('certificate'));
 });
 
@@ -67,7 +163,9 @@ test('a registered page renders with its params and query; a failing or async on
 test('nav links: registered pages only without parameters, the current one has aria-current', async () => {
   await withFakeDom(() => {
     const links = extraNavLinks('/demo');
-    assert.deepEqual(links.map((a) => a.attrs.href), ['#/account', '#/deadlines', '#/demo', '#/broken', '#/slow']);
+    assert.deepEqual(links.map((a) => a.attrs.href), ['#/account', '#/deadlines', '#/discover', '#/prepare', '#/demo', '#/broken', '#/slow']);
+    // a page's own short label wins in the nav; without one the title is used
+    assert.deepEqual(links.slice(0, 5).map((a) => textOf(a)), ['Account ledger', 'Deadlines', 'Discover', 'Prepare', 'Demo page']);
     assert.deepEqual(links.filter((a) => a.attrs['aria-current']).map((a) => a.attrs.href), ['#/demo']);
     for (const [hash, want] of [['#/hunt', '#/hunt'], ['', '#/'], ['#/account?account=1', '#/account']]) {
       const home = el('a', { text: 'Bonds' });

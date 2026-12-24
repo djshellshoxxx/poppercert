@@ -18,6 +18,8 @@
 import { el, append } from './dom.js';
 import { renderAccount, stopAccountViews } from './views-account.js';
 import { renderDeadlines, stopDeadlinesViews } from './views-deadlines.js';
+import { route as discoverRoute } from './views-discover.js';
+import { route as prepareRoute } from './views-prepare.js';
 
 /** First path segments app.js owns itself. */
 export const RESERVED = Object.freeze(['', 'bond', 'hunt', 'claimant', 'tx', 'certificate']);
@@ -29,16 +31,23 @@ const bare = (hash) => String(hash).replace(/^#/, '').split('?')[0];
 
 /**
  * Add a page.
- * @param {{path: string, name: string, title: string, render: Function, stop?: Function}} route
+ * @param {{path: string, name: string, title: string, navLabel?: string, render: Function, stop?: Function}} route
  *   path: '/name' or '/name/:param' (a path with a parameter gets no nav link). render(ctx, {path, params, query}) returns
- *   a node synchronously, starting with its own h2#view-title (tabindex -1). stop() runs on navigation and reconnect.
+ *   a node synchronously, starting with its own h2#view-title (tabindex -1): the registry adds no heading of its own.
+ *   navLabel is the nav link text (default: title). stop() runs on navigation and reconnect.
  */
-export function registerRoute({ path, name, title, render, stop = null }) {
+export function registerRoute({ path, name, title, navLabel = title, render, stop = null }) {
   if (typeof path !== 'string' || !PATTERN.test(path)) throw new TypeError('route path must look like /name or /name/:param');
   if (RESERVED.includes(firstSegment(path)) || firstSegment(path).startsWith(':')) throw new TypeError('route path is taken by a built-in page');
   if (typeof name !== 'string' || !name || typeof title !== 'string' || !title || typeof render !== 'function') throw new TypeError('route needs name, title and render');
+  if (typeof navLabel !== 'string' || !navLabel) throw new TypeError('route navLabel must be a non-empty string');
   if (routes.some((r) => r.path === path || r.name === name)) throw new TypeError('route already registered');
-  routes.push(Object.freeze({ path, name, title, render, stop }));
+  routes.push(Object.freeze({ path, name, title, navLabel, render, stop }));
+}
+
+/** The registered pages, in nav order (a copy). */
+export function listExtraRoutes() {
+  return [...routes];
 }
 
 /** @returns {{route: object, params: object} | null} */
@@ -99,7 +108,7 @@ export function renderRouted(route, ctx) {
 /** Nav links for the registered pages, the current one marked aria-current="page". */
 export function extraNavLinks(currentPath = '') {
   return routes.filter((r) => !r.path.includes(':')).map((r) => {
-    const a = el('a', { text: r.title });
+    const a = el('a', { text: r.navLabel });
     const href = '#' + r.path;
     a.setAttribute('href', href);
     if (r.path === currentPath) a.setAttribute('aria-current', 'page');
@@ -133,3 +142,6 @@ export function stopExtraRoutes() {
 
 registerRoute({ path: '/account', name: 'account', title: 'Account ledger', stop: stopAccountViews, render: (ctx, m) => renderAccount(ctx, { account: m.query?.get('account') }) });
 registerRoute({ path: '/deadlines', name: 'deadlines', title: 'Deadlines', stop: stopDeadlinesViews, render: (ctx, m) => renderDeadlines(ctx, { bondId: m.query?.get('bond') }) });
+registerRoute(discoverRoute);
+registerRoute(prepareRoute);
+// '/create' (client/js/views-create.js) gets its one line here once that view is in the tree.
