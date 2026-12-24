@@ -37,6 +37,8 @@ env:
   FOUNDRY_SHA256: 73640b01bd9ed29fdb4965085099371f8cf0dbbec3e2086cf54564efc4dcfe88
   # EIP-170 limit for deployed bytecode.
   MAX_RUNTIME_BYTES: "24576"
+  # Foundry writes its internal log to stdout. A stray line after the JSON of `cast send --json` made tests fail at random.
+  RUST_LOG: "off"
 
 jobs:
   # Decides whether a pull request touches anything but prose. Fails safe: every heavy job runs unless this job finished and
