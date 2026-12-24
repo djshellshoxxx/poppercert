@@ -476,3 +476,14 @@ test('live anvil: a pre-Shanghai engine is reported as unsupported PUSH0, and di
   const d = await runProbe({ rpc: A, rpc2: B, window: 2, mkClient: split });
   is(d, 'opcode.push0', 'disagree', 'fail');
 });
+
+test('a repeated --json or --help is refused like any other duplicate option', async () => {
+  for (const argv of [['--json', '--json'], ['--help', '--help'], ['-h', '--help']]) {
+    assert.throws(() => parseCli(argv), /twice/);
+    const out = [];
+    let ran = false;
+    const code = await main(['--rpc', A, ...argv], { out: (l) => out.push(l), err: () => {}, run: async () => { ran = true; } });
+    assert.deepEqual([code, ran], [2, false], argv.join(' '));
+    if (argv.includes('--json')) assert.equal(JSON.parse(out.join('')).ok, false);
+  }
+});

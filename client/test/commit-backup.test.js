@@ -1,7 +1,8 @@
 // commit-backup.test.js - strict parsing of popper-commit-backup/v1: round trip, hostile inputs, and no leaks.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseCommitBackup, publicView, CommitBackupError, MAX_BACKUP_BYTES } from '../js/commit-backup.js';
+import { readFileSync } from 'node:fs';
+import { parseCommitBackup, publicView, CommitBackupError, MAX_BACKUP_BYTES, MAX_PROOF_BYTES } from '../js/commit-backup.js';
 import * as commit from '../js/commit.js';
 
 const HUNTER = '0x70997970c51812dc3a010c7d01b50e0d17dc79c8';
@@ -88,4 +89,32 @@ test('duplicate JSON keys are refused, including escaped spellings', () => {
 test('a very long value does not overflow the key scanner', () => {
   const text = JSON.stringify({ ...make(), warning: '\\"'.repeat(60_000) });
   assert.equal(parseCommitBackup(text).bondId, 7n);
+});
+
+test('the proof limit mirrors popper-cli, so a backup it can write is a backup this reads', () => {
+  const source = readFileSync(new URL('../../tools/popper-cli.mjs', import.meta.url), 'utf8');
+  const m = /^const MAX_PROOF_BYTES = (\d+) << (\d+);$/m.exec(source);
+  assert.ok(m, 'popper-cli.mjs no longer declares MAX_PROOF_BYTES as expected: check the backup cap');
+  assert.equal(MAX_PROOF_BYTES, Number(m[1]) << Number(m[2]));
+  assert.ok(MAX_BACKUP_BYTES > 2 * MAX_PROOF_BYTES);
+
+  const big = commit.buildCommitBackup({ chainId: 31337n, registry: REG, bondId: 7n, hunter: HUNTER, proof: new Uint8Array(MAX_PROOF_BYTES).fill(0x41), salt: SALT });
+  const parsed = parseCommitBackup(JSON.stringify(big, null, 2) + '\n'); // the layout popper-cli writes
+  assert.equal(parsed.proof.length, MAX_PROOF_BYTES);
+});
+
+test('a proof one byte over the limit is refused, although the file is under the file cap: popper-cli would refuse it at reveal', () => {
+  const over = commit.buildCommitBackup({ chainId: 31337n, registry: REG, bondId: 7n, hunter: HUNTER, proof: new Uint8Array(MAX_PROOF_BYTES + 1).fill(0x41), salt: SALT });
+  const text = JSON.stringify(over);
+  assert.ok(text.length < MAX_BACKUP_BYTES);
+  assert.throws(() => parseCommitBackup(text), (e) => e instanceof CommitBackupError && /proof is larger than 1 MiB/.test(e.message) && !e.message.includes('4141'));
+});
+
+test('a file above the cap is refused with the reason and nothing from the file', () => {
+  assert.throws(() => parseCommitBackup('NOTQUOTED' + ' '.repeat(MAX_BACKUP_BYTES)), (e) => {
+    assert.match(e.message, /larger than \d+ KiB/);
+    assert.match(e.message, /1 MiB/);
+    assert.ok(!e.message.includes('NOTQUOTED'));
+    return true;
+  });
 });

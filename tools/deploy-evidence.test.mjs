@@ -49,7 +49,7 @@ const report = (over = {}, summary = {}) => ({
   ...over,
 });
 const probe = (over = {}) => ({
-  tool: 'target-probe', chainId: '84532', sources: ['a', 'b'], items: [{ id: 'x', result: 'pass' }, { id: 'y', result: 'open' }], ok: true, exitCode: 0, ...over,
+  tool: 'target-probe', chainId: '84532', sources: ['a', 'b'], independentSources: true, items: [{ id: 'x', result: 'pass' }, { id: 'y', result: 'open' }], ok: true, exitCode: 0, ...over,
 });
 
 const header = { commit: COMMIT, chainId: '84532', registry: REG };
@@ -385,4 +385,36 @@ test('a large run of spaces after "mnemonic" does not stall the secret check', {
   const code = `const { secretProblem } = await import(${JSON.stringify(lib)}); secretProblem(Buffer.from('mnemonic' + ' '.repeat(2_000_000)));`;
   const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], { timeout: 15_000 });
   assert.equal(r.status, 0);
+});
+
+test('a single-source probe report is kept on record but does not count towards readiness', async (t) => {
+  const s = scratch(t);
+  initBundle(s.dir, header);
+  addEvidence(s.dir, 'target-traces', s.file('traces\n'));
+  addEvidence(s.dir, 'fork-observations', s.file('fork\n'));
+  const row = async () => {
+    const r = await run('status', '--dir', s.dir, '--json');
+    assert.equal(r.code, 0, r.out);
+    const j = JSON.parse(r.out);
+    return { j, row: j.decisions.find((d) => d.id === 'target-compatibility') };
+  };
+  // false, absent and a non-boolean all count as single-source
+  for (const [i, independentSources] of [false, undefined, 'true'].entries()) {
+    addEvidence(s.dir, 'target-probe-report', s.file(probe({ independentSources, block: i }), 'json'));
+  }
+  const single = await row();
+  assert.equal(single.row.state, 'open');
+  assert.deepEqual(single.row.missing, [{ role: 'target-probe-report', have: 0, need: 1 }]);
+  assert.equal(single.j.probeSingleSource, 3);
+  assert.equal(single.j.probeOpenItems, 3);
+  const human = (await run('status', '--dir', s.dir)).out;
+  assert.match(human, /single-source/);
+  assert.match(human, /node tools\/target-probe\.mjs --rpc <url> --rpc2 <url> --json/);
+  assert.equal(verifyBundle(s.dir).ok, true);
+
+  addEvidence(s.dir, 'target-probe-report', s.file(probe({ block: 9 }), 'json'));
+  const two = await row();
+  assert.equal(two.row.state, 'evidence present');
+  assert.equal(two.j.probeSingleSource, 3);
+  assert.doesNotMatch((await run('status', '--dir', s.dir)).out, /rerun|single-source/i);
 });

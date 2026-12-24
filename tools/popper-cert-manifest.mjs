@@ -37,6 +37,8 @@ export const USAGE = [
   '  --chain <id>           chain id you expect (default: the one the manifest names, which is only declared)',
   '  --out <file>           build writes here; an existing file is never overwritten',
   '',
+  'verify reports a certificate file that does not parse as UNPARSABLE_FILE and still checks the others; build stops at it.',
+  '',
   'Exit codes: 0 = ok, 1 = not authentic, incomplete, not proven or runtime error, 2 = usage error.',
   MANIFEST_STATEMENT,
   NEEDS_OWNER,
@@ -110,7 +112,8 @@ async function load(env, path, max, what) {
   }
 }
 
-async function loadCertificates(env, paths) {
+/** With keepUnparsable a file that does not parse becomes null instead of stopping the run (verify reports it by position). */
+async function loadCertificates(env, paths, { keepUnparsable = false } = {}) {
   const out = [];
   let total = 0;
   for (const [i, path] of paths.entries()) {
@@ -122,6 +125,10 @@ async function loadCertificates(env, paths) {
       out.push(parseCertificate(text));
     } catch (e) {
       if (!(e instanceof CertificateError)) throw e;
+      if (keepUnparsable) {
+        out.push(null);
+        continue;
+      }
       throw new ToolError(`${what} is not a certificate: ${e.message}`, e.code);
     }
   }
@@ -191,7 +198,7 @@ async function runVerify({ positionals, flags }, env) {
   const trustedBlockHashes = parseBlockHashes(await load(env, flags['block-hashes'], MAX_HASH_FILE_CHARS, 'the block hashes file'));
   const [manifestPath, ...certPaths] = positionals;
   const manifest = await loadManifest(env, manifestPath);
-  const certs = await loadCertificates(env, certPaths);
+  const certs = await loadCertificates(env, certPaths, { keepUnparsable: true });
   const v = verifyManifest(manifest, certs, { trustedManifestId: flags['manifest-id'], expectedRegistry: registry.address, expectedChainId: chain, trustedBlockHashes });
   env.out(flags.json ? JSON.stringify(v) : render(v));
   return v.ok ? 0 : 1;

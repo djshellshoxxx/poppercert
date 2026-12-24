@@ -91,8 +91,13 @@ test('hostile files: duplicate keys, junk, too large, unreadable', async () => {
   for (const bad of [dup, junk]) {
     const r = await run(await verifyArgs([bad]));
     assert.equal(r.code, 1);
-    assert.match(r.err, /certificate file #1 is not a certificate/);
+    assert.match(r.out, /certificate file #1: UNPARSABLE_FILE/);
     assert.ok(!(r.out + r.err).includes('PRIVATE'));
+    // build still stops: it must never list a file it cannot read
+    const b = await run(['build', bad, '--out', join(dir, 'never.json')]);
+    assert.equal(b.code, 1);
+    assert.match(b.err, /certificate file #1 is not a certificate/);
+    assert.ok(!b.err.includes('PRIVATE'));
   }
   assert.match((await run(['id', junk])).err, /not valid JSON/);
   const huge = join(dir, 'huge.json');
@@ -136,4 +141,22 @@ test('--help says what it is not, and the process entry point runs', () => {
   const r = spawnSync(process.execPath, [CLI, '--help'], { encoding: 'utf8' });
   assert.equal(r.status, 0);
   assert.match(r.stdout, /popper-cert-manifest/);
+});
+
+test('verify: one unparsable file gets its own result, the rest are still checked, exit 1', async () => {
+  await built;
+  const junk = join(dir, 'junk2.json');
+  writeFileSync(junk, '{"PRIVATE-KEY-IN-JSON":PRIVATE-VALUE');
+  const r = await run(await verifyArgs([junk, files[1]]));
+  assert.equal(r.code, 1);
+  assert.match(r.out, /^NOT OK: /);
+  assert.match(r.out, /bond 2 at block 100: OK, certificate file #2/);
+  assert.match(r.out, /bond 1 at block 100: MISSING_FILE/);
+  assert.match(r.out, /certificate file #1: UNPARSABLE_FILE/);
+  const j = await run([...(await verifyArgs([...files, junk])), '--json']);
+  assert.equal(j.code, 1);
+  const v = JSON.parse(j.out);
+  assert.deepEqual(v.entries.map((e) => e.code), ['OK', 'OK']);
+  assert.deepEqual([v.ok, v.failures, v.extra], [false, ['UNPARSABLE_FILE'], [{ file: 2, certificateId: null, code: 'UNPARSABLE_FILE' }]]);
+  assert.ok(!(r.out + r.err + j.out + j.err).includes('PRIVATE'));
 });

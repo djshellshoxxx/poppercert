@@ -26,6 +26,9 @@ export const BASE_CHAIN_IDS = Object.freeze([8453n, 84532n]);
 /** Only these chains may receive a printed --broadcast command. Pre-mainnet gates block everything else. */
 export const BROADCAST_TESTNET_CHAIN_IDS = Object.freeze([84532n]);
 export const BLOCKED_MESSAGE = 'BLOCKED: pre-mainnet gates (docs/audit-prep.md section 7)';
+/** Where the printed verify command writes its JSON and the printed pin command reads it back. */
+const REPORT_FILE = 'deployment-report.json';
+const PIN_NOTE = `The pin command reads ${REPORT_FILE}: with --report the pin tool refuses to print an entry without a clean report for this deployment.`;
 
 const KNOWN_KEYS = Object.freeze([
   'name', 'chainId', 'feeSink', 'minCommitDeposit', 'maxCommitDeposit', 'allowContractSink', 'deploySalt', 'rpcEnvVar',
@@ -161,12 +164,15 @@ export function buildPlan(config) {
     'node tools/verify-deployment.mjs',
     `--rpc ${rpc}`, '--rpc2 "$RPC_URL_2"', '--registry "$REGISTRY"', `--chain ${chainId}`,
     `--fee-sink ${feeSink}`, `--min-deposit ${minDep}`, `--max-deposit ${maxDep}`,
-    `--verifiers "${verifiers}"`, '--strict --json',
+    `--verifiers "${verifiers}"`, '--deploy-tx "$DEPLOY_TX"',
+    // a contract sink is allowed by the config, not known from it: the operator says which it is
+    `--fee-sink-kind ${config.allowContractSink ? '"$FEE_SINK_KIND"' : 'eoa'}`,
+    `--strict --json > ${REPORT_FILE}`,
   ].join(' ');
   const pin = [
     'node client/tools/pin-registry.mjs',
     `--rpc ${rpc}`, '--rpc2 "$RPC_URL_2"', '--registry "$REGISTRY"', `--chain ${chainId}`,
-    `--name "${config.name}"`,
+    `--name "${config.name}"`, `--report ${REPORT_FILE}`,
   ].join(' ');
 
   const plan = {
@@ -179,7 +185,14 @@ export function buildPlan(config) {
     requiredManual: ['DEPLOYER_ACCOUNT (keystore name, or use --ledger)', `${config.rpcEnvVar} (RPC URL, not committed)`],
     dryRun: { command: dryRun, note: 'simulation only: no --broadcast' },
     broadcast,
-    followUp: { verify, pin, registryEnv: 'REGISTRY, CANARY_VERIFIER, KEY_VERIFIER, RELEASE_VERIFIER, INVARIANT_VERIFIER, RPC_URL_2' },
+    followUp: {
+      verify,
+      pin,
+      pinNote: PIN_NOTE,
+      registryEnv: 'REGISTRY, CANARY_VERIFIER, KEY_VERIFIER, RELEASE_VERIFIER, INVARIANT_VERIFIER, RPC_URL_2, ' +
+        'DEPLOY_TX (hash of the transaction whose receipt created the registry)' +
+        (config.allowContractSink ? ', FEE_SINK_KIND (eoa or contract)' : ''),
+    },
   };
   return { ok: true, errors, warnings, plan };
 }
@@ -206,6 +219,7 @@ export function formatPlan(plan) {
   out.push('');
   out.push('After deployment, verify before pinning (read-only):');
   out.push(`  ${plan.followUp.verify}`);
+  out.push(`  # ${plan.followUp.pinNote}`);
   out.push(`  ${plan.followUp.pin}`);
   out.push(`  Registry env: ${plan.followUp.registryEnv}`);
   return out.join('\n') + '\n';
@@ -223,9 +237,13 @@ export function parseArgs(argv) {
   const opts = { config: null, json: false, help: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--help' || a === '-h') opts.help = true;
-    else if (a === '--json') opts.json = true;
-    else if (a === '--config') {
+    if (a === '--help' || a === '-h') {
+      if (opts.help) throw new Error('--help given twice');
+      opts.help = true;
+    } else if (a === '--json') {
+      if (opts.json) throw new Error('--json given twice');
+      opts.json = true;
+    } else if (a === '--config') {
       if (opts.config !== null) throw new Error('--config given twice');
       const v = argv[++i];
       if (v === undefined || v.startsWith('--')) throw new Error('--config requires a file path');

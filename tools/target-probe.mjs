@@ -807,9 +807,13 @@ export function parseCli(argv) {
   let help = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--json') json = true;
-    else if (a === '--help' || a === '-h') help = true;
-    else {
+    if (a === '--json') {
+      if (json) throw new Error('--json given twice');
+      json = true;
+    } else if (a === '--help' || a === '-h') {
+      if (help) throw new Error('--help given twice');
+      help = true;
+    } else {
       // Unknown tokens are never echoed: they may be a pasted URL or key.
       const key = a.startsWith('--') && Object.prototype.hasOwnProperty.call(FLAGS, a.slice(2)) ? FLAGS[a.slice(2)] : null;
       if (!key) throw new Error(`unknown argument at position ${i + 1}`);

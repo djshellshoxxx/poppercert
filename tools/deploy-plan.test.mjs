@@ -204,9 +204,14 @@ test('plan drift: printed env names and contract exist in Deploy.s.sol, and the 
     KEY_VERIFIER: '0xa513E6E4b8f2a923D98304ec87F64353C4D5C853',
     RELEASE_VERIFIER: '0x2279B7A0a67DB372996a5FaB50D91eAA73d2eBe6',
     INVARIANT_VERIFIER: '0x8A791620dd6260079BF849Dc5567aDC3F2FdC318',
+    DEPLOY_TX: '0x' + 'ab'.repeat(32),
+    FEE_SINK_KIND: 'contract',
   };
+  // the report goes to a temp file here, not into the checkout
+  const reportFile = join(mkdtempSync(join(tmpdir(), 'deploy-plan-report-')), 'deployment-report.json');
   for (const which of ['verify', 'pin']) {
-    const r = spawnSync('bash', ['-c', plan.followUp[which]], { cwd: resolve(here, '..'), env, encoding: 'utf8' });
+    const command = plan.followUp[which].replace('deployment-report.json', reportFile);
+    const r = spawnSync('bash', ['-c', command], { cwd: resolve(here, '..'), env, encoding: 'utf8' });
     assert.equal(r.status, 1, `${which}: expected a runtime failure (exit 1) from the dead RPC, got ${r.status}: ${r.stderr || r.stdout}`);
   }
 });
@@ -261,5 +266,34 @@ test('an oversize or non-regular config is refused without reading it all', () =
     const out = [];
     assert.equal(main(['--config', file, '--json'], { out: (s) => out.push(s), err: () => {} }), code, error);
     assert.equal(JSON.parse(out.join('')).error, error);
+  }
+});
+
+test('the follow-up commands write a strict report and pin from it', () => {
+  const p = buildPlan(base()).plan;
+  assert.match(p.followUp.verify, / --strict --json /);
+  assert.match(p.followUp.verify, / --deploy-tx "\$DEPLOY_TX" /);
+  assert.match(p.followUp.verify, / --fee-sink-kind eoa /);
+  assert.match(p.followUp.verify, / > deployment-report\.json$/);
+  assert.match(p.followUp.pin, / --report deployment-report\.json( |$)/);
+  assert.match(p.followUp.registryEnv, /DEPLOY_TX/);
+  assert.doesNotMatch(p.followUp.registryEnv, /FEE_SINK_KIND/);
+  const lines = formatPlan(p).split('\n');
+  const notes = lines.filter((l) => /refuses/.test(l) && /clean report/.test(l));
+  assert.equal(notes.length, 1);
+  assert.ok(lines.indexOf(notes[0]) < lines.indexOf(`  ${p.followUp.pin}`));
+
+  // a contract sink is allowed, not known: the operator says which it is, and an unset variable fails closed
+  const c = buildPlan(base({ allowContractSink: true })).plan;
+  assert.match(c.followUp.verify, / --fee-sink-kind "\$FEE_SINK_KIND" /);
+  assert.match(c.followUp.registryEnv, /FEE_SINK_KIND \(eoa or contract\)/);
+});
+
+test('a repeated --json or --help is refused like any other duplicate option', () => {
+  for (const argv of [['--json', '--json'], ['--help', '--help'], ['--help', '-h']]) assert.throws(() => parseArgs(argv), /twice/);
+  for (const argv of [['--config', 'x', '--json', '--json'], ['--help', '-h']]) {
+    const out = [];
+    assert.equal(main(argv, { out: (s) => out.push(s), err: () => {} }), 2, argv.join(' '));
+    if (argv.includes('--json')) assert.equal(JSON.parse(out.join('')).ok, false);
   }
 });

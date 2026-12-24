@@ -36,6 +36,7 @@ export const ENTRY_CODE = Object.freeze({
   EXTRA_FILE: 'EXTRA_FILE', // supplied, not listed
   NOT_PROVEN: 'NOT_PROVEN', // the listed file is here but does not verify as PROVEN
   ENTRY_MISMATCH: 'ENTRY_MISMATCH', // the file has the listed id, but the entry describes it wrongly
+  UNPARSABLE_FILE: 'UNPARSABLE_FILE', // supplied, but it does not parse as a certificate, so it matches no entry
 });
 
 export class ManifestError extends Error {
@@ -167,7 +168,7 @@ function describeFile(cert, index) {
  * options. `ok` is true only when the manifest is AUTHENTIC, its chain and registry are the expected ones, every listed file is
  * there and PROVEN, and nothing else was supplied.
  * @param {object} manifest parsed manifest (parseManifest)
- * @param {object[]} certs parsed certificates, in any order
+ * @param {(object|null)[]} certs parsed certificates, in any order; null stands for a supplied file that did not parse
  * @param {{trustedManifestId?: string, expectedRegistry?: string, expectedChainId?: bigint, trustedBlockHashes?: Map<bigint, string>}} [options]
  *   all of them must come from somewhere other than the manifest and the files
  */
@@ -231,8 +232,9 @@ export function verifyManifest(manifest, certs, options = {}) {
     verdict.entries.push(out);
   });
   for (const f of files.filter((x) => !x.used)) {
-    verdict.extra.push({ file: f.index, certificateId: f.id, code: ENTRY_CODE.EXTRA_FILE });
-    problems.add(ENTRY_CODE.EXTRA_FILE);
+    const code = f.cert === null ? ENTRY_CODE.UNPARSABLE_FILE : ENTRY_CODE.EXTRA_FILE;
+    verdict.extra.push({ file: f.index, certificateId: f.id, code });
+    problems.add(code);
   }
   verdict.failures = [...problems];
   verdict.ok = problems.size === 0;

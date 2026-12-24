@@ -448,22 +448,32 @@ export function addEvidence(dir, role, source, { fs = nodeFs } = {}) {
 
 /* ------------------------------------------------------------------ status */
 
-/** Which readiness rows have their evidence on file. A bundle that does not verify counts for nothing. */
+/**
+ * Which readiness rows have their evidence on file. A bundle that does not verify counts for nothing. A target probe report
+ * made from a single RPC source (independentSources not true) stays on record but does not count: probeSingleSource says how many.
+ */
 export function bundleStatus(dir, { fs = nodeFs } = {}) {
   const v = verifyBundle(dir, { fs });
+  let probeOpenItems = 0;
+  let probeSingleSource = 0;
+  const uncounted = new Set();
+  if (v.ok) {
+    for (const r of v.records.filter((x) => x.role === 'target-probe-report')) {
+      const probe = parseStrictJson(fs.readFile(join(dir, r.path), MAX_FILE_BYTES).toString('utf8'));
+      probeOpenItems += probe.items.filter((i) => i.result === 'open').length;
+      if (probe.independentSources !== true) {
+        probeSingleSource += 1;
+        uncounted.add(r.sha256);
+      }
+    }
+  }
   const decisions = DECISIONS.map((d) => {
     const missing = [];
     for (const { role, count } of d.needs) {
-      const have = v.ok ? new Set(v.records.filter((r) => r.role === role).map((r) => r.sha256)).size : 0;
+      const have = v.ok ? new Set(v.records.filter((r) => r.role === role && !uncounted.has(r.sha256)).map((r) => r.sha256)).size : 0;
       if (have < count) missing.push({ role, have, need: count });
     }
     return { id: d.id, title: d.title, state: missing.length ? 'open' : 'evidence present', missing };
   });
-  let probeOpenItems = 0;
-  if (v.ok) {
-    for (const r of v.records.filter((x) => x.role === 'target-probe-report')) {
-      probeOpenItems += parseStrictJson(fs.readFile(join(dir, r.path), MAX_FILE_BYTES).toString('utf8')).items.filter((i) => i.result === 'open').length;
-    }
-  }
-  return { ...v, decisions, probeOpenItems };
+  return { ...v, decisions, probeOpenItems, probeSingleSource };
 }

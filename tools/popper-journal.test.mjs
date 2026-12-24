@@ -10,6 +10,7 @@ import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 
 import { main, USAGE } from './popper-journal.mjs';
+import { MAX_BACKUP_BYTES, MAX_PROOF_BYTES } from '../client/js/commit-backup.js';
 import { buildCommitBackup } from '../client/js/commit.js';
 import { STATE } from '../client/js/metrics.js';
 import { hashCode } from '../client/js/registry.js';
@@ -204,7 +205,7 @@ test('hostile backup files are refused without quoting them', async () => {
   for (const [name, content] of [
     ['json.json', '{"salt": "SEKRITVALUE'],
     ['dup.json', JSON.stringify(backupFor()).replace('{', '{"salt":"SEKRITVALUE",')],
-    ['big.json', JSON.stringify(backupFor()) + ' '.repeat(256 * 1024)],
+    ['big.json', JSON.stringify(backupFor()) + ' '.repeat(MAX_BACKUP_BYTES)],
     ['edit.json', { ...backupFor(), bondId: '2' }],
   ]) {
     const r = await run(['verify', '--backup', save(dir, name, content), '--json']);
@@ -218,6 +219,8 @@ test('hostile backup files are refused without quoting them', async () => {
   const ok = await run(['verify', '--backup', save(dir, 'ok.json', backupFor()), '--json']);
   assert.equal(ok.code, 0);
   assert.equal(JSON.parse(ok.out).commitHash, backupFor().commitHash);
+  const largest = await run(['verify', '--backup', save(dir, 'largest.json', backupFor(1, { proof: new Uint8Array(MAX_PROOF_BYTES).fill(0x41) })), '--json']);
+  assert.equal(largest.code, 0, 'a backup of the largest proof popper-cli accepts');
 });
 
 test('list: reads the backups, counts everything else, keeps going past one that cannot be checked', async () => {

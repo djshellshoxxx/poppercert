@@ -18,7 +18,7 @@ import { sanitizeLine, formatDuration, formatTimestamp } from '../client/js/form
 import { parseChainId } from '../client/js/config.js';
 import { STATE, stateName } from '../client/js/metrics.js';
 import { BLOCK_SKEW_WARN_SECONDS } from '../client/js/commit-lookup.js';
-import { parseCommitBackup, publicView, CommitBackupError, MAX_BACKUP_BYTES } from '../client/js/commit-backup.js';
+import { parseCommitBackup, publicView, CommitBackupError, MAX_BACKUP_BYTES, TOO_LARGE } from '../client/js/commit-backup.js';
 import { journalEntry, settlePossible } from '../client/js/hunt-journal.js';
 import { buildCommit, holdbackWarning } from './lib/cli-builders.mjs';
 import { isMain } from './lib/is-main.mjs';
@@ -122,7 +122,7 @@ function fsCall(what, fn) {
 function loadPublic(env, path) {
   const st = fsCall('the backup', () => env.stat(path));
   if (!st.isFile()) throw new CommitBackupError('not a regular file');
-  if (st.size > MAX_BACKUP_BYTES) throw new CommitBackupError('not a valid popper-commit-backup/v1 file (larger than 256 KiB)');
+  if (st.size > MAX_BACKUP_BYTES) throw new CommitBackupError(`not a valid popper-commit-backup/v1 file (${TOO_LARGE})`);
   const view = publicView(parseCommitBackup(String(fsCall('the backup', () => env.readFile(path, 'utf8')))));
   const exposed = env.platform !== 'win32' && (st.mode & 0o077) !== 0;
   return { view, path, fileWarnings: exposed ? ['the backup file is readable by group or others and holds your proof and salt: chmod 600 it'] : [] };

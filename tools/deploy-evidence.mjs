@@ -27,7 +27,8 @@ export const USAGE = [
   '',
   'deployment-report: verify-deployment --strict --json output with strictOk true, same chain id and registry as the',
   '  bundle (so the bundle needs --registry at init), covering all four Phase-1 verifiers.',
-  'target-probe-report: target-probe --json output for the same chain id with no failed item.',
+  'target-probe-report: target-probe --json output for the same chain id with no failed item. A report made from a',
+  '  single RPC source is kept, but status does not count it: probe with --rpc and --rpc2 on different hosts.',
   'A failed or unrelated report can still be kept under the role "note".',
   '',
   'add refuses files that look like they hold secrets or API keys. That check reads plain text only and can miss things,',
@@ -98,12 +99,16 @@ function run(command, flags, files) {
     const missing = d.missing.map((m) => (m.need > 1 ? `${m.role} (${m.have} of ${m.need})` : m.role)).join(', ');
     text.push(`${d.state.padEnd(16)} ${d.title}${missing ? ': missing ' + missing : ''}`);
   }
+  if (s.probeSingleSource && s.decisions.some((d) => d.missing.some((m) => m.role === 'target-probe-report'))) {
+    text.push('', `${s.probeSingleSource} target probe report(s) are single-source, so they are on record but do not count. Rerun`,
+      'node tools/target-probe.mjs --rpc <url> --rpc2 <url> --json with two independent endpoints (different hosts) and add it.');
+  }
   if (s.probeOpenItems) text.push('', `The target probe report(s) still list ${s.probeOpenItems} open item(s).`);
   text.push('', 'The tool cannot tell whether a file is genuine, whether two reviews are independent, or whether this chain id',
     'was a local imitation.', CLOSING);
   return {
     code: s.ok ? 0 : 1,
-    json: { header: s.header, head: s.head, decisions: s.decisions, probeOpenItems: s.probeOpenItems, problems: s.problems, note: CLOSING },
+    json: { header: s.header, head: s.head, decisions: s.decisions, probeOpenItems: s.probeOpenItems, probeSingleSource: s.probeSingleSource, problems: s.problems, note: CLOSING },
     text,
   };
 }

@@ -8,8 +8,11 @@ import { parseAddress } from './address.js';
 import { isHex, isHexN, hexToBytes, utf8ToBytes } from './bytes.js';
 import { parseBondId } from './format.js';
 
-/** Largest backup file accepted, in UTF-8 bytes. */
-export const MAX_BACKUP_BYTES = 256 * 1024;
+/** Largest proof popper-cli accepts. Mirrored from tools/popper-cli.mjs; commit-backup.test.js fails if that one changes. */
+export const MAX_PROOF_BYTES = 1 << 20;
+/** Largest backup file accepted, in UTF-8 bytes: the proof as hex (two characters per byte) plus room for the other fields. */
+export const MAX_BACKUP_BYTES = 2 * MAX_PROOF_BYTES + 64 * 1024;
+export const TOO_LARGE = `larger than ${MAX_BACKUP_BYTES / 1024} KiB, more than a backup of the largest proof popper-cli accepts (1 MiB) needs`;
 
 const SCHEMA = 'popper-commit-backup/v1';
 /** The fields a backup cannot do without. Anything else must be a field buildCommitBackup itself writes. */
@@ -34,7 +37,7 @@ const bad = (why) => new CommitBackupError(`not a valid ${SCHEMA} file (${why})`
  */
 export function parseCommitBackup(text) {
   if (typeof text !== 'string') throw bad('not text');
-  if (text.length > MAX_BACKUP_BYTES || utf8ToBytes(text).length > MAX_BACKUP_BYTES) throw bad('larger than 256 KiB');
+  if (text.length > MAX_BACKUP_BYTES || utf8ToBytes(text).length > MAX_BACKUP_BYTES) throw bad(TOO_LARGE);
   let o;
   try {
     o = JSON.parse(text);
@@ -57,7 +60,9 @@ export function parseCommitBackup(text) {
   if (bondId === null || bondId >> 256n !== 0n) throw bad('bondId');
   if (!isHexN(o.salt, 32) || !isHex(o.proofHex) || !isHexN(o.proofDigest, 32) || !isHexN(o.commitHash, 32)) throw bad('hex fields');
 
-  const proof = hexToBytes(o.proofHex, MAX_BACKUP_BYTES);
+  // The file cap leaves room for more than the limit: popper-cli would refuse such a proof at reveal, so say it now.
+  if (o.proofHex.length > 2 + 2 * MAX_PROOF_BYTES) throw bad('its proof is larger than 1 MiB, the most popper-cli accepts');
+  const proof = hexToBytes(o.proofHex, MAX_PROOF_BYTES);
   const salt = o.salt.toLowerCase();
   const rebuilt = buildCommitBackup({ chainId: BigInt(o.chainId), registry: registry.address, bondId, hunter: hunter.address, proof, salt });
   if (Object.keys(o).some((k) => !Object.hasOwn(rebuilt, k))) throw bad('unknown field');

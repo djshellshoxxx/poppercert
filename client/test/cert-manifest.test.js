@@ -6,7 +6,7 @@ import * as certificate from '../js/certificate.js';
 import { readFileSync } from 'node:fs';
 import { bigintToBytes, bytesToHex, utf8ToBytes } from '../js/bytes.js';
 import { keccak256Hex } from '../js/keccak.js';
-import { MANIFEST_FORMAT, MAX_ENTRIES, ManifestError, buildManifest, manifestId, parseManifest, verifyManifest } from '../js/cert-manifest.js';
+import { ENTRY_CODE, MANIFEST_FORMAT, MAX_ENTRIES, ManifestError, buildManifest, manifestId, parseManifest, verifyManifest } from '../js/cert-manifest.js';
 import { REGISTRY, VAULT, VERIFIER, makeBond, makeChain } from './helpers/fake-chain.js';
 
 const { buildCertificate, canonicalJson, certificateId, certificateSlots } = certificate;
@@ -148,4 +148,19 @@ test('verify: bad or misspelt options throw instead of weakening the check', () 
   for (const o of [{ trustedManifestID: 'x' }, { trustedManifestId: '0x12' }, { expectedChainId: 31337 }, { expectedRegistry: 'x' }, { trustedBlockHashes: {} }, { trustedBlockHashes: new Map([['100', a.hash]]) }]) {
     assert.throws(() => verifyManifest(manifest, ALL, { ...trusted, ...o }), ManifestError);
   }
+});
+
+test('verify: a file that could not be parsed (null) has its own code and the others are still checked', () => {
+  const [c1, c2] = a.list;
+  assert.equal(ENTRY_CODE.UNPARSABLE_FILE, 'UNPARSABLE_FILE');
+  const manifest = buildManifest([c1, c2]);
+  const options = { trustedManifestId: manifestId(manifest), expectedRegistry: REGISTRY, trustedBlockHashes: hashes };
+  const v = verifyManifest(manifest, [null, c2], options);
+  assert.equal(v.ok, false);
+  assert.deepEqual(v.extra, [{ file: 0, certificateId: null, code: 'UNPARSABLE_FILE' }]);
+  assert.deepEqual(v.entries.map((e) => e.code), ['MISSING_FILE', 'OK']);
+  assert.deepEqual([...v.failures].sort(), ['MISSING_FILE', 'UNPARSABLE_FILE']);
+  // every listed file there, plus one unreadable one: still not ok
+  const all = verifyManifest(manifest, [c1, c2, null], options);
+  assert.deepEqual([all.ok, all.failures], [false, ['UNPARSABLE_FILE']]);
 });
