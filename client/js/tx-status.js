@@ -1,7 +1,8 @@
 // tx-status.js - pure transaction tracking over an injected RPC: given a hash, read the receipt and the transaction from
 // every configured endpoint and say what happened: not-found | pending | succeeded | reverted | disagree | reorged |
 // wrong-chain, with a confirmation count against a capped target. Decodes registry calls (direct, or wrapped in a Safe
-// execTransaction / MultiSend batch). Read-only: eth_chainId, eth_getTransactionReceipt, eth_getTransactionByHash,
+// execTransaction / MultiSend batch) and names calls that look like a HuntPool or HuntCommitEscrow call, without ever taking
+// the contract behind them for genuine. Read-only: eth_chainId, eth_getTransactionReceipt, eth_getTransactionByHash,
 // eth_getBlockByNumber and, only for a mined revert, an eth_call replay. It reads the logs inside a receipt and never
 // scans for logs. The endpoints are untrusted: every field is shape-checked and nothing they say is markup. Licence: MIT.
 
@@ -12,6 +13,8 @@ import { isAddress, toChecksumAddress } from './address.js';
 import { REGISTRY_ERRORS } from './registry-abi.js';
 import { sanitizeLine } from './format.js';
 import { WRITE_ABI } from './tx-export.js';
+import { HUNT_POOL_ABI, EXTENSION_ERRORS } from './extensions-abi.js';
+import { HUNT_ESCROW_ABI, HUNT_ESCROW_ERRORS } from './ext-tx-export.js';
 
 export const DEFAULT_CONFIRMATIONS = 12;
 export const MAX_CONFIRMATIONS = 256;
@@ -115,6 +118,11 @@ async function observe(rpc, hash, chainId) {
 /* ------------------------------------------------------------------ decoding the call */
 
 const SELECTORS = new Map(Object.entries(WRITE_ABI).map(([name, item]) => [selector(item), name]));
+/** kind of a call named after its extension selector: any contract can carry that selector, so nothing is verified about it. */
+export const EXTENSION_KIND = 'extension-unverified';
+// Selector -> {contract, item} for every state-changing extension call. Add a contract by adding a row.
+const EXTENSION_SELECTORS = new Map([['HuntPool', HUNT_POOL_ABI], ['HuntCommitEscrow', HUNT_ESCROW_ABI]].flatMap(([contract, abi]) => abi
+  .filter((i) => i.type === 'function' && !['view', 'pure'].includes(i.stateMutability)).map((item) => [selector(item), { contract, item }])));
 const SAFE_EXEC = {
   type: 'function',
   name: 'execTransaction',
@@ -163,11 +171,17 @@ const EFFECTS = {
   revealAndFalsify: (a, me) => [['BondFalsified'], [uintWord(a.bondId), addressWord(me)]],
 };
 
+/** Calls whose effect the registry (or the token, for approve) reports; an extension call is named but never one of these. */
+const onRegistry = (c) => c.kind === 'registry' || c.kind === 'approve';
+const onExtension = (c) => c.kind === EXTENSION_KIND;
+/** Does this call put a proof and salt into public calldata? Decided by the selector: unreadable arguments are public too. */
+const isReveal = (c) => c.name === 'revealAndFalsify' || c.name === 'HuntPool.revealAndFalsify' || c.name === 'HuntCommitEscrow.revealAndFalsify';
+
 /** For each call inside a wrapper, the receipt log that proves it (or null). One log proves one call. */
 function matchEffects(calls, logs, safe, registry) {
   const used = new Set();
   return calls.map((c) => {
-    if (!c.name) return null;
+    if (!onRegistry(c)) return null;
     const [events, topics] = EFFECTS[c.name](c.args, safe, registry);
     const emitter = c.name === 'approve' ? c.to.toLowerCase() : registry;
     const log = logs.find((l) => !used.has(l) && l.address === emitter && events.some((e) => TOPIC[e] === l.topics[0])
@@ -195,11 +209,35 @@ function unpackMultiSend(hex) {
 
 const show = (a) => (a ? toChecksumAddress(a) : null);
 
+/** Arguments by name: a proof is reported by its length only, a salt not at all. */
+function summariseArgs(inputs, values) {
+  const args = {};
+  inputs.forEach((input, i) => {
+    const v = values[i];
+    if (input.name === 'proof') args.proofBytes = String((v.length - 2) / 2);
+    else if (input.name !== 'salt') args[input.name] = input.type === 'address' ? show(v) : v.toString();
+  });
+  return args;
+}
+
 /** Describe one call. Arguments are summarised; proofs and salts are never reproduced. */
 function describeCall(to, data, value, registry) {
   const name = SELECTORS.get(data.slice(0, 10)) || null;
   const toRegistry = to === registry;
   const call = { name, to: show(to), value: value.toString(), toRegistry, kind: 'other', args: {} };
+  const ext = toRegistry ? undefined : EXTENSION_SELECTORS.get(data.slice(0, 10));
+  if (ext) {
+    // The escrow and the registry share the selectors of withdrawEth and withdrawShares: sent anywhere but to the configured registry it is
+    // read as the escrow's, and the note says that the contract is not verified.
+    call.name = `${ext.contract}.${ext.item.name}`;
+    call.kind = EXTENSION_KIND;
+    try {
+      call.args = summariseArgs(ext.item.inputs, decode(ext.item.inputs, '0x' + data.slice(10)));
+    } catch (_) {
+      if (!isReveal(call)) Object.assign(call, { name: null, kind: 'undecodable' });
+    }
+    return call;
+  }
   if (!name) {
     call.kind = toRegistry ? 'unknown-registry-call' : 'other';
     return call;
@@ -237,11 +275,7 @@ function describeCall(to, data, value, registry) {
     };
     return call;
   }
-  WRITE_ABI[name].inputs.forEach((input, i) => {
-    const v = values[i];
-    if (input.name === 'proof') call.args.proofBytes = String((v.length - 2) / 2);
-    else if (input.name !== 'salt') call.args[input.name] = input.type === 'address' ? show(v) : v.toString();
-  });
+  call.args = summariseArgs(WRITE_ABI[name].inputs, values);
   return call;
 }
 
@@ -339,8 +373,8 @@ function merge(seen, notes) {
 }
 
 /** Reason for a mined revert: the node's own, else an eth_call replay at that block (not the exact original state). */
-async function revertReason(rpc, o) {
-  const abi = REGISTRY_ERRORS;
+async function revertReason(rpc, o, extension) {
+  const abi = extension ? [...REGISTRY_ERRORS, ...EXTENSION_ERRORS, ...HUNT_ESCROW_ERRORS] : REGISTRY_ERRORS;
   if (o.receipt.revertData) return { text: describeRevert(o.receipt.revertData, abi), replayed: false };
   if (!o.tx || o.tx.to === null) return null;
   const call = { from: o.tx.from, to: o.tx.to, data: o.tx.input, value: '0x' + o.tx.value.toString(16), gas: '0x' + o.tx.gas.toString(16) };
@@ -401,16 +435,20 @@ export async function checkTransaction({ clients, hash, registry, chainId, confi
   if (o.tx) {
     const d = decodeTransaction(o.tx, reg);
     Object.assign(res, { via: d.via, safe: d.safe, calls: d.calls });
-    if (!d.calls.some((c) => c.kind === 'registry' || c.kind === 'approve')) {
+    const extensions = [...new Set(d.calls.filter(onExtension).map((c) => c.name))];
+    if (extensions.length) {
+      res.notes.push(`Named by selector only: ${extensions.join(', ')}. This client does not verify that the contract there is genuine, and any contract can carry the same selector. Do not read its status as anything about a bond.`);
+      for (const n of ['withdrawEth', 'withdrawShares']) if (extensions.includes('HuntCommitEscrow.' + n)) res.notes.push(`A PopperRegistry has a ${n} with the same selector: if the target is another registry, this is a plain credit withdrawal there.`);
+    } else if (!d.calls.some(onRegistry)) {
       res.notes.push(`Not a call this client recognises on the configured registry ${show(reg)}. Do not read its status as anything about a bond.`);
     }
-    if (o.kind === 'pending' && d.calls.some((c) => c.name === 'revealAndFalsify')) {
+    if (o.kind === 'pending' && d.calls.some(isReveal)) {
       res.notes.push('This pending reveal exposes the proof and salt to anyone watching the mempool that holds it.');
     }
   } else if (o.receipt) {
     res.notes.push('The endpoint did not return the transaction itself, so the call could not be decoded.');
   }
-  const reveals = res.calls.some((c) => c.name === 'revealAndFalsify') || !!before?.reveal;
+  const reveals = res.calls.some(isReveal) || !!before?.reveal;
   if (o.receipt) res.lastMined = { blockNumber: res.blockNumber, blockHash: res.blockHash, reveal: reveals };
   const exposed = () => {
     if (!reveals) return;
@@ -446,14 +484,16 @@ export async function checkTransaction({ clients, hash, registry, chainId, confi
     let missing = 0;
     let proven = res.calls;
     let created = null;
+    let matched = [];
     if (safeUnknown) {
       proven = [];
     } else if (res.safe) {
       // A wrapper's own word is not enough: any contract can accept this calldata and report success.
       const logs = matchEffects(res.calls, o.receipt.logs, o.tx.to, reg);
-      proven = res.calls.filter((c, i) => c.name && logs[i]);
+      matched = logs;
+      proven = res.calls.filter((c, i) => logs[i]);
       res.calls.forEach((c, i) => {
-        if (!c.name || logs[i]) return;
+        if (!onRegistry(c) || logs[i]) return;
         missing++;
         if (c.name === 'skimYield') res.notes.push('skimYield emits nothing when there is no fee to charge: its effect is unconfirmed.');
         else if (c.name === 'approve') res.notes.push('The wrapper reports success but the token emitted no matching Approval: do not treat this as an allowance.');
@@ -463,17 +503,30 @@ export async function checkTransaction({ clients, hash, registry, chainId, confi
     } else {
       created = o.receipt.logs.find((l) => l.address === reg && l.topics[0] === TOPIC.BondMetadata && l.topics.length === 2) ?? null;
     }
+    // A contract that is not verified can accept a reveal and do nothing. Only the configured registry's own event shows a
+    // falsification, and one event answers for one reveal.
+    if (!safeUnknown) {
+      const falsified = o.receipt.logs.filter((l) => l.address === reg && l.topics[0] === TOPIC.BondFalsified && l.topics.length === 3 && !matched.includes(l));
+      for (const c of res.calls.filter((x) => onExtension(x) && isReveal(x))) {
+        const log = falsified.shift();
+        if (log) res.notes.push(`The configured registry reports bond #${BigInt(log.topics[1])} as FALSIFIED in this transaction.`);
+        else {
+          missing++;
+          res.notes.push(`${c.name} was accepted but the configured registry reports no falsification: do not treat this as a win.`);
+        }
+      }
+    }
     res.unconfirmed = safeUnknown || missing > 0;
     if (safeUnknown) res.summary = `Mined with status success, ${depth}, but the Safe did not report the result of its inner call.`;
     else if (missing) res.summary = `Mined with status success, ${depth}, but the effect of ${missing} of its calls is not shown by any event.`;
     else res.summary = `Succeeded, ${depth}.`;
-    res.meaning = o.oneSided ? [] : proven.filter((c) => c.name).map((c) => MEANING[c.name]);
+    res.meaning = o.oneSided ? [] : proven.filter(onRegistry).map((c) => MEANING[c.name]);
     if (created && !o.oneSided && proven.some((c) => c.name === 'createBond') && created.topics[1]) res.bondId = BigInt(created.topics[1]).toString();
     if (res.unconfirmed) exposed();
   } else {
     res.summary = `Reverted, ${depth}. Nothing it tried to change on chain happened; gas was still spent.`;
     if (!safeFailed) {
-      const why = await revertReason(clients[settled.findIndex((s) => s.status === 'fulfilled')], o);
+      const why = await revertReason(clients[settled.findIndex((s) => s.status === 'fulfilled')], o, res.calls.some(onExtension));
       if (why) {
         res.revertReason = why.text;
         if (why.replayed) res.notes.push('The reason comes from replaying the call at that block and may differ from the original failure.');
@@ -489,6 +542,7 @@ export async function checkTransaction({ clients, hash, registry, chainId, confi
   else if (!res.final) res.next = 'The two endpoints did not both confirm this transaction: refresh until they do before relying on it.';
   else if (res.state === 'reverted') res.next = 'Fix the cause (bond state, signer, deposit, allowance or gas limit) before building a new transaction.';
   else if (res.unconfirmed) res.next = 'Check the bond itself before relying on this transaction.';
+  else if (res.calls.some(onExtension)) res.next = 'Read the pool or escrow itself before relying on this: only its own state shows what the call did.';
   else res.next = 'Nothing else to do for this transaction. Reload the bond to see its current state.';
   return res;
 }
