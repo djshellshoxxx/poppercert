@@ -20,11 +20,11 @@ library PopperTrustGateLib {
     //////////////////////////////////////////////////////////////*/
 
     /// @notice Policy thresholds evaluated against a bond in `IPopperRegistry`.
-    /// @param requiredVault Required ERC-4626 vault address; `address(0)` allows any vault. WARNING: with
-    ///        `address(0)` the three economic minimums below (`minPrincipalAssets`, `minLiveSlashableAssets`,
-    ///        `minSurvivalCapitalSeconds`) prove NOTHING. They count units of the bond's own vault asset, and a
-    ///        claimant can bond any amount of a worthless token and vault it made itself, for gas only. Pin the vault
-    ///        whenever one of the three is non-zero; the gate does not enforce this.
+    /// @param requiredVault Required ERC-4626 vault address. `address(0)` allows any vault, but only in a policy without
+    ///        economic minimums: if `minPrincipalAssets`, `minLiveSlashableAssets` or `minSurvivalCapitalSeconds` is
+    ///        non-zero, the gate fails every bond with {FAIL_VAULT_UNPINNED}. The three count units of the bond's own
+    ///        vault asset, and a claimant can bond any amount of a worthless token and vault it made itself, for gas
+    ///        only. A pin is worth what the vault is worth: the gate does not judge the vault you name.
     /// @param expectedVerifierCodehash Required snapshotted `b.verifierCodehash`; `bytes32(0)` allows any verifier.
     /// @param minPrincipalAssets Minimum nominal principal (`b.principalAssets`) in vault asset units.
     /// @param minLiveSlashableAssets Minimum live slashable value via `registry.slashableAssets(bondId)`;
@@ -85,6 +85,8 @@ library PopperTrustGateLib {
     uint256 internal constant FAIL_SPEC_HASH = 1 << 13;
     uint256 internal constant FAIL_CLAIMANT_MISMATCH = 1 << 14;
     uint256 internal constant FAIL_COMMIT_DEPOSIT_HIGH = 1 << 15;
+    /// @dev A defect of the policy, not of the bond: an economic minimum is set while `requiredVault` is `address(0)`.
+    uint256 internal constant FAIL_VAULT_UNPINNED = 1 << 16;
 
     /*//////////////////////////////////////////////////////////////
                                   ERRORS
@@ -119,6 +121,15 @@ library PopperTrustGateLib {
 
         if (policy.requiredVault != address(0) && address(b.vault) != policy.requiredVault) {
             failMask |= FAIL_VAULT_MISMATCH;
+        }
+
+        if (
+            policy.requiredVault == address(0)
+                && (policy.minPrincipalAssets != 0
+                    || policy.minLiveSlashableAssets != 0
+                    || policy.minSurvivalCapitalSeconds != 0)
+        ) {
+            failMask |= FAIL_VAULT_UNPINNED;
         }
 
         if (
@@ -213,6 +224,7 @@ contract PopperTrustGate {
     uint256 public constant FAIL_SPEC_HASH = PopperTrustGateLib.FAIL_SPEC_HASH;
     uint256 public constant FAIL_CLAIMANT_MISMATCH = PopperTrustGateLib.FAIL_CLAIMANT_MISMATCH;
     uint256 public constant FAIL_COMMIT_DEPOSIT_HIGH = PopperTrustGateLib.FAIL_COMMIT_DEPOSIT_HIGH;
+    uint256 public constant FAIL_VAULT_UNPINNED = PopperTrustGateLib.FAIL_VAULT_UNPINNED;
 
     /// @notice Evaluates `bondId` on `registry` against `policy` and returns `(ok, failMask)`.
     function evaluate(IPopperRegistry registry, uint256 bondId, PopperTrustGateLib.Policy calldata policy)

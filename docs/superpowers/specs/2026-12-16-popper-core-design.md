@@ -100,7 +100,7 @@ This makes G2 structural: the falsification path is verifier staticcall plus int
 | D10 | Forfeited (never-revealed) commit deposit is **burned** (credited to `0x...dEaD`). It is refunded instead if the bond closed inside the hunter's window or its verifier code changed | **V10:** SPEC splits it between claimant and `FEE_SINK`. Review (CR/H1) showed any recipient creates a honeypot/farming motive: a claimant could pre-commit with a burner, or run a decoy bond that is cheap to defeat but lures commits, and collect forfeits. Burn removes the motive; the hunter's cost of a failed reveal is unchanged |
 | D11 | Falsification payout: `fee = floor(S*300/1e4)`, `tranche = floor(S*trancheBps/1e4)`, hunter = remainder (rounding favours hunter). All shares incl. unharvested yield. No 10% yield skim on a slash | SPEC 4.1 |
 | D12 | Tranche is **burn-only**: `trancheBps <= 1500`, credited to `0x...dEaD`. No recipient field | **V11:** SPEC 5.2 allows a victim/charity recipient. Review (ZA-1) showed a claimant-chosen recipient is a self-slash laundering channel: claimant slashes themselves via a burner, the "tranche" routes to a friendly address, so the claim signals credibility for ~3% (the sink fee). Burn is the only recipient that cannot be the claimant. Victim compensation belongs to wrapper contracts |
-| D13 | Verifier call: assembly `staticcall`, strict ABI (returndata must be exactly 32 bytes, value 0 or 1), no returndata copy beyond that, revert on any failure. Verifier `extcodehash` recorded at creation and re-checked at `commitChallenge`, `revealAndFalsify` and `resolveCommit` (a changed hash refunds the hunter). Code starting `0xef0100` (EIP-7702 delegation designator) is rejected at creation. The call is gas-capped at `VERIFIER_GAS` = 300k and requires `gasleft() >= cap*64/63 + margin` or reverts `InsufficientGas`, so a hunter can never starve a verifier into a false negative, and a verifier that reverts is by definition "not falsified". The floor is not a sufficient gas limit: it needs about 315k left at the verifier call (`300k*64/63 + 10k`) and the ledger writes after the call need more, so a verifier that uses its whole 300k cap needs about 465k in total with cold storage. **Use a 500,000 gas limit**; below what is needed the reveal dies with an empty-data out-of-gas revert and no state change | Returndata bombs; metamorphic verifier swap; EIP-7702 mutable code; gas-starvation of the verifier; SPEC 5.3 fingerprinting. Caller-dependent logic: hunters must read the verifier code and may simulate `isFalsified` with `from = registry` (and `tx.origin` a normal EOA); no single `eth_call` proves purity (`tx.origin`, timestamp, `prevrandao`, `gasleft` and balance dependent verifiers are not detectable that way) and an unvetted verifier risks the commit deposit (T3). The `from = registry` probe is RECOMMENDED for clients and was NOT implemented in `client/` when this was written (the client labels verifiers by codehash and runs `validateClaim`; see `client/README.md` for its current state) |
+| D13 | Verifier call: assembly `staticcall`, strict ABI (returndata must be exactly 32 bytes, value 0 or 1), no returndata copy beyond that, revert on any failure. Verifier `extcodehash` recorded at creation and re-checked at `commitChallenge`, `revealAndFalsify` and `resolveCommit` (a changed hash refunds the hunter). Code starting `0xef0100` (EIP-7702 delegation designator) is rejected at creation. The call is gas-capped at `VERIFIER_GAS` = 300k and requires `gasleft() >= cap*64/63 + margin` or reverts `InsufficientGas`, so a hunter can never starve a verifier into a false negative, and a verifier that reverts is by definition "not falsified". The floor is not a sufficient gas limit: it needs about 315k left at the verifier call (`300k*64/63 + 10k`) and the ledger writes after the call need more, so a verifier that uses its whole 300k cap needs about 465k to 477k in total with cold storage and short `claimParams`. **Use a 500,000 gas limit** for those (long ones need more, see T9); below what is needed the reveal dies with an empty-data out-of-gas revert and no state change | Returndata bombs; metamorphic verifier swap; EIP-7702 mutable code; gas-starvation of the verifier; SPEC 5.3 fingerprinting. Caller-dependent logic: hunters must read the verifier code and may simulate `isFalsified` with `from = registry` (and `tx.origin` a normal EOA); no single `eth_call` proves purity (`tx.origin`, timestamp, `prevrandao`, `gasleft` and balance dependent verifiers are not detectable that way) and an unvetted verifier risks the commit deposit (T3). The `from = registry` probe is RECOMMENDED for clients and was NOT implemented in `client/` when this was written (the client labels verifiers by codehash and runs `validateClaim`; see `client/README.md` for its current state) |
 | D14 | Vault view calls are gas-capped (500k) through one assembly helper that also enforces the 63/64 gas floor (revert `InsufficientGas`; a caller cannot force the tolerant path by under-supplying gas). Inside `settle` a vault failure skips the fee and never blocks `settle` (the ledger credit). Explicit `skimYield`/`harvestYield`/`topUp` revert on vault failure | A hostile vault must never be able to block settlement or brick the registry. It can still trap the *shares* behind its own share token (`withdrawShares` needs exact accounting, D22; T2, T10). Fee-dodge via a custom vault is possible regardless (T2, T8) |
 | D15 | `initiateUnbond` is irreversible; no cancel. Min 14 d, max 365 d, chosen at creation | SPEC 3.3; cancel would let a claimant probe-and-return |
 | D16 | Withdrawal holdback: `settle` requires `now > unbondReadyAt` **and** `now > holdUntil`, where `holdUntil` is the latest reveal deadline of any commit made while UNBONDING and before `unbondReadyAt`. Commits made at/after `unbondReadyAt` do not extend it | Honours "slashable until last second" while capping spam-pinning at one reveal window. **Boundary (CR-5):** reveal is valid through `committedAt + MATURITY + REVEAL_WINDOW` *inclusive*, so `settle` requires `now > unbondReadyAt` and `now > holdUntil` (strict) |
@@ -198,8 +198,9 @@ commit exists for `(msg.sender, hash)` and was made for `bondId`; `now >= commit
 `now <= committedAt + MATURITY + REVEAL_WINDOW`; verifier codehash unchanged; verifier says true (else revert).
 Effects: state FALSIFIED; ledger payouts (D11); delete commit; credit deposit refund to hunter in `ethCredits`.
 The verifier call needs `gasleft() >= 300k*64/63 + 10k` (about 315k) or reverts `InsufficientGas`. That floor is not
-enough to finish: **use a 500,000 gas limit** (a verifier that uses its whole 300k cap needs about 465k in total with
-cold storage; below that the reveal dies with an empty-data out-of-gas revert and no state change; review 2 C2).
+enough to finish: **use a 500,000 gas limit** for short `claimParams` (a verifier that uses its whole 300k cap then needs
+about 465k to 477k in total with cold storage; long ones need up to about 615k, see
+[T9](../../threat-model.md); below what is needed the reveal dies with an empty-data out-of-gas revert and no state change; review 2 C2).
 `commitChallenge` also requires the verifier's current `extcodehash` to equal the pinned one.
 
 What the commitment gives, precisely (D23): a copied commitment is useless to anyone but its hunter (i); nobody can
@@ -398,7 +399,8 @@ functions are covered by a deploy-script dry run, and sanctions screening of `FE
 
 ## 12. Owner decisions and remaining pre-mainnet gates
 
-Decisions below were confirmed by the owner (2026-12-17) so core bytecode can freeze for external audits. Items marked
+Decisions below were confirmed by the owner (items 1 to 14 on 2026-12-17, items 15 to 19 on 2026-12-24) so core
+bytecode can freeze for external audits. Items 15 to 19 change `extensions/` and the audit scope only. Items marked
 **Deferred (pre-mainnet)** are not needed for code freeze, testnet soak, or external audits, and must be completed before
 deploying with real value.
 
@@ -434,12 +436,40 @@ deploying with real value.
     OECD CARF notes are not required to block engineering or audits.
 12. **External audits & scope — DECIDED; EXECUTION OPEN (pre-mainnet):** All in-repo reviews are AI-assisted prep
     ([`docs/review-2.md`](../../review-2.md), [`docs/audit-prep.md`](../../audit-prep.md)), not independent human audits.
-    - **Audit Wave 1:** `src/` (1,212 LOC) + `extensions/PopperTrustGate.sol` (184 LOC) + `script/Deploy.s.sol` +
+    - **Audit Wave 1:** `src/` (1,203 LOC) + `extensions/PopperTrustGate.sol` (245 LOC) + `script/Deploy.s.sol` +
       `tools/verify-deployment.mjs` + `client/`.
-    - **Audit Wave 2:** `extensions/HuntPool.sol` + `extensions/HuntCommitEscrow.sol` (507 LOC) +
-      `extensions/RegistrySolvencyFalsifier.sol` (524 LOC) + `extensions/CoUnderwritingPool.sol` before promoting those
-      extensions for real value.
+    - **Audit Wave 2:** `extensions/HuntPool.sol` + `extensions/HuntCommitEscrow.sol` (518 LOC) +
+      `extensions/RegistrySolvencyFalsifier.sol` (544 LOC) + `extensions/CoUnderwritingPool.sol` (722 LOC) before
+      promoting those extensions for real value; and, since 2026-12-24 (item 19), `tools/popper-cli.mjs` (1,250 LOC),
+      `tools/popper-keeper.mjs` (698 LOC), `tools/deploy-plan.mjs` (258 LOC), `tools/lib/cli-builders.mjs` (302 LOC),
+      `tools/popper-claim.mjs` (417 LOC), `tools/popper-cert.mjs` (420 LOC), `tools/popper-tx.mjs` (271 LOC),
+      `tools/popper-pools.mjs` (1,491 LOC), `tools/solvency-witness.mjs` (851 LOC), `tools/target-probe.mjs` (839 LOC),
+      `tools/rehearse-local.mjs` (675 LOC), `script/DeployExtensions.s.sol` (87 LOC) and
+      `script/DeployTestVault.s.sol` (230 LOC), and `tools/watch-bonds.mjs` (2,406 LOC).
 13. **Q12 skim constants — DECIDED:** Keep `MAX_SKIM_ELAPSED = 90 days` and `MAX_YIELD_BPS_PER_YEAR = 10_000` (zero
     core bytecode change; matches blue-chip ERC-4626 vaults with ~90-day keeper cadence).
 14. **Research-note fidelity — UNVERIFIED (non-blocking):** Notes in `docs/research/` remain paraphrased summaries with
     explicit caveats until page-by-page verification against original PDFs before any external whitepaper release.
+15. **POOL-1 premium for dust (2026-12-24, DECIDED):** `CoUnderwritingPool.launchBond` takes `minUnderwritten` as its
+    last parameter and reverts with `InsufficientUnderwriting` below it, before any external call. `0` accepts any
+    amount. The premium stays a lump sum. What remains: a sponsor who passes `0` is exposed as before, the value is a
+    floor that cannot exclude other underwriters, and underwriters have no matching minimum for their part of the
+    premium, which anyone can dilute until the launch.
+16. **POOL-2 open-ended funding (2026-12-24, DECIDED):** `CoUnderwritingPool.MAX_FUNDING_PERIOD = 180 days`; the
+    constructor rejects a later `FUNDING_DEADLINE`. Not adopted: a cap for `HuntPool`, whose `DEADLINE` keeps no
+    practical upper bound (`tools/popper-pools.mjs` warns above 90 days). What remains: the cap does not limit the time
+    after a launch.
+17. **POOL-3 launch of an already false claim (2026-12-24, DECIDED):** underwriters can take back part or all of their
+    stake while the pool is `FUNDING` (`withdrawUnderwriting`), also after the deadline until it is canceled. The
+    sponsor's first loss and premium stay locked. Not adopted: a claim check at launch, so an already false claim can
+    still be launched. What remains: the exit helps only if it is mined before the launch, a sponsor that passes the
+    stake it targets as `minUnderwritten` loses only gas when it loses that race, and a stake is no commitment before
+    the launch.
+18. **GATE-3 minimums without a pinned vault (2026-12-24, DECIDED):** `PopperTrustGate` fails every bond with
+    `FAIL_VAULT_UNPINNED` (`1 << 16`) when `requiredVault` is zero and a minimum principal, live value or survival is
+    set. Bits 0 to 15 and the policy tuple are unchanged, and a policy without economic minimums may still leave the
+    vault open. What remains: the gate does not judge the vault a policy pins.
+19. **Audit scope of the operator tools (2026-12-24, DECIDED):** Audit Wave 2 also covers `tools/popper-cli.mjs`,
+    `tools/popper-keeper.mjs`, `tools/deploy-plan.mjs` and `tools/lib/cli-builders.mjs`, and by later decisions of the
+    same day the seven operator tools and two extension deploy scripts added on 2026-12-24, and `tools/watch-bonds.mjs`
+    (item 12 has the full list).

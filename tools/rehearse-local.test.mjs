@@ -33,11 +33,25 @@ test('CLI exits 2 on a non-loopback host before starting anything', () => {
   assert.equal(r.stdout, '');
 });
 
+/** First cell of every row of the runbook Step 7 table, however the row is spaced; the header and the separator are not rows. */
+function step7Fields(runbook) {
+  const start = runbook.indexOf('\n## Step 7');
+  assert.ok(start >= 0, 'the runbook has no Step 7');
+  const rows = runbook.slice(start + 1).split(/\n## /)[0].split('\n').filter((l) => l.trimStart().startsWith('|'));
+  assert.match(rows[1] ?? '', /^\|[\s:|-]+\|\s*$/, 'Step 7 has no table');
+  return rows.slice(2).map((l) => l.split('|')[1].replaceAll('`', '').trim());
+}
+
 test('evidence fields are the runbook Step 7 table, and the markdown is labelled', () => {
   const runbook = readFileSync(join(ROOT, 'docs', 'base-sepolia-runbook.md'), 'utf8');
-  const table = runbook.slice(runbook.indexOf('## Step 7')).split('\n').filter((l) => l.startsWith('| '));
-  const fields = table.slice(1).map((l) => l.split('|')[1].replaceAll('`', '').trim());
-  assert.deepEqual([...ROW_FIELDS], fields);
+  assert.deepEqual([...ROW_FIELDS], step7Fields(runbook));
+  assert.ok(ROW_FIELDS.some((f) => f.startsWith('Source verification')));
+  // drift is caught in both directions: a row added, dropped or renamed in the runbook alone
+  const last = '| Local pinned client';
+  for (const changed of [runbook.replace(last, `|New row|x|\n${last}`), runbook.replace(/\n\| Chain ID \|[^\n]*/, ''), runbook.replace('| Chain ID |', '| Chain id |')]) {
+    assert.notEqual(changed, runbook);
+    assert.notDeepEqual([...ROW_FIELDS], step7Fields(changed));
+  }
   const md = toMarkdown({ label: LABEL, ok: true, failure: null, rows: [{ field: 'a|b', value: 'c' }], steps: [], runbookNotes: [] });
   assert.ok(md.startsWith(`# ${LABEL}`));
   assert.ok(md.includes('| a\\|b | c |'));
@@ -45,14 +59,18 @@ test('evidence fields are the runbook Step 7 table, and the markdown is labelled
 
 const SKIP = !ready && !process.env.CI_REQUIRE_BUILD && 'needs anvil, forge, cast and `forge build`';
 
+/** What cast 1.5.1 occasionally writes to stdout after a `send --json` receipt that is fine. */
+const CAST_NOISE = 'ERROR alloy_provider::blocks: failed to fetch block number=14 err=error sending request for url (http://127.0.0.1:1/)';
+
 /** A fake HOME whose Foundry binaries log "name pid cwd" and then run the real ones (or `fail` instead). */
-function shimHome(work, fail = []) {
+function shimHome(work, fail = [], noisy = false) {
   const home = join(work, 'home');
   const log = join(work, 'calls.log');
   mkdirSync(join(home, '.foundry', 'bin'), { recursive: true });
   for (const name of ['anvil', 'forge', 'cast']) {
     const real = PATH.split(delimiter).map((d) => join(d, name)).find((p) => existsSync(p));
-    const run = fail.includes(name) ? 'exit 1' : `HOME='${homedir()}' exec '${real}' "$@"`;
+    let run = fail.includes(name) ? 'exit 1' : `HOME='${homedir()}' exec '${real}' "$@"`;
+    if (noisy && name === 'cast') run = `HOME='${homedir()}' '${real}' "$@"\nrc=$?\n[ "$1" = send ] && echo '${CAST_NOISE}'\nexit $rc`;
     writeFileSync(join(home, '.foundry', 'bin', name), `#!/bin/sh\necho "${name} $$ $PWD" >> '${log}'\n${run}\n`);
     chmodSync(join(home, '.foundry', 'bin', name), 0o755);
   }
@@ -143,7 +161,7 @@ test('end to end on a throwaway anvil', { skip: SKIP }, () => {
     const records = () => (existsSync(join(ROOT, 'broadcast')) ? readdirSync(join(ROOT, 'broadcast'), { recursive: true }).sort() : []);
     const before = records();
     const out = join(work, 'evidence');
-    const shim = shimHome(work);
+    const shim = shimHome(work, [], true); // every `cast send` also prints the stray log line
     // Hostile caller environment: none of it may reach the child tools.
     const env = { ...process.env, PATH, HOME: shim.home, TMPDIR: work, DEPLOY_SALT: 'junk', EXPECTED_CHAIN_ID: '1', FEE_SINK: 'junk', ETH_RPC_URL: 'https://rpc.example.org' };
     const r = spawnSync(process.execPath, [TOOL, '--out', out, '--json'], { encoding: 'utf8', env, timeout: 600_000, maxBuffer: 1 << 24 });
@@ -162,11 +180,74 @@ test('end to end on a throwaway anvil', { skip: SKIP }, () => {
     assert.match(value('Dry-run Bond #2 revealAndFalsify'), /\/ 500,000$/);
     assert.match(value('Local pinned client'), /ACTIVE, FALSIFIED, WITHDRAWN/);
     assert.match(value('OP Stack'), /^NOT PERFORMED/);
+    // a local chain has nothing to verify sources against: recorded as such, never as a pass
+    assert.match(value('Source verification'), /^NOT APPLICABLE/);
+    assert.doesNotMatch(value('Source verification'), /pass|success|\bok\b/i);
+    assert.match(value('tools/watch-bonds.mjs'), /follow mode.*UNBONDING_SOON.*bond #3/i);
+    // the order of the runbook: both test vaults first, the extension verifier in Step 5a, the watcher before the Bond #3 it must see
+    const at = (re) => evidence.steps.findIndex((s) => re.test(s));
+    const order = [at(/^Test vaults/), at(/^Step 2/), at(/^Step 3/), at(/^Step 5a.*DeployExtensions/), at(/watcher started/), at(/Bonds #2 and #3/), at(/^Step 6a/)];
+    assert.ok(order.every((n, i) => n >= 0 && (i === 0 || n > order[i - 1])), evidence.steps.join('\n'));
     assert.deepEqual(JSON.parse(readFileSync(join(out, 'rehearsal.json'), 'utf8')), evidence);
     assert.ok(readFileSync(join(out, 'rehearsal.md'), 'utf8').includes(LABEL));
     assert.deepEqual(readdirSync(work).sort(), ['calls.log', 'evidence', 'home'], 'temporary project and client copy are removed');
     assert.deepEqual(records(), before, 'no broadcast record lands in the checkout');
   } finally {
     rmSync(work, { recursive: true, force: true });
+  }
+});
+
+/** The bash block of the runbook that holds `needle`. */
+function block(needle) {
+  const runbook = readFileSync(join(ROOT, 'docs', 'base-sepolia-runbook.md'), 'utf8');
+  const found = [...runbook.matchAll(/^```bash\n([\s\S]*?)^```$/gm)].map((m) => m[1]).filter((b) => b.includes(needle));
+  assert.equal(found.length, 1, needle);
+  return found[0];
+}
+
+/** Pastes a runbook block into one bash shell whose programs are stubbed by `stubs`, then runs `after` in the same shell. */
+function paste(script, stubs, env = {}, after = 'echo SHELL_ALIVE') {
+  const work = mkdtempSync(join(tmpdir(), 'popper-rehearse-test-'));
+  try {
+    return spawnSync('bash', ['--norc', '--noprofile'], { input: `${stubs}\n${script}\n${after}\n`, cwd: work, encoding: 'utf8',
+      env: { PATH: process.env.PATH, TMPDIR: work, ...env }, timeout: 20_000 }).stdout;
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
+test('runbook Step 5a reports the verifier codehash itself and sends nothing in the same block', () => {
+  const script = block('cast codehash "${SOLVENCY_VERIFIER');
+  assert.doesNotMatch(script, /cast send|forge verify-contract/);
+  // jq stands for both lookups: the deployed address and the hash client/tiers.json pins
+  const stubs = 'jq() { case "$*" in *registrySolvency*) printf %s "$PINNED";; *) echo 0xV;; esac; }\ncast() { printf %s "$DEPLOYED"; }';
+  const run = (PINNED, DEPLOYED) => paste(script, stubs, { PINNED, DEPLOYED, RPC_URL: 'a', RPC_URL_2: 'b' });
+  assert.deepEqual(run('0x1', '0x1').match(/codehash ok/g)?.length, 2);
+  const wrong = run('0x1', '0x2');
+  assert.equal(wrong.match(/CODEHASH MISMATCH.*STOP/g)?.length, 2);
+  assert.doesNotMatch(wrong, /codehash ok/);
+  // two failed lookups must not compare equal
+  for (const [pinned, deployed] of [['', ''], ['', '0x1'], ['0x1', '']]) assert.doesNotMatch(run(pinned, deployed), /codehash ok/);
+});
+
+test('runbook Steps 1 and 3 stop at a failed check without closing the shell', () => {
+  const step1 = block('forge clean');
+  const src = /test "\$\(git rev-parse HEAD:src\)" = ([0-9a-f]{40})/.exec(step1)[1];
+  const stubs1 = `git() { case "$*" in "rev-parse HEAD:src") echo ${src};; rev-parse*) echo head;; esac; }\n`
+    + 'forge() { [ "$1" != "$FAIL" ]; }\nnpm() { :; }\nnode() { echo NODE_RAN; }\njq() { :; }\nsha256sum() { :; }';
+  assert.match(paste(step1, stubs1, { FAIL: 'none' }), /STEP 1 OK\nSHELL_ALIVE/);
+  const failed1 = paste(step1, stubs1, { FAIL: 'clean' });
+  assert.match(failed1, /STEP 1 FAILED, stop\nSHELL_ALIVE/);
+  assert.doesNotMatch(failed1, /NODE_RAN|STEP 1 OK/);
+
+  const step3 = block('verify-deployment.mjs');
+  const stubs3 = 'git() { echo head; }\nnode() { return "$NODE_RC"; }\njq() { return "$JQ_RC"; }';
+  const after = 'ls "$EVIDENCE"; echo SHELL_ALIVE';
+  // the block runs under `set -u`, so every variable it reads must exist
+  const vars = Object.fromEntries([...step3.matchAll(/\$\{?([A-Z][A-Z0-9_]+)/g)].map((m) => m[1]).filter((n) => n !== 'EVIDENCE').map((n) => [n, 'x']));
+  assert.match(paste(step3, stubs3, { ...vars, NODE_RC: '0', JQ_RC: '0' }, after), /STRICT VERIFICATION OK\nSHA256SUMS\ncommit.txt\ndeployment.json\nSHELL_ALIVE/);
+  for (const [NODE_RC, JQ_RC] of [['1', '0'], ['0', '1']]) {
+    const out = paste(step3, stubs3, { ...vars, NODE_RC, JQ_RC }, after);
+    assert.match(out, /^Private evidence directory \S+\nSTRICT VERIFICATION FAILED, stop\ncommit.txt\nreport.partial\nSHELL_ALIVE/);
   }
 });

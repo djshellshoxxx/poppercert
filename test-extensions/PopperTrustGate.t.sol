@@ -265,9 +265,13 @@ contract PopperTrustGateTest is Test {
         _assertEvalAndEnforce(999, p, gate.FAIL_NOT_OPEN() | gate.FAIL_NOT_ACTIVE());
 
         // Non-existent bond with live check enabled reports FAIL_LIVE_UNAVAILABLE as well.
+        // The new rule wants a pinned vault for it, and a missing bond has no vault.
         p.requireActive = false;
         p.minLiveSlashableAssets = 1;
-        _assertEvalAndEnforce(999, p, gate.FAIL_NOT_OPEN() | gate.FAIL_LIVE_UNAVAILABLE());
+        p.requiredVault = address(vault);
+        _assertEvalAndEnforce(
+            999, p, gate.FAIL_NOT_OPEN() | gate.FAIL_LIVE_UNAVAILABLE() | gate.FAIL_VAULT_MISMATCH()
+        );
     }
 
     /// @dev Regression (M-2): `NONE` bonds must set `FAIL_VERIFIER_CHANGED` when `requireVerifierIntact` is true
@@ -303,6 +307,7 @@ contract PopperTrustGateTest is Test {
         // Shares are 0 after falsification, so requiring live assets also sets FAIL_LIVE_LOW.
         p.requireActive = false;
         p.minLiveSlashableAssets = 1;
+        p.requiredVault = address(vault);
         _assertEvalAndEnforce(id, p, gate.FAIL_NOT_OPEN() | gate.FAIL_LIVE_LOW());
     }
 
@@ -374,6 +379,7 @@ contract PopperTrustGateTest is Test {
         uint256 nominal = reg.getBond(id).principalAssets;
 
         PopperTrustGateLib.Policy memory p = _permissivePolicy();
+        p.requiredVault = address(vault);
         p.minPrincipalAssets = nominal;
         _assertEvalAndEnforce(id, p, 0);
 
@@ -394,6 +400,7 @@ contract PopperTrustGateTest is Test {
         (, uint256 live0) = reg.slashableAssets(id);
 
         PopperTrustGateLib.Policy memory p = _permissivePolicy();
+        p.requiredVault = address(vault);
         p.minPrincipalAssets = reg.getBond(id).principalAssets;
         p.minLiveSlashableAssets = live0;
         _assertEvalAndEnforce(id, p, 0);
@@ -422,6 +429,7 @@ contract PopperTrustGateTest is Test {
             _createBond(IERC4626(address(advVault)), IFalsifier(address(verifier)), 14 days, 0, PRINCIPAL);
 
         PopperTrustGateLib.Policy memory p = _permissivePolicy();
+        p.requiredVault = address(advVault);
         p.minLiveSlashableAssets = 1;
         _assertEvalAndEnforce(id, p, 0);
 
@@ -441,6 +449,7 @@ contract PopperTrustGateTest is Test {
         uint256 nominal = reg.getBond(id).principalAssets;
 
         PopperTrustGateLib.Policy memory p = _permissivePolicy();
+        p.requiredVault = address(vault);
         p.minSurvivalCapitalSeconds = 1;
         _assertEvalAndEnforce(id, p, gate.FAIL_SCD_LOW());
 
@@ -524,6 +533,58 @@ contract PopperTrustGateTest is Test {
         assertEq(gate.FAIL_COMMIT_DEPOSIT_HIGH(), PopperTrustGateLib.FAIL_COMMIT_DEPOSIT_HIGH);
     }
 
+    function test_vaultUnpinnedConstant_appendedAfterExistingBits() public view {
+        assertEq(gate.FAIL_VAULT_UNPINNED(), 1 << 16);
+        assertEq(gate.FAIL_VAULT_UNPINNED(), PopperTrustGateLib.FAIL_VAULT_UNPINNED);
+    }
+
+    /// @dev GATE-3: each economic minimum alone, set to a value the bond meets, fails without a pinned vault and passes
+    ///      with it. `evaluate` and `enforce` of the gate and of the library agree.
+    function test_bit_vaultUnpinned_eachMinimumAlone() public {
+        uint256 id = _defaultBond();
+        skip(1 days);
+        for (uint256 i; i < 3; ++i) {
+            PopperTrustGateLib.Policy memory p = _permissivePolicy();
+            if (i == 0) p.minPrincipalAssets = 1;
+            if (i == 1) p.minLiveSlashableAssets = 1;
+            if (i == 2) p.minSurvivalCapitalSeconds = 1;
+            _assertEvalAndEnforce(id, p, gate.FAIL_VAULT_UNPINNED());
+            p.requiredVault = address(vault);
+            _assertEvalAndEnforce(id, p, 0);
+            p.requiredVault = address(otherVault); // pinned, but to another vault: only the mismatch bit
+            _assertEvalAndEnforce(id, p, gate.FAIL_VAULT_MISMATCH());
+        }
+    }
+
+    /// @dev The other checks still run and add their own bits.
+    function test_bit_vaultUnpinned_combinesWithTheMinimumItself() public {
+        uint256 id = _defaultBond();
+        PopperTrustGateLib.Policy memory p = _permissivePolicy();
+        p.minPrincipalAssets = PRINCIPAL + 1;
+        p.minLiveSlashableAssets = PRINCIPAL + 1;
+        p.minSurvivalCapitalSeconds = 1; // same block: nothing accrued
+        _assertEvalAndEnforce(
+            id,
+            p,
+            gate.FAIL_VAULT_UNPINNED() | gate.FAIL_PRINCIPAL_LOW() | gate.FAIL_LIVE_LOW()
+                | gate.FAIL_SCD_LOW()
+        );
+    }
+
+    /// @dev Only the three economic minimums need a vault: a policy without them passes unpinned, whatever else it sets.
+    function test_vaultUnpinned_policyWithoutEconomicMinimumsStillPasses() public {
+        uint256 id = _defaultBond();
+        IPopperRegistry.Bond memory b = reg.getBond(id);
+        _assertEvalAndEnforce(id, _permissivePolicy(), 0);
+        PopperTrustGateLib.Policy memory p = _strictPolicy(0, 0, 0);
+        p.requiredVault = address(0);
+        p.expectedClaimHash = keccak256(b.claimParams);
+        p.expectedSpecHash = b.specHash;
+        p.requiredClaimant = b.claimant;
+        p.maxCommitDepositWei = b.commitDepositWei;
+        _assertEvalAndEnforce(id, p, 0);
+    }
+
     /// @dev Another party's bond on the same vault, verifier and terms, but with its own claim, spec and deposit.
     function _junkBond() internal returns (uint256 id) {
         usd.mint(hunter, PRINCIPAL);
@@ -597,9 +658,9 @@ contract PopperTrustGateTest is Test {
                     DOCUMENTED LIMITS (README, NATSPEC)
     //////////////////////////////////////////////////////////////*/
 
-    /// @dev GATE-3: with `requiredVault == address(0)` every economic minimum is free to satisfy, because the claimant
-    ///      can bond a token and vault it made itself. Pinning the vault is what gives the minimums a meaning.
-    function test_limit_anyVault_economicMinimumsProveNothing() public {
+    /// @dev GATE-3: every economic minimum is free to satisfy with a token and vault the claimant made itself. Without a
+    ///      pinned vault the gate refuses the policy itself; with one it refuses the bond.
+    function test_bit_vaultUnpinned_refusesMinimumsMetByWorthlessVault() public {
         MockERC20 worthless = new MockERC20("Worthless", "WTH", 6);
         MockVault ownVault = new MockVault(worthless, 3);
         uint256 amount = 1e30;
@@ -626,7 +687,7 @@ contract PopperTrustGateTest is Test {
         PopperTrustGateLib.Policy memory p =
             _strictPolicy(100_000_000 * ONE, 100_000_000 * ONE, 5_000_000 * ONE * 1 days);
         p.requiredVault = address(0);
-        _assertEvalAndEnforce(id, p, 0);
+        _assertEvalAndEnforce(id, p, gate.FAIL_VAULT_UNPINNED());
         p.requiredVault = address(vault);
         _assertEvalAndEnforce(id, p, gate.FAIL_VAULT_MISMATCH());
     }
@@ -814,6 +875,10 @@ contract PopperTrustGateTest is Test {
         if (p.requiredVault != address(0) && address(b.vault) != p.requiredVault) {
             expected |= gate.FAIL_VAULT_MISMATCH();
         }
+        if (
+            p.requiredVault == address(0)
+                && p.minPrincipalAssets + p.minLiveSlashableAssets + p.minSurvivalCapitalSeconds != 0
+        ) expected |= gate.FAIL_VAULT_UNPINNED();
         if (p.expectedVerifierCodehash != bytes32(0) && b.verifierCodehash != p.expectedVerifierCodehash) {
             expected |= gate.FAIL_VERIFIER_CODEHASH();
         }

@@ -20,7 +20,7 @@ const HUNT_FUNCTIONS = [
   'poolRegistryShares', 'pledges', 'predictCommitter', 'commitHashFor', 'escrowOf', 'getPoolCommit', 'ethCreditOf', 'canRefund',
 ];
 const POOL_FUNCTIONS = [
-  'fundSponsor', 'underwrite', 'cancelFunding', 'launchBond', 'initiateUnbond', 'finalize', 'claimUnderwriter', 'claimSponsor',
+  'fundSponsor', 'underwrite', 'withdrawUnderwriting', 'cancelFunding', 'launchBond', 'initiateUnbond', 'finalize', 'claimUnderwriter', 'claimSponsor',
   'REGISTRY', 'VAULT', 'ASSET', 'SPONSOR', 'VERIFIER', 'CLAIM_PARAMS_HASH', 'SPEC_HASH', 'MIN_FIRST_LOSS', 'MAX_UNDERWRITER_ASSETS', 'MIN_PREMIUM',
   'FUNDING_DEADLINE', 'TERM_SECONDS', 'TRANCHE_BPS', 'UNBONDING_PERIOD', 'COMMIT_DEPOSIT_WEI', 'state', 'bondId', 'launchedAt', 'initialBondShares',
   'sponsorFirstLoss', 'premiumAssets', 'totalUnderwritten', 'underwriterSharePool', 'sponsorSharePayout', 'sponsorClaimed', 'underwrites', 'claimed',

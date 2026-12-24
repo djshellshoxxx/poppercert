@@ -9,25 +9,30 @@ import {
 import { toChecksumAddress, shortAddress, isAddress, parseAddress } from './address.js';
 import { REGISTRY_ABI } from './registry-abi.js';
 import { assessBond, severityOf, drawdownLevel } from './assess.js';
-import { effectiveRisk, effectiveClaimMeta, CLAIM_CLASS_LABELS } from './tiers.js';
+import { effectiveRisk, effectiveClaimMeta, claimKindForCodehash, CLAIM_CLASS_LABELS, EMPTY_TIERS } from './tiers.js';
 import { STATE, stateName, BPS, DEFAULT_SLASH_FEE_BPS, DEFAULT_YIELD_FEE_BPS, computeHunterPayout, unbondingTierNote } from './metrics.js';
 import { describeFailure } from './registry.js';
-import { SourceDisagreement } from './sources.js';
 import {
-  commitHashLocal, proofDigestOf, parseHuntInput, crossCheckVector, COMMIT_DOMAIN_HASH, buildCommitBackup,
+  commitHashLocal, proofDigestOf, parseHuntInput, crossCheckVector, COMMIT_DOMAIN_HASH, buildCommitBackup, commitProblem,
 } from './commit.js';
-import { REVEAL_GAS } from './commit-lookup.js';
-import { renderCommitLookup } from './views-commit.js';
+import { REVEAL_GAS, BLOCK_SKEW_WARN_SECONDS, buildRevealCommand } from './commit-lookup.js';
+import { checkProofLocally, rawProofMistakes } from './proof-check.js';
+import { buildUnsignedTx } from './tx-export.js';
+import {
+  renderCommitLookup, resultArea, exportDetails, atNewestBlock, blockText, blockAge, isDisagreement, OtherChain,
+} from './views-commit.js';
 import { renderClaimBuilder } from './views-claim-builder.js';
-import { bytesToHex, isHex } from './bytes.js';
+import { bytesToHex, hexToBytes, isHex, isHexN } from './bytes.js';
+import { keccak256Hex } from './keccak.js';
 import { amountText, capitalDaysText, tierName } from './display.js';
-import { claimCaveat } from './claims.js';
+import { claimCaveat, foreignRegistryWarning } from './claims.js';
+import { exportCommand } from './views-cert.js';
 import { appendTimeline } from './views-timeline.js';
 import { appendActions } from './views-actions.js';
 import { STATE_FILTERS, FLAG_FILTERS, LIST_SORTS, filterAndSortViews } from './list-controls.js';
 import {
   buildBondActionCommands, validateCreateBondInput, buildCreateBondCommands, buildPullWithdrawCommands,
-  GAS_CREATE_OR_VAULT,
+  GAS_CREATE_OR_VAULT, MAX_SHELL_PROOF_BYTES, revealGasLimit, sendFlags,
 } from './claimant.js';
 
 export const PAGE_SIZE = 10;
@@ -50,7 +55,8 @@ const LIST_FLAG_CHIPS = [
   ['CLAIM_INVALID', 'CLAIM INVALID'],
   ['CLAIM_TARGET_CHANGED', 'CLAIM TARGET CHANGED'],
   ['CLAIM_UNVALIDATED', 'CLAIM UNVALIDATED'],
-  ['CLAIM_UNDECODED', 'CLAIM NOT DECODED'],
+  ['CLAIM_UNDECODED', 'CLAIM NOT DECODED OR REFUSED'],
+  ['CLAIM_OTHER_REGISTRY', 'OTHER REGISTRY'],
   ['TOKEN_METADATA', 'TOKEN META'],
   ['PARTIAL_CROSS_CHECK', 'NOT CROSS-CHECKED'],
 ];
@@ -149,7 +155,7 @@ export function decorate(ctx, views) {
   const opts = forced ? { forcedInclusionSeconds: forced } : {};
   for (const v of views) {
     if (!v.bond || v.bond.state === STATE.NONE) continue;
-    v.assess = assessBond(ctx.tiers, ctx.info.chainId, v, opts);
+    v.assess = assessBond(ctx.tiers, ctx.info.chainId, v, { ...opts, registry: ctx.settings.registry });
   }
   return views;
 }
@@ -359,11 +365,11 @@ function verifierSection(ctx, view) {
     add('Public data needed', 'No (self-contained on-chain claimParams)');
   }
   sec.append(el('dl', { class: 'summary' }, rows));
-  if (view.claim) sec.append(claimBlock(view.claim));
+  if (view.claim) sec.append(claimBlock(view.claim, ctx.settings.registry));
   return sec;
 }
 
-function claimBlock(claim) {
+function claimBlock(claim, registry) {
   const out = el('div', { class: 'claim' });
   out.append(el('h4', { text: 'Claim parameters (decoded by this client for display; the verifier is the authority)' }));
   const v = claim.validated;
@@ -372,15 +378,19 @@ function claimBlock(claim) {
     v === true ? chip('VALID', 'ok') : v === false ? flagChip('CLAIM_INVALID', 'REJECTED') : flagChip('CLAIM_UNVALIDATED', 'UNKNOWN'),
     claim.validateError ? ' ' + claim.validateError : '',
   ));
-  if (claim.decoded && claim.decoded.ok) {
-    out.append(el('table', { class: 'fields' }, el('caption', { text: 'Decoded claim (' + claim.kind + ')' }), el('tbody', {}, claim.decoded.rows.map(([k, val]) => el('tr', {}, el('th', { scope: 'row', text: k }), el('td', { class: 'mono wrap', text: val }))))));
+  const decoded = claim.decoded;
+  if (decoded && decoded.rows) {
+    if (!decoded.ok) out.append(el('p', {}, flagChip('CLAIM_INVALID', 'REFUSED CLAIM'), ' ' + decoded.error));
+    // the full warning is the CLAIM_OTHER_REGISTRY banner at the top of the page (assess.js)
+    if (foreignRegistryWarning(decoded, registry)) out.append(el('p', {}, flagChip('CLAIM_OTHER_REGISTRY', 'OTHER REGISTRY'), ' This claim names registry ' + decoded.registry + ': see the warning at the top of the page.'));
+    out.append(el('table', { class: 'fields' }, el('caption', { text: 'Decoded claim (' + claim.kind + ')' }), el('tbody', {}, decoded.rows.map(([k, val]) => el('tr', {}, el('th', { scope: 'row', text: k }), el('td', { class: 'mono wrap', text: val }))))));
     const caveat = claimCaveat(claim.kind);
     if (caveat) out.append(el('p', { class: 'muted', text: caveat }));
     if (claim.targetCodeMatches !== null && claim.targetCodeMatches !== undefined) {
       out.append(el('p', {}, el('strong', { text: 'Target code today: ' }), claim.targetCodeMatches ? chip('MATCHES the pinned codehash', 'ok') : flagChip('CLAIM_TARGET_CHANGED', 'DIFFERS from the pinned codehash')));
     }
   } else {
-    out.append(el('p', {}, flagChip('CLAIM_UNDECODED', 'NOT DECODED'), ' ' + (claim.decoded ? claim.decoded.error : 'no decoder')));
+    out.append(el('p', {}, flagChip('CLAIM_UNDECODED', 'NOT DECODED'), ' ' + (decoded ? decoded.error : 'no decoder')));
   }
   return out;
 }
@@ -477,6 +487,7 @@ export function renderDetail(ctx, view) {
     el('div', { class: 'table-wrap', tabindex: '0', role: 'region', 'aria-label': 'Bond fields' }, el('table', { class: 'fields' }, el('caption', { text: 'Bond struct' }), el('tbody', {}, rows))),
   );
   if (view.errors.length) root.append(el('p', { class: 'muted', text: 'Partial read errors: ' + view.errors.join('; ') }));
+  root.append(renderCertificateExport(ctx, view.id));
   root.append(renderClaimantActions(ctx, view));
   root.append(renderBadgeEmbed(ctx, view.id));
   root.append(renderHunt(ctx, { bondId: view.id, deposit: b.commitDepositWei, verifier: b.verifier, claimParams: b.claimParams, view }));
@@ -588,7 +599,7 @@ function renderBadgeEmbed(ctx, bondId) {
 
 /* ------------------------------------------------------------------ hunt */
 
-// REVEAL_GAS (500,000) is defined once in commit-lookup.js; the panel text and every printed reveal command use it.
+// REVEAL_GAS (500,000) is the smallest reveal limit; the printed one is claimant.js revealGasLimit for the bond's claim and the proof.
 export { REVEAL_GAS };
 const withCommas = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 
@@ -601,6 +612,41 @@ export const HUNT_PROTECTION_TEXT = Object.freeze({
   local: 'Privacy of this page: the digest and the commit hash are computed locally in this page. Your proof and your salt are never sent to an RPC or anywhere else, not even by the cross-check (it uses a throwaway test vector, see below). The proof first becomes public when you send the reveal transaction in step 2.',
 });
 
+/**
+ * keccak256 of every 32-byte secret this page has handled -> its name. The commit lookup sends the hash typed there to the RPC, so it asks
+ * here first (design D23). Only hashes are kept, and they outlive the form, which is rebuilt on every refresh.
+ */
+const secretHashes = new Map();
+const rememberSecret = (value, name) => {
+  if (isHexN(value, 32)) secretHashes.set(keccak256Hex(hexToBytes(value)), name);
+};
+
+const RAW_PROOF_WARNING = Object.freeze({
+  HEX_TEXT: 'The proof looks like 0x hex, and the format is set to UTF-8 text: the digest would cover the characters "0x...", not the bytes they stand for. A commit made with the wrong choice cannot be revealed and loses its deposit.',
+  LINE_BREAK: 'The proof ends in a line break, which is part of the committed bytes. Delete it unless the verifier expects it.',
+});
+
+/** The registry holds nothing under this id at the block that was read. */
+const isMissing = (view) => !!(view && view.bond && view.bond.state === STATE.NONE);
+
+/** Step 1 and step 2 for a computed commitment. The reveal reads the proof and the salt from the backup file: neither is printed here. */
+function huntCommands(ctx, { bondId, commitHash, proof, deposit, claimParams }) {
+  const { registry, chainId } = ctx.settings;
+  const reg = toChecksumAddress(registry);
+  const gasLimit = revealGasLimit({ proof, claimParams });
+  const known = deposit !== null && deposit > 0n;
+  return [
+    el('p', { class: 'muted', text: 'Step 1 - commit (with your own wallet or cast; this page never sends transactions). '
+      + (known ? 'The value is in wei: exactly the commitDepositWei of the bond.' : 'Replace <commitDepositWei> by exactly the commitDepositWei of the bond, in wei.')
+      + ' Download the backup above first: without the proof and the salt the commit cannot be revealed.' }),
+    el('pre', { class: 'mono', text: 'cast send ' + reg + ' "commitChallenge(uint256,bytes32)" ' + bondId + ' ' + commitHash + ' --value ' + (known ? deposit : '<commitDepositWei>') + sendFlags(chainId) }),
+    known ? exportDetails('Unsigned commit transaction', () => buildUnsignedTx({ action: 'commitChallenge', chainId, registry: reg, params: { bondId, commitHash, depositWei: deposit } })) : null,
+    el('p', { class: 'muted', text: 'Step 2 - wait at least ' + (ctx.info.commitMaturity !== null ? formatDuration(ctx.info.commitMaturity) : 'the commit maturity') + ', then reveal promptly and within ' + (ctx.info.revealWindow !== null ? formatDuration(ctx.info.revealWindow) : 'the reveal window') + ', through a private relay or private mempool where one is available (the reveal publishes the proof). Set the gas limit explicitly to ' + withCommas(gasLimit) + ': the registry needs about 315,000 gas left at the verifier call, and a verifier that uses its whole 300,000 gas cap needs about 465,000 in total for a short claim and proof (more for longer ones), so an automatic estimate can fall short and the reveal then fails with no state change. The command reads the proof and the salt from your backup file with jq, so neither ends up in your shell history:' }),
+    el('pre', { class: 'mono', text: buildRevealCommand({ registry, bondId, gasLimit, chainId }) }),
+    el('p', { class: 'muted', text: 'Replace <keystore> with the name of your foundry keystore (cast wallet import), the placeholder RPC URL with your own endpoint and the path with your backup file. The unsigned reveal transaction is offered by the commit check below once your commit has matured.' }),
+  ];
+}
+
 /** "How to hunt" panel: computes the commit hash locally and cross-checks it with the registry. Read-only. */
 export function renderHunt(ctx, preset = {}) {
   const f = {
@@ -610,76 +656,153 @@ export function renderHunt(ctx, preset = {}) {
     fmt: el('select', { id: 'h-fmt' }, el('option', { value: 'utf8', text: 'proof is UTF-8 text' }), el('option', { value: 'hex', text: 'proof is 0x hex bytes' })),
     salt: el('input', { id: 'h-salt', type: 'text', autocomplete: 'off', spellcheck: 'false', placeholder: '0x + 64 hex chars (keep secret)' }),
   };
-  const out = el('div', { id: 'h-out', role: 'status', 'aria-live': 'polite' });
+  const area = resultArea('h-out');
+  const edited = () => area.stale('The inputs changed: compute again.');
   const reg = toChecksumAddress(ctx.settings.registry);
-  const isDisagreement = (e) => e instanceof SourceDisagreement || !!(e && e.name === 'SourceDisagreement');
+  const alertBanner = (level, ...children) => el('div', { class: 'banner banner-' + level, role: 'alert' }, ...children);
+  const samePreset = (bondId) => preset.bondId !== undefined && preset.bondId !== null && String(preset.bondId) === String(bondId);
+  let textProof = null; // the 0x text the user confirmed to be a proof made of these characters
+  let commitment = null; // the last computed commitment, for the lookup below; never sent
+
+  /**
+   * The bond this commitment is for, and where it was read: the loaded page's view, else one read of the bond by its id. Both are as of the
+   * block the page connected at, so a bond that is missing there is looked up once more at the newest block before anyone is told that it
+   * does not exist. view null: could not be read; newestFailed: why the newest block could not be read.
+   */
+  const bondFor = async (bondId) => {
+    const pinned = (view) => ({ view, info: ctx.info, agreement: null, newestFailed: null });
+    const read = (reader) => reader.loadBonds([bondId]).then((views) => views[0] || null);
+    const canRead = !!ctx.reader && typeof ctx.reader.loadBonds === 'function';
+    const v = samePreset(bondId) ? preset.view : null;
+    const partial = v && Array.isArray(v.unchecked) && v.unchecked.some((k) => k === 'bond' || k === 'verifierCode');
+    let found = pinned(v && v.bond && v.verifierCode && !partial ? v : null);
+    try {
+      if (!found.view && canRead) found = pinned(await read(ctx.reader));
+      if (!canRead || !isMissing(found.view)) return found;
+      return await atNewestBlock(ctx, async ({ reader, info, agreement }) => ({ view: await read(reader), info, agreement, newestFailed: null }));
+    } catch (e) {
+      if (isDisagreement(e) || e instanceof OtherChain) throw e;
+      return { ...found, newestFailed: describeFailure(e) };
+    }
+  };
+
+  /** Ask the registry for the hash of a throwaway vector. Returns {node, blocked}. */
+  const crossCheckWithRegistry = async (p) => {
+    // The registry is asked about a THROWAWAY vector (random salt, random proof; same chain, registry, bond and hunter):
+    // the real salt and digest would let whoever reads the RPC log pre-commit under its own address and race the reveal.
+    const t = crossCheckVector();
+    const tDigest = proofDigestOf(t.proof, t.salt);
+    const tLocal = commitHashLocal({ chainId: ctx.settings.chainId, registry: ctx.settings.registry, bondId: p.bondId, hunter: p.hunter, proofDigest: tDigest, salt: t.salt });
+    try {
+      const onChain = await ctx.reader.commitHashOnChain(p.bondId, p.hunter, tDigest, t.salt);
+      return onChain === tLocal
+        ? { blocked: false, node: el('div', {}, chip('MATCH', 'ok'), ' registry.commitHashOf returned the same hash as this page for a throwaway test vector (random salt and random proof, same chain, registry, bond and hunter), so the formula, registry address and chain id agree. Your real proof, salt and digest were not sent to the RPC.') }
+        : { blocked: true, node: el('div', {}, chip('MISMATCH', 'red'), ' the registry returned ' + onChain + ' for a throwaway test vector where this page computed ' + tLocal + '. Do NOT commit; the RPC, registry address or chain id is wrong.') };
+    } catch (e) {
+      if (isDisagreement(e)) throw e;
+      return { blocked: false, node: el('div', {}, chip('CHECK FAILED', 'amber'), ' ' + describeFailure(e)) };
+    }
+  };
+
+  /** CJ-4: 0x hex typed as text. Nothing is computed until the user says which bytes are meant. */
+  const askFormat = (crossCheck) => {
+    const choose = (pick) => () => {
+      pick();
+      if (typeof area.node.focus === 'function') area.node.focus(); // the pressed button is about to disappear
+      return compute(crossCheck);
+    };
+    area.show(alertBanner('amber', RAW_PROOF_WARNING.HEX_TEXT + ' Which one is the proof?'),
+      el('div', { class: 'actions' },
+        el('button', { type: 'button', text: 'Use it as 0x hex bytes', on: { click: choose(() => { f.fmt.value = 'hex'; }) } }),
+        el('button', { type: 'button', text: 'Keep it as text', on: { click: choose(() => { textProof = f.proof.value; }) } })));
+  };
 
   const compute = async (crossCheck) => {
-    out.replaceChildren();
-    const parsed = parseHuntInput({ bond: f.bond.value, hunter: f.hunter.value, salt: f.salt.value, proof: f.proof.value, fmt: f.fmt.value });
-    if (!parsed.ok) {
-      out.append(el('div', { class: 'banner banner-amber', role: 'alert', text: parsed.error }));
-      return;
-    }
+    const current = area.begin();
+    const typed = { bond: f.bond.value, hunter: f.hunter.value, salt: f.salt.value, proof: f.proof.value, fmt: f.fmt.value };
+    const parsed = parseHuntInput(typed);
+    if (!parsed.ok) return area.show(alertBanner('amber', parsed.error));
     const p = parsed.value;
     try {
-      // Everything up to here is local: the digest needs the proof, so it is computed in this page and the proof goes nowhere.
+      area.show(el('p', { class: 'muted', text: 'Computing...' }));
+      const { view, info, agreement, newestFailed } = await bondFor(p.bondId);
+      if (!current()) return undefined;
+      const bond = view && view.bond && !isMissing(view) ? view.bond : null;
+      const claimParams = bond ? bond.claimParams : samePreset(p.bondId) && isHex(preset.claimParams) ? preset.claimParams : null;
+      const deposit = bond ? bond.commitDepositWei : samePreset(p.bondId) && preset.deposit !== undefined ? preset.deposit : null;
+      const verdict = bond
+        ? checkProofLocally({ kind: claimKindForCodehash(ctx.tiers || EMPTY_TIERS, bond.verifierCodehash), claimParams, proof: p.proof })
+        : { status: 'unknown', reason: 'the claim of the bond could not be read' };
+      const mistakes = typed.fmt === 'hex' || verdict.status === 'ok' ? [] : rawProofMistakes(p.proof).map((m) => m.code);
+      if (mistakes.includes('HEX_TEXT') && textProof !== typed.proof) return askFormat(crossCheck);
+      if (p.proof.length > MAX_SHELL_PROOF_BYTES) {
+        return area.show(alertBanner('amber', `The proof is ${withCommas(p.proof.length)} bytes long. The reveal command can carry at most ${withCommas(MAX_SHELL_PROOF_BYTES)} bytes, and a commit that cannot be revealed loses its deposit, so nothing is computed for it.`));
+      }
+
+      // Local from here on: the digest needs the proof, so it is computed in this page and the proof goes nowhere.
       const proofDigest = proofDigestOf(p.proof, p.salt);
       const local = commitHashLocal({ chainId: ctx.settings.chainId, registry: ctx.settings.registry, bondId: p.bondId, hunter: p.hunter, proofDigest, salt: p.salt });
+      rememberSecret(p.salt, 'salt');
+      rememberSecret(proofDigest, 'proofDigest');
+      rememberSecret(bytesToHex(p.proof), 'proof');
+      commitment = { bondId: p.bondId, hunter: p.hunter, commitHash: local, proof: p.proof, salt: p.salt };
       const backup = buildCommitBackup({ chainId: ctx.settings.chainId, registry: ctx.settings.registry, bondId: p.bondId, hunter: p.hunter, proof: p.proof, salt: p.salt, proofDigest, commitHash: local });
       const backupName = 'popper-commit-bond-' + p.bondId + '-' + local.slice(2, 10) + '.json';
+      const checked = crossCheck ? await crossCheckWithRegistry(p) : null;
+      if (!current()) return undefined;
+
       // The hunter address is bound into the hash. Echo its checksummed form FIRST and say loudly if the input carried no checksum.
       const lines = [
         el('div', { class: 'hunter-echo' },
-          el('strong', { text: 'Hunter address (checksummed): ' }), el('code', { text: p.hunterChecksum }), ' ',
+          el('strong', { text: 'Hunter address (checksummed): ' }), el('code', { class: 'wrap', text: p.hunterChecksum }), ' ',
           p.unchecksummed ? chip('NO CHECKSUM - compare every character with your wallet', 'amber') : chip('CHECKSUM OK', 'ok')),
       ];
-      if (p.unchecksummed) lines.push(el('div', { class: 'banner banner-amber', role: 'alert', text: 'The address you typed is all one case, so a typo cannot be detected. The commit hash below is bound to exactly this address; if it is not the address that signs the commit transaction, the commit is unrevealable and its deposit is lost.' }));
+      if (p.unchecksummed) lines.push(alertBanner('amber', 'The address you typed is all one case, so a typo cannot be detected. The commit hash below is bound to exactly this address; if it is not the address that signs the commit transaction, the commit is unrevealable and its deposit is lost.'));
+      const age = blockAge(info);
+      const at = age === null ? '' : ' as of ' + blockText(info);
+      const problem = commitProblem(view, p.bondId, { at, newestFailed });
+      if (problem) lines.push(alertBanner(problem.level, problem.text));
+      else if (at) {
+        const seen = `Bond #${p.bondId} is ${stateName(bond.state)}${at}.`;
+        lines.push(age > BLOCK_SKEW_WARN_SECONDS
+          ? alertBanner('amber', seen + ' That is old: a bond that closed since then makes the commit revert. "Refresh from chain" reads it again: what you typed stays, but this result is cleared, so compute again.')
+          : el('p', { class: 'muted', text: seen }));
+      }
+      if (agreement && agreement.level === 'amber') lines.push(alertBanner('amber', 'NOT FULLY CROSS-CHECKED: ' + agreement.text + '.'));
+      if (mistakes.includes('LINE_BREAK')) lines.push(alertBanner('amber', RAW_PROOF_WARNING.LINE_BREAK));
+      if (verdict.status === 'bad') lines.push(alertBanner('red', 'Local proof check: this proof cannot falsify the bond: ' + verdict.reason + '. A commit made with it would lose its deposit.'));
+      else if (verdict.status === 'ok') lines.push(el('p', { text: 'Local proof check: no problem found (' + verdict.reason + '). This is not a guarantee: only the verifier decides, when you reveal, and another hunter can be first.' }));
+      else lines.push(el('p', { text: 'Local proof check: not conclusive: ' + verdict.reason + '. Try the proof against the verifier on a local fork before you commit.' }));
       lines.push(
-        el('div', {}, el('strong', { text: 'proofDigest = keccak256(salt ++ proof): ' }), el('code', { text: proofDigest })),
-        el('div', {}, el('strong', { text: 'commitHash (computed here): ' }), el('code', { text: local })),
+        el('div', {}, el('strong', { text: 'proofDigest = keccak256(salt ++ proof): ' }), el('code', { class: 'wrap', text: proofDigest })),
+        el('div', {}, el('strong', { text: 'commitHash (computed here): ' }), el('code', { class: 'wrap', text: local })),
         el('p', { class: 'muted', text: 'Computed locally in this page. The proof and the salt were not sent to any RPC.' }),
         el('div', { class: 'actions' },
           el('button', { type: 'button', text: 'Download commitment backup (JSON)', on: { click: () => downloadJson(backupName, backup) } }),
         ),
         el('p', { class: 'muted', text: 'Local Blob download only (zero network traffic). Keep the backup file secret until reveal: it contains your proof and salt.' }),
       );
-      if (crossCheck) {
-        try {
-          // The registry is asked about a THROWAWAY vector (random salt, random proof; same chain, registry, bond and hunter):
-          // the real salt and digest would let whoever reads the RPC log pre-commit under its own address and race the reveal.
-          const t = crossCheckVector();
-          const tDigest = proofDigestOf(t.proof, t.salt);
-          const tLocal = commitHashLocal({ chainId: ctx.settings.chainId, registry: ctx.settings.registry, bondId: p.bondId, hunter: p.hunter, proofDigest: tDigest, salt: t.salt });
-          const onChain = await ctx.reader.commitHashOnChain(p.bondId, p.hunter, tDigest, t.salt);
-          lines.push(onChain === tLocal
-            ? el('div', {}, chip('MATCH', 'ok'), ' registry.commitHashOf returned the same hash as this page for a throwaway test vector (random salt and random proof, same chain, registry, bond and hunter), so the formula, registry address and chain id agree. Your real proof, salt and digest were not sent to the RPC.')
-            : el('div', {}, chip('MISMATCH', 'red'), ' the registry returned ' + onChain + ' for a throwaway test vector where this page computed ' + tLocal + '. Do NOT commit; the RPC, registry address or chain id is wrong.'));
-        } catch (e) {
-          if (isDisagreement(e)) {
-            if (typeof ctx.onDisagreement === 'function') ctx.onDisagreement();
-            lines.push(el('div', { class: 'banner banner-red', role: 'alert' }, chip('RPC DISAGREE', 'red'), ' ' + describeFailure(e) + ' Do NOT commit; your RPC endpoints disagree.'));
-          } else {
-            lines.push(el('div', {}, chip('CHECK FAILED', 'amber'), ' ' + describeFailure(e)));
-          }
-        }
+      if (checked) lines.push(checked.node);
+
+      const blocked = (problem && problem.level === 'red') || (checked && checked.blocked);
+      const commands = () => huntCommands(ctx, { bondId: p.bondId, commitHash: local, proof: p.proof, deposit, claimParams });
+      if (!blocked && verdict.status === 'bad') {
+        const box = el('input', { id: 'h-override', type: 'checkbox' });
+        const slot = el('div', {});
+        box.addEventListener('change', () => setChildren(slot, box.checked ? commands() : null));
+        lines.push(el('div', { class: 'tx-auto' }, box, el('label', { for: 'h-override', text: 'Show the commands anyway: I know that this page expects the reveal to fail' })), slot);
+      } else if (!blocked) {
+        lines.push(...commands());
       }
-      let presetBondId = null;
-      if (preset.bondId !== undefined && preset.bondId !== null && preset.bondId !== '') {
-        try { presetBondId = BigInt(preset.bondId); } catch (_) { presetBondId = null; }
-      }
-      const dep = preset.deposit !== undefined && presetBondId !== null && p.bondId === presetBondId
-        ? ' --value ' + preset.deposit + ' (wei: exactly the bond\'s commitDepositWei)'
-        : ' --value <exactly the bond\'s commitDepositWei>';
-      lines.push(
-        el('p', { class: 'muted', text: 'Step 1 - commit (with your own wallet or cast; this page never sends transactions):' }),
-        el('pre', { class: 'mono', text: 'cast send ' + reg + ' "commitChallenge(uint256,bytes32)" ' + p.bondId + ' ' + local + dep + ' --rpc-url <rpc> --private-key <your key>' }),
-        el('p', { class: 'muted', text: 'Step 2 - wait at least ' + (ctx.info.commitMaturity !== null ? formatDuration(ctx.info.commitMaturity) : 'the commit maturity') + ', then reveal promptly and within ' + (ctx.info.revealWindow !== null ? formatDuration(ctx.info.revealWindow) : 'the reveal window') + ', through a private relay or private mempool where one is available (the reveal publishes the proof). Set the gas limit explicitly to ' + withCommas(REVEAL_GAS) + ': the registry needs about 315,000 gas left at the verifier call, and a verifier that uses its whole 300,000 gas cap needs about 465,000 in total, so an automatic estimate can fall short and the reveal then fails with no state change:' }),
-        el('pre', { class: 'mono', text: 'cast send ' + reg + ' "revealAndFalsify(uint256,bytes,bytes32)" ' + p.bondId + ' ' + bytesToHex(p.proof) + ' ' + p.salt + ' --gas-limit ' + REVEAL_GAS + ' --rpc-url <rpc> --private-key <your key>' }),
-      );
-      out.append(...lines);
+      return area.show(...lines);
     } catch (e) {
-      out.append(el('div', { class: 'banner banner-amber', role: 'alert', text: e.message }));
+      if (isDisagreement(e)) {
+        if (typeof ctx.onDisagreement === 'function') ctx.onDisagreement();
+        if (!current()) return undefined;
+        return area.show(alertBanner('red', chip('RPC DISAGREE', 'red'), ' ' + describeFailure(e) + ' Do NOT commit; your RPC endpoints disagree.'));
+      }
+      if (!current()) return undefined;
+      return area.show(alertBanner(e instanceof OtherChain ? 'red' : 'amber', e.message));
     }
   };
 
@@ -687,6 +810,17 @@ export function renderHunt(ctx, preset = {}) {
     const b = new Uint8Array(32);
     globalThis.crypto.getRandomValues(b);
     f.salt.value = bytesToHex(b);
+    edited(); // setting .value fires no event
+  };
+
+  /** What the lookup below may ask this form: never sent anywhere. */
+  const local = {
+    secretName: (v) => {
+      const typed = { salt: f.salt.value, proof: f.proof.value };
+      for (const name of ['salt', 'proof']) if (typed[name].trim().toLowerCase() === v) return name;
+      return secretHashes.get(keccak256Hex(hexToBytes(v))) || null;
+    },
+    commitment: () => commitment,
   };
 
   const forcedSec = ctx.regAssess && ctx.regAssess.entry ? ctx.regAssess.entry.forcedInclusionSeconds : null;
@@ -704,7 +838,7 @@ export function renderHunt(ctx, preset = {}) {
     el('p', { class: 'hunt-forced muted', text: HUNT_PROTECTION_TEXT.forcedInclusion }),
     forcedSec ? el('p', { class: 'muted', text: 'Pinned registry forced-inclusion delay: ' + formatDuration(forcedSec) + ' (reveal window: ' + (ctx.info.revealWindow !== null ? formatDuration(ctx.info.revealWindow) : '?') + ').' }) : '',
     el('p', { class: 'hunt-local', text: HUNT_PROTECTION_TEXT.local }),
-    el('form', { class: 'hunt-form', on: { submit: (e) => { e.preventDefault(); compute(false); } } },
+    el('form', { class: 'hunt-form', on: { submit: (e) => { e.preventDefault(); return compute(false); }, input: edited, change: edited } },
       field('Bond id', f.bond), field('Hunter address', f.hunter), field('Proof', f.proof), field('Proof format', f.fmt), field('Salt (bytes32)', f.salt),
       el('div', { class: 'actions' },
         el('button', { type: 'button', text: 'Generate random salt', on: { click: randomSalt } }),
@@ -712,14 +846,80 @@ export function renderHunt(ctx, preset = {}) {
         el('button', { type: 'button', text: 'Compute and cross-check with registry', on: { click: () => compute(true) } }),
       ),
     ),
-    out,
-    renderCommitLookup(ctx, preset),
+    area.node,
+    renderCommitLookup(ctx, { bondId: preset.bondId, local }),
     el('div', { class: 'verifier-probe' },
       el('h4', { text: 'Custom / unaudited verifier diagnostic (read-only)' }),
       el('p', { class: 'muted', text: 'Run against a local fork with a dummy proof only — never send a real proof to a third-party RPC. Passing --from <registry> checks whether the verifier behaves cleanly when invoked by the registry, but this probe is necessary-not-sufficient (a hostile verifier can still branch on block state, gas, or specific proof bytes).' }),
       el('pre', { class: 'mono', text: probeCmd }),
     ),
   );
+}
+
+/* ------------------------------------------------------------------ inputs across a refresh */
+
+/** The fields a user types or chooses in, below `node`. File pickers and checkboxes are not among them. */
+function formFields(node, out = []) {
+  for (const c of node.children || []) {
+    const tag = String(c.tagName || c.tag || '').toLowerCase();
+    if ((tag === 'input' || tag === 'textarea' || tag === 'select') && c.getAttribute('id') && !['file', 'checkbox'].includes(c.getAttribute('type'))) out.push(c);
+    else formFields(c, out);
+  }
+  return out;
+}
+
+/** A claim builder that stays the same element (and keeps the secret it generated) however often its page is redrawn. */
+function claimBuilderSlot() {
+  let node = null;
+  let built = null;
+  return ({ onBuilt }) => {
+    built = onBuilt;
+    node ||= renderClaimBuilder({ onBuilt: (...a) => built(...a) });
+    return node;
+  };
+}
+
+/**
+ * "Refresh from chain" rebuilds the page: what the user typed (a lost salt loses the commit deposit) is put into the new one. In memory
+ * only. Only for the same `scope` (registry and chain) and `route`, and only values that differ from the field's own default, so no
+ * computed output and no old default survives. A redraw that fails keeps them for the next one.
+ */
+export function inputCarry() {
+  let page = null; // what is on screen: {scope, route, node, builder}
+  let kept = null; // taken from the page that a reconnect replaced: {scope, route, values, builder}
+  return {
+    /** A navigation: nothing is carried. */
+    clear() {
+      page = kept = null;
+    },
+    /** Before a reconnect that leads to `scope`. */
+    hold(scope) {
+      if (page) {
+        const values = formFields(page.node).filter((f) => f.value !== (f.getAttribute('value') ?? '')).map((f) => [f.getAttribute('id'), f.value]);
+        kept = { scope: page.scope, route: page.route, builder: page.builder, values };
+      }
+      page = null;
+      if (kept && kept.scope !== scope) kept = null;
+    },
+    /** Before a page is built. Returns the claim builder to build it with. */
+    open(scope, route) {
+      if (kept && (kept.scope !== scope || kept.route !== route)) kept = null;
+      return kept?.builder ?? claimBuilderSlot();
+    },
+    /** The built page `node` is about to be shown: fill it. */
+    shown(scope, route, node, builder) {
+      const fields = formFields(node);
+      if (!fields.length) return;
+      for (const [id, value] of kept?.values ?? []) {
+        const f = fields.find((x) => x.getAttribute('id') === id);
+        if (!f || f.value === value) continue;
+        f.value = value;
+        for (const type of ['input', 'change']) f.dispatchEvent?.(new Event(type, { bubbles: true })); // list filters act on these
+      }
+      kept = null;
+      page = { scope, route, node, builder };
+    },
+  };
 }
 
 /* ------------------------------------------------------------------ claimant CLI (read-only) */
@@ -737,6 +937,21 @@ function cmdBlock(title, note, command) {
   );
 }
 
+/** The connected chain, pinned in every printed command (`--chain`): the page loads nothing when the RPC reports another one. */
+const chainOf = (ctx) => {
+  const id = (ctx && ctx.info && ctx.info.chainId) ?? (ctx && ctx.settings && ctx.settings.chainId) ?? null;
+  return id !== null && id > 0n ? id : null;
+};
+
+/** The export command of this bond's certificate, next to the link to the page that checks the file. */
+function renderCertificateExport(ctx, bondId) {
+  const a = el('a', { text: 'Check a certificate file' });
+  a.setAttribute('href', '#/certificate');
+  return el('div', { class: 'cert-export' },
+    cmdBlock('Export a certificate of this bond', 'Run this in the repository. It only reads. The endpoint must serve eth_getProof.', exportCommand(bondId, ctx.settings.registry, chainOf(ctx))),
+    el('p', {}, a));
+}
+
 function renderClaimantActions(ctx, view) {
   const details = el('details', { class: 'claimant-actions' }, el('summary', { text: 'Claimant & keeper CLI commands (read-only)' }));
   const cmds = buildBondActionCommands({
@@ -744,6 +959,7 @@ function renderClaimantActions(ctx, view) {
     bondId: view.id,
     bond: view.bond,
     settleReady: Boolean(view.metrics && view.metrics.settleReady),
+    chainId: chainOf(ctx),
   });
   if (!cmds.length) {
     details.append(el('p', { class: 'muted', text: 'No claimant or keeper actions apply to this bond state.' }));
@@ -783,12 +999,13 @@ export function renderClaimant(ctx) {
     assets: el('input', { id: 'c-assets', type: 'text', inputmode: 'numeric', autocomplete: 'off', placeholder: 'collateral asset raw integer units' }),
     minSharesOut: el('input', { id: 'c-minshares', type: 'text', inputmode: 'numeric', autocomplete: 'off', value: '0' }),
   };
-  const out = el('div', { id: 'c-out', role: 'status', 'aria-live': 'polite' });
+  const area = resultArea('c-out');
+  const edited = () => area.stale('The inputs changed: generate the commands again.');
   const field = (label, input) => el('div', { class: 'field' }, el('label', { for: input.getAttribute('id'), text: label }), input);
 
   const generate = () => {
-    setChildren(out);
-    const parsed = validateCreateBondInput({
+    area.begin();
+    const input = {
       vault: inputs.vault.value,
       verifier: inputs.verifier.value,
       claimParams: inputs.claimParams.value,
@@ -799,16 +1016,21 @@ export function renderClaimant(ctx) {
       commitDepositWei: inputs.commitDepositWei.value,
       assets: inputs.assets.value,
       minSharesOut: inputs.minSharesOut.value,
-    }, bounds);
+    };
+    const refuse = (text) => area.show(el('div', { class: 'banner banner-amber', role: 'alert', text }));
+    const parsed = validateCreateBondInput(input, bounds);
     if (!parsed.ok) {
-      setChildren(out, el('div', { class: 'banner banner-amber', role: 'alert', text: parsed.error }));
+      refuse(parsed.error);
       return;
     }
+    const chainId = chainOf(ctx);
     let cmds;
+    let tx;
     try {
-      cmds = buildCreateBondCommands({ registry: ctx.settings.registry, validated: parsed.value });
+      cmds = buildCreateBondCommands({ registry: ctx.settings.registry, validated: parsed.value, chainId });
+      tx = chainId === null ? null : buildUnsignedTx({ action: 'createBond', chainId, registry: toChecksumAddress(ctx.settings.registry), params: { input, bounds } });
     } catch (e) {
-      setChildren(out, el('div', { class: 'banner banner-amber', role: 'alert', text: e.message }));
+      refuse(e.message);
       return;
     }
     const items = [];
@@ -817,11 +1039,12 @@ export function renderClaimant(ctx) {
       el('p', { class: 'muted', text: cmds.note }),
       cmdBlock('Approve exact collateral amount', 'Reads vault.asset() and approves PopperRegistry.', cmds.approveCmd),
       cmdBlock('Create bond', 'Uses explicit --gas-limit ' + GAS_CREATE_OR_VAULT + ' so SafeCalls receives its full vault-view gas floor.', cmds.createCmd),
+      tx ? exportDetails('Unsigned createBond transaction', () => tx) : null,
     );
-    setChildren(out, ...items);
+    area.show(...items);
   };
 
-  const pull = buildPullWithdrawCommands({ registry: ctx && ctx.settings ? ctx.settings.registry : '', vault: '' });
+  const pull = buildPullWithdrawCommands({ registry: ctx && ctx.settings ? ctx.settings.registry : '', vault: '', chainId: chainOf(ctx) });
   const boundsLine = [
     bounds.minCommitDeposit !== null ? 'MIN_COMMIT_DEPOSIT=' + rawUnits(bounds.minCommitDeposit) + ' wei' : null,
     bounds.maxCommitDeposit !== null ? 'MAX_COMMIT_DEPOSIT=' + rawUnits(bounds.maxCommitDeposit) + ' wei' : null,
@@ -833,12 +1056,12 @@ export function renderClaimant(ctx) {
     el('p', { text: 'Build copyable Foundry cast commands locally in your browser. This page never signs, never connects a wallet, and never broadcasts transactions.' }),
     boundsLine ? el('p', { class: 'muted mono', text: 'Active registry bounds: ' + boundsLine }) : null,
     el('p', { class: 'banner banner-amber', role: 'note', text: 'Immutable risk disclosure: once deployed, a bond\'s vault, verifier, claimParams, unbondingPeriod, trancheBps, and commitDepositWei cannot be changed. Always verify verifier bytecode and run a dry-run simulation first.' }),
-    renderClaimBuilder({ onBuilt: (claimParams) => {
+    (ctx.claimBuilder || renderClaimBuilder)({ onBuilt: (claimParams) => {
       inputs.claimParams.value = claimParams;
       // Commands that are already on screen carry the earlier claim: never leave them there to be copied.
-      setChildren(out, out.firstChild ? el('div', { class: 'banner banner-amber', role: 'note', text: 'The claim changed: generate the commands again.' }) : null);
+      area.stale('The claim changed: generate the commands again.');
     } }),
-    el('form', { class: 'claimant-form', on: { submit: (e) => { e.preventDefault(); generate(); } } },
+    el('form', { class: 'claimant-form', on: { submit: (e) => { e.preventDefault(); generate(); }, input: edited, change: edited } },
       field('Vault address (ERC-4626, EIP-55)', inputs.vault),
       field('Verifier address (IFalsifier, EIP-55)', inputs.verifier),
       field('Claim params (hex bytes, max 2048 B)', inputs.claimParams),
@@ -851,7 +1074,7 @@ export function renderClaimant(ctx) {
       field('Minimum shares out (slippage floor)', inputs.minSharesOut),
       el('div', { class: 'actions' }, el('button', { type: 'submit', text: 'Generate cast commands' })),
     ),
-    out,
+    area.node,
     el('div', { class: 'claimant-section' },
       el('h3', { text: 'Pull withdrawals & fee sweeps' }),
       el('p', { class: 'muted', text: 'All settlements, slashes, refunds, and yield skims record ledger credits only. Pull your funds explicitly with cast:' }),

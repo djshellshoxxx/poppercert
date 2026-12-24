@@ -21,6 +21,23 @@ export function verdictSignature(verdict) {
 }
 
 /**
+ * Everything the status panel says that can change while connected: the verdict (verdictSignature) and the state of the
+ * cross-check. The panel is redrawn only when this changes, so navigating does not make a screen reader read it again.
+ */
+export function panelSignature(verdict, agreement) {
+  return [verdictSignature(verdict), agreement?.level, agreement?.code].join('|');
+}
+
+/**
+ * "Skip to content": move focus to <main> without touching the URL. The hash is the router's, so following href="#main"
+ * would leave the current view and discard everything typed into it.
+ */
+export function skipToMain(event, main) {
+  event.preventDefault();
+  main.focus();
+}
+
+/**
  * Install the triggers that re-evaluate the status panel while the page stays open: an interval and `visibilitychange`
  * (when the tab becomes visible again). A page left open for an hour must not keep saying FRESH: the verdict is a function
  * of the pinned block's timestamp and the clock, and the clock moves. Everything is injectable so a test can drive it.

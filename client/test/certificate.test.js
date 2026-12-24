@@ -51,6 +51,12 @@ test('fixture from a live anvil: proven Bond equals the ABI-decoded getBond, sur
   assert.equal(v.certificateId, fixture.certificateId);
 });
 
+test('the statement never calls a surviving bond unchallenged: a commit can be pending, or have failed', () => {
+  assert.doesNotMatch(CLAIM_STATEMENT, /unchallenged/i);
+  assert.match(CLAIM_STATEMENT, /not falsified so far/);
+  assert.match(CLAIM_STATEMENT, /not proven true/);
+});
+
 /* ------------------------------------------------------------------ states */
 
 test('every protocol state decodes, with survival and hold computed as in the contract', () => {

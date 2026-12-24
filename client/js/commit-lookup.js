@@ -1,21 +1,21 @@
 // commit-lookup.js - pure logic for the "Check existing on-chain commit" lookup in the hunt panel: input parsing, the
 // evaluation of one registry commit record against the exact rules of PopperRegistry.revealAndFalsify / resolveCommit
 // (what is possible NOW), the table rows that describe it, and the `cast` commands to act on it. No DOM, no network, no keys.
-// The lookup takes a bond id (optional cross-check), a hunter address (EIP-55 enforced) and a commitHash. It never
-// takes a proof or a salt, and the printed reveal command reads them from a user-local file at run time, so neither ever
-// passes through this page. Licence: MIT.
+// The lookup itself takes a bond id (optional cross-check), a hunter address (EIP-55 enforced) and a commitHash: only these can reach an
+// RPC. buildLookupCommands also accepts the proof, when this page computed the commitment, but only to count its bytes for the gas limit.
+// The printed reveal command reads the proof and the salt from a user-local file at run time and never contains them. Licence: MIT.
 
 import { isAddress, toChecksumAddress } from './address.js';
 import { isHexN } from './bytes.js';
 import { parseBondId, formatDuration, formatTimestamp, formatNative, rawUnits } from './format.js';
 import { parseCommitLookupInput, classifyCommitStatus } from './commit.js';
 import { stateName } from './metrics.js';
-import { PLACEHOLDER_RPC, GAS_REVEAL } from './claimant.js';
+import { PLACEHOLDER_RPC, GAS_REVEAL, revealGasLimit, chainFlag } from './claimant.js';
 
 /**
- * Gas limit printed with the reveal command. The registry needs about 315,000 gas left at the verifier call (300k * 64/63 +
- * 10k) and a verifier that burns its whole 300,000 cap needs about 465,000 in total, so 500,000 (review 2 C2). Every text
- * and command built from it uses this one constant, so a panel can never disagree with the printed command.
+ * Base gas limit of a reveal, for claimParams of at most 32 bytes and a proof of at most 1 KiB. The registry needs about 315,000 gas
+ * left at the verifier call (300k * 64/63 + 10k) and a verifier that burns its whole 300,000 cap needs about 465,000 in total, so
+ * 500,000 (review 2 C2). Longer claims and proofs need more: claimant.js revealGasLimit, which every text and command here uses.
  */
 export const REVEAL_GAS = GAS_REVEAL;
 
@@ -155,27 +155,35 @@ const mustRegistry = (a) => {
 };
 
 /**
+ * The `cast` command for a reveal. The proof and the salt are read at run time (jq) from the commitment backup file the hunt panel offers
+ * to download, a path only the user knows, so neither appears in the page or in shell history. `--account <keystore>` is a foundry
+ * keystore and the RPC URL a placeholder: signing happens outside this page. `gasLimit` comes from claimant.js revealGasLimit.
+ */
+export function buildRevealCommand({ registry, bondId, gasLimit, chainId = null }) {
+  if (!Number.isSafeInteger(gasLimit) || gasLimit < REVEAL_GAS) throw new TypeError('gasLimit must be at least ' + REVEAL_GAS);
+  return 'cast send ' + mustRegistry(registry) + ' "revealAndFalsify(uint256,bytes,bytes32)" ' + BigInt(bondId)
+    + ' "$(jq -r .proofHex <path/to/your-commit-backup.json>)" "$(jq -r .salt <path/to/your-commit-backup.json>)"'
+    + ' --gas-limit ' + gasLimit + ' --account <keystore> --rpc-url ' + PLACEHOLDER_RPC + chainFlag(chainId);
+}
+
+/**
  * The `cast` commands that act on an evaluation. Every interpolated value is validated first (address, bytes32, uint) so a
- * printed command can only contain hex digits, digits and the fixed placeholders. Signing happens outside this page:
- * `--account <keystore>` (a foundry keystore) and a placeholder RPC; the proof and salt are read at run time from the
- * commitment backup file the hunt panel offers to download (jq), a path only the user knows. Nothing is sent by this client.
+ * printed command can only contain hex digits, digits and the fixed placeholders. Nothing is sent by this client.
  * `reveal` is printed only while a reveal is possible NOW; `resolve` only while resolveCommit is callable.
+ * `claimParams` (the bond's) and `proof` (only if this page computed the commitment itself) make the gas limit exact; without them it covers
+ * the longest claim and a proof of up to 1 KiB.
  * @returns {{reveal: string|null, resolve: string|null}}
  */
-export function buildLookupCommands({ registry, evaluation, hunter, commitHash }) {
+export function buildLookupCommands({ registry, evaluation, hunter, commitHash, chainId = null, claimParams = null, proof = null }) {
   const reg = mustRegistry(registry);
   if (!isAddress(hunter)) throw new TypeError('hunter must be an address');
   if (!isHexN(commitHash, 32)) throw new TypeError('commitHash must be 32-byte hex');
   if (!evaluation || !evaluation.exists || evaluation.bondMismatch) return { reveal: null, resolve: null };
-  const bond = BigInt(evaluation.bondId).toString();
-  const h = toChecksumAddress(hunter);
+  const bondId = BigInt(evaluation.bondId);
   const resolve = evaluation.canResolve
-    ? 'cast send ' + reg + ' "resolveCommit(uint256,address,bytes32)" ' + bond + ' ' + h + ' ' + commitHash.toLowerCase() + ' --account <keystore> --rpc-url ' + PLACEHOLDER_RPC
+    ? 'cast send ' + reg + ' "resolveCommit(uint256,address,bytes32)" ' + bondId + ' ' + toChecksumAddress(hunter) + ' ' + commitHash.toLowerCase()
+      + ' --account <keystore> --rpc-url ' + PLACEHOLDER_RPC + chainFlag(chainId)
     : null;
-  const reveal = evaluation.canReveal
-    ? 'cast send ' + reg + ' "revealAndFalsify(uint256,bytes,bytes32)" ' + bond
-      + ' "$(jq -r .proofHex <path/to/your-commit-backup.json>)" "$(jq -r .salt <path/to/your-commit-backup.json>)"'
-      + ' --gas-limit ' + REVEAL_GAS + ' --account <keystore> --rpc-url ' + PLACEHOLDER_RPC
-    : null;
+  const reveal = evaluation.canReveal ? buildRevealCommand({ registry, bondId, gasLimit: revealGasLimit({ proof, claimParams }), chainId }) : null;
   return { reveal, resolve };
 }

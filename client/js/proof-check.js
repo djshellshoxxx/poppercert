@@ -1,7 +1,7 @@
 // proof-check.js - will this proof falsify this claim? A pure, local pre-check for hunters, shared by tools/popper-cli.mjs and the
 // hunt panel, so a proof that can only revert is caught BEFORE a deposit is committed against it (a failed reveal publishes the
-// proof and forfeits the deposit). It mirrors the acceptance rules of src/falsifiers/*.sol as far as they can be mirrored without
-// secp256k1 recovery or chain state. No I/O of any kind: the proof never leaves this module.
+// proof and forfeits the deposit). It mirrors the acceptance rules of src/falsifiers/*.sol, the recovered signer included, as far as they
+// can be mirrored without chain state. No I/O of any kind: the proof never leaves this module.
 //
 //   'ok'      passes every check this tool can do locally. NOT a promise that the reveal succeeds: the reason says what was skipped.
 //   'bad'     the verifier cannot return true for this (claimParams, proof) pair.
@@ -11,14 +11,12 @@
 import { decode, encode } from './abi.js';
 import { keccak256 } from './keccak.js';
 import { isHex, hexToBytes, bytesToHex, concatBytes } from './bytes.js';
+import { CANARY_BACKUP_SCHEMA, HALF_N, ORDER_N, keyCompromiseDigest, parseCanaryBackup, releaseDigest, signerProblem } from './claim-build.js';
 import { decodeClaim } from './claims.js';
+import { MAX_MERKLE_DEPTH } from './release-manifest.js';
 
 export const MAX_PREIMAGE_BYTES = 1024;
-export const MAX_MERKLE_DEPTH = 32;
 
-const SECP256K1_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
-const HALF_N = SECP256K1_N >> 1n;
-const ZERO_WORD = '0x' + '00'.repeat(32);
 const RELEASE_TYPES = ['bytes32', 'bytes32', 'bytes32', 'bytes32', 'bytes', 'bytes32[]'].map((type) => ({ type }));
 
 const ok = (reason) => ({ status: 'ok', reason });
@@ -35,16 +33,17 @@ const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
 const word = (b, i) => BigInt(bytesToHex(b.subarray(32 * i, 32 * i + 32)));
 const isAddressWord = (w) => w >> 160n === 0n;
 
-/** Why `sig` is not a canonical signature (StrictSig), or null. Says nothing about WHO signed. */
-function signatureProblem(sig) {
+/** Why StrictSig.recover(digest, sig) is not the address in `signerWord`, or null when it is. */
+function signatureProblem(sig, digest, signerWord) {
   if (sig.length !== 65) return `the signature must be exactly 65 bytes (r, s, v), got ${sig.length}`;
   const v = sig[64];
   if (v !== 27 && v !== 28) return `the signature v byte must be 27 or 28, got ${v}`;
   const r = word(sig, 0);
   const s = word(sig, 1);
-  if (r === 0n || r >= SECP256K1_N) return 'the signature r value is out of range';
+  if (r === 0n || r >= ORDER_N) return 'the signature r value is out of range';
   if (s === 0n || s > HALF_N) return 'the signature s value must be non-zero and in the lower half of the curve order (low-s)';
-  return null;
+  const why = signerProblem(digest, bytesToHex(sig), bytesToHex(signerWord.subarray(12)));
+  return why && 'the signature ' + why;
 }
 
 function checkCanary(claim, proof) {
@@ -55,8 +54,9 @@ function checkCanary(claim, proof) {
 
 function checkKeyCompromise(claim, proof) {
   if (claim.length !== 64 || !isAddressWord(word(claim, 0)) || word(claim, 0) === 0n) return badClaim('must be 64 bytes with a non-zero address');
-  const why = signatureProblem(proof);
-  return why ? bad(why) : ok('the signature is canonical; WHO signed was not checked (it must be the claimed key over digestOf(key, tag))');
+  const key = claim.subarray(0, 32);
+  const why = signatureProblem(proof, keyCompromiseDigest(bytesToHex(key.subarray(12)), bytesToHex(claim.subarray(32))), key);
+  return why ? bad(why) : ok('the claimed key signed digestOf(key, tag)');
 }
 
 function checkSignedRelease(claim, proof) {
@@ -80,13 +80,13 @@ function checkSignedRelease(claim, proof) {
     h = keccak256(concatBytes(Uint8Array.of(1), a, b));
   }
   if (!same(h, claim.subarray(32))) return bad('the Merkle path does not lead from (nameHash, versionHash, expectedHash) to the manifest root');
-  const why = signatureProblem(hexToBytes(sig));
-  return why ? bad(why) : ok('encoding, manifest mismatch and Merkle path hold; WHO signed was not checked (it must be the release key)');
+  const why = signatureProblem(hexToBytes(sig), releaseDigest(nameHash, versionHash, signedHash), claim.subarray(0, 32));
+  return why ? bad(why) : ok('the release key signed another hash than the one the bonded manifest lists for this name and version');
 }
 
 function checkInvariant(claim) {
   const d = decodeClaim('onChainInvariant', bytesToHex(claim));
-  if (!d.ok || /^0x0{40}$/.test(d.target) || d.targetCodehash === ZERO_WORD) return badClaim('is not a canonical invariant claim');
+  if (!d.ok) return badClaim('is not a canonical invariant claim');
   return ok('this verifier ignores the proof; whether the predicate is false on chain was not checked');
 }
 
@@ -124,19 +124,40 @@ export function checkProofLocally({ kind, claimParams, proof }) {
   }
 }
 
+/** The longest raw proof that is looked at as 0x hex text: the hex form of a 1 MiB proof, the most any caller reads. */
+const MAX_HEX_TEXT = 2 + (1 << 21);
+
+/** A backup file of a secret of at most 1 KiB is far shorter; only a file of this size is searched for the schema name. */
+const MAX_BACKUP_TEXT = 1 << 16;
+
 /**
- * Likely mistakes in a proof read from a file as raw bytes. Returns [{problem, fix, fixedProof}]: a trailing CR / LF, or 0x hex
- * TEXT whose decoded bytes were probably meant. `fixedProof` is what the file would have meant, for a second local check.
+ * Likely mistakes in a proof read from a file as raw bytes. Returns [{code, problem, fix, fixedProof}]: a canary secret BACKUP file in place
+ * of the secret in it, 0x hex TEXT whose decoded bytes were probably meant, and a trailing CR / LF. The last two are reported each on its
+ * own: who keeps the text on purpose still commits the line break. `code` ('CANARY_BACKUP' | 'HEX_TEXT' | 'LINE_BREAK') is for callers with
+ * their own wording (`fix` names tools and popper-cli flags; `names` fills in its command, ready to paste: the caller quotes the path).
+ * `fixedProof` is what the file would have meant, for a second local check; null when a backup file cannot be read.
  */
-export function rawProofMistakes(proof) {
+export function rawProofMistakes(proof, { proofFile = '<this file>', claimParams = '<claimParams of the bond>' } = {}) {
   const out = [];
+  const asText = proof.length <= MAX_BACKUP_TEXT ? new TextDecoder().decode(proof) : '';
+  if (asText.includes(CANARY_BACKUP_SCHEMA)) {
+    let secret = null;
+    try {
+      secret = parseCanaryBackup(asText);
+    } catch (_) {
+      /* cut off or edited: still not the secret */
+    }
+    const command = `node tools/popper-claim.mjs proof canary --claim-params ${claimParams} --secret-file ${proofFile} --secret-format json --out <new file>`;
+    return [{ code: 'CANARY_BACKUP', problem: `the proof file is a ${CANARY_BACKUP_SCHEMA} backup, not the secret in it`, fix: `run ${command} and commit that file with --proof-format hex`, fixedProof: secret }];
+  }
   let end = proof.length;
   while (end > 0 && (proof[end - 1] === 10 || proof[end - 1] === 13)) end--;
-  const text = end >= 4 && end <= 1 << 16 ? new TextDecoder().decode(proof.subarray(0, end)).trim() : '';
+  const text = end >= 4 && end <= MAX_HEX_TEXT ? new TextDecoder().decode(proof.subarray(0, end)).trim() : '';
   if (/^0x(?:[0-9a-fA-F]{2})+$/.test(text)) {
-    out.push({ problem: 'the proof file holds 0x hex text, which the raw format takes literally', fix: 'use --proof-format hex', fixedProof: hexToBytes(text) });
-  } else if (end < proof.length) {
-    out.push({ problem: 'the proof ends in a newline / CR, which is part of the proof', fix: "write the file without it (printf '%s'), or give 0x hex with --proof-format hex", fixedProof: proof.subarray(0, end) });
+    out.push({ code: 'HEX_TEXT', problem: 'the proof file holds 0x hex text, which the raw format takes literally', fix: 'use --proof-format hex', fixedProof: hexToBytes(text) });
+  }
+  if (end < proof.length) {
+    out.push({ code: 'LINE_BREAK', problem: 'the proof ends in a newline / CR, which is part of the proof', fix: "write the file without it (printf '%s'), or give 0x hex with --proof-format hex", fixedProof: proof.subarray(0, end) });
   }
   return out;
 }

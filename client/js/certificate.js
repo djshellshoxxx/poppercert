@@ -22,12 +22,12 @@ import { RlpError, encodeRlp, decodeRlp, uintToRlpBytes, rlpBytesToUint } from '
 import { MptError, MAX_NODE_BYTES, MAX_PROOF_NODES, verifyAccountProof, verifyStorageProof } from './mpt.js';
 import { REGISTRY_SLOTS, BOND_LAYOUT, BOND_STATES } from './storage-layout.js';
 import { STATE } from './metrics.js';
+import { MAX_CLAIM_PARAMS } from './claimant.js';
 import { sanitizeLine } from './format.js';
 
 export const CERTIFICATE_FORMAT = 'popper-certificate/v1';
 export const VERDICT_FORMAT = 'popper-certificate-verdict/v1';
-/** PopperRegistry.MAX_CLAIM_PARAMS: longest claimParams the registry accepts. */
-export const MAX_CLAIM_PARAMS = 2048;
+export { MAX_CLAIM_PARAMS };
 /** Largest certificate text accepted (room for 77 slots in a trie 50 nodes deep; real files are tens to hundreds of KB). */
 export const MAX_CERTIFICATE_CHARS = 4 * 1024 * 1024;
 const MAX_HEADER_BYTES = 16 * 1024;
@@ -42,7 +42,7 @@ export const STATUS = Object.freeze({
 
 /** Shown with every verdict, whatever the state of the bond. */
 export const CLAIM_STATEMENT =
-  'This is about what a contract stored at one block, not about the claim: a bond that was not falsified is unchallenged so far, not proven true.';
+  'This is about what a contract stored at one block, not about the claim: a bond that was not falsified is only "not falsified so far", not proven true.';
 
 /** `code`: INPUT, SCHEMA, CANONICAL, SIZE, HEADER, BLOCK_HASH, CHAIN, REGISTRY, ACCOUNT, SLOT, BOND, OPTIONS. In a verdict, RLP_* and MPT_* are proof errors. */
 export class CertificateError extends Error {

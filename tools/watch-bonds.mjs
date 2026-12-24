@@ -6,7 +6,8 @@
 // net payout, A11 dinner-bell UNBONDING_SOON alerts, verifier codehash integrity checks, and Phase-1
 // verifier classification, and outputs either sanitized human-readable lines or compact NDJSON (--json).
 //
-// Follow mode also seeds bonds that are already UNBONDING from bondCount/getBond. Events are emitted chunk by chunk.
+// Follow mode also watches bonds that are already UNBONDING at startup (read from bondCount/getBond) and prints only their
+// number; each one is named when its UNBONDING_SOON alert fires. Events are emitted chunk by chunk.
 // A single block whose logs keep failing to load (too large, timeout, server error) but load without BondMetadata is
 // reported as BLOCK_DATA_OMITTED: only BondMetadata is left out for that block, every other lifecycle event is shown.
 //
@@ -2294,7 +2295,8 @@ export const USAGE = [
   '  --quiet-heartbeats           Suppress periodic heartbeat lines in streaming mode',
   '  --help, -h                   Show this help message',
   '',
-  'Follow mode also lists bonds already UNBONDING at startup (newest ' + DEFAULTS.maxSeedBonds + ' bonds at most).',
+  'Follow mode also watches bonds already UNBONDING at startup (newest ' + DEFAULTS.maxSeedBonds + ' bonds at most). It prints only their number',
+  '([SEED], or the "seed" record with --json) and names each one when its UNBONDING_SOON alert fires.',
   '--once reports only events inside the scanned block range.',
   'BLOCK_DATA_OMITTED: one block could not be read in full (too large, timeout or server error); its BondMetadata was left',
   'out, all other events are shown.',

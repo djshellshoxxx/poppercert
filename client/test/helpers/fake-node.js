@@ -4,6 +4,7 @@ import { encode, selector } from '../../js/abi.js';
 import { REGISTRY_ABI, VERIFIER_ABI, VAULT_ABI, TOKEN_ABI } from '../../js/registry-abi.js';
 import { bytesToHex } from '../../js/bytes.js';
 import { RpcClient } from '../../js/rpc.js';
+import { hashCode } from '../../js/registry.js';
 
 export const getBond = REGISTRY_ABI.find((f) => f.name === 'getBond');
 
@@ -110,3 +111,24 @@ const encodeSel = (f) => selector(f);
 
 export const strWord = (s) => bytesToHex(encode([{ type: 'string' }], [s]));
 
+
+/**
+ * One RpcClient per entry of `nodes` (options of that node alone), all answering from the CURRENT content of `chain` (options shared by all):
+ * fakeNode reads its options once, so every request goes to a node built anew. A test can so let blocks, commits and bonds appear after the
+ * page connected. fakeNode ignores the block of an eth_call; `at: (block) => options`, in `chain` or in a node, answers by height instead.
+ * The bonds use the code hash the fake node really serves. Every request body is appended, lower-cased, to `sent`.
+ */
+export function liveClients(chain, nodes = [{}], sent = []) {
+  const base = { decimals: word(6), symbol: strWord('mUSD') };
+  return nodes.map((opts, i) => {
+    const client = fakeNode({ ...base, url: `https://rpc${i}.example` });
+    client.fetch = async (url, init) => {
+      sent.push(init.body.toLowerCase());
+      const call = [].concat(JSON.parse(init.body)).find((r) => r.method === 'eth_call');
+      const block = !call || call.params[1] === 'latest' ? chain.latest : BigInt(call.params[1]);
+      const at = (o) => (o.at ? o.at(block) : {});
+      return fakeNode({ ...base, ...chain, ...at(chain), ...opts, ...at(opts), bondOverrides: { verifierCodehash: hashCode('0x60016000').hash, ...chain.bondOverrides } }).fetch(url, init);
+    };
+    return client;
+  });
+}

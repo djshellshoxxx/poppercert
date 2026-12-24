@@ -51,16 +51,16 @@ test('export reveal: only from a backup, only to a new file, secrets never on st
   const proofHex = '0x' + 'de'.repeat(12);
   const backup = buildCommitBackup({ chainId: 31337n, registry: REG, bondId: 2n, hunter: ME, proof: hexToBytes(proofHex), salt: SALT });
   const files = { 'b.json': JSON.stringify(backup) };
-  const ok = await run(['export', 'revealAndFalsify', ...NET, '--backup', 'b.json', '--out', 'r.json'], { files });
+  const ok = await run(['export', 'revealAndFalsify', ...NET, '--offline', '--backup', 'b.json', '--out', 'r.json'], { files });
   assert.equal(ok.code, 0, ok.err);
   assert.ok(ok.files.get('r.json').includes('de'.repeat(12)));
   assert.ok(!(ok.out + ok.err).includes('dededede') && !(ok.out + ok.err).includes('efefefef'));
-  assert.equal((await run(['export', 'revealAndFalsify', ...NET, '--backup', 'b.json'], { files })).code, 2);
-  assert.equal((await run(['export', 'revealAndFalsify', ...NET, '--backup', 'b.json', '--out', 'r', '--safe'], { files })).code, 2);
-  assert.equal((await run(['export', 'revealAndFalsify', ...NET, '--backup', 'b.json', '--out', 'b.json'], { files })).code, 1);
+  assert.equal((await run(['export', 'revealAndFalsify', ...NET, '--offline', '--backup', 'b.json'], { files })).code, 2);
+  assert.equal((await run(['export', 'revealAndFalsify', ...NET, '--offline', '--backup', 'b.json', '--out', 'r', '--safe'], { files })).code, 2);
+  assert.equal((await run(['export', 'revealAndFalsify', ...NET, '--offline', '--backup', 'b.json', '--out', 'b.json'], { files })).code, 1);
   const tampered = { 'b.json': JSON.stringify({ ...backup, bondId: '3' }) };
-  assert.equal((await run(['export', 'revealAndFalsify', ...NET, '--backup', 'b.json', '--out', 'r'], { files: tampered })).code, 1);
-  const other = await run(['export', 'revealAndFalsify', '--registry', REG, '--chain', '1', '--backup', 'b.json', '--out', 'r'], { files });
+  assert.equal((await run(['export', 'revealAndFalsify', ...NET, '--offline', '--backup', 'b.json', '--out', 'r'], { files: tampered })).code, 1);
+  const other = await run(['export', 'revealAndFalsify', '--registry', REG, '--chain', '1', '--offline', '--backup', 'b.json', '--out', 'r'], { files });
   assert.match(other.err, /another registry or chain/);
 });
 
@@ -99,7 +99,7 @@ test('usage errors exit 2 and never echo an unexpected argument', async () => {
 
 test('a backup that is not a regular file is refused before it is read', { skip: !existsSync('/dev/zero') }, () => {
   const cli = fileURLToPath(new URL('./popper-tx.mjs', import.meta.url));
-  const r = spawnSync(process.execPath, [cli, 'export', 'revealAndFalsify', ...NET, '--backup', '/dev/zero', '--out', '/nonexistent/x'], { encoding: 'utf8', timeout: 10_000 });
+  const r = spawnSync(process.execPath, [cli, 'export', 'revealAndFalsify', ...NET, '--offline', '--backup', '/dev/zero', '--out', '/nonexistent/x'], { encoding: 'utf8', timeout: 10_000 });
   assert.equal(r.status, 1, r.stderr);
   assert.match(r.stderr, /not a readable/);
 });

@@ -57,8 +57,13 @@ test('all actions export chain, target, value, data and gas', () => {
     assert.ok(t.description.length > 0, action);
   }
   assert.deepEqual(decode(WRITE_ABI.approve.inputs, '0x' + make('approve', cases.approve).data.slice(10)), [REG.toLowerCase(), 5n]);
-  assert.equal(make('revealAndFalsify', cases.revealAndFalsify).gas, '500000');
+  // without the bond's claimParams the limit covers the longest claim; with them it is the exact one
+  assert.equal(make('revealAndFalsify', cases.revealAndFalsify).gas, '642000');
+  assert.equal(make('revealAndFalsify', { ...cases.revealAndFalsify, claimParams: H }).gas, '500000');
+  assert.throws(() => make('revealAndFalsify', { ...cases.revealAndFalsify, claimParams: 'x' }), TxError);
   assert.ok(make('revealAndFalsify', cases.revealAndFalsify).warnings.some((w) => /private mempool/.test(w)));
+  // the browser's lookup and popper-tx both show these: when a reveal is accepted, and that a failed one is public all the same
+  assert.ok(make('revealAndFalsify', cases.revealAndFalsify).warnings.some((w) => /600 s after the commit.*24 h.*reverts.*still publishes the proof and the salt/.test(w)));
 });
 
 test('invalid input fails closed', () => {
@@ -109,8 +114,9 @@ test('effect events match the compiled contract', { skip: !existsSync(artifact) 
 });
 
 test('a large reveal gets a gas limit that carries its calldata', () => {
-  const reveal = (n) => make('revealAndFalsify', { bondId: '1', proof: '0x' + 'aa'.repeat(n), salt: H });
+  const reveal = (n, claimParams = H) => make('revealAndFalsify', { bondId: '1', proof: '0x' + 'aa'.repeat(n), salt: H, claimParams });
   assert.equal(reveal(1024).gas, '500000');
+  assert.ok(Number(reveal(1024, '0x' + 'ab'.repeat(2048)).gas) >= 640_000, 'a long claim is copied from storage and needs more');
   let last = 500_000;
   for (const n of [1025, 10_000, 32_000, 65_536]) {
     const t = reveal(n);
