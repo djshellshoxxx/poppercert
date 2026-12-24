@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:deploy-evidence",
   "title": "Popper deploy evidence manifest",
-  "description": "popper-deploy-evidence/v1: manifest.json of an evidence bundle, written by initBundle (tools/lib/evidence-chain.mjs:331) and addEvidence (tools/lib/evidence-chain.mjs:398). Passing this schema means the file is well formed, it is NOT verification: hashes, the chain, sequence numbers, the head and the files themselves are checked only by verifyBundle. It is not a signature, it says nothing about whether the evidence is true, and a listed file never closes a release gate.",
+  "description": "popper-deploy-evidence/v1: manifest.json of an evidence bundle, written by initBundle (tools/lib/evidence-chain.mjs) and addEvidence (tools/lib/evidence-chain.mjs). Passing this schema means the file is well formed, it is NOT verification: hashes, the chain, sequence numbers, the head and the files themselves are checked only by verifyBundle. It is not a signature, it says nothing about whether the evidence is true, and a listed file never closes a release gate.",
   "type": "object",
   "required": [
     "header",

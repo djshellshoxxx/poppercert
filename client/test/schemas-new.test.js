@@ -94,13 +94,14 @@ test('every new schema uses only the supported subset, says what passing means a
   assert.ok(!readme.includes('\u2014'));
 });
 
-test('file and line references in the descriptions land on the named function', () => {
+test('each description names the code that produces the format', () => {
+  // by file, without a line number: a line number went stale with every unrelated edit of that file
   for (const name of NAMES) {
-    const refs = [...SCHEMAS[name].description.matchAll(/((?:client|tools)\/[A-Za-z0-9_./-]+\.m?js):(\d+)/g)];
-    assert.ok(refs.length > 0, `${name}: names the producing code with a line`);
+    const refs = [...SCHEMAS[name].description.matchAll(/((?:client|tools)\/[A-Za-z0-9_./-]+\.m?js)(:\d+)?/g)];
+    assert.ok(refs.length > 0, `${name}: names the producing code`);
     for (const [, path, line] of refs) {
-      const text = readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8').split('\n')[Number(line) - 1] ?? '';
-      assert.match(text, /^(?:export )?(?:async )?function \w+/, `${name}: ${path}:${line}`);
+      assert.equal(line, undefined, `${name}: ${path} carries a line number`);
+      assert.ok(existsSync(new URL(`../../${path}`, import.meta.url)), `${name}: ${path}`);
     }
   }
 });

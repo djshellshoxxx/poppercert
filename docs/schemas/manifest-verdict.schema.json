@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:manifest-verdict",
   "title": "Popper certificate manifest verdict",
-  "description": "popper-certificate-manifest-verdict/v1: the value verifyManifest returns (client/js/cert-manifest.js:174). Passing this schema means the file is well formed, it is NOT verification of anything: this is the shape of a verdict, and a copied verdict proves nothing, so run verifyManifest again with your own trusted values. An authentic manifest says which certificates were listed together, never that a claim is true.",
+  "description": "popper-certificate-manifest-verdict/v1: the value verifyManifest returns (client/js/cert-manifest.js). Passing this schema means the file is well formed, it is NOT verification of anything: this is the shape of a verdict, and a copied verdict proves nothing, so run verifyManifest again with your own trusted values. An authentic manifest says which certificates were listed together, never that a claim is true.",
   "type": "object",
   "required": [
     "format",

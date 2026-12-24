@@ -105,7 +105,10 @@ Treat every status except `PROVEN` as a failure, and do not read `claimed` as if
 declared by the file. The wording of the claim statement may change, so import `popper.certificate.CLAIM_STATEMENT` and do not
 copy its text.
 
-There is no second-language verifier in this checkout. The only implementation is the JavaScript one.
+A second verifier, written from [the format specification](../reference/certificate-format.md) in another language, is
+[tools/py/popper_cert_verify.py](../../tools/py/popper_cert_verify.py) (one file, Python standard library only). A test
+compares it with the JavaScript verifier on a few thousand good and bad files. Both follow the same specification, so a
+mistake in the specification would sit in both. The two verifiers are not audited.
 
 ## Building unsigned transactions
 

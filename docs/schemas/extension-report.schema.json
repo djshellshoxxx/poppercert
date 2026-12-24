@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:extension-report",
   "title": "Popper extension verification report",
-  "description": "The one JSON object of tools/verify-extension.mjs --json (verifyExtension, tools/verify-extension.mjs:388), or its error line. Passing this schema means the file is well formed, it is NOT verification of the instance: nothing is read from the chain again. Even a passing report only says the code matches the local build of this repository, which is unaudited, and it says nothing about the tokens, vault or bond behind it.",
+  "description": "The one JSON object of tools/verify-extension.mjs --json (verifyExtension, tools/verify-extension.mjs), or its error line. Passing this schema means the file is well formed, it is NOT verification of the instance: nothing is read from the chain again. Even a passing report only says the code matches the local build of this repository, which is unaudited, and it says nothing about the tokens, vault or bond behind it.",
   "$defs": {
     "summary": {
       "type": "object",

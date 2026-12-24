@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:journal-record",
   "title": "Popper journal JSON line",
-  "description": "One line of popper-journal --json: status (tools/popper-journal.mjs:191), list (tools/popper-journal.mjs:294), verify (tools/popper-journal.mjs:387), one watch NDJSON event (tools/popper-journal.mjs:342) or the error line. Every object here is closed, so a proof, salt or digest member can never be added without a test failing; commitHash is public and the schema does not inspect the text inside strings. Passing this schema means the file is well formed, it is NOT verification: nothing is read from the chain, and a bond that has not been falsified is never proof that its claim is true.",
+  "description": "One line of popper-journal --json: status (tools/popper-journal.mjs), list (tools/popper-journal.mjs), verify (tools/popper-journal.mjs), one watch NDJSON event (tools/popper-journal.mjs) or the error line. Every object here is closed, so a proof, salt or digest member can never be added without a test failing; commitHash is public and the schema does not inspect the text inside strings. Passing this schema means the file is well formed, it is NOT verification: nothing is read from the chain, and a bond that has not been falsified is never proof that its claim is true.",
   "$defs": {
     "next": {
       "type": "object",

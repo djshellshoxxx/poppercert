@@ -1,5 +1,6 @@
 // schemas.test.js - docs/schemas against the validator and against what the real producers write today. Everything runs
 // offline (fake JSON-RPC answers, no anvil, no build output). A producer that changes shape should fail here, on purpose.
+import { existsSync } from 'node:fs';
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -69,11 +70,18 @@ const H = '0x' + 'ab'.repeat(32);
 
 /* ------------------------------------------------------------------ the schema files themselves */
 
-test('every schema in docs/schemas is listed here, uses only the supported subset and says what passing means', () => {
-  assert.deepEqual(readdirSync(DIR).filter((f) => f.endsWith('.json')).sort(), NAMES.map((n) => `${n}.schema.json`).sort());
+test('every schema in docs/schemas has a test, uses only the supported subset and says what passing means', () => {
+  // NAMES are exercised below with real producer output; the later schemas in the test files named here
+  const elsewhere = ['schemas-new.test.js', 'schema-verification-report.test.js']
+    .map((f) => new URL(f, import.meta.url)).filter((u) => existsSync(u)).map((u) => readFileSync(u, 'utf8'));
+  const files = readdirSync(DIR).filter((f) => f.endsWith('.json')).sort();
+  const all = files.map((f) => f.replace(/\.schema\.json$/, ''));
+  assert.ok(files.every((f) => f.endsWith('.schema.json')), 'only schema files are JSON here');
+  assert.deepEqual(NAMES.filter((n) => !all.includes(n)), [], 'a schema tested here is gone');
   const readme = readFileSync(new URL('README.md', DIR), 'utf8');
-  for (const name of NAMES) {
-    const s = SCHEMAS[name];
+  for (const name of all) {
+    const s = SCHEMAS[name] ?? JSON.parse(readFileSync(new URL(`${name}.schema.json`, DIR), 'utf8'));
+    if (!NAMES.includes(name)) assert.ok(elsewhere.some((t) => t.includes(`'${name}'`)), `${name}: no test exercises this schema`);
     validate(s, {}); // throws on anything unsupported, anywhere in the document
     assert.equal(s.$id, `urn:popper:schema:${name}`);
     assert.ok(s.title);

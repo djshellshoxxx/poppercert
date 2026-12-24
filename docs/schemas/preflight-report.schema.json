@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:preflight-report",
   "title": "Popper preflight report",
-  "description": "The one JSON object of popper-bond preflight --json (tools/popper-bond.mjs:254), or its error line. The checks mirror client/js/preflight.js. Transactions are unsigned. Passing this schema means the file is well formed, it is NOT verification: an empty blocker list is never a promise that a transaction succeeds, a NotChecked warning is not a pass, and the calldata is not decoded here.",
+  "description": "The one JSON object of popper-bond preflight --json (tools/popper-bond.mjs), or its error line. The checks mirror client/js/preflight.js. Transactions are unsigned. Passing this schema means the file is well formed, it is NOT verification: an empty blocker list is never a promise that a transaction succeeds, a NotChecked warning is not a pass, and the calldata is not decoded here.",
   "$defs": {
     "addressAnyCase": {
       "type": "string",

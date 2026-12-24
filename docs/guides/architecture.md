@@ -142,11 +142,13 @@ text badge for one bond. [pages.yml](../../.github/workflows/pages.yml) publishe
 | Certificates | see [the pipeline](#the-certificate-pipeline) |
 
 The pages you can reach today, from [app.js](../../client/js/app.js): the bond list, a bond's detail, the claimant command
-builder, the hunt page, and transaction status. Some more views exist as modules but no page links to them:
+builder, the hunt page, the certificate check ([views-cert.js](../../client/js/views-cert.js)) and transaction status.
+Some more views exist as modules but no page links to them:
 [views-account.js](../../client/js/views-account.js), [views-deadlines.js](../../client/js/views-deadlines.js),
-[views-discover.js](../../client/js/views-discover.js) and [views-prepare.js](../../client/js/views-prepare.js).
-[routes.js](../../client/js/routes.js) is the registry meant for extra pages. It registers the first two so far, and `app.js` does
-not import it yet. There is no certificate page in this checkout.
+[views-discover.js](../../client/js/views-discover.js), [views-prepare.js](../../client/js/views-prepare.js) and
+[views-create.js](../../client/js/views-create.js).
+[routes.js](../../client/js/routes.js) is the registry meant for extra pages. It registers the first four so far, and `app.js`
+does not import it yet, so none of them has a link.
 
 **The two-source read rule** ([sources.js](../../client/js/sources.js)). With two endpoints the client pins both to one block
 and compares what it decoded. Different answers are shown as an error and no data. A read that failed on either side is "could

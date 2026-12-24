@@ -197,10 +197,13 @@ test('statements about reveals, routes, schemas and deployment match the code th
 
   const routes = read('client/js/routes.js');
   const unlinked = /Some more views exist[\s\S]*?\n\n/.exec(ARCHITECTURE)[0];
-  const [registered, unregistered] = unlinked.split('registers the first two');
+  const [registered, unregistered] = unlinked.split('registers the first four');
   assert.ok(unregistered, 'the guide says which views routes.js registers');
-  const named = [...registered.matchAll(/\[(views-[a-z]+\.js)\]/g)].map((m) => m[1]);
-  assert.deepEqual(named.map((v) => routes.includes(`from './${v}'`)), [true, true, false, false], named.join(' '));
+  const named = [...registered.matchAll(/\[(views-[a-z]+\.js)\]/g)].map((m) => m[1]).filter((v) => v !== 'views-cert.js');
+  assert.deepEqual(named.map((v) => routes.includes(`from './${v}'`)), [true, true, true, true, false], named.join(' '));
+  assert.match(unregistered, /does not import it yet/);
+  assert.ok(!read('client/js/app.js').includes("'./routes.js'"), 'app.js uses the route registry now: update the guide');
+  assert.ok(read('client/js/app.js').includes("'./views-cert.js'"), 'the guide names views-cert.js as a reachable page');
 
   // several formats have no schema (the verification report is one), so "each file" would be false
   const schemas = read('docs/schemas/README.md');

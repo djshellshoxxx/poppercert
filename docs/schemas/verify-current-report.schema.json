@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:verify-current-report",
   "title": "Popper verify-current report",
-  "description": "The one JSON object of popper-verify-current --json (summarize, tools/popper-verify-current.mjs:202), or its error line. Passing this schema means the file is well formed, it is NOT verification: no certificate or proof is checked, the current block hash is only as good as the endpoints used, and SAME_STATE never means that the claim is true.",
+  "description": "The one JSON object of popper-verify-current --json (summarize, tools/popper-verify-current.mjs), or its error line. Passing this schema means the file is well formed, it is NOT verification: no certificate or proof is checked, the current block hash is only as good as the endpoints used, and SAME_STATE never means that the claim is true.",
   "$defs": {
     "currentState": {
       "type": "object",

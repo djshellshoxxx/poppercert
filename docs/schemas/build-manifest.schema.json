@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:build-manifest",
   "title": "Popper build manifest",
-  "description": "popper-build-manifest/v1: build-manifest.json in the deploy directory, the bytecode this checkout is supposed to build, written by tools/build-manifest.mjs --write (computeManifest, tools/build-manifest.mjs:301) and read by parseManifest (tools/build-manifest.mjs:153). Passing this schema means the file is well formed, it is NOT verification: nothing is compared with a build, and canonical form, the order of the contracts and the frozen registry hash are left to parseManifest. A match of the bytes says nothing about whether the contracts are correct.",
+  "description": "popper-build-manifest/v1: build-manifest.json in the deploy directory, the bytecode this checkout is supposed to build, written by tools/build-manifest.mjs --write (computeManifest, tools/build-manifest.mjs) and read by parseManifest (tools/build-manifest.mjs). Passing this schema means the file is well formed, it is NOT verification: nothing is compared with a build, and canonical form, the order of the contracts and the frozen registry hash are left to parseManifest. A match of the bytes says nothing about whether the contracts are correct.",
   "type": "object",
   "required": [
     "format",

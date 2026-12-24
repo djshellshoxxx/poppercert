@@ -102,10 +102,14 @@ test('validateClaim answering false blocks; a verifier without it is only "not c
   await assert.rejects(run(await context({ node: { validate: 'error' } })), (e) => e.kind === 'read' && /validateClaim/.test(e.message));
 });
 
-test('a stake above MAX_AMOUNT is a blocker even when the vault preview overflows on it', async () => {
-  const r = await run(await context({ chain: { revert: ['previewShares'] } }), { assets: String(1n << 128n) });
-  assert.ok(r.blockers.some((b) => b.code === 'AmountTooLarge'));
-  assert.deepEqual([r.txs, r.batch], [[], null]);
+test('a stake above MAX_AMOUNT never yields a transaction, even when the vault preview overflows on it', async () => {
+  // validateCreateBondInput (claimant.js) refuses the amount before anything is read; preflight.test.js covers the
+  // AmountTooLarge blocker for callers that skip that validation
+  const ctx = await context({ chain: { revert: ['previewShares'] } });
+  await assert.rejects(run(ctx, { assets: String(1n << 128n) }), (e) => e.kind === 'input' && /MAX_AMOUNT/.test(e.message));
+  assert.deepEqual(ctx.requests, [], 'nothing is read for an amount the registry can never hold');
+  const top = await run(await context({ chain: { balance: (1n << 128n) - 1n, allowance: (1n << 128n) - 1n } }), { assets: String((1n << 128n) - 1n) });
+  assert.ok(!top.blockers.some((b) => b.code === 'AmountTooLarge'), 'the largest amount the registry holds is not refused as too large');
 });
 
 test('no approve when the allowance suffices', async () => {

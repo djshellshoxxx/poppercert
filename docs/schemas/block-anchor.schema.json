@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:block-anchor",
   "title": "Popper block anchor",
-  "description": "popper-block-anchor/v1: a run of block headers from a newer block down to an older one, written by popper-anchor collect (tools/popper-anchor.mjs:131) with buildAnchor (client/js/block-anchor.js:254). Passing this schema means the file is well formed, it is NOT verification: whether the headers link up, hash to from and to, and whether the reader trusts the newer hash is checked only by verifyAnchor. chainId is only what the file says.",
+  "description": "popper-block-anchor/v1: a run of block headers from a newer block down to an older one, written by popper-anchor collect (tools/popper-anchor.mjs) with buildAnchor (client/js/block-anchor.js). Passing this schema means the file is well formed, it is NOT verification: whether the headers link up, hash to from and to, and whether the reader trusts the newer hash is checked only by verifyAnchor. chainId is only what the file says.",
   "$defs": {
     "block": {
       "type": "object",

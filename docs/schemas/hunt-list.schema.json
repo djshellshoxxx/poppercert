@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:hunt-list",
   "title": "Popper hunt list",
-  "description": "The one JSON object of popper-hunt list --json (tools/popper-hunt.mjs:290), or its error line. The inspect command has another shape and is not covered. Passing this schema means the file is well formed, it is NOT verification: nothing is read from the chain again, payouts are estimates at one block, and a bond that has not been falsified is never proof that its claim is true.",
+  "description": "The one JSON object of popper-hunt list --json (tools/popper-hunt.mjs), or its error line. The inspect command has another shape and is not covered. Passing this schema means the file is well formed, it is NOT verification: nothing is read from the chain again, payouts are estimates at one block, and a bond that has not been falsified is never proof that its claim is true.",
   "$defs": {
     "bond": {
       "type": "object",

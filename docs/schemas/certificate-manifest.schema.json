@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:certificate-manifest",
   "title": "Popper certificate manifest",
-  "description": "popper-certificate-manifest/v1: which certificates were listed together, as built by buildManifest (client/js/cert-manifest.js:113) and read by readManifest (client/js/cert-manifest.js:68). Passing this schema means the file is well formed, it is NOT verification: sorting, one entry per bond and block, canonical JSON and integer widths are left to parseManifest, and no certificate is looked at. An authentic manifest says which certificates were listed together, never that a claim is true.",
+  "description": "popper-certificate-manifest/v1: which certificates were listed together, as built by buildManifest (client/js/cert-manifest.js) and read by readManifest (client/js/cert-manifest.js). Passing this schema means the file is well formed, it is NOT verification: sorting, one entry per bond and block, canonical JSON and integer widths are left to parseManifest, and no certificate is looked at. An authentic manifest says which certificates were listed together, never that a claim is true.",
   "type": "object",
   "required": [
     "format",

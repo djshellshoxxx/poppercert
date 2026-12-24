@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:deadlines-export",
   "title": "Popper deadlines export",
-  "description": "popper-deadlines/v1: the download built by buildDeadlinesExport (client/js/deadlines.js:85). Public chain data only. Passing this schema means the file is well formed, it is NOT verification: no time is recomputed, later transactions can change these times, and it is not a reminder service. A bond that has not been falsified is not proof that its claim is true.",
+  "description": "popper-deadlines/v1: the download built by buildDeadlinesExport (client/js/deadlines.js). Public chain data only. Passing this schema means the file is well formed, it is NOT verification: no time is recomputed, later transactions can change these times, and it is not a reminder service. A bond that has not been falsified is not proof that its claim is true.",
   "type": "object",
   "required": [
     "schema",

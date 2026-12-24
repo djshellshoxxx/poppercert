@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:track-record",
   "title": "Popper track NDJSON line",
-  "description": "popper-track/v1: one line of popper-track wait --json, a state line or the result line (tools/popper-track.mjs:157), or the error line (which has no schema member). status is the answer of checkTransaction (client/js/tx-status.js:399). Passing this schema means the file is well formed, it is NOT verification: the transaction is not looked up again, args is a free map of strings that this schema does not search for secrets, and a transaction that succeeded says nothing about whether any claim is true.",
+  "description": "popper-track/v1: one line of popper-track wait --json, a state line or the result line (tools/popper-track.mjs), or the error line (which has no schema member). status is the answer of checkTransaction (client/js/tx-status.js). Passing this schema means the file is well formed, it is NOT verification: the transaction is not looked up again, args is a free map of strings that this schema does not search for secrets, and a transaction that succeeded says nothing about whether any claim is true.",
   "$defs": {
     "status": {
       "type": "object",
