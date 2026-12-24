@@ -16,6 +16,10 @@ The words MUST, MUST NOT and MAY are normative. The reference implementation is
 the generated [storage-layout.js](../../client/js/storage-layout.js).
 [docs-certificate-format.test.js](../../client/test/docs-certificate-format.test.js) checks this page against them.
 
+[popper_cert_verify.py](../../tools/py/popper_cert_verify.py) is a second verifier in Python that was written from this page and
+shares no code with the first. [popper-verify-py.test.mjs](../../tools/popper-verify-py.test.mjs) feeds both the same good and
+hostile files and requires the same answers.
+
 ## 1. Conventions
 
 - `keccak256` is the original Keccak-256 used by the EVM (padding byte 0x01). It is not NIST SHA3-256. The hash of the empty
@@ -43,7 +47,8 @@ Limits used below:
 ### 2.1 Encoding and canonical JSON
 
 The file is one JSON value (RFC 8259) in UTF-8 without a byte order mark. An acceptable file contains only ASCII, so
-characters and bytes are the same count. Text longer than the limit MUST be refused before it is parsed (`SIZE`).
+characters and bytes are the same count. Text longer than the limit MUST be refused before it is parsed (`SIZE`). A reader MAY
+apply the limit to the bytes or to the decoded characters. The two differ only for a file that is refused either way.
 
 The canonical text of a value is defined like this:
 
@@ -62,6 +67,8 @@ between tokens. The exact acceptance rule:
 
 1. Parse the text as strict RFC 8259 JSON. If that fails, the code is `INPUT`. Some parsers also take `NaN` and `Infinity`,
    which are not JSON, and some abort with a stack error on deep nesting. Both MUST end in a refusal, not in a crash.
+   A parser that gives up on deep nesting MAY report `CANONICAL`, which is what a file nested that deep gets in step 2 if it is
+   JSON at all.
 2. Build the canonical text of the parsed value. If the value has none, the code is `CANONICAL`.
 3. Delete every 0x20, 0x09, 0x0a and 0x0d byte from the file text. The rest MUST equal the canonical text byte for byte,
    otherwise the code is `CANONICAL`.
@@ -78,6 +85,7 @@ the id is also the Keccak-256 of the file itself. If somebody pretty-printed the
 
 The id covers every member, the optional vault part included. The same bond at the same block with and without `vaultProof`
 gives two different ids, and both can be valid. The id identifies contents. It says nothing about whether they are true.
+Whether an answer of `INVALID` still names the id is up to the verifier.
 
 ### 2.3 Members
 
@@ -147,7 +155,9 @@ These MUST come from somewhere other than the certificate and whoever gave it to
   runtime code, so a matching code hash at an unknown address proves nothing about how the storage came to be.
 
 An input that is given but malformed MUST stop the check with an error (`OPTIONS`). It MUST NOT be treated as "not given",
-since that would silently weaken the check. Hex inputs may use either case of digits; compare them in lower case.
+since that would silently weaken the check. Hex inputs may use either case of digits; compare them in lower case. A reader MAY
+refuse a mixed-case address whose EIP-55 checksum is wrong, as another malformed input. The file only has room for chain ids below
+2^64, so a reader MAY refuse a larger expected chain id as malformed too, or let it end in `CHAIN`.
 
 ### 3.2 Status
 
@@ -162,6 +172,18 @@ Only `PROVEN` counts as verified. For `UNKNOWN_REGISTRY` and `UNANCHORED` a read
 label them as claimed and not as proven. For `INVALID` it MUST NOT show any contents as chain state.
 
 The status is about the proofs, not about the bond. A certificate of a falsified bond is `PROVEN` too.
+
+### 3.3 What a report says
+
+One word invites a reader to take it for more than it is. So a report for people MUST keep these four statements apart, and
+MUST make the last two whenever it shows contents, proven or claimed. For `INVALID` it MAY give only the failure:
+
+1. **Authenticity of the file.** Do the proofs lead to the block hash the reader trusts, and is the registry at the address the
+   reader expects? Yes only for `PROVEN`.
+2. **State at that block.** What the registry had stored about the bond at the end of that block. Proven only for `PROVEN`,
+   otherwise claimed (section 3.2), and not shown at all for `INVALID`.
+3. **Current state.** Not checked. Nothing in the file can say what happened after that block.
+4. **Truth of the claim.** Never proven, whatever the status and the state of the bond (section 9).
 
 ## 4. RLP rules
 

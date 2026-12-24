@@ -104,6 +104,30 @@ test('failure codes: every one the source can raise is documented, every documen
   assert.throws(() => verifyCertificate(cert, { trustedBlockHash: '0x' }), (e) => e instanceof CertificateError && e.code === 'OPTIONS');
 });
 
+test('the four statements of a report: named here, printed under the same names by the Python verifier', () => {
+  const names = [...section('3.3').matchAll(/^(\d)\. \*\*(.+?)\.\*\*/gm)].map((m) => m[2]);
+  assert.deepEqual(names, ['Authenticity of the file', 'State at that block', 'Current state', 'Truth of the claim']);
+  says('3.3', 'MUST make the last two whenever it shows contents');
+  says('3.3', 'For `INVALID` it MAY give only the failure');
+  says('3.3', 'Never proven, whatever the status');
+  const py = readFileSync(new URL('../../tools/py/popper_cert_verify.py', import.meta.url), 'utf8');
+  const readme = readFileSync(new URL('../../tools/py/README.md', import.meta.url), 'utf8');
+  names.forEach((n, i) => {
+    assert.ok(py.includes(`'${i + 1}. ${n} `), n);
+    assert.ok(readme.includes(`${i + 1}. **${n}.**`), n);
+  });
+});
+
+test('what a verifier may decide for itself does not make the reference verifier wrong', () => {
+  says('2.1', 'A reader MAY apply the limit to the bytes or to the decoded characters');
+  assert.throws(() => parseCertificate(' '.repeat(MAX_CERTIFICATE_CHARS + 1)), { code: 'SIZE' });
+  assert.throws(() => parseCertificate('["' + '\u00e9'.repeat(MAX_CERTIFICATE_CHARS - 4) + '"]'), { code: 'CANONICAL' });
+  says('2.1', 'A parser that gives up on deep nesting MAY report `CANONICAL`');
+  says('2.2', 'Whether an answer of `INVALID` still names the id is up to the verifier');
+  says('3.1', 'or let it end in `CHAIN`');
+  assert.equal(verifyCertificate(cert, { expectedChainId: 1n << 64n }).failure.code, 'CHAIN');
+});
+
 /* ------------------------------------------------------------------ limits, members, header, layout */
 
 test('limits equal the constants of the source', () => {
