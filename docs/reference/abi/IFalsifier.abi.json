@@ -1,0 +1,23 @@
+[
+  {
+    "type": "function",
+    "name": "isFalsified",
+    "inputs": [
+      {
+        "name": "claimParams",
+        "type": "bytes"
+      },
+      {
+        "name": "proof",
+        "type": "bytes"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "bool"
+      }
+    ],
+    "stateMutability": "view"
+  }
+]
