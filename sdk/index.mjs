@@ -3,18 +3,38 @@
 // Repo-local and unpublished. In no audit wave: needs an owner decision before real use. Licence: MIT.
 
 export * as abi from '../client/js/abi.js';
+export * as account from '../client/js/account.js';
 export * as actions from '../client/js/actions.js';
 export * as address from '../client/js/address.js';
+export * as blockAnchor from '../client/js/block-anchor.js';
 export * as bytes from '../client/js/bytes.js';
+export * as certCompare from '../client/js/cert-compare.js';
+export * as certFormats from '../client/js/cert-formats.js';
+export * as certManifest from '../client/js/cert-manifest.js';
+export * as certReport from '../client/js/cert-report.js';
 export * as certificate from '../client/js/certificate.js';
 export * as claimBuild from '../client/js/claim-build.js';
+export * as claimDoc from '../client/js/claim-doc.js';
 export * as claims from '../client/js/claims.js';
+export * as codeCheck from '../client/js/code-check.js';
 export * as commit from '../client/js/commit.js';
+export * as commitBackup from '../client/js/commit-backup.js';
+export * as conditions from '../client/js/conditions.js';
+export * as createTx from '../client/js/create-tx.js';
+export * as deadlines from '../client/js/deadlines.js';
+export * as discover from '../client/js/discover.js';
+export * as extRead from '../client/js/ext-read.js';
+export * as extTxExport from '../client/js/ext-tx-export.js';
 export * as format from '../client/js/format.js';
+export * as huntJournal from '../client/js/hunt-journal.js';
+export * as jsonSchema from '../client/js/json-schema.js';
 export * as keccak from '../client/js/keccak.js';
 export * as mpt from '../client/js/mpt.js';
+export * as preflight from '../client/js/preflight.js';
+export * as prepare from '../client/js/prepare.js';
 export * as proofCheck from '../client/js/proof-check.js';
 export * as registry from '../client/js/registry.js';
+export * as registryCode from '../client/js/registry-code.js';
 export * as releaseManifest from '../client/js/release-manifest.js';
 export * as rlp from '../client/js/rlp.js';
 export * as rpc from '../client/js/rpc.js';
@@ -23,3 +43,7 @@ export * as tiers from '../client/js/tiers.js';
 export * as timeline from '../client/js/timeline.js';
 export * as txExport from '../client/js/tx-export.js';
 export * as txStatus from '../client/js/tx-status.js';
+
+// Not here yet: client/js/copool-read.js and client/js/trust-gate-read.js (read models for CoUnderwritingPool and
+// PopperTrustGate). Once they are in the tree, export them as copoolRead and trustGateRead, add them to README.md and run
+// node sdk/gen-surface.mjs --write. Views (views-*.js) and routes.js are left out on purpose: they are page code.

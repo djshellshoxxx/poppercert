@@ -1,6 +1,6 @@
 # Examples
 
-Four small programs that show the SDK (`../sdk/README.md`). All are read-only or print unsigned data: no keys, nothing is
+Seven small programs that show the SDK (`../sdk/README.md`). All are read-only or print unsigned data: no keys, nothing is
 signed or sent. In no audit wave: needs an owner decision before real use.
 
 Each takes `--help`, needs Node 22 or later and has no dependencies. Exit codes: 0 ok, 1 runtime, disagreement or "not
@@ -46,3 +46,40 @@ node examples/monitor-due-actions.mjs --rpc https://rpc-a.example.com --rpc2 htt
 
 The scan comes from `tools/popper-keeper.mjs`, so this one also imports that file, not only the SDK. Without `--rpc2` the
 output is marked as a single source. A due action is only a suggestion at one block: review the command before you run it.
+
+## verify-with-report.mjs
+
+```bash
+# four-part report for a certificate file, against a block hash and registry address you got elsewhere
+node examples/verify-with-report.mjs --cert cert.json --trusted-block-hash 0x0000000000000000000000000000000000000000000000000000000000000000 --registry 0x0000000000000000000000000000000000000001
+```
+
+No network. It answers four separate questions: is the file authentic, what did the chain hold at that block, what is true now
+(never checked here) and is the claim true (never shown by a certificate). Add `--registry-code code.hex`, a file holding the
+output of `cast code` for the registry at the certificate's block, to see whether that code matches the local unaudited build.
+It is only looked at when the certificate is proven. Exit 0 only when proven and nothing supplied speaks against it. The fuller
+report, with anchors, manifests and a current-state file, is `tools/popper-verify.mjs report`.
+
+## hunter-journal.mjs
+
+```bash
+# where does my commit stand, and what do I do next
+node examples/hunter-journal.mjs --backup commit-backup.json --rpc https://rpc-a.example.com --rpc2 https://rpc-b.example.com
+```
+
+Reads the commit backup, keeps only its public part and asks both endpoints about that commit. It prints the phase, when a
+reveal opens and closes, warnings (one if the block read is old by your clock) and the next command. It never prints or sends the proof, salt or proof digest, and it never
+builds a reveal. It does not read your credit balances or warn about a readable backup file: `tools/popper-journal.mjs` does.
+Commit-reveal does not remove sequencer censorship, transaction-ordering risk or front-running of state-only verifiers.
+
+## claimant-preflight.mjs
+
+```bash
+# what would createBond refuse today, before any approve
+node examples/claimant-preflight.mjs --rpc https://rpc-a.example.com --rpc2 https://rpc-b.example.com --registry 0x0000000000000000000000000000000000000001 --from 0x0000000000000000000000000000000000000002 --vault 0x0000000000000000000000000000000000000003 --verifier 0x0000000000000000000000000000000000000004 --spec-hash 0x0000000000000000000000000000000000000000000000000000000000000001 --unbonding-days 30 --commit-deposit-wei 10000000000000000 --assets 1000000
+```
+
+Same reads as the browser's create page (`client/js/create-tx.js`). It prints blockers, warnings and a suggested minimum share
+amount, and builds nothing to sign. Exit 1 if there is a blocker or anything could not be cross-checked. An empty blocker list
+is not a promise that the transaction succeeds: the vault figures are previews and nothing is simulated. Without `--min-shares`
+you get a warning, and the suggestion is not filled in for you.

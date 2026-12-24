@@ -10,8 +10,15 @@ import { checkSurface, currentSurface, main } from '../sdk/gen-surface.mjs';
 
 const url = (p) => new URL(p, import.meta.url);
 const NAMESPACES = [
-  'abi', 'actions', 'address', 'bytes', 'certificate', 'claimBuild', 'claims', 'commit', 'format', 'keccak', 'mpt', 'proofCheck',
-  'registry', 'releaseManifest', 'rlp', 'rpc', 'sources', 'tiers', 'timeline', 'txExport', 'txStatus',
+  'abi', 'account', 'actions', 'address', 'blockAnchor', 'bytes', 'certCompare', 'certFormats', 'certManifest', 'certReport',
+  'certificate', 'claimBuild', 'claimDoc', 'claims', 'codeCheck', 'commit', 'commitBackup', 'conditions', 'createTx', 'deadlines',
+  'discover', 'extRead', 'extTxExport', 'format', 'huntJournal', 'jsonSchema', 'keccak', 'mpt', 'preflight', 'prepare',
+  'proofCheck', 'registry', 'registryCode', 'releaseManifest', 'rlp', 'rpc', 'sources', 'tiers', 'timeline', 'txExport', 'txStatus',
+];
+// Names that look like signing or sending and do neither. sdk/README.md explains each; anything new fails the test.
+const LOOKS_LIKE_SIGNING = [
+  'abi.signature', 'abi.typeSignature', 'actions.SIGNATURE', 'actions.castSend', 'claimBuild.recoverSigner',
+  'claimBuild.signerProblem', 'claimBuild.signingRequest', 'preflight.isDelegationDesignator', 'txExport.buildUnsignedTx',
 ];
 
 test('sdk/surface.json matches the real exports', () => {
@@ -27,6 +34,8 @@ test('the namespaces are exactly the documented ones and the README names each',
   assert.match(readme, /needs an owner decision/);
   // RpcClient.request forwards any method name, so the README must not sell the client itself as read-only
   assert.match(readme, /`request\(\)` sends whatever method you name/);
+  // huntActions hands out a command line to run and sign, which the README counts as unsigned data
+  assert.match(readme, /^\| `extRead` .*\| reads, unsigned data \|$/m);
 });
 
 // Names the integrator-facing code and docs lean on. A rename in client/js fails here by name, not only as a snapshot diff.
@@ -36,23 +45,36 @@ test('the exports the examples rely on exist', () => {
     format: ['parseBondId', 'sanitizeLine', 'formatTimestamp'], bytes: ['isHexN'],
     certificate: ['parseCertificate', 'verifyCertificate', 'STATUS', 'MAX_CERTIFICATE_CHARS'],
     txExport: ['buildUnsignedTx', 'buildSafeBatch'], commit: ['buildCommitBackup'], proofCheck: ['checkProofLocally'],
+    certReport: ['verifyForReport', 'buildReport'], codeCheck: ['verifyRegistryCode'], huntJournal: ['journalEntry'],
+    commitBackup: ['parseCommitBackup', 'publicView', 'MAX_BACKUP_BYTES'], createTx: ['prepareCreate', 'readForCreate'], preflight: ['ADVISORY'],
   };
   for (const [ns, names] of Object.entries(need)) for (const n of names) assert.notEqual(sdk[ns]?.[n], undefined, `${ns}.${n} is gone`);
 });
 
-test('no export offers to sign or send, or takes a key', () => {
-  const all = Object.values(currentSurface()).flat();
-  assert.deepEqual(all.filter((n) => /privateKey|signTransaction|sendTransaction|sendRawTransaction|broadcast/i.test(n)), []);
+test('no export name suggests signing or sending, or takes a key, beyond the documented allowlist', () => {
+  const readme = readFileSync(url('../sdk/README.md'), 'utf8');
+  const found = Object.entries(currentSurface()).flatMap(([ns, names]) => names
+    .filter((n) => /sign|send|broadcast|private.?key|mnemonic|seed|wallet/i.test(n)).map((n) => `${ns}.${n}`));
+  assert.deepEqual(found.sort(), LOOKS_LIKE_SIGNING);
+  for (const n of LOOKS_LIKE_SIGNING) assert.ok(readme.includes('`' + n + '`'), `sdk/README.md does not explain ${n}`);
 });
 
-test('importing the SDK prints nothing, fetches nothing, opens no handle and does not exit', () => {
-  const script = `
+test('page code stays out of the SDK', () => {
+  const index = readFileSync(url('../sdk/index.mjs'), 'utf8');
+  assert.doesNotMatch(index.replace(/^\/\/.*$/gm, ''), /views|routes|dom\.js|app\.js/);
+});
+
+/** Run `script` as a module in a child: the network is off, and it reports through its exit code. */
+const child = (script) => spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 20_000 });
+
+test('importing the SDK prints nothing, fetches nothing, opens no handle, adds no global and does not exit', () => {
+  const r = child(`
     globalThis.fetch = () => { process.exitCode = 44; throw new Error('network'); };
-    const before = process.getActiveResourcesInfo().sort().join();
+    const snap = () => JSON.stringify([process.getActiveResourcesInfo().sort(), Object.getOwnPropertyNames(globalThis).sort()]);
+    const before = snap();
     await import(${JSON.stringify(url('../sdk/index.mjs').href)});
-    const same = process.getActiveResourcesInfo().sort().join() === before;
-    if (process.exitCode !== 44) process.exitCode = same ? 42 : 43;`;
-  const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 20_000 });
+    const same = snap() === before;
+    if (process.exitCode !== 44) process.exitCode = same ? 42 : 43;`);
   assert.deepEqual([r.status, r.stdout, r.stderr], [42, '', '']);
 });
 

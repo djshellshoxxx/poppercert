@@ -14,6 +14,18 @@
     "topic0",
     "typeSignature"
   ],
+  "account": [
+    "CREDIT_ABI",
+    "MAX_QUERIED_VAULTS",
+    "MAX_TYPED_VAULTS",
+    "SCAN_LIMIT",
+    "buildWithdrawal",
+    "mergeVaults",
+    "newestIds",
+    "parseAccountInput",
+    "readCredits",
+    "vaultsFromViews"
+  ],
   "actions": [
     "ACTION",
     "BURN_ADDRESS",
@@ -49,6 +61,24 @@
     "shortAddress",
     "toChecksumAddress"
   ],
+  "blockAnchor": [
+    "ANCHOR_FORMAT",
+    "AnchorError",
+    "HISTORY_CONTRACT",
+    "HISTORY_SPEC_CODE_HASH",
+    "HISTORY_WINDOW",
+    "MAX_ANCHOR_CHARS",
+    "MAX_ANCHOR_HEADERS",
+    "MAX_ANCHOR_HEADER_BYTES",
+    "MAX_ANCHOR_HEADER_CHARS",
+    "anchorSource",
+    "buildAnchor",
+    "deriveByHistoryContract",
+    "deriveByParentChain",
+    "historySlot",
+    "parseAnchor",
+    "verifyAnchor"
+  ],
   "bytes": [
     "BytesError",
     "bigintToBytes",
@@ -61,6 +91,41 @@
     "isHexN",
     "lower",
     "utf8ToBytes"
+  ],
+  "certCompare": [
+    "BOND_RULES",
+    "COMPARE_STATUS",
+    "CompareError",
+    "compareProven"
+  ],
+  "certFormats": [
+    "SUPPORTED",
+    "verifyAnyVersion"
+  ],
+  "certManifest": [
+    "ENTRY_CODE",
+    "MANIFEST_FORMAT",
+    "MANIFEST_STATEMENT",
+    "MANIFEST_STATUS",
+    "MANIFEST_VERDICT_FORMAT",
+    "MAX_ENTRIES",
+    "MAX_MANIFEST_CHARS",
+    "ManifestError",
+    "buildManifest",
+    "manifestId",
+    "parseManifest",
+    "readManifest",
+    "verifyManifest"
+  ],
+  "certReport": [
+    "EVIDENCE_INPUTS",
+    "FAILURE_CLASS",
+    "REPORT_FORMAT",
+    "ReportError",
+    "buildReport",
+    "classifyFailure",
+    "errorVerdict",
+    "verifyForReport"
   ],
   "certificate": [
     "CERTIFICATE_FORMAT",
@@ -103,12 +168,32 @@
     "signerProblem",
     "signingRequest"
   ],
+  "claimDoc": [
+    "CLAIM_DOC_SCHEMA",
+    "ClaimDocError",
+    "MAX_CLAIM_DOC_BYTES",
+    "MAX_CLAIM_TEXT_BYTES",
+    "MAX_METADATA_CHARS",
+    "SPEC_HASH_RULE",
+    "buildClaimDoc",
+    "compareWithBond",
+    "countJsonKeys",
+    "normalizeClaimDoc",
+    "parseClaimDoc",
+    "serializeClaimDoc",
+    "specHashOfBytes"
+  ],
   "claims": [
     "MAX_INVARIANT_CALLDATA",
     "OP_SYMBOLS",
     "claimCaveat",
     "decodeClaim",
     "foreignRegistryWarning"
+  ],
+  "codeCheck": [
+    "CODE_CHECK_NOTE",
+    "CODE_STATUS",
+    "verifyRegistryCode"
   ],
   "commit": [
     "COMMIT_BACKUP_WARNING",
@@ -122,6 +207,68 @@
     "parseCommitLookupInput",
     "parseHuntInput",
     "proofDigestOf"
+  ],
+  "commitBackup": [
+    "CommitBackupError",
+    "MAX_BACKUP_BYTES",
+    "MAX_PROOF_BYTES",
+    "TOO_LARGE",
+    "parseCommitBackup",
+    "publicView"
+  ],
+  "conditions": [
+    "bondConditions"
+  ],
+  "createTx": [
+    "CreateError",
+    "prepareCreate",
+    "readForCreate"
+  ],
+  "deadlines": [
+    "EXPORT_SCHEMA",
+    "MAX_DEADLINE_BONDS",
+    "bondDeadlines",
+    "buildDeadlinesExport",
+    "commitDeadlines",
+    "describeDeadline"
+  ],
+  "discover": [
+    "DEFAULT_SCAN_CAP",
+    "DISCOVER_FLAG_FILTERS",
+    "DISCOVER_SORTS",
+    "SCAN_CHUNK",
+    "filterBonds",
+    "isIncomplete",
+    "mergeScans",
+    "scanBonds",
+    "verifierKindOf",
+    "verifierKindOptions"
+  ],
+  "extRead": [
+    "ETH_CREDITS_FN",
+    "ExtReadError",
+    "HUNT_LIMITS",
+    "HUNT_PHASES",
+    "HUNT_REVEAL_COMMAND",
+    "escrowActions",
+    "huntActions",
+    "huntPhase",
+    "predictHuntEscrow",
+    "readHuntEscrow",
+    "readHuntPool"
+  ],
+  "extTxExport": [
+    "EXTENSION_ACTIONS",
+    "EXTENSION_FIELDS",
+    "EXTENSION_GAS",
+    "HUNT_ESCROW_ABI",
+    "HUNT_ESCROW_ERRORS",
+    "HUNT_MAX_AMOUNT",
+    "REVEAL_NOT_EXPORTED",
+    "RevealNotExportedError",
+    "buildExtensionTx",
+    "extFunction",
+    "isRevealAction"
   ],
   "format": [
     "MAX_DECIMALS",
@@ -145,6 +292,18 @@
     "shortHex",
     "validDecimals"
   ],
+  "huntJournal": [
+    "URGENT_SECONDS",
+    "journalEntry",
+    "settlePossible"
+  ],
+  "jsonSchema": [
+    "MAX_ERRORS",
+    "MAX_SCHEMA_DEPTH",
+    "MAX_STEPS",
+    "SchemaError",
+    "validate"
+  ],
   "keccak": [
     "keccak256",
     "keccak256Hex"
@@ -159,6 +318,22 @@
     "verifyMptProof",
     "verifyStorageProof"
   ],
+  "preflight": [
+    "ADVISORY",
+    "MAX_AMOUNT",
+    "MAX_CLAIM_PARAMS",
+    "MAX_DEPOSIT_LOSS_BPS",
+    "MAX_UNBONDING_SECONDS",
+    "MIN_UNBONDING_SECONDS",
+    "SUGGESTED_SLIPPAGE_BPS",
+    "isDelegationDesignator",
+    "preflightCreate",
+    "preflightTopUp"
+  ],
+  "prepare": [
+    "PREPARE_ACTIONS",
+    "legality"
+  ],
   "proofCheck": [
     "MAX_PREIMAGE_BYTES",
     "checkProofLocally",
@@ -170,6 +345,12 @@
     "describeFailure",
     "hashCode",
     "isTransientError"
+  ],
+  "registryCode": [
+    "FROZEN_TEMPLATE_SHA256",
+    "IMMUTABLES",
+    "RUNTIME_LENGTH",
+    "TEMPLATE_MASKED_KECCAK"
   ],
   "releaseManifest": [
     "HASH_ALGORITHMS",

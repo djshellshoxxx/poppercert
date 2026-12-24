@@ -1,5 +1,5 @@
-// examples.e2e.test.mjs - live Anvil: examples/read-bond.mjs against a seeded registry, and examples/verify-certificate.mjs
-// on a certificate exported from it. The second endpoint is a local TCP forwarder to the same node, so this checks the
+// examples.e2e.test.mjs - live Anvil: examples/read-bond.mjs and examples/claimant-preflight.mjs and hunter-journal.mjs
+// against a seeded registry, and examples/verify-certificate.mjs and verify-with-report.mjs on a certificate exported from it. The second endpoint is a local TCP forwarder to the same node, so this checks the
 // wiring, not independence. Run: node --test tools/examples.e2e.test.mjs (needs anvil, forge, cast). Licence: MIT.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -11,6 +11,9 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { RpcClient } from '../client/js/rpc.js';
+import { RegistryReader } from '../client/js/registry.js';
+import { buildCommitBackup } from '../client/js/commit.js';
+import { utf8ToBytes } from '../client/js/bytes.js';
 import { foundryTestEnv } from './lib/test-env.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -31,7 +34,7 @@ async function node(script, ...args) {
   }
 }
 
-test('live: read-bond and verify-certificate against a seeded node', async () => {
+test('live: the examples against a seeded node', async () => {
   const port = await freePort();
   const url = `http://127.0.0.1:${port}`;
   const anvil = spawn('anvil', ['--port', String(port), '--silent'], { stdio: 'ignore', env: ENV });
@@ -67,6 +70,34 @@ test('live: read-bond and verify-certificate against a seeded node', async () =>
     assert.equal(none.code, 1);
     assert.match(none.err, /no such bond/);
 
+    // copy the terms of seeded bond 1, so the preflight asks about something the registry has already accepted
+    const reader = new RegistryReader(rpc, seed.registry);
+    await reader.connect();
+    const [{ bond }] = await reader.loadBonds([1n]);
+    const preflight = (assets) => node('examples/claimant-preflight.mjs', '--rpc', url, '--rpc2', url2, '--registry', seed.registry,
+      '--from', seed.claimant, '--vault', seed.vaultA, '--verifier', seed.honestVerifier, '--claim-params', bond.claimParams,
+      '--spec-hash', bond.specHash, '--unbonding-days', '30', '--commit-deposit-wei', String(bond.commitDepositWei), '--assets', assets);
+    const fine = await preflight('1000');
+    assert.equal(fine.code, 0, fine.out + fine.err);
+    assert.match(fine.out, /\(chain 31337\), 2 endpoints/);
+    assert.match(fine.out, /suggested minimum share amount \(--min-shares\): [1-9][0-9]*$/m);
+    assert.match(fine.out, /no blocker found/);
+    // the seeded test verifier has no validateClaim, which preflight reports as not checked; nothing else may be missing
+    assert.deepEqual(fine.out.split('\n').filter((l) => /NotChecked/.test(l) && !/validateClaim/.test(l)), []);
+    const tooMuch = await preflight(String(10n ** 30n));
+    assert.equal(tooMuch.code, 1, tooMuch.out + tooMuch.err);
+    assert.match(tooMuch.out, /BLOCKER InsufficientBalance/);
+
+    // the seed's pending-hunter data as a backup file: the journal must find its place on chain and print nothing secret
+    const backup = buildCommitBackup({ chainId: 31337n, registry: seed.registry, bondId: BigInt(seed.falsifyBond), hunter: seed.hunter, proof: utf8ToBytes(seed.falsifyProof), salt: seed.falsifySalt });
+    const backupFile = join(dir, 'backup.json');
+    writeFileSync(backupFile, JSON.stringify(backup), { mode: 0o600 });
+    const journal = await node('examples/hunter-journal.mjs', '--backup', backupFile, '--rpc', url, '--rpc2', url2);
+    assert.equal(journal.code, 0, journal.out + journal.err);
+    assert.match(journal.out, /agreed by 2 endpoints\nphase: (NOT_FOUND|MATURING|REVEALABLE)\n/);
+    assert.match(journal.out, /^next \((check|wait|reveal)\): node tools\/popper-cli\.mjs /m);
+    for (const s of [backup.proofHex, backup.salt, backup.proofDigest]) assert.ok(!(journal.out + journal.err).includes(s.slice(2)));
+
     const block = await rpc.latestBlock();
     const exported = await node('tools/popper-cert.mjs', 'export', '1', '--registry', seed.registry, '--rpc', url, '--block', String(block.number));
     assert.equal(exported.code, 0, exported.err);
@@ -78,6 +109,11 @@ test('live: read-bond and verify-certificate against a seeded node', async () =>
     assert.match(ok.out, /bond state: ACTIVE/);
     assert.match(ok.out, new RegExp(`bond 1 of registry ${seed.registry} at block ${block.number}\\b`, 'i'));
     assert.doesNotMatch(ok.out, /CODE CHANGED|commit is pending/);
+    const codeFile = join(dir, 'code.hex');
+    writeFileSync(codeFile, (await rpc.getCode(seed.registry, 'latest')) + '\n');
+    const full = await node('examples/verify-with-report.mjs', '--cert', cert, '--trusted-block-hash', block.hash, '--registry', seed.registry, '--registry-code', codeFile);
+    assert.equal(full.code, 0, full.out + full.err);
+    assert.match(full.out, /registry code: matches the local unaudited build/);
     const wrong = await node('examples/verify-certificate.mjs', '--cert', cert, '--trusted-block-hash', '0x' + '11'.repeat(32), '--registry', seed.registry);
     assert.equal(wrong.code, 1);
     assert.match(wrong.out, /status: INVALID/);
