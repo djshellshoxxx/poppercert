@@ -18,6 +18,7 @@ import { keccak256Hex } from '../client/js/keccak.js';
 import { bytesToHex, hexToBytes } from '../client/js/bytes.js';
 import { PLACEHOLDER_RPC } from '../client/js/claimant.js';
 import { REGISTRY_ABI } from '../client/js/registry-abi.js';
+import { STATE } from '../client/js/metrics.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const ENV = { ...process.env, PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}` };
@@ -306,4 +307,94 @@ test('solvency witness live: protective entries survive skimYield and settle dur
     { stdout: () => {}, stderr: (s) => (err += s) });
   assert.equal(after, 1);
   assert.match(err, /FALSIFIED/);
+});
+
+test('solvency witness live: the largest protected plan reveals at the gas limit popper-cli prints, with and without a tranche', async (t) => {
+  const port = await freePort();
+  const url = `http://127.0.0.1:${port}`;
+  const dir = mkdtempSync(join(tmpdir(), 'solvency-e2e-'));
+  const anvil = spawn('anvil', ['--port', String(port), '--silent'], { stdio: 'ignore', env: ENV });
+  t.after(() => {
+    anvil.kill();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  for (let i = 0; ; i++) {
+    try {
+      await rpc(url, 'eth_chainId');
+      break;
+    } catch (e) {
+      if (i > 200) throw e;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+  const sh = (cmd, args) => execFileSync(cmd, args, { cwd: ROOT, env: ENV, encoding: 'utf8', maxBuffer: 1 << 26 });
+  const cast = (args) => sh('cast', ['send', '--rpc-url', url, '--private-key', PK_CLAIMANT, '--json', '--gas-limit', '3000000', ...args]);
+  execFileSync('forge', ['build'], { cwd: ROOT, env: { ...ENV, FOUNDRY_PROFILE: 'extensions' }, stdio: 'ignore' });
+  const seed = JSON.parse(sh('forge', ['script', 'script/SeedLocal.s.sol', '--rpc-url', url, '--broadcast']).split('SEED_JSON=')[1].split('\n')[0]);
+  const artifact = JSON.parse(readFileSync(join(ROOT, 'out-extensions/RegistrySolvencyFalsifier.sol/RegistrySolvencyFalsifier.json'), 'utf8'));
+  const verifier = JSON.parse(sh('cast', ['send', '--rpc-url', url, '--private-key', PK_CLAIMANT, '--json', '--create', artifact.bytecode.object])).contractAddress;
+  const claim = bytesToHex(encode([{ type: 'address' }, { type: 'address' }], [seed.registry, seed.vaultA]));
+
+  // 70 hunters with a live commit on bond 1, at addresses without a zero byte (the dearest calldata): more than a witness holds.
+  const getBond = REGISTRY_ABI.find((f) => f.name === 'getBond');
+  const bond = async (id) => decodeOutputs(getBond, await rpc(url, 'eth_call', [{ to: seed.registry, data: encodeCall(getBond, [BigInt(id)]) }, 'latest']))[0];
+  const commitFn = REGISTRY_ABI.find((f) => f.name === 'commitChallenge') ?? {
+    type: 'function', name: 'commitChallenge', inputs: [{ name: 'bondId', type: 'uint256' }, { name: 'commitHash', type: 'bytes32' }], outputs: [],
+  };
+  const first = await bond(1);
+  for (let n = 1; n <= 70; n++) {
+    const from = '0x' + n.toString(16).padStart(2, '0').repeat(20);
+    await rpc(url, 'anvil_impersonateAccount', [from]);
+    await rpc(url, 'anvil_setBalance', [from, '0x' + (10n ** 18n).toString(16)]);
+    await rpc(url, 'eth_sendTransaction', [{ from, to: seed.registry, gas: '0x2dc6c0', value: '0x' + first.commitDepositWei.toString(16), data: encodeCall(commitFn, [1n, keccak256Hex(hexToBytes(from))]) }]);
+  }
+  // Vault A is short of bond 1 by one share.
+  const slot = keccak256Hex(hexToBytes('0x' + seed.registry.slice(2).toLowerCase().padStart(64, '0') + '4'.padStart(64, '0')));
+  await rpc(url, 'anvil_setStorageAt', [seed.vaultA, slot, '0x' + (first.shares - 1n).toString(16).padStart(64, '0')]);
+  await rpc(url, 'evm_mine');
+
+  for (const trancheBps of [1500, 0]) {
+    const snapshot = await rpc(url, 'evm_snapshot');
+    // As in the runbook, the collateral (vault B) is not the vault the claim names (A): every credit slot of the slash is fresh.
+    cast([seed.registry, 'createBond((address,address,bytes,bytes32,string,uint40,uint16,uint96,uint256,uint256))',
+      `(${seed.vaultB},${verifier},${claim},${keccak256Hex(new TextEncoder().encode('dogfood'))},ipfs://dogfood,1209600,${trancheBps},${DEPOSIT},1000000000,0)`]);
+    const id = String(BigInt(seed.bondCount) + 1n);
+    let stdout = '';
+    let stderr = '';
+    const code = await main(['--rpc', url, '--registry', seed.registry, '--vault', seed.vaultA, '--from-block', '0', '--bond', id,
+      '--out', join(dir, `proof-${trancheBps}.hex`), '--local-rpc', url, '--json'], { stdout: (s) => (stdout += s), stderr: (s) => (stderr += s) });
+    assert.equal(code, 3, stderr);
+    const report = JSON.parse(stdout);
+    const w = report.witness;
+    assert.equal(w.simulated, true, stdout);
+    assert.ok(w.items >= 55 && w.protective.omitted.length > 0, stdout);
+    assert.ok(w.revealGas <= w.revealGasLimit, `${w.revealGas} ${w.revealGasLimit}`);
+    if (trancheBps > 0) assert.ok(w.revealGas > 500_000, `${w.revealGas}: the entries past a 500,000 budget are used`);
+    assert.ok(!report.notes.some((n) => n.startsWith('REVEAL GAS LIMIT')));
+
+    const backup = join(dir, `backup-${trancheBps}.json`);
+    const run = (line) => {
+      const r = spawnSync('bash', ['-c', line], { cwd: ROOT, env: ENV, encoding: 'utf8' });
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout;
+    };
+    const send = (out) => {
+      const lines = out.split('\n').filter((l) => l.startsWith('cast '));
+      assert.equal(lines.length, 1, out);
+      const script = join(dir, 'cmd.sh');
+      writeFileSync(script, lines[0].replace(PLACEHOLDER_RPC, url).replace('--account <keystore>', `--private-key ${PK_HUNTER} --json`));
+      const receipt = JSON.parse(sh('bash', [script]));
+      assert.equal(receipt.status, '0x1', JSON.stringify(receipt));
+      return { line: lines[0], receipt };
+    };
+    send(run(report.commands.at(-1).command.replace(PLACEHOLDER_RPC, url).replace('<yourAddress>', HUNTER).replace('<new-backup.json>', backup)));
+    await rpc(url, 'evm_increaseTime', [601]);
+    await rpc(url, 'evm_mine');
+    const reveal = send(run(`node tools/popper-cli.mjs hunter reveal --backup '${backup}' --rpc ${url}`));
+    assert.ok(reveal.line.includes(` --gas-limit ${w.revealGasLimit} `), 'popper-cli prints the budget the tool used');
+    assert.equal(sh('cast', ['call', seed.registry, 'isChallenged(uint256)(bool)', id, '--rpc-url', url]).trim(), 'false');
+    assert.equal((await bond(id)).state, STATE.FALSIFIED);
+    t.diagnostic(`tranche ${trancheBps} bps: ${w.items} items, ${w.proofBytes} proof bytes, model ${w.revealGas}, limit ${w.revealGasLimit}, gas used ${BigInt(reveal.receipt.gasUsed)}`);
+    assert.equal(await rpc(url, 'evm_revert', [snapshot]), true);
+  }
 });

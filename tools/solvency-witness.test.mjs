@@ -7,12 +7,13 @@ import assert from 'node:assert/strict';
 import {
   main, parseArgs, validateConfig, encodeProof, selectCandidates, estimateGas, intrinsicGas, UsageError,
   MAX_WITNESS_ITEMS, VERIFIER_GAS, GAS_MODEL, FN_IS_FALSIFIED, protectiveEntries, protect, revealGas,
+  printedRevealGas,
 } from './solvency-witness.mjs';
 import { REGISTRY_ABI } from '../client/js/registry-abi.js';
 import { selector, encode, decode, topic0 } from '../client/js/abi.js';
 import { bytesToHex } from '../client/js/bytes.js';
 import { hashCode } from '../client/js/registry.js';
-import { GAS_REVEAL } from '../client/js/claimant.js';
+import { GAS_REVEAL, revealGasLimit } from '../client/js/claimant.js';
 import { WATCHED_EVENTS } from './watch-bonds.mjs';
 
 const REG = '0x' + '11'.repeat(20);
@@ -467,6 +468,21 @@ test('protective amounts: one count per bond and account, tranche share for BURN
 
 /** An address without zero bytes, so calldata costs what a real one does. */
 const dense = (n) => '0x' + n.toString(16).padStart(2, '0').repeat(20);
+/** An ETH ledger short by everything, so that all `n` open commits of 1 wei each are needed to prove it. */
+function ethWorld(n) {
+  const hunters = Array.from({ length: n }, (_, i) => dense(i + 1));
+  return {
+    bonds: [bondValue({ state: 1n })], minDeposit: 0n, ethBalance: BigInt(n - 1),
+    logs: hunters.map((h, i) => log('ChallengeCommitted', h, h32(i + 1))),
+    commits: Object.fromEntries(hunters.map((h, i) => [h + h32(i + 1), { deposit: 1n }])),
+  };
+}
+
+test('the reveal budget is the limit popper-cli prints for this witness, which grows with its proof', () => {
+  const items = [bond(1, 100), ...Array.from({ length: 60 }, (_, i) => ({ ...item('shareCredit', 0, 0, GAS_MODEL.shareCredit), account: dense(i + 1) }))];
+  assert.equal(printedRevealGas('shares', items), revealGasLimit({ proof: encodeProof('shares', items), claimParams: '0x' + '11'.repeat(64) }));
+  assert.ok(printedRevealGas('shares', items) > printedRevealGas('shares', items.slice(0, 1)));
+});
 
 test('a filled witness with a tranche stays inside the reveal gas limit popper-cli prints', () => {
   // Gas limits measured on anvil as needed by revealAndFalsify, 70 hunters, 61 items: the model must not be below them.
@@ -474,20 +490,30 @@ test('a filled witness with a tranche stays inside the reveal gas limit popper-c
   assert.ok(revealGas('shares', items, false) >= 488_201 && revealGas('shares', items, true) >= 510_550);
   const meta = metaFor([[acct(1), 1n]], Array.from({ length: 70 }, (_, i) => ({ hunter: dense(i + 1), bondId: 1n })));
   meta.bonds.get(1n).trancheBps = 1500n;
-  const plan = protect('shares', [bond(1, 100)], [], meta);
-  assert.ok(revealGas('shares', plan.witness) <= GAS_REVEAL, String(revealGas('shares', plan.witness)));
-  assert.ok(plan.omitted.length > 0 && plan.witness.length > 30);
+  for (const gasLimit of [VERIFIER_GAS * 0.95, VERIFIER_GAS * 1.05]) {
+    const plan = protect('shares', [bond(1, 100)], [], meta, gasLimit);
+    const needs = revealGas('shares', plan.witness);
+    assert.ok(needs <= printedRevealGas('shares', plan.witness), String(needs));
+    assert.ok(plan.omitted.length > 0 && plan.witness.length > 50);
+  }
+  // more than the 500,000 of a short proof would admit
+  const full = protect('shares', [bond(1, 100)], [], meta, VERIFIER_GAS * 1.05);
+  assert.ok(revealGas('shares', full.witness) > GAS_REVEAL);
 });
 
-test('a value witness too dear for the printed reveal gas limit says which limit it needs', async () => {
-  const hunters = Array.from({ length: 37 }, (_, i) => dense(i + 1));
-  const world = {
-    bonds: [bondValue({ state: 1n })], minDeposit: 0n, ethBalance: 36n,
-    logs: hunters.map((h, i) => log('ChallengeCommitted', h, h32(i + 1))),
-    commits: Object.fromEntries(hunters.map((h, i) => [h + h32(i + 1), { deposit: 1n }])),
-  };
-  const r = await go(world, ['--eth', '--json']);
+test('a value witness above 500,000 but inside its own printed limit gets no gas note', async () => {
+  const r = await go(ethWorld(37), ['--eth', '--json']);
   assert.equal(r.code, 3, r.stderr);
-  assert.ok(r.json.witness.revealGas > GAS_REVEAL);
-  assert.match(r.json.notes.join(' '), /REVEAL GAS LIMIT: .*--gas-limit 500000: raise it/);
+  const { revealGas: needs, revealGasLimit: printed } = r.json.witness;
+  assert.ok(needs > GAS_REVEAL && needs <= printed, `${needs} ${printed}`);
+  assert.doesNotMatch(r.json.notes.join(' '), /REVEAL GAS LIMIT/);
+});
+
+test('a value witness too dear even for its printed reveal gas limit says which limit it needs', async () => {
+  // Only a fork can accept a witness the estimate puts above the verifier cap, so only there can the reveal outgrow its limit.
+  const r = await go(ethWorld(45), ['--eth', '--verifier', VERIFIER, '--local-rpc', 'http://127.0.0.1:8545', '--json']);
+  assert.equal(r.code, 3, r.stderr);
+  const { revealGas: needs, revealGasLimit: printed } = r.json.witness;
+  assert.ok(needs > printed, `${needs} ${printed}`);
+  assert.match(r.json.notes.join(' '), new RegExp(`REVEAL GAS LIMIT: .*--gas-limit ${printed}: raise it`));
 });

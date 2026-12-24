@@ -401,6 +401,8 @@ test('parseArgs & validateConfig: rejects invalid flags/addresses/schemes, harde
   const errLines = [];
   assert.equal(await main(['--help'], { writeOut: (l) => helpLines.push(l), writeErr: (l) => errLines.push(l) }), 0);
   assert.match(helpLines.join('\n'), /PopperRegistry Hunter Watcher CLI/);
+  // bonds already unbonding are watched, not listed: the seed record carries only their number
+  assert.match(helpLines.join('\n'), /Follow mode also watches bonds already UNBONDING at startup[^]*only their number/);
   assert.equal(await main(['--unknown-flag'], { writeOut: () => {}, writeErr: (l) => errLines.push(l) }), 2);
   assert.match(errLines.join('\n'), /unknown argument/);
 });

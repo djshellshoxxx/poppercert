@@ -94,29 +94,34 @@ export COLLATERAL_VAULT="0x<second_vault>"
 ## Step 1: Clean Reproducible Build Verification
 
 Verify the checkout matches the pinned compiler (`solc 0.8.28`, `shanghai`) and exact `PopperRegistry` runtime
-bytecode digest before broadcasting anything:
+bytecode digest before broadcasting anything. Continue only on `STEP 1 OK`:
 
 ```bash
-set -euo pipefail
-git rev-parse HEAD
-test -z "$(git status --porcelain)"
-test "$(git rev-parse HEAD:src)" = b795854cae81b53a6b9c5cf65d79faa7ce6612be
-forge --version
-npm ci --ignore-scripts --no-audit --no-fund
+# A subshell keeps stop-on-error from closing the terminal. Do not join it to the status line with && or ||:
+# bash ignores `set -e` inside a subshell that is part of such a list.
+(
+  set -euo pipefail
+  git rev-parse HEAD
+  test -z "$(git status --porcelain)"
+  test "$(git rev-parse HEAD:src)" = b795854cae81b53a6b9c5cf65d79faa7ce6612be
+  forge --version
+  npm ci --ignore-scripts --no-audit --no-fund
 
-# Clean rebuild of core (default profile: solc 0.8.28, shanghai) and extensions
-forge clean
-forge build --sizes
-FOUNDRY_PROFILE=extensions forge build --sizes
+  # Clean rebuild of core (default profile: solc 0.8.28, shanghai) and extensions
+  forge clean
+  forge build --sizes
+  FOUNDRY_PROFILE=extensions forge build --sizes
 
-# Verify ABI and Phase-1 verifier codehash pins have zero drift
-node client/tools/gen-abi.mjs --check
-node client/tools/verifier-codehashes.mjs --check
+  # Verify ABI and Phase-1 verifier codehash pins have zero drift
+  node client/tools/gen-abi.mjs --check
+  node client/tools/verifier-codehashes.mjs --check
 
-# Verify PopperRegistry runtime bytecode SHA-256 (0x-prefixed hex string)
-# Expected: 14e0169692a85ad7a63ab623af80f202e4c3218d41fbf992d4cb3cdcff0d7f9d
-jq -erj '.deployedBytecode.object' out/PopperRegistry.sol/PopperRegistry.json | \
-  sha256sum -c <(echo '14e0169692a85ad7a63ab623af80f202e4c3218d41fbf992d4cb3cdcff0d7f9d  -')
+  # Verify PopperRegistry runtime bytecode SHA-256 (0x-prefixed hex string)
+  # Expected: 14e0169692a85ad7a63ab623af80f202e4c3218d41fbf992d4cb3cdcff0d7f9d
+  jq -erj '.deployedBytecode.object' out/PopperRegistry.sol/PopperRegistry.json | \
+    sha256sum -c <(echo '14e0169692a85ad7a63ab623af80f202e4c3218d41fbf992d4cb3cdcff0d7f9d  -')
+)
+[ $? -eq 0 ] && echo 'STEP 1 OK' || echo 'STEP 1 FAILED, stop'
 ```
 
 Expected checkpoints:
@@ -127,9 +132,9 @@ Expected checkpoints:
 - Four Phase-1 verifiers match both tables. The unaudited solvency extension matches only `client/tiers.json`.
   The template digest above precedes immutable substitution. Record the deployed Keccak codehash separately.
 
-Optional local pre-flight. It runs the flow of this runbook on its own loopback anvil (no keys, no real RPC) and
-writes `rehearsal.json` and `rehearsal.md` to `--out`. It is **not testnet evidence**, and it still uses one vault for
-both the dogfood bond and its claim, so follow Step 5a here for the two vaults.
+Optional local pre-flight. It runs the flow of this runbook on its own loopback anvil (no keys, no real RPC), with the
+two test vaults and the watcher of Step 5, and writes `rehearsal.json` and `rehearsal.md` to `--out`. It is **not testnet
+evidence**: source verification, the target probe, the fork benchmark, the L1 reads and the browser check are not run.
 
 ```bash
 node tools/rehearse-local.mjs --out "$(mktemp -d)"
@@ -204,7 +209,8 @@ for entry in "$CANARY_VERIFIER CanaryPreimageFalsifier" "$KEY_VERIFIER KeyCompro
 done
 ```
 
-The solvency verifier is verified in Step 5a. Record each verification result with the deployment evidence.
+The solvency verifier is verified in Step 5a. Record the result for each of the six contracts in the
+"Source verification" row of Step 7 and keep the output with the deployment evidence.
 
 ---
 
@@ -216,31 +222,36 @@ delegation slots (EIP-1967, EIP-1822, ERC-7201, EIP-1167, EIP-7702), zero forbid
 `CALLCODE`, `DELEGATECALL`, `SELFDESTRUCT`), and every immutable / protocol constant.
 
 ```bash
-set -euo pipefail
-umask 077
-EVIDENCE="$(mktemp -d)"
-git rev-parse HEAD > "$EVIDENCE/commit.txt"
-node tools/verify-deployment.mjs \
-  --rpc "$RPC_URL" \
-  --rpc2 "$RPC_URL_2" \
-  --registry "$REGISTRY" \
-  --chain 84532 \
-  --fee-sink "$FEE_SINK" \
-  --min-deposit "$MIN_COMMIT_DEPOSIT" \
-  --max-deposit "$MAX_COMMIT_DEPOSIT" \
-  --verifiers "CanaryPreimageFalsifier=${CANARY_VERIFIER},KeyCompromiseFalsifier=${KEY_VERIFIER},SignedReleaseFalsifier=${RELEASE_VERIFIER},OnChainInvariantFalsifier=${INVARIANT_VERIFIER}" \
-  --strict --json > "$EVIDENCE/report.partial"
-jq -e '.strictOk == true and .exitCode == 0 and .failed == 0 and .warnings == [] and
-       .summary.chainId == "84532" and .summary.sources == 2 and
-       (.summary.blockHash | test("^0x[0-9a-fA-F]{64}$")) and
-       ([.checks[] | select(.id == "verifier_bytecodes" and .ok) | .verifiers[]] | length == 4)' \
-  "$EVIDENCE/report.partial"
-mv "$EVIDENCE/report.partial" "$EVIDENCE/deployment.json"
-(cd "$EVIDENCE" && sha256sum commit.txt deployment.json > SHA256SUMS)
+EVIDENCE="$(umask 077; mktemp -d)"
 printf 'Private evidence directory %s\n' "$EVIDENCE"
+# Same subshell pattern as Step 1: a failed check leaves the terminal, its variables and report.partial in place
+(
+  set -euo pipefail
+  umask 077
+  git rev-parse HEAD > "$EVIDENCE/commit.txt"
+  node tools/verify-deployment.mjs \
+    --rpc "$RPC_URL" \
+    --rpc2 "$RPC_URL_2" \
+    --registry "$REGISTRY" \
+    --chain 84532 \
+    --fee-sink "$FEE_SINK" \
+    --min-deposit "$MIN_COMMIT_DEPOSIT" \
+    --max-deposit "$MAX_COMMIT_DEPOSIT" \
+    --verifiers "CanaryPreimageFalsifier=${CANARY_VERIFIER},KeyCompromiseFalsifier=${KEY_VERIFIER},SignedReleaseFalsifier=${RELEASE_VERIFIER},OnChainInvariantFalsifier=${INVARIANT_VERIFIER}" \
+    --strict --json > "$EVIDENCE/report.partial"
+  jq -e '.strictOk == true and .exitCode == 0 and .failed == 0 and .warnings == [] and
+         .summary.chainId == "84532" and .summary.sources == 2 and
+         (.summary.blockHash | test("^0x[0-9a-fA-F]{64}$")) and
+         ([.checks[] | select(.id == "verifier_bytecodes" and .ok) | .verifiers[]] | length == 4)' \
+    "$EVIDENCE/report.partial"
+  mv "$EVIDENCE/report.partial" "$EVIDENCE/deployment.json"
+  (cd "$EVIDENCE" && sha256sum commit.txt deployment.json > SHA256SUMS)
+)
+[ $? -eq 0 ] && echo 'STRICT VERIFICATION OK' || echo 'STRICT VERIFICATION FAILED, stop'
 ```
 
-Require exit 0 from the verifier and the report checks. A partial file or `ok` alone is insufficient.
+Continue only on `STRICT VERIFICATION OK`, which requires exit 0 from the verifier and the report checks. A partial file
+or `ok` alone is insufficient: after a failure, read the reason in `report.partial` in the printed directory.
 Review the pinned block, registry, constructor values and each address against approved inputs and receipts.
 Archive the report with Step 7. Distinct hostnames alone cannot establish independent provider ownership.
 
@@ -263,8 +274,11 @@ PROBE_ARGS=(--rpc "$RPC_URL" --rpc2 "$RPC_URL_2" --chain 84532
   --account "$(cast wallet address --account "$HUNTER_ACCOUNT")")
 PROBE_DIR="$(mktemp -d)"   # outside the checkout, so Step 1's clean-tree check still passes
 node tools/target-probe.mjs "${PROBE_ARGS[@]}" --json > "$PROBE_DIR/probe.json"
+```
 
-# After Step 4b, run it again with F
+After Step 4b, run it again in the same terminal with the `F` it established:
+
+```bash
 export VERIFIED_F_SECONDS="<F_from_step_4b>"
 node tools/target-probe.mjs "${PROBE_ARGS[@]}" \
   --forced-inclusion-s "$VERIFIED_F_SECONDS" --forced-inclusion-source "<where F was read, date>" \
@@ -356,9 +370,22 @@ export SOLVENCY_VERIFIER="$(jq -er '.transactions[] | select(.contractName == "R
   broadcast/DeployExtensions.s.sol/84532/run-latest.json)"
 # Compare the extension separately against the drift-checked, non-authoritative table.
 EXPECTED_SOLVENCY_HASH="$(jq -er '.verifiers[] | select(.claimKind == "registrySolvency" and .audited == false) | .codehash' client/tiers.json)"
+n=0
 for endpoint in "$RPC_URL" "$RPC_URL_2"; do
-  test "$(cast codehash "$SOLVENCY_VERIFIER" --rpc-url "$endpoint")" = "$EXPECTED_SOLVENCY_HASH"
+  n=$((n + 1))
+  actual="$(cast codehash "${SOLVENCY_VERIFIER:?}" --rpc-url "$endpoint")"
+  if [ -n "$actual" ] && [ "$actual" = "${EXPECTED_SOLVENCY_HASH:?}" ]; then
+    echo "codehash ok (endpoint $n)"
+  else
+    echo "CODEHASH MISMATCH (endpoint $n), STOP"
+  fi
 done
+```
+
+**Continue only if both lines say `codehash ok`.** Anything else (a mismatch, an error, a missing line) means the deployed
+solvency verifier is not the pinned one: create no bond on it.
+
+```bash
 FOUNDRY_PROFILE=extensions forge verify-contract "$SOLVENCY_VERIFIER" \
   extensions/RegistrySolvencyFalsifier.sol:RegistrySolvencyFalsifier --chain-id 84532 --verifier sourcify
 
@@ -398,7 +425,9 @@ Create two small rehearsal bonds with `CanaryPreimageFalsifier`:
 
 **Start the continuous watcher first**, before Bond #3 is created, and keep it running through the whole 14 days.
 `UNBONDING_SOON` is printed only while a bond is still `UNBONDING`, so a watcher started after `settle` never shows it.
-Run it in a second terminal with the same variables, under `tmux` or a service manager:
+Run it in a second terminal, under `tmux` or a service manager. A new terminal does not have your variables: export
+`RPC_URL`, `RPC_URL_2`, `REGISTRY`, `DEPLOY_BLOCK` and `VERIFIED_F_SECONDS` there again, and `EVIDENCE` with the
+directory Step 3 printed. Run the command from the checkout:
 
 ```bash
 node tools/watch-bonds.mjs \
@@ -522,6 +551,8 @@ node tools/watch-bonds.mjs \
 grep UNBONDING_SOON "${EVIDENCE:?set in Step 3}/watcher.ndjson"
 ```
 
+Then stop the continuous watcher with Ctrl-C. Its log must end with a `shutdown` record.
+
 Confirm startup prints matching constants (`SLASH_FEE_BPS=300`, `YIELD_FEE_BPS=1000`, `MAX_TRANCHE_BPS=1500`,
 `COMMIT_MATURITY=600`, `REVEAL_WINDOW=86400`), two-RPC agreement and no disagreement. `UNBONDING_SOON` is expected when
 Bond #3 enters its final verified F + 1h window. Investigate and record any of these:
@@ -594,6 +625,7 @@ checklist items in [docs/deployment-checklist.md](deployment-checklist.md):
 | `SignedReleaseFalsifier` address & `cast codehash` | `0x...` / `0xea7679698129e0d68faa1cbf95deba3d21c4e6c700ee351aaeee65f5db22881f` |
 | `OnChainInvariantFalsifier` address & `cast codehash` | `0x...` / `0x158f19dae3dbc00beecd79c5f6b0973ae97299d8ba3791560f2fe0c7ddf1d415` |
 | `RegistrySolvencyFalsifier` address & `cast codehash` | `0x...` / `0x...` |
+| Source verification of the six contracts (service & result for each) | `<Sourcify / Blockscout result for PopperRegistry, the four Phase-1 verifiers and RegistrySolvencyFalsifier>` |
 | Strict report, SHA-256, pinned block number and hash | `<result / file digest / block / hash>` |
 | Target PUSH0, EIP-6780 and EIP-7702 evidence | `<chain rules / execution records>` |
 | Cap-burning reveal, negative cases and vault view gas | `<target traces / gas / outcome>` |

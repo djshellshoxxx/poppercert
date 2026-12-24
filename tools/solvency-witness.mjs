@@ -27,7 +27,7 @@ import { parseAddress, toChecksumAddress } from '../client/js/address.js';
 import { bytesToHex, hexToBytes, isHex, isHexN } from '../client/js/bytes.js';
 import { sanitizeLine, parseBondId } from '../client/js/format.js';
 import { describeFailure, hashCode } from '../client/js/registry.js';
-import { PLACEHOLDER_RPC, GAS_REVEAL } from '../client/js/claimant.js';
+import { PLACEHOLDER_RPC, revealGasLimit } from '../client/js/claimant.js';
 import { STATE, stateName } from '../client/js/metrics.js';
 import { hostKey } from '../client/js/sources.js';
 import { DisagreementError, DEFAULTS as WATCH_DEFAULTS, WATCHED_EVENTS, canonicalizeLogs, splitBlockRanges } from './watch-bonds.mjs';
@@ -483,6 +483,12 @@ export function revealGas(mode, items, tranche = true, verifierGas = estimateGas
 }
 
 /**
+ * The gas limit popper-cli and the browser print for the reveal that carries this witness: claimant.js revealGasLimit of this
+ * proof and of the 64-byte claimParams = abi.encode(registry, vault) of the solvency bond. It is the budget of the whole reveal.
+ */
+export const printedRevealGas = (mode, items) => revealGasLimit({ proof: encodeProof(mode, items), claimParams: 64 });
+
+/**
  * Append the protective entries to a value witness while the 64-item cap, `gasLimit` (verifier) and the reveal gas limit
  * popper-cli prints allow. Value items are never dropped, and existing credits keep their value.
  */
@@ -494,7 +500,7 @@ export function protect(mode, witness, items, meta, gasLimit = VERIFIER_GAS * FI
   for (const e of protectiveEntries(mode, witness, meta)) {
     if (out.some((i) => i.type === type && i.account === e.account)) continue;
     const item = items.find((i) => i.type === type && i.account === e.account) ?? { type, account: e.account, amount: 0n, gas: GAS_MODEL[type] };
-    if (out.length < MAX_WITNESS_ITEMS && estimateGas([...out, item]) <= gasLimit && revealGas(mode, [...out, item], tranche) <= GAS_REVEAL) {
+    if (out.length < MAX_WITNESS_ITEMS && estimateGas([...out, item]) <= gasLimit && revealGas(mode, [...out, item], tranche) <= printedRevealGas(mode, [...out, item])) {
       out.push(item);
       added.push(e);
     } else if (e.moves > 0n) omitted.push(e);
@@ -505,7 +511,7 @@ export function protect(mode, witness, items, meta, gasLimit = VERIFIER_GAS * FI
 /** Protected candidates, best first: reveals at the printed gas limit, then the hardest most exposed gap, then the fewest gaps. */
 export function rankProtected(mode, candidates, items, meta, gasLimit, tranche = true) {
   const worst = (p) => (p.omitted.length ? p.omitted[0].rank : 99);
-  const over = (p) => Number(revealGas(mode, p.witness, tranche) > GAS_REVEAL);
+  const over = (p) => Number(revealGas(mode, p.witness, tranche) > printedRevealGas(mode, p.witness));
   return candidates.map((w) => protect(mode, w, items, meta, gasLimit, tranche))
     .sort((a, b) => over(a) - over(b) || worst(b) - worst(a) || a.omitted.length - b.omitted.length);
 }
@@ -714,7 +720,7 @@ export async function run(cfg, io = {}) {
           const proof = encodeProof(cfg.mode, plan.witness);
           if (await simulate(local, cfg, target, proof, override)) {
             const cost = Math.max(estimateGas(plan.witness), (await verifierCost(local, cfg, target, proof, override)) ?? 0);
-            if (plan.added.length === 0 || revealGas(cfg.mode, plan.witness, tranche, cost) <= GAS_REVEAL) {
+            if (plan.added.length === 0 || revealGas(cfg.mode, plan.witness, tranche, cost) <= printedRevealGas(cfg.mode, plan.witness)) {
               chosen = plan;
               simulated = true;
               measuredGas = cost;
@@ -764,19 +770,21 @@ export async function run(cfg, io = {}) {
     items: witness.length, sum: sum(witness, (i) => i.amount), proofFile: path, proofBytes: (proof.length - 2) / 2,
     estimatedGas: estimateGas(witness), simulated,
     revealGas: revealGas(cfg.mode, witness, tranche, Math.max(estimateGas(witness), measuredGas)),
+    revealGasLimit: printedRevealGas(cfg.mode, witness),
     margin: sum(witness, (i) => i.amount) - ledger.balance - floor,
     protective: {
       needed: value.length, added: added.length,
       omitted: omitted.map((e) => ({ account: toChecksumAddress(e.account), why: e.why, movesUpTo: e.moves })),
     },
   };
-  if (report.witness.revealGas > GAS_REVEAL) {
+  const printed = report.witness.revealGasLimit;
+  if (report.witness.revealGas > printed) {
     notes.push(`REVEAL GAS LIMIT: the reveal of this witness needs about ${Math.ceil(report.witness.revealGas / 10_000) * 10_000} gas, but popper-cli prints`
-      + ` --gas-limit ${GAS_REVEAL}: raise it in the printed reveal command, or the reveal runs out of gas`);
+      + ` --gas-limit ${printed}: raise it in the printed reveal command, or the reveal runs out of gas`);
   }
   if (omitted.length > 0) {
-    notes.push(`NOT PROTECTED: ${omitted.length} receiver(s) did not fit (${MAX_WITNESS_ITEMS} items, ${VERIFIER_GAS} verifier gas, reveal gas limit`
-      + ` ${GAS_REVEAL}). The witness exceeds the balance${floor > 0n ? ' and your deposit' : ''} by ${report.witness.margin} ${unit}; if calls move that much or`
+    notes.push(`NOT PROTECTED: ${omitted.length} receiver(s) did not fit (${MAX_WITNESS_ITEMS} items, ${VERIFIER_GAS} verifier gas, the reveal gas limit`
+      + ` popper-cli prints). The witness exceeds the balance${floor > 0n ? ' and your deposit' : ''} by ${report.witness.margin} ${unit}; if calls move that much or`
       + ' more out of it before your reveal,'
       + ' the reveal fails with NotFalsified and an unrevealed commit forfeits its deposit');
     for (const e of report.witness.protective.omitted.slice(0, 8)) notes.push(`NOT PROTECTED ${e.account}, at most ${e.movesUpTo} can go there: ${e.why}`);

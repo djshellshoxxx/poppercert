@@ -25,6 +25,7 @@ import { delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hexToBytes } from '../client/js/bytes.js';
 import { commitHashLocal, proofDigestOf } from '../client/js/commit.js';
+import { revealGasLimit } from '../client/js/claimant.js';
 import { sanitizeLine } from '../client/js/format.js';
 import { parseTiers } from '../client/js/tiers.js';
 
@@ -98,6 +99,13 @@ function runner(dir, live) {
     return r.stdout.trim();
   };
   return { run, must };
+}
+
+/** The receipt of `cast send --json`: its first JSON line. cast 1.5.1 can log an ERROR line to stdout after it. */
+function receiptOf(stdout) {
+  const line = stdout.split('\n').find((l) => l.startsWith('{'));
+  if (line === undefined) throw new Error(`cast send printed no receipt: ${sanitizeLine(stdout.slice(-300), 300)}`);
+  return JSON.parse(line);
 }
 
 function assert(cond, message) {
@@ -184,7 +192,7 @@ export const ROW_FIELDS = Object.freeze([
   'Chain ID', 'Primary RPC / Secondary RPC (provider names only, no keys)', 'Deploy block number & timestamp',
   'Deploy mode (CREATE or CREATE2 + salt)', 'Throwaway testnet FEE_SINK (EOA / testnet Safe)', 'MIN_COMMIT_DEPOSIT / MAX_COMMIT_DEPOSIT',
   'PopperRegistry address & deploy tx hash', 'PopperRegistry on-chain cast codehash', ...PHASE1.map((n) => `${n} address & cast codehash`),
-  'RegistrySolvencyFalsifier address & cast codehash', 'Strict report, SHA-256, pinned block number and hash',
+  'RegistrySolvencyFalsifier address & cast codehash', 'Source verification of the six contracts (service & result for each)', 'Strict report, SHA-256, pinned block number and hash',
   'Target PUSH0, EIP-6780 and EIP-7702 evidence', 'Cap-burning reveal, negative cases and vault view gas', 'Local fork observations only',
   'Precompile gas (0x01 ecrecover; 0x06/0x07/0x08 + 5-input Groth16)', 'OP Stack L1 OptimismPortal / SystemConfig & verified F',
   'Consecutive equal timestamps observed?', 'Dogfood Solvency Bond #1 tx hash & createBond gas used', 'Dry-run Bond #2 commitChallenge tx hash & gas used',
@@ -287,17 +295,75 @@ export async function rehearse({ host = '127.0.0.1', log = () => {} } = {}) {
     set('Throwaway testnet FEE_SINK (EOA / testnet Safe)', `${feeSink} (anvil account 9, ALLOW_CONTRACT_SINK=0)`);
     set('MIN_COMMIT_DEPOSIT / MAX_COMMIT_DEPOSIT', `${MIN_DEP} / ${MAX_DEP}`);
 
+    const WATCH = join(REPO_ROOT, 'tools', 'watch-bonds.mjs');
+    let watchArgs = [];
+    /**
+     * Follow mode as the runbook runs it, its NDJSON kept in memory in place of the runbook's `tee` file. The watcher stops
+     * when its two endpoints disagree; on anvil they can while a block is being mined (one node answers before the block's
+     * state is in place), so it is then restarted from the same block, as the runbook says to after any stop.
+     */
+    const startWatcher = (extra) => {
+      const records = [];
+      let child;
+      let stderr;
+      let exit;
+      let restarts = 0;
+      const launch = () => {
+        child = spawn(process.execPath, [WATCH, ...watchArgs, ...extra, '--json', '--poll-ms', '250'], { cwd: empty, env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+        const own = child;
+        started.children.add(own);
+        let pending = '';
+        stderr = '';
+        exit = null;
+        own.stdout.setEncoding('utf8').on('data', (d) => {
+          const lines = (pending + d).split('\n');
+          pending = lines.pop();
+          for (const line of lines) if (line.startsWith('{')) records.push(JSON.parse(line));
+        });
+        own.stderr.on('data', (d) => (stderr = (stderr + d).slice(-600)));
+        own.on('error', (e) => (exit = e.message));
+        own.on('close', (code, signal) => {
+          exit = code ?? signal;
+          started.children.delete(own);
+        });
+      };
+      launch();
+      const until = async (done, what) => {
+        for (const t0 = Date.now(); !done(); ) {
+          if (exit !== null && !done()) {
+            assert(exit === 1 && /DISAGREEMENT/.test(stderr) && restarts < 3, `the watcher exited ${exit} before ${what}: ${sanitizeLine(stderr, 400)}`);
+            restarts++;
+            launch();
+          }
+          assert(Date.now() - t0 < 60_000, `the watcher did not print ${what} within 60 s`);
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      };
+      return {
+        seen: (match, what) => until(() => records.some(match), what),
+        stop: async () => {
+          assert(exit === null, `the watcher had already exited ${exit}: ${sanitizeLine(stderr, 400)}`);
+          child.kill('SIGINT');
+          for (const t0 = Date.now(); exit === null; await new Promise((r) => setTimeout(r, 100))) {
+            assert(Date.now() - t0 < 60_000, 'the watcher did not exit on SIGINT');
+          }
+          assert(exit === 0, `the watcher exited ${exit} on SIGINT: ${sanitizeLine(stderr, 400)}`);
+          return { records, restarts };
+        },
+      };
+    };
+
     /* cast helpers */
     const at = ['--rpc-url', url];
     const call = async (to, sig, ...args) => (await must('cast', ['call', to, sig, ...args, ...at])).split(/\s+/)[0];
     const send = async (from, to, sig, args, extra = []) => {
-      const out = JSON.parse(await must('cast', ['send', to, sig, ...args, ...extra, '--unlocked', '--from', from, '--json', ...at]));
+      const out = receiptOf(await must('cast', ['send', to, sig, ...args, ...extra, '--unlocked', '--from', from, '--json', ...at]));
       assert(BigInt(out.status) === 1n, `transaction reverted: ${sig}`);
       return { hash: out.transactionHash, gas: BigInt(out.gasUsed).toString() };
     };
     const castOut = (...args) => must('cast', args);
 
-    /* Step 2: core deployment through the real scripts, broadcast records kept inside the temporary project */
+    /* Deployments go through the real scripts; broadcast records are kept inside the temporary project */
     const forgeScript = async (file, name, { env = {}, broadcast = true, mustFail = false } = {}) => {
       const r = await run('forge', ['script', `script/${file}:${name}`, ...at, '--unlocked', '--sender', deployer, ...(broadcast ? ['--broadcast', '--slow'] : [])], {
         cwd: project,
@@ -314,18 +380,33 @@ export async function rehearse({ host = '127.0.0.1', log = () => {} } = {}) {
       }
       return { record, created };
     };
-    const deployEnv = { FEE_SINK: feeSink, MIN_COMMIT_DEPOSIT: MIN_DEP, MAX_COMMIT_DEPOSIT: MAX_DEP };
-    const wrong = await forgeScript('Deploy.s.sol', 'Deploy', { env: { ...deployEnv, EXPECTED_CHAIN_ID: '1' }, broadcast: false, mustFail: true });
-    assert(wrong.code !== 0 && /wrong chain/.test(wrong.stdout + wrong.stderr), 'Deploy.s.sol accepted a wrong EXPECTED_CHAIN_ID');
-    await forgeScript('Deploy.s.sol', 'Deploy', { env: deployEnv, broadcast: false });
-    assert(Number(await rpc('eth_blockNumber')) === 0, 'the dry run sent a transaction');
-    const core = await forgeScript('Deploy.s.sol', 'Deploy', { env: deployEnv });
     const need = (map, name) => {
       assert(map.has(name), `no ${name} in the broadcast record`);
       return map.get(name);
     };
+    // Prerequisites, "Test vaults": two runs, a new worthless token and vault each. The claim names the first, the dogfood bond holds the second.
+    const testVault = async () => {
+      const made = await forgeScript('DeployTestVault.s.sol', 'DeployTestVault');
+      const vault = need(made.created, 'WorthlessTestVault').address;
+      const asset = need(made.created, 'WorthlessTestToken').address;
+      assert((await call(vault, 'asset()(address)')).toLowerCase() === asset.toLowerCase(), 'vault asset mismatch');
+      return { vault, asset };
+    };
+    const { vault, asset } = await testVault();
+    const collateral = await testVault();
+    assert(vault.toLowerCase() !== collateral.vault.toLowerCase(), 'the two test vaults are the same');
+    step('Test vaults: DeployTestVault broadcast twice (TEST_VAULT and COLLATERAL_VAULT, each with its own worthless token)');
+
+    const deployEnv = { FEE_SINK: feeSink, MIN_COMMIT_DEPOSIT: MIN_DEP, MAX_COMMIT_DEPOSIT: MAX_DEP };
+    const before = await rpc('eth_blockNumber');
+    const wrong = await forgeScript('Deploy.s.sol', 'Deploy', { env: { ...deployEnv, EXPECTED_CHAIN_ID: '1' }, broadcast: false, mustFail: true });
+    assert(wrong.code !== 0 && /wrong chain/.test(wrong.stdout + wrong.stderr), 'Deploy.s.sol accepted a wrong EXPECTED_CHAIN_ID');
+    await forgeScript('Deploy.s.sol', 'Deploy', { env: deployEnv, broadcast: false });
+    assert((await rpc('eth_blockNumber')) === before, 'the dry run sent a transaction');
+    const core = await forgeScript('Deploy.s.sol', 'Deploy', { env: deployEnv });
     const registry = need(core.created, 'PopperRegistry').address;
     const deployTx = need(core.created, 'PopperRegistry').hash;
+    watchArgs = ['--rpc', url, '--rpc2', url2, '--registry', registry, '--forced-inclusion-s', String(F_ASSUMED)];
     const receipt = await rpc('eth_getTransactionReceipt', [deployTx]);
     const deployBlock = BigInt(receipt.blockNumber);
     const block = await rpc('eth_getBlockByNumber', [receipt.blockNumber, false]);
@@ -351,19 +432,6 @@ export async function rehearse({ host = '127.0.0.1', log = () => {} } = {}) {
     runbookNotes.push('Signing here uses anvil unlocked accounts (--unlocked --sender/--from) where the runbook uses --account or --ledger.',
       'forge script is run with --slow here: without it, concurrent submission to anvil intermittently left a transaction queued and forge waiting. This is an anvil observation only.');
     step('Step 2: wrong-chain guard refused, dry run sent nothing, Deploy.s.sol broadcast; verifier codehashes match client/tiers.json');
-
-    /* Step 5 prerequisites: extension verifier and worthless vault */
-    const ext = await forgeScript('DeployExtensions.s.sol', 'DeployExtensions', { env: { FOUNDRY_PROFILE: 'extensions' } });
-    const solvency = need(ext.created, 'RegistrySolvencyFalsifier').address;
-    const solvencyHash = await codehash(solvency);
-    assert(solvencyHash === pinned('RegistrySolvencyFalsifier'), 'solvency codehash does not match client/tiers.json');
-    set('RegistrySolvencyFalsifier address & cast codehash', `${solvency} / ${solvencyHash}`);
-    runbookNotes.push('Step 5a deploys the solvency verifier with `forge create`; this rehearsal used script/DeployExtensions.s.sol (same bytecode, codehash checked against client/tiers.json).');
-    const vaults = await forgeScript('DeployTestVault.s.sol', 'DeployTestVault');
-    const vault = need(vaults.created, 'WorthlessTestVault').address;
-    const asset = need(vaults.created, 'WorthlessTestToken').address;
-    assert((await call(vault, 'asset()(address)')).toLowerCase() === asset.toLowerCase(), 'vault asset mismatch');
-    step('Step 5 prerequisites: DeployExtensions (profile extensions) and DeployTestVault (worthless token and vault) broadcast');
 
     /* Step 3: strict verification */
     const verified = await run(process.execPath, [join(REPO_ROOT, 'tools', 'verify-deployment.mjs'), '--rpc', url, '--rpc2', url2, '--registry', registry,
@@ -401,29 +469,44 @@ export async function rehearse({ host = '127.0.0.1', log = () => {} } = {}) {
       'Consecutive equal timestamps observed?']) set(f, 'NOT PERFORMED (needs the target chain or a fork)');
     set('OP Stack L1 OptimismPortal / SystemConfig & verified F', `NOT PERFORMED (F = ${F_ASSUMED} s is assumed for the watcher, not verified)`);
 
-    /* Step 5a: dogfood solvency bond */
-    await send(deployer, asset, 'faucet(address,uint256)', [deployer, '2000000000000000000000']);
-    runbookNotes.push('Step 5 has no command that gives the deployer test tokens: after DeployTestVault, run `cast send "$TEST_ASSET" "faucet(address,uint256)" "$CLAIMANT_ADDR" <amount>`.');
+    set('Source verification of the six contracts (service & result for each)',
+      'NOT APPLICABLE on a local chain: no source verification service can see this node, so no source was verified');
+
+    /* Step 5a: extension verifier and dogfood solvency bond */
+    const ext = await forgeScript('DeployExtensions.s.sol', 'DeployExtensions', { env: { FOUNDRY_PROFILE: 'extensions' } });
+    const solvency = need(ext.created, 'RegistrySolvencyFalsifier').address;
+    const solvencyHash = await codehash(solvency);
+    assert(solvencyHash === pinned('RegistrySolvencyFalsifier'), 'solvency codehash does not match client/tiers.json');
+    set('RegistrySolvencyFalsifier address & cast codehash', `${solvency} / ${solvencyHash}`);
     const solvencyParams = await castOut('abi-encode', 'f(address,address)', registry, vault);
     assert((await call(solvency, 'validateClaim(bytes)(bool)', solvencyParams)) === 'true', 'solvency validateClaim is not true');
     const dogfoodSpec = await castOut('keccak', 'PopperRegistry Base Sepolia solvency invariant (design §11b)');
-    const createBond = async (ver, claim, spec, uri, unbonding, tranche, assets, expectedId) => {
-      const r = await send(deployer, registry, CREATE_SIG, [`(${vault},${ver},${claim},${spec},${uri},${unbonding},${tranche},${MIN_DEP},${assets},0)`], ['--gas-limit', '3000000']);
+    const createBond = async (held, ver, claim, spec, uri, unbonding, tranche, assets, expectedId) => {
+      const r = await send(deployer, registry, CREATE_SIG, [`(${held},${ver},${claim},${spec},${uri},${unbonding},${tranche},${MIN_DEP},${assets},0)`], ['--gas-limit', '3000000']);
       assert((await call(registry, 'bondCount()(uint256)')) === String(expectedId), `expected bond #${expectedId}`);
       return r;
     };
-    await send(deployer, asset, 'approve(address,uint256)', [registry, DOGFOOD_ASSETS]);
-    const b1 = await createBond(solvency, solvencyParams, dogfoodSpec, 'ipfs://base-sepolia-dogfood-solvency', 2592000, 0, DOGFOOD_ASSETS, 1);
+    await send(deployer, collateral.asset, 'faucet(address,uint256)', [deployer, DOGFOOD_ASSETS]);
+    await send(deployer, collateral.asset, 'approve(address,uint256)', [registry, DOGFOOD_ASSETS]);
+    const b1 = await createBond(collateral.vault, solvency, solvencyParams, dogfoodSpec, 'ipfs://base-sepolia-dogfood-solvency', 2592000, 0, DOGFOOD_ASSETS, 1);
     set('Dogfood Solvency Bond #1 tx hash & createBond gas used', `${b1.hash} / ${b1.gas}`);
+    step('Step 5a: DeployExtensions (profile extensions) broadcast, codehash matches client/tiers.json; Bond #1 claims TEST_VAULT and holds COLLATERAL_VAULT');
+
+    // Step 5b starts the continuous watcher first: UNBONDING_SOON is printed only while the bond is still UNBONDING.
+    const watcher = startWatcher(['--from-block', String(deployBlock)]);
+    await watcher.seen((r) => r.type === 'startup', 'its startup record');
+    step('Step 5b: continuous watch-bonds watcher started before Bond #3');
 
     /* Step 5b: canary (#2) and unbond (#3) */
     const proofHex = await castOut('from-utf8', 'base-sepolia-dry-run-canary-secret');
     const canaryParams = await castOut('abi-encode', 'f(bytes32)', await castOut('keccak', proofHex));
     const canary = verifier.CanaryPreimageFalsifier;
-    await send(deployer, asset, 'approve(address,uint256)', [registry, (BigInt(TEST_ASSETS) * 2n).toString()]);
-    await createBond(canary, canaryParams, await castOut('keccak', 'Base Sepolia hunter dry-run canary'), 'ipfs://base-sepolia-dry-run-canary', 2592000, 500, TEST_ASSETS, 2);
+    const approveTotal = (BigInt(TEST_ASSETS) * 2n).toString();
+    await send(deployer, asset, 'faucet(address,uint256)', [deployer, approveTotal]);
+    await send(deployer, asset, 'approve(address,uint256)', [registry, approveTotal]);
+    await createBond(vault, canary, canaryParams, await castOut('keccak', 'Base Sepolia hunter dry-run canary'), 'ipfs://base-sepolia-dry-run-canary', 2592000, 500, TEST_ASSETS, 2);
     const settleParams = await castOut('abi-encode', 'f(bytes32)', await castOut('keccak', 'unrevealed-settle-dry-run'));
-    await createBond(canary, settleParams, await castOut('keccak', 'settle dry run'), 'ipfs://base-sepolia-settle-dry-run', 1209600, 0, TEST_ASSETS, 3);
+    await createBond(vault, canary, settleParams, await castOut('keccak', 'settle dry run'), 'ipfs://base-sepolia-settle-dry-run', 1209600, 0, TEST_ASSETS, 3);
     const unbond = await send(deployer, registry, 'initiateUnbond(uint256)', ['3'], ['--gas-limit', '500000']);
 
     // Commit hash computed offline, as the runbook requires: the RPC sees only the hash until the reveal.
@@ -443,6 +526,8 @@ export async function rehearse({ host = '127.0.0.1', log = () => {} } = {}) {
     await warp(610);
     const pending = await castOut('call', registry, 'getCommit(address,bytes32)((uint256,uint96,uint40))', hunter, commitHash, ...at);
     assert(pending.startsWith('(2,'), 'getCommit does not show the commit for bond #2');
+    // the runbook gives 500,000; popper-cli and the client print revealGasLimit, which must agree for this proof and claim
+    assert(revealGasLimit({ proof: proofHex, claimParams: canaryParams }) === 500_000, 'revealGasLimit no longer gives the 500000 the runbook prints');
     const reveal = await send(hunter, registry, 'revealAndFalsify(uint256,bytes,bytes32)', ['2', proofHex, salt], ['--gas-limit', '500000']);
     assert(Number((await rpc('eth_getTransactionByHash', [reveal.hash])).gas) === 500000, 'the reveal did not use a 500000 gas limit');
     set('Dry-run Bond #2 revealAndFalsify (--gas-limit 500000) tx hash & gas used', `${reveal.hash} / ${reveal.gas} / 500,000`);
@@ -456,15 +541,9 @@ export async function rehearse({ host = '127.0.0.1', log = () => {} } = {}) {
     assert(BigInt(await call(vault, 'balanceOf(address)(uint256)', feeSink)) > 0n, 'FEE_SINK received no fee shares');
     assert(BigInt(await call(registry, 'shareCredits(address,address)(uint256)', vault, BURN)) > 0n, 'no burned tranche credit');
     set('Dry-run withdrawShares / withdrawEth / sweepFees tx hashes', `${w1.hash} / ${w2.hash} / ${sweep.hash}`);
-    step('Step 5: dogfood bond, offline commit, 610 s warp, 500000-gas reveal, withdrawals and sweepFees passed');
+    step('Step 5b: faucet, Bonds #2 and #3, offline commit, 610 s warp, 500000-gas reveal, withdrawals and sweepFees passed');
 
-    /* Step 6a: watcher, once inside the unbonding warning window and once after settle */
-    const watch = async () => {
-      const r = await run(process.execPath, [join(REPO_ROOT, 'tools', 'watch-bonds.mjs'), '--rpc', url, '--rpc2', url2, '--registry', registry,
-        '--from-block', String(deployBlock), '--forced-inclusion-s', String(F_ASSUMED), '--once', '--json']);
-      assert(r.code === 0, `watch-bonds --once exited ${r.code}: ${sanitizeLine(r.stderr.slice(-600), 600)}`);
-      return r.stdout;
-    };
+    /* Bond #3's unbonding period: warp into the warning window while the watcher runs, then past it */
     const bond3 = async () => {
       const r = await run(process.execPath, [join(REPO_ROOT, 'tools', 'popper-cli.mjs'), 'status', '3', '--registry', registry, '--rpc', url, '--rpc2', url2, '--json']);
       assert(r.code === 0, 'popper-cli status 3 failed: ' + sanitizeLine(r.stderr, 300));
@@ -472,17 +551,27 @@ export async function rehearse({ host = '127.0.0.1', log = () => {} } = {}) {
     };
     const now = async () => BigInt((await rpc('eth_getBlockByNumber', ['latest', false])).timestamp);
     const readyAt = BigInt((await bond3()).unbondReadyAt);
+    // Seen before the warp, as on a real chain: an event read for the first time inside the window carries the alert on the
+    // event record instead, and no standalone alert follows.
+    await watcher.seen((r) => r.event === 'UnbondingStarted' && String(r.bondId) === '3', 'the unbonding of bond #3');
     await warp(readyAt - (await now()) - 3600n);
-    const soon = await watch();
-    assert(soon.includes('UNBONDING_SOON'), 'watch-bonds did not emit UNBONDING_SOON inside the F + 1h window');
+    await watcher.seen((r) => r.alert === 'UNBONDING_SOON' && String(r.bondId) === '3', 'UNBONDING_SOON for bond #3');
     await warp(3700);
     const settle = await send(deployer, registry, 'settle(uint256)', ['3'], ['--gas-limit', '3000000']);
     const mine = await call(registry, 'shareCredits(address,address)(uint256)', vault, deployer);
     await send(deployer, registry, 'withdrawShares(address,address,uint256)', [vault, deployer, mine], ['--gas-limit', '1000000']);
     set('Dry-run Bond #3 initiateUnbond & settle tx hashes & gas used', `${unbond.hash} (${unbond.gas}) / ${settle.hash} (${settle.gas})`);
-    const final = await watch();
-    set('tools/watch-bonds.mjs 2-RPC soak result', `two --once passes exit 0, UNBONDING_SOON seen, ${final.trim().split('\n').length} records in the last pass; no soak period`);
-    step('Step 6a: watch-bonds --once passed, unbond warp, settle and claimant withdrawal passed');
+    step('Step 5b: UNBONDING_SOON observed, 14 days warped, settle and claimant withdrawal passed');
+
+    /* Step 6a: stop the continuous watcher (cleanly), then the one-shot historical pass */
+    await watcher.seen((r) => r.event === 'BondWithdrawn' && String(r.bondId) === '3', 'the settlement of bond #3');
+    const { records: log6, restarts } = await watcher.stop();
+    assert(log6.some((r) => r.type === 'shutdown'), 'the watcher wrote no shutdown record');
+    const once = await run(process.execPath, [WATCH, ...watchArgs, '--from-block', String(deployBlock), '--once', '--json']);
+    assert(once.code === 0, `watch-bonds --once exited ${once.code}: ${sanitizeLine(once.stderr.slice(-600), 600)}`);
+    set('tools/watch-bonds.mjs 2-RPC soak result', `follow mode saw UNBONDING_SOON for bond #3 and shut down cleanly (${log6.length} records, ${restarts} restart(s) after a disagreement); `
+      + `--once pass exit 0 (${once.stdout.trim().split('\n').length} records); time was warped, no soak period`);
+    step('Step 6a: watcher stopped cleanly, watch-bonds --once passed');
 
     /* Step 6b: pin into a temporary client copy and ask the client code whether it recognises the registry */
     const pin = await run(process.execPath, [join(REPO_ROOT, 'client', 'tools', 'pin-registry.mjs'), '--rpc', url, '--rpc2', url2, '--registry', registry,
