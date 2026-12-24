@@ -1,0 +1,395 @@
+// popper-pool-keeper.test.mjs - the pool scan and commit lookup against a scripted node (no chain needed).
+// Licence: MIT.
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { dirname, resolve } from 'node:path';
+
+import { RpcClient } from '../client/js/rpc.js';
+import { hashCode } from '../client/js/registry.js';
+import { decode, encode, selector, signature, topic0 } from '../client/js/abi.js';
+import { bytesToHex } from '../client/js/bytes.js';
+import { toChecksumAddress, ZERO_ADDRESS } from '../client/js/address.js';
+import { HUNT_POOL_ABI, ERC20_ABI } from '../client/js/extensions-abi.js';
+import { REGISTRY_ABI } from '../client/js/registry-abi.js';
+import { predictHuntEscrow, ETH_CREDITS_FN } from '../client/js/ext-read.js';
+import { DisagreementError, splitBlockRanges, fetchRangeLogs, normalizedHostKey, EVENT_TOPICS } from './watch-bonds.mjs';
+import { HUNT_COMMIT_EVENT, HUNT_COMMIT_TOPIC, LIMITS, USAGE, main } from './popper-pool-keeper.mjs';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const CLI = resolve(ROOT, 'tools/popper-pool-keeper.mjs');
+const RPC = 'https://rpc.example';
+const RPC2 = 'https://rpc2.example';
+const a = (b) => '0x' + b.repeat(20);
+const REG = a('aa');
+const VAULT = a('bb');
+const TOKEN = a('cc');
+const VERIFIER = a('dd');
+const POOL = a('1f');
+const PLEDGER = a('13');
+const HUNTER = a('14');
+const NONCE = '0x' + '07'.repeat(32);
+const HASH = '0x' + '31'.repeat(32);
+const NOW = 1_000_000n;
+const DEPOSIT = 10n ** 16n;
+const ESCROW = predictHuntEscrow({ pool: POOL, registry: REG, bondId: 3n, owner: HUNTER, nonce: NONCE });
+const NO_COMMIT = { owner: ZERO_ADDRESS, deposit: 0n, committedAt: 0n, commitHash: '0x' + '00'.repeat(32) };
+
+const bond = (over = {}) => ({
+  claimant: a('01'), state: 1n, createdAt: 100n, unbondReadyAt: 0n, unbondingPeriod: 1_209_600n, holdUntil: 0n, challengeDeadline: 0n,
+  scdCheckpoint: 100n, closedAt: 0n, lastSkimAt: 100n, trancheBps: 0n, vault: VAULT, verifier: VERIFIER, asset: TOKEN,
+  commitDepositWei: DEPOSIT, verifierCodehash: CODEHASH, specHash: HASH, shares: 5n, principalAssets: 1n, baselineAssets: 1n, scdAccum: 0n,
+  claimParams: '0x', ...over,
+});
+const CODE = '0x60016000';
+const CODEHASH = hashCode(CODE).hash;
+
+/** A scripted node: one hunt pool on one registry, answered by (to, selector), plus eth_getLogs. */
+function node({ url = RPC, pool = {}, commit = null, pledged = 0n, credit = 0n, logs = [], log = [], fail = [], noCode = [], chain = '0x7a69', escrow = ESCROW, head = 50n, code = CODE, poolBalance = 10n ** 20n, noHash = false, hashFill = '0', pruned = false } = {}) {
+  const tables = new Map();
+  const put = (to, abi, name, impl) => {
+    const fn = abi.find((i) => i.type === 'function' && i.name === name);
+    if (!tables.has(to)) tables.set(to, new Map());
+    tables.get(to).set(selector(fn), { fn, impl, name });
+  };
+  const state = {
+    REGISTRY: REG, BOND_ID: 3n, BOUNTY_TOKEN: TOKEN, DEADLINE: NOW + 1000n, BOND_VAULT: VAULT, winner: ZERO_ADDRESS, winningEscrow: ZERO_ADDRESS,
+    bountyClaimed: false, holdUntil: 0n, totalPledged: 500n, poolRegistryShares: 0n, canRefund: false, ...pool,
+  };
+  delete state.bond;
+  for (const [k, v] of Object.entries(state)) put(POOL, HUNT_POOL_ABI, k, () => [v]);
+  const mine = commit !== null;
+  put(POOL, HUNT_POOL_ABI, 'pledges', ([who]) => [who === PLEDGER ? pledged : 0n]);
+  put(POOL, HUNT_POOL_ABI, 'escrowOf', () => [mine || credit ? escrow : ZERO_ADDRESS]);
+  put(POOL, HUNT_POOL_ABI, 'predictCommitter', () => [ESCROW]);
+  put(POOL, HUNT_POOL_ABI, 'getPoolCommit', () => [mine || credit ? { owner: HUNTER, deposit: DEPOSIT, committedAt: commit?.committedAt ?? 1n, commitHash: HASH } : NO_COMMIT]);
+  put(POOL, HUNT_POOL_ABI, 'ethCreditOf', () => [credit]);
+  put(REG, REGISTRY_ABI, 'getBond', () => [bond(pool.bond)]);
+  put(REG, REGISTRY_ABI, 'getCommit', () => [commit ? { bondId: 3n, deposit: DEPOSIT, committedAt: commit.committedAt } : { bondId: 0n, deposit: 0n, committedAt: 0n }]);
+  put(REG, REGISTRY_ABI, 'bondCount', () => [0n]);
+  put(REG, REGISTRY_ABI, 'COMMIT_MATURITY', () => [600n]);
+  put(REG, REGISTRY_ABI, 'REVEAL_WINDOW', () => [86_400n]);
+  put(REG, [ETH_CREDITS_FN], 'ethCredits', () => [credit]);
+  put(TOKEN, ERC20_ABI, 'balanceOf', () => [poolBalance]);
+
+  const answer = (r) => {
+    const ok = (result) => ({ jsonrpc: '2.0', id: r.id, result });
+    const no = (code, message, data) => ({ jsonrpc: '2.0', id: r.id, error: { code, message, data } });
+    if (r.method === 'eth_chainId') return ok(chain);
+    if (r.method === 'eth_getBlockByNumber') {
+      const n = r.params[0] === 'latest' ? head : BigInt(r.params[0]);
+      return ok({ number: '0x' + n.toString(16), hash: noHash ? null : '0x' + n.toString(16).padStart(64, hashFill), timestamp: '0x' + NOW.toString(16) });
+    }
+    if (r.method === 'eth_getCode') {
+      if (pruned && BigInt(r.params[1]) < head) return no(-32000, 'missing trie node');
+      return ok(noCode.includes(r.params[0].toLowerCase()) ? '0x' : code);
+    }
+    if (r.method === 'eth_getLogs') {
+      const f = r.params[0];
+      assert.equal(f.address, POOL);
+      return ok(logs.filter((l) => BigInt(l.blockNumber) >= BigInt(f.fromBlock) && BigInt(l.blockNumber) <= BigInt(f.toBlock)));
+    }
+    assert.equal(r.method, 'eth_call', 'read-only methods only');
+    const { to, data } = r.params[0];
+    const hit = tables.get(to)?.get(data.slice(0, 10));
+    if (!hit) return no(3, 'execution reverted', '0x');
+    if (fail.includes(hit.name)) return no(-32000, 'upstream timeout');
+    return ok(bytesToHex(encode(hit.fn.outputs, hit.impl(decode(hit.fn.inputs, '0x' + data.slice(10))))));
+  };
+  return new RpcClient(url, {
+    fetch: async (_u, init) => {
+      log.push(init.body);
+      const q = JSON.parse(init.body);
+      return new Response(JSON.stringify(Array.isArray(q) ? q.map(answer) : answer(q)));
+    },
+  });
+}
+
+const word = (type, v) => bytesToHex(encode([{ type }], [v]));
+function commitLog({ committer = HUNTER, nonce = NONCE, escrow = ESCROW, block = 7n, index = 0, address = POOL } = {}) {
+  return {
+    address, blockNumber: '0x' + block.toString(16), blockHash: '0x' + block.toString(16).padStart(64, '0'),
+    transactionHash: '0x' + 'ab'.repeat(32), transactionIndex: '0x0', logIndex: '0x' + index.toString(16),
+    topics: [HUNT_COMMIT_TOPIC, word('address', escrow), word('address', committer), nonce],
+    data: bytesToHex(encode([{ type: 'bytes32' }, { type: 'uint96' }, { type: 'uint40' }], [HASH, DEPOSIT, NOW + 90_000n])),
+  };
+}
+
+async function run(argv, nodes = []) {
+  const out = [];
+  const err = [];
+  const list = [...nodes];
+  const code = await main(argv, { writeOut: (l) => out.push(l), writeErr: (l) => err.push(l), mkClient: (u) => list.find((n) => n.url.startsWith(u)) ?? list[0] });
+  return { code, out: out.join('\n'), err: err.join('\n') };
+}
+const SCAN = ['scan', '--pools', POOL, '--registry', REG, '--rpc', RPC];
+const COMMITS = ['commits', '--pool', POOL, '--committer', HUNTER, '--from-block', '1', '--rpc', RPC];
+async function json(argv, nodes) {
+  const r = await run([...argv, '--json'], nodes);
+  return { ...r, body: JSON.parse(r.out) };
+}
+const due = (body) => body.pools[0].actions.map((x) => x.action);
+
+test('the watch-bonds helpers this tool relies on still exist', () => {
+  for (const f of [splitBlockRanges, fetchRangeLogs, normalizedHostKey]) assert.equal(typeof f, 'function');
+  assert.equal(typeof DisagreementError, 'function');
+});
+
+test('the hand-written commit event matches the compiled HuntPool and is not the registry event', (t) => {
+  assert.notEqual(HUNT_COMMIT_TOPIC, EVENT_TOPICS.ChallengeCommitted);
+  const file = resolve(ROOT, 'out-extensions/HuntPool.sol/HuntPool.json');
+  if (!existsSync(file) && !process.env.CI_REQUIRE_BUILD) return t.skip('no extensions build');
+  const built = JSON.parse(readFileSync(file, 'utf8')).abi.find((i) => i.type === 'event' && i.name === 'ChallengeCommitted');
+  const shape = (e) => e.inputs.map((i) => [i.name, i.type, i.indexed]);
+  assert.deepEqual(shape(HUNT_COMMIT_EVENT), shape(built));
+  assert.equal(HUNT_COMMIT_TOPIC, topic0(built));
+});
+
+test('scan: an open pool has nothing due, says the code was not checked, and reads nothing it can send', async () => {
+  const log = [];
+  const r = await run(SCAN, [node({ log })]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /nothing is due/);
+  assert.match(r.out, /NOT checked: run node tools\/verify-extension\.mjs/);
+  assert.match(r.out, /Commits were not looked for/);
+  assert.match(r.out, /Single RPC source/);
+  assert.ok(!log.join('').includes('eth_getLogs'));
+});
+
+test('scan: a refundable pledge of a named account is a placeholder cast command, with --unsigned a matching transaction', async () => {
+  const pool = { DEADLINE: NOW - 10n, canRefund: true };
+  const r = await json([...SCAN, '--accounts', `${PLEDGER},${HUNTER}`, '--unsigned'], [node({ pool, pledged: 500n })]);
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(due(r.body), ['refundPledge']);
+  const [x] = r.body.pools[0].actions;
+  const sig = signature(HUNT_POOL_ABI.find((f) => f.name === 'refundPledge'));
+  assert.equal(x.signer, toChecksumAddress(PLEDGER));
+  assert.ok(x.command.startsWith(`cast send ${toChecksumAddress(POOL)} "${sig}" ${toChecksumAddress(PLEDGER)} --gas-limit `), x.command);
+  assert.ok(x.command.endsWith('--rpc-url https://rpc.example.org --account <keystore> --chain 31337'));
+  assert.equal(x.tx.to, toChecksumAddress(POOL));
+  assert.equal(x.tx.data, selector(HUNT_POOL_ABI.find((f) => f.name === 'refundPledge')) + word('address', PLEDGER).slice(2));
+  assert.equal(x.tx.secret, false);
+});
+
+test('scan: a winner is offered claimBounty and claimRegistryShares', async () => {
+  const winningEscrow = a('55');
+  const pool = { winner: HUNTER, winningEscrow, poolRegistryShares: 9n, bond: { state: 3n, closedAt: NOW - 5n } };
+  const r = await json(SCAN, [node({ pool })]);
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(due(r.body), ['claimBounty', 'claimRegistryShares']);
+  assert.match(r.body.pools[0].actions[1].command, / 9 --gas-limit /);
+});
+
+test('scan with commits: maturing is only "later", revealable is one line naming popper-pools and nothing printable', async () => {
+  const scan = (committedAt, extra = []) => run([...SCAN, '--from-block', '1', ...extra], [node({ commit: { committedAt }, logs: [commitLog()] })]);
+  const young = await scan(NOW - 10n);
+  assert.equal(young.code, 0, young.err);
+  assert.match(young.out, /LATER +commit of .* is maturing/);
+  assert.ok(!/REVEAL|DUE/.test(young.out));
+
+  const ready = await scan(NOW - 601n, ['--unsigned']);
+  assert.equal(ready.code, 0, ready.err);
+  const lines = ready.out.split('\n').filter((l) => /reveal/i.test(l));
+  assert.equal(lines.length, 1, ready.out);
+  assert.match(lines[0], /^REVEAL +window open until .+: node tools\/popper-pools\.mjs hunt reveal --backup <backup\.json>$/);
+  assert.ok(!/revealAndFalsify|cast send|unsigned tx/.test(ready.out), ready.out);
+  const j = await json([...SCAN, '--from-block', '1', '--unsigned'], [node({ commit: { committedAt: NOW - 601n }, logs: [commitLog()] })]);
+  assert.deepEqual(Object.keys(j.body.pools[0].reveals[0]), ['deadline', 'line']);
+  assert.deepEqual(j.body.pools[0].actions, []);
+});
+
+test('scan with commits: an expired commit is an OPTIONAL burn, a refund credit is a due withdrawEth', async () => {
+  const late = await json([...SCAN, '--from-block', '1'], [node({ commit: { committedAt: NOW - 90_000n }, logs: [commitLog()] })]);
+  assert.equal(late.code, 0, late.err);
+  assert.deepEqual(late.body.pools[0].actions.map((x) => [x.kind, x.action]), [['optional', 'resolveCommit']]);
+  assert.match(late.body.pools[0].actions[0].why, /BURNS/);
+
+  const credit = await json([...SCAN, '--from-block', '1'], [node({ credit: DEPOSIT, logs: [commitLog()] })]);
+  assert.equal(credit.code, 0, credit.err);
+  assert.deepEqual(due(credit.body), ['withdrawEth']);
+  assert.ok(credit.body.pools[0].actions[0].command.includes(` ${NONCE} ${toChecksumAddress(HUNTER)} ${DEPOSIT} --gas-limit `));
+});
+
+test('scan: what could not be read is NOT CHECKED and exit 1, never "nothing is due"', async () => {
+  const r = await run([...SCAN, '--accounts', PLEDGER], [node({ pool: { DEADLINE: NOW - 10n, canRefund: true }, pledged: 5n, fail: ['pledges'] })]);
+  assert.equal(r.code, 1);
+  assert.match(r.out, /NOT CHECKED/);
+  assert.ok(!/nothing is due/.test(r.out));
+});
+
+test('scan: a pool that is not one ends its own section only', async () => {
+  const other = a('99');
+  const r = await json(['scan', '--pools', `${other},${POOL}`, '--registry', REG, '--rpc', RPC], [node({ noCode: [other] })]);
+  assert.equal(r.code, 1);
+  assert.deepEqual(r.body.pools.map((p) => p.ok), [false, true]);
+  assert.match(r.body.pools[0].notChecked[0], /No contract code/);
+});
+
+test('scan: a log that the pool state contradicts is not acted on', async () => {
+  const r = await json([...SCAN, '--from-block', '1'], [node({ credit: DEPOSIT, logs: [commitLog({ escrow: a('66') })] })]);
+  assert.equal(r.code, 1);
+  assert.deepEqual(due(r.body), []);
+  assert.match(r.body.pools[0].notChecked.join(), /does not match its own log/);
+});
+
+test('scan: two endpoints that disagree are an error with nothing printed; the same host twice is refused', async () => {
+  const two = [...SCAN, '--rpc2', RPC2];
+  const ok = await json(two, [node(), node({ url: RPC2 })]);
+  assert.equal(ok.code, 0, ok.err);
+  assert.equal(ok.body.sources, 2);
+  const lie = await json(two, [node(), node({ url: RPC2, pool: { totalPledged: 1n } })]);
+  assert.equal(lie.code, 1);
+  assert.deepEqual(Object.keys(lie.body), ['ok', 'error']);
+  assert.match(lie.body.error, /different data/);
+  const same = await run([...SCAN, '--rpc2', 'https://rpc.example/other'], [node()]);
+  assert.equal(same.code, 2);
+});
+
+test('scan: wrong --chain and a registry without code are errors', async () => {
+  assert.match((await json([...SCAN, '--chain', '1'], [node()])).body.error, /chain id/);
+  assert.match((await json(SCAN, [node({ noCode: [REG] })])).body.error, /no contract code at --registry/);
+});
+
+test('commits: finds this committer only, states the limits, and prints existing popper-pools commands', async () => {
+  const logs = [commitLog(), commitLog({ committer: a('77'), nonce: '0x' + '08'.repeat(32), block: 8n })];
+  const r = await json([...COMMITS, '--max-range', '3'], [node({ logs })]);
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(r.body.commits, [{
+    commitNonce: NONCE, escrow: toChecksumAddress(ESCROW), commitHash: HASH, depositWei: String(DEPOSIT), holdUntil: String(NOW + 90_000n), blockNumber: '7', transactionHash: '0x' + 'ab'.repeat(32),
+  }]);
+  const text = await run(COMMITS, [node({ logs })]);
+  assert.match(text.out, /cannot recover the proof or the salt/);
+  assert.match(text.out, /hunt withdraw-eth --pool .* --nonce 0x0707/);
+  assert.match(text.out, /NOT checked/);
+  assert.match((await run(COMMITS, [node()])).out, /No commit found/);
+});
+
+test('commits: two endpoints with different logs are a disagreement; hostile logs and bad ranges are errors', async () => {
+  const two = [...COMMITS, '--rpc2', RPC2];
+  const lie = await json(two, [node({ logs: [commitLog()] }), node({ url: RPC2 })]);
+  assert.equal(lie.code, 1);
+  assert.match(lie.body.error, /different log counts/);
+  const cases = [
+    [[commitLog({ address: REG })], /does not match/],
+    [[{ ...commitLog(), topics: commitLog().topics.slice(0, 3) }], /unexpected shape/],
+    [[{ ...commitLog(), topics: [EVENT_TOPICS.ChallengeCommitted, ...commitLog().topics.slice(1)] }], /not asked for/],
+    [[{ ...commitLog(), data: '0x00' }], /unexpected shape/],
+  ];
+  for (const [logs, why] of cases) {
+    const r = await json(COMMITS, [node({ logs })]);
+    assert.equal(r.code, 1);
+    assert.match(r.body.error, why);
+  }
+  assert.match((await json([...COMMITS, '--to-block', '51'], [node()])).body.error, /above the chain head/);
+  assert.match((await json(COMMITS, [node({ noCode: [POOL] })])).body.error, /no contract code/);
+});
+
+test('usage: unknown, duplicate, foreign and key-like options exit 2 without echoing values', async () => {
+  const secret = '0x' + '5e'.repeat(32);
+  const cases = [
+    [], ['reveal'], ['scan'], [...SCAN, '--private-key', secret], [...SCAN, '--rpc', RPC], [...SCAN, '--to-block', '5'],
+    [...COMMITS, '--unsigned'], [...SCAN, '--chain', secret], ['scan', '--pools', secret, '--registry', REG, '--rpc', RPC],
+    [...SCAN, secret], [...COMMITS.slice(0, 5), '--rpc', RPC], [...COMMITS, '--to-block', '0'], [...SCAN, '--rpc2', 'http://evil.test/' + secret],
+  ];
+  for (const argv of cases) {
+    const r = await run(argv);
+    assert.equal(r.code, 2, `${argv.join(' ')}: ${r.err}`);
+    assert.ok(!(r.out + r.err).includes(secret.slice(2)), 'an argument value was echoed');
+  }
+});
+
+test('--help ends with the audit statement, also when started as a program', () => {
+  const r = spawnSync(process.execPath, [CLI, '--help'], { encoding: 'utf8' });
+  assert.equal(r.status, 0);
+  assert.equal(r.stdout.trimEnd(), USAGE);
+  assert.ok(USAGE.endsWith('In no audit wave: needs an owner decision before real use.'));
+});
+
+test('scan: --from-block above the pinned block is an error, not "nothing is due"', async () => {
+  const r = await json([...SCAN, '--from-block', '51'], [node({ credit: DEPOSIT, logs: [commitLog()] })]);
+  assert.equal(r.code, 1);
+  assert.match(r.body.error, /--from-block is above/);
+});
+
+test('scan: the text names the block range whose commits were read', async () => {
+  const r = await run([...SCAN, '--from-block', '8'], [node({ logs: [commitLog()] })]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /Commits were read from blocks 8\.\.50 only/);
+});
+
+test('scan: more commits than the limit (anyone can post them) does not hide a due refund', async () => {
+  const many = (n) => Array.from({ length: n }, (_, i) => commitLog({ index: i, nonce: '0x' + (i + 1).toString(16).padStart(64, '0') }));
+  for (const [n, why] of [[LIMITS.commitsPerPool + 1, /more than 200 commits/], [LIMITS.logs + 1, /more than 2000 commit logs/]]) {
+    const r = await json([...SCAN, '--accounts', PLEDGER, '--from-block', '1'], [node({ pool: { DEADLINE: NOW - 10n, canRefund: true }, pledged: 500n, logs: many(n) })]);
+    assert.equal(r.code, 1);
+    assert.deepEqual(due(r.body), ['refundPledge']);
+    assert.match(r.body.pools[0].notChecked.join(), why);
+  }
+});
+
+test('scan: a pool that holds less than it owes is a warning next to the refund that may revert', async () => {
+  const pool = { DEADLINE: NOW - 10n, canRefund: true };
+  const args = [...SCAN, '--accounts', PLEDGER];
+  assert.match((await run(args, [node({ pool, pledged: 500n, poolBalance: 499n })])).out, /^WARNING +The pool holds fewer bounty tokens than it owes/m);
+  assert.ok(!/WARNING/.test((await run(args, [node({ pool, pledged: 500n, poolBalance: 500n })])).out));
+});
+
+test('scan: a commit that expired before the bond closed is not called "open bond"', async () => {
+  const pool = { canRefund: true, bond: { state: 4n, closedAt: NOW - 5n } };
+  const r = await json([...SCAN, '--from-block', '1'], [node({ pool, commit: { committedAt: NOW - 90_000n }, logs: [commitLog()] })]);
+  assert.equal(r.code, 0, r.err);
+  const [x] = r.body.pools[0].actions;
+  assert.deepEqual([x.kind, x.action], ['optional', 'resolveCommit']);
+  assert.match(x.why, /BURNS/);
+  assert.ok(!/open bond/.test(x.why), x.why);
+});
+
+test('scan: contradictory answers offer nothing, a half-answered cross-check is NOT CHECKED', async () => {
+  const bad = await json([...SCAN, '--accounts', PLEDGER], [node({ pool: { DEADLINE: NOW - 10n, canRefund: true, BOND_VAULT: a('66') }, pledged: 500n })]);
+  assert.equal(bad.code, 1);
+  assert.deepEqual(due(bad.body), []);
+  assert.match(bad.body.pools[0].notChecked.join(), /inconsistent answers/);
+
+  const half = await json([...SCAN, '--rpc2', RPC2], [node(), node({ url: RPC2, fail: ['totalPledged'] })]);
+  assert.equal(half.code, 1);
+  assert.match(half.body.pools[0].notChecked.join(), /not cross-checked on both endpoints: totalPledged/);
+
+  const degraded = await json([...SCAN, '--rpc2', RPC2], [node(), node({ url: RPC2, noHash: true })]);
+  assert.equal(degraded.code, 1);
+  assert.match(degraded.body.error, /not cross-checked/);
+});
+
+test('commits: every endpoint must agree on chain, head, block and pool code; a missing block hash is no agreement', async () => {
+  const two = [...COMMITS, '--rpc2', RPC2];
+  assert.equal((await json(two, [node(), node({ url: RPC2 })])).code, 0);
+  const cases = [
+    [{ chain: '0x1' }, {}, /different chains/],
+    [{ head: 63n }, {}, /disagree about the chain head/],
+    [{ hashFill: 'a' }, {}, /different data for the same block/],
+    [{ noHash: true }, { noHash: true }, /no block hash/],
+    [{ code: '0x6001' }, {}, /different code/],
+  ];
+  for (const [second, first, why] of cases) {
+    const r = await json(two, [node(first), node({ url: RPC2, ...second })]);
+    assert.equal(r.code, 1);
+    assert.match(r.body.error, why);
+  }
+});
+
+test('commits: an old --to-block works on a node that keeps no old state', async () => {
+  const r = await json([...COMMITS, '--to-block', '10'], [node({ pruned: true, logs: [commitLog()] })]);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.body.commits.length, 1);
+  assert.equal(r.body.toBlock, '10');
+});
+
+test('usage: a bad checksum and the zero address are refused', async () => {
+  const bad = toChecksumAddress(HUNTER.replace(/14/g, 'ab')).replace(/[a-f]/, (c) => c.toUpperCase());
+  for (const x of [bad, ZERO_ADDRESS, POOL.slice(0, -1)]) {
+    assert.equal((await run(['scan', '--pools', x, '--registry', REG, '--rpc', RPC], [node()])).code, 2);
+    assert.equal((await run([...SCAN, '--accounts', x], [node()])).code, 2);
+  }
+});
