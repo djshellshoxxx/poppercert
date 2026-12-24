@@ -1,0 +1,133 @@
+# tools/: the operator command line
+
+Node scripts for people who run, check, claim against or watch a PopperRegistry. Node 22 or newer, no dependencies, no build
+step. The flags are listed in [docs/reference/cli.md](../docs/reference/cli.md), which is generated from `--help`. One is
+missing there because the help text leaves it out: `popper-pools.mjs underwrite fund` and `deposit` also take `--asset`.
+
+Before anything else: a bond that has not been falsified is never proof that its claim is true. And no tool here has had a
+human audit, whatever its row says below.
+
+## The map
+
+"Node" means a JSON-RPC endpoint. "Offline" means no network at all. "Writes" lists files the tool creates or changes.
+"Wave" is the audit wave the owner put the tool in (see [Audit waves](#audit-waves)).
+
+| tool | who uses it | reads or prints | node or offline | writes | wave |
+|---|---|---|---|---|---|
+| `build-manifest.mjs` | deployer, reviewer | checks build output against the pinned bytecode manifest | offline; needs `out/`, or forge with `--clean-copy` | manifest with `--write` | none |
+| `deploy-evidence.mjs` | deployer, reviewer | keeps and re-checks a hash-chained bundle of evidence files | offline | the bundle directory (`init`, `add`) | none |
+| `deploy-plan-extensions.mjs` | deployer | checks an extension config, prints forge commands | offline | no | none |
+| `deploy-plan.mjs` | deployer | checks a registry deploy config, prints forge commands | offline | no | 2 |
+| `popper-anchor.mjs` | certificate reader | derives an older block hash from a newer one you trust | `collect` needs a node, `verify` is offline | anchor file (`collect`) | none |
+| `popper-backup.mjs` | claimant | does a canary secret backup still match the claim | offline with `--claim-params`, node with `--bond` | no | none |
+| `popper-bond.mjs` | claimant | preflight for create and top-up, bond terms, vault share redeem | node | unsigned batch with `--safe-out` | none |
+| `popper-cert-manifest.mjs` | anyone listing certificates | builds and checks a list of certificates | offline | manifest (`build`) | none |
+| `popper-cert.mjs` | claimant, integrator | exports and verifies a bond certificate | `export` needs a node; `verify` and `id` can run offline | certificate with `--out` | 2 |
+| `popper-claim-doc.mjs` | claimant, reader | ties a claim text to a bond's specHash | offline, node only for `verify --bond` | claim document (`build`) | none |
+| `popper-claim.mjs` | claimant, hunter | builds claimParams, digests, manifests and proofs | offline, optional node for `claim` | proof, manifest and canary secret files | 2 |
+| `popper-cli.mjs` | claimant, hunter, keeper | checks input and bond state, prints `cast` commands | optional node; `status` needs one | hunter commit backup | 2 |
+| `popper-hunt.mjs` | hunter | which bonds are open, what they might pay, next step | node | no | none |
+| `popper-journal.mjs` | hunter | where your commitments stand, from their backup files | node; `verify` is offline | no | none |
+| `popper-keeper.mjs` | keeper | which calls are due now, printed as `cast` lines | node | no | 2 |
+| `popper-pools.mjs` | pool users, integrator | HuntPool, co-underwriting and trust gate commands and checks | optional node; `status` needs one | pool commit backup | 2 |
+| `popper-release.mjs` | release publisher | hashes artifacts into a release manifest, or checks them | offline | manifest (`create`) | none |
+| `popper-track.mjs` | anyone who sent a transaction | waits until it is final, exit code says if it worked | node | no | none |
+| `popper-tx.mjs` | anyone signing elsewhere | transaction status, unsigned transaction or Safe batch | `status` needs a node, `export` is offline | the export with `--out` | 2 |
+| `popper-verify-current.mjs` | certificate reader | is the bond still as the certificate shows it | node | no | none |
+| `popper-verify.mjs` | certificate reader | offline verification report for a certificate | offline | no | none |
+| `rehearse-local.mjs` | deployer | runs the testnet runbook flow on a throwaway local chain | starts its own anvil; needs forge and cast | report files with `--out` | 2 |
+| `solvency-witness.mjs` | hunter | looks for a shortfall in the registry's liabilities | node | proof file when there is a shortfall | 2 |
+| `target-probe.mjs` | deployer | collects evidence about a target chain | node | no | 2 |
+| `verify-deployment.mjs` | deployer, anyone checking a registry | compares deployed code and constants with the local build | node; needs `out/` | no | 1 |
+| `verify-extension.mjs` | integrator | compares one extension instance with the local build | node; needs `out-extensions/` | no | none |
+| `watch-bonds.mjs` | hunter, keeper | follows registry events | node | no | 2 |
+
+`lib/` holds shared code, not commands. `gen-cli-docs.mjs` writes the CLI reference:
+
+```sh
+node tools/gen-cli-docs.mjs --write
+node tools/gen-cli-docs.mjs --check
+```
+
+Run the first after changing any tool's help text. The second is what tells you it went stale.
+
+## Audit waves
+
+The owner's scope decision is under "Audit Scope" in [docs/audit-prep.md](../docs/audit-prep.md).
+
+- Wave 1: `verify-deployment.mjs`.
+- Wave 2: `watch-bonds.mjs`, `popper-cli.mjs`, `popper-keeper.mjs`, `deploy-plan.mjs`, `popper-claim.mjs`, `popper-cert.mjs`,
+  `popper-tx.mjs`, `popper-pools.mjs`, `solvency-witness.mjs`, `target-probe.mjs`, `rehearse-local.mjs` and
+  `lib/cli-builders.mjs`.
+- `none` means in no audit wave: it needs an owner decision before real use.
+
+Heads up: the copy of audit-prep.md in the tree this was written against only named `verify-deployment.mjs` among these in
+its wave lines. The full Wave 2 tool list comes from the newer copy on the engineering branch that extends the scope.
+
+A wave is a plan for a human audit, not a result. No such audit has happened. Some listed tools have also gained features
+since the list was drawn up, so check the scope again before relying on it. The other files under `lib/` are on no list.
+
+## Shared habits
+
+**Keys.** No tool takes a private key or a seed. An unknown option such as `--private-key` is a usage error, and its value
+is not echoed. A stray word that is not an option can be echoed back, though (`popper-cli.mjs`, `popper-pools.mjs`,
+`rehearse-local.mjs` and `watch-bonds.mjs` do), so never put a secret on a command line at all. `--key` in `popper-claim.mjs` is the address whose compromise is claimed, not a private key. Canary secrets
+and signatures come from a file or stdin. `popper-cli.mjs hunter commit` does accept `--salt`, which lands in your shell
+history, so let it pick the salt itself.
+
+**Nothing is sent.** The tools read, print and write local files. You sign somewhere else. The one exception is
+`rehearse-local.mjs`, which sends transactions to the throwaway anvil it starts on your own machine.
+
+**Printed commands.** Where a tool prints a command for the chain, the RPC is the placeholder `https://rpc.example.org`
+(deploy planners and a few others use an environment variable) and the signer is `--account <keystore>` or a variable for
+it. Put your own in and read the whole line first. The RPC URL you passed in is not printed back.
+
+**Exit codes.** `0` is ok, `1` is a runtime or check failure, `2` is a usage error. Watch out for:
+
+- `popper-tx.mjs status` exits `0` even for a reverted, pending or unknown transaction. In scripts use
+  `popper-track.mjs wait`, which exits `0` only for succeeded and final.
+- `solvency-witness.mjs` exits `3` when it finds a shortfall.
+- `popper-tx.mjs export` exits `1`, not `2`, for a bad field value such as `--bond 0`.
+
+**`--json`.** Not one shape everywhere, so check the tool you script against.
+
+- Most print one object with an `ok` field, and `{"ok":false,"error":"..."}` when they fail.
+- `popper-cli.mjs`, `popper-claim.mjs` and `popper-pools.mjs` put `{"code":...,"message":...}` in `error`.
+- `popper-keeper.mjs`, `watch-bonds.mjs` and `popper-track.mjs` print one object per line.
+- `deploy-plan.mjs`, `deploy-plan-extensions.mjs`, `target-probe.mjs` and `verify-deployment.mjs` print indented JSON.
+- `popper-cert.mjs` has `--json` on `verify` only, and prints no JSON for a usage error.
+- `rehearse-local.mjs`, `solvency-witness.mjs` and `watch-bonds.mjs` print no JSON for a usage error.
+
+**Two endpoints.** Where there is `--rpc2`, give it a second provider on a different host. If the two disagree you get an
+error or a "disagree" state, never a pass. With one endpoint you are trusting that one. `popper-claim.mjs` takes only one.
+
+## Which one do I want?
+
+| I want to | reach for |
+|---|---|
+| encode a claim before bonding | `popper-claim.mjs claim <kind>` |
+| pin a claim text to a bond | `popper-claim-doc.mjs hash`, `build`, `verify` |
+| check a bond would be accepted before I stake | `popper-bond.mjs preflight create` or `preflight topup` |
+| create, top up, unbond, settle or withdraw | `popper-cli.mjs claimant <action>` |
+| check my canary backup still matches | `popper-backup.mjs verify` |
+| find something to falsify | `popper-hunt.mjs list`, then `inspect <bondId>` |
+| make a proof | `popper-claim.mjs proof <kind>` (keep the file private) |
+| commit, then reveal | `popper-cli.mjs hunter commit`, later `popper-cli.mjs hunter reveal` |
+| do the same for a HuntPool | `popper-pools.mjs hunt commit`, later `popper-pools.mjs hunt reveal` |
+| remember where my commits stand | `popper-journal.mjs list` or `watch` |
+| settle, skim or sweep what is due | `popper-keeper.mjs` |
+| follow events | `watch-bonds.mjs` |
+| sign with a Safe or a separate machine | `popper-tx.mjs export <action>` |
+| know whether my transaction went through | `popper-track.mjs wait <txHash>` |
+| export or check a certificate | `popper-cert.mjs`, or `popper-verify.mjs report` for a longer offline report |
+| check a certificate from an older block | `popper-anchor.mjs`, then `popper-cert.mjs verify` |
+| see if a certified bond has changed | `popper-verify-current.mjs` |
+| check a deployment is the code here | `verify-deployment.mjs`, and `verify-extension.mjs` for extensions |
+| plan or rehearse a deployment | `deploy-plan.mjs`, `target-probe.mjs`, `rehearse-local.mjs` |
+
+`popper-tx.mjs export revealAndFalsify` can also write an unsigned reveal to a file. It checks the inputs only, not whether
+your commit can be revealed yet, and a reveal that gets out early gives your proof away. Use the `hunter reveal` route.
+
+A reveal publishes your proof. Commit and reveal does not remove sequencer censorship, transaction ordering risk or
+front-running by verifiers that only look at state. A proof checked on your machine is not yet a proof the on-chain verifier
+accepted.
