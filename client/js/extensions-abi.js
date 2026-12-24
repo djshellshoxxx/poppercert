@@ -986,6 +986,22 @@ export const TRUST_GATE_ABI = Object.freeze([
      {
       "name": "requireVerifierIntact",
       "type": "bool"
+     },
+     {
+      "name": "expectedClaimHash",
+      "type": "bytes32"
+     },
+     {
+      "name": "expectedSpecHash",
+      "type": "bytes32"
+     },
+     {
+      "name": "requiredClaimant",
+      "type": "address"
+     },
+     {
+      "name": "maxCommitDepositWei",
+      "type": "uint96"
      }
     ]
    }
@@ -1098,6 +1114,11 @@ export const EXTENSION_ERRORS = Object.freeze([
  {
   "type": "error",
   "name": "DeadlinePassed",
+  "inputs": []
+ },
+ {
+  "type": "error",
+  "name": "DelegatedVerifier",
   "inputs": []
  },
  {

@@ -17,6 +17,8 @@ import { createServer as createNetServer } from 'node:net';
 
 import { keccak256Hex } from '../client/js/keccak.js';
 import { utf8ToBytes } from '../client/js/bytes.js';
+import { decodeOutputs } from '../client/js/abi.js';
+import { REGISTRY_ABI } from '../client/js/registry-abi.js';
 import { PLACEHOLDER_RPC } from '../client/js/claimant.js';
 import { FAIL_BITS } from './popper-pools.mjs';
 
@@ -167,6 +169,17 @@ test('popper-pools live E2E: printed hunt, underwrite and gate commands work, an
       assert.equal(fail.code, 1, 'a failed policy is a non-zero exit');
       assert.equal(fail.body.ok, false);
       assert.deepEqual(fail.body.failures.map((f) => f.name), ['FAIL_VAULT_MISMATCH', 'FAIL_PRINCIPAL_LOW']);
+      // Pins: the claim hash comes from the registry itself, the other three are deliberately wrong.
+      const [{ claimParams: params }] = decodeOutputs(REGISTRY_ABI.find((f) => f.name === 'getBond'), call(REG, 'getBond(uint256)', '1'));
+      const claimHash = keccak256Hex(Buffer.from(params.slice(2), 'hex'));
+      assert.equal(ok(gateArgs(1, '--required-vault', VAULT, '--claim-hash', claimHash)).pass, true, 'the pin accepts the bonded claim');
+      const other = '0x' + '11'.repeat(32);
+      const pins = cli(withRpc(gateArgs(1, '--claim-hash', other, '--spec-hash', other, '--claimant', USD, '--max-commit-deposit-wei', '1')));
+      assert.equal(pins.code, 1);
+      assert.deepEqual(pins.body.failures.map((f) => f.name), ['FAIL_CLAIM_HASH', 'FAIL_SPEC_HASH', 'FAIL_CLAIMANT_MISMATCH', 'FAIL_COMMIT_DEPOSIT_HIGH']);
+      // Offline, the policy is printed as a tuple in a `cast call`: it must match the struct of the deployed gate.
+      const [{ r }] = runPrinted(cli(gateArgs(1, '--claim-hash', claimHash)).body, PK_SPONSOR);
+      assert.match(r.stdout, /^true\n0\b/, r.stderr);
     });
 
     /* ------------------------------------------------------------ hunt: win path */

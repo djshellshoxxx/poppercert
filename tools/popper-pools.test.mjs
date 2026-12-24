@@ -309,6 +309,10 @@ test('gate: fail masks decode to names, a failing policy exits 1, and policy inp
   assert.equal(pass.code, 0, pass.err);
   assert.equal(pass.body.pass, true);
   assert.ok(pass.body.warnings.some((w) => w.includes('ANY vault')));
+  assert.ok(pass.body.warnings.some((w) => w.includes('ANY claim passes')));
+  assert.ok(pass.body.warnings.some((w) => w.includes('must stay live')), 'requireUnchallenged is on by default and can be griefed');
+  const pinned = await json([...args, '--required-vault', REG, '--claim-hash', '0x' + '11'.repeat(32), '--require-unchallenged', 'false'], mockNode());
+  assert.ok(!pinned.body.warnings.some((w) => /ANY (vault|claim)|must stay live/.test(w)), 'a pinned policy does not warn about what it pins');
   const fail = await json(args, mockNode({ gateResult: [false, 1n << 4n] }));
   assert.equal(fail.code, 1);
   assert.equal(fail.body.ok, false);
@@ -325,7 +329,10 @@ test('gate: fail masks decode to names, a failing policy exits 1, and policy inp
   writeFileSync(file, JSON.stringify({ minPrincipalAssets: '5', requireUnchallenged: false }));
   const off = await run([...args, '--policy', file]);
   assert.equal(off.code, 0, off.err);
-  assert.ok(off.out.includes("'(0x0000000000000000000000000000000000000000,0x" + '00'.repeat(32) + ",5,0,0,0,10000,true,false,true)'"));
+  const zero32 = '0x' + '00'.repeat(32);
+  const zero20 = '0x' + '00'.repeat(20);
+  assert.ok(off.out.includes(`'(${zero20},${zero32},5,0,0,0,10000,true,false,true,${zero32},${zero32},${zero20},0)'`));
+  assert.ok(/prove NOTHING without requiredVault/.test(off.out + off.err), 'economic minimums without a pinned vault are called out');
   assert.equal((await run([...args, '--policy', file, '--min-live', '1'])).code, 2, 'file and flags together');
   writeFileSync(file, 'x'.repeat(70_000));
   assert.equal((await run([...args, '--policy', file])).code, 1, 'oversized policy file');

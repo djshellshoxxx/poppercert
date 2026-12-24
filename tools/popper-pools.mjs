@@ -87,6 +87,10 @@ export const FAIL_BITS = Object.freeze([
   ['FAIL_UNBONDING_LOW', 'the unbonding period is shorter than the policy requires'],
   ['FAIL_TRANCHE_HIGH', 'the burned slash tranche is larger than the policy allows'],
   ['FAIL_CHALLENGED', 'someone has a commitment inside its reveal window against this bond (a challenge is pending)'],
+  ['FAIL_CLAIM_HASH', 'the bonded claim (keccak256 of its claimParams) is not the one the policy expects'],
+  ['FAIL_SPEC_HASH', 'the spec hash of the bond is not the one the policy expects'],
+  ['FAIL_CLAIMANT_MISMATCH', 'the bond belongs to a different claimant from the one the policy requires'],
+  ['FAIL_COMMIT_DEPOSIT_HIGH', 'the deposit a hunter must post is larger than the policy allows'],
 ]);
 
 export function decodeFailMask(mask) {
@@ -123,11 +127,16 @@ const POLICY_KEYS = Object.freeze({
   'require-active': ['requireActive', 'bool'],
   'require-unchallenged': ['requireUnchallenged', 'bool'],
   'require-verifier-intact': ['requireVerifierIntact', 'bool'],
+  'claim-hash': ['expectedClaimHash', 'bytes32'],
+  'spec-hash': ['expectedSpecHash', 'bytes32'],
+  claimant: ['requiredClaimant', 'address'],
+  'max-commit-deposit-wei': ['maxCommitDepositWei', 'uint96'],
 });
-/** Unset thresholds: the three safety switches default ON (fail closed), numeric minimums to 0, tranche uncapped. */
+const ZERO_HASH = '0x' + '00'.repeat(32);
+/** Unset thresholds: the three safety switches default ON (fail closed), numeric limits and identity pins to 0 (no check), tranche uncapped. */
 export const DEFAULT_POLICY = Object.freeze({
   requiredVault: ZERO_ADDRESS,
-  expectedVerifierCodehash: '0x' + '00'.repeat(32),
+  expectedVerifierCodehash: ZERO_HASH,
   minPrincipalAssets: 0n,
   minLiveSlashableAssets: 0n,
   minSurvivalCapitalSeconds: 0n,
@@ -136,6 +145,10 @@ export const DEFAULT_POLICY = Object.freeze({
   requireActive: true,
   requireUnchallenged: true,
   requireVerifierIntact: true,
+  expectedClaimHash: ZERO_HASH,
+  expectedSpecHash: ZERO_HASH,
+  requiredClaimant: ZERO_ADDRESS,
+  maxCommitDepositWei: 0n,
 });
 
 const spec = (value, required = []) => ({ value: [...NET, ...value], required });
@@ -1087,8 +1100,15 @@ async function gateCheck(cfg, env) {
   }
   const policy = parsePolicy(raw, res.warnings);
   res.policy = policy;
-  if (policy.requiredVault === ZERO_ADDRESS) res.warnings.push('requiredVault is unset: ANY vault passes, including a worthless or hostile one');
-  if (policy.expectedVerifierCodehash === DEFAULT_POLICY.expectedVerifierCodehash) res.warnings.push('expectedVerifierCodehash is unset: ANY verifier passes, including one that can never return true');
+  if (policy.requiredVault === ZERO_ADDRESS) {
+    res.warnings.push('requiredVault is unset: ANY vault passes, including a worthless or hostile one');
+    if (policy.minPrincipalAssets || policy.minLiveSlashableAssets || policy.minSurvivalCapitalSeconds) {
+      res.warnings.push('the minimum principal, live value and survival thresholds prove NOTHING without requiredVault: they count units of whatever token the claimant chose');
+    }
+  }
+  if (policy.expectedVerifierCodehash === ZERO_HASH) res.warnings.push('expectedVerifierCodehash is unset: ANY verifier passes, including one that can never return true');
+  if (policy.expectedClaimHash === ZERO_HASH) res.warnings.push('expectedClaimHash is unset: ANY claim passes, including one that nobody can ever falsify; pin it unless you have read the claim of this bond');
+  if (policy.requireUnchallenged) res.warnings.push('requireUnchallenged is on: anyone can hold this check failed for one commit deposit per reveal window, with a random hash; do not put it on a path that must stay live');
   for (const [name] of Object.values(POLICY_KEYS)) res.lines.push(`policy ${name} = ${policy[name]}`);
   const ctx = await maybeSession(cfg, env, res, 'the bond against the policy');
   const caveat = `a pass describes on-chain state at one block; ${UNCHALLENGED}`;

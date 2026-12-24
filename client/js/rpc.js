@@ -1,6 +1,6 @@
 // rpc.js - minimal, defensive JSON-RPC 2.0 client over fetch. The RPC endpoint is untrusted: every response is
-// size-limited, shape-checked and hex-validated before anything else sees it. Read-only: only eth_chainId,
-// eth_call, eth_getBlockByNumber and eth_getCode are ever issued. Licence: MIT.
+// size-limited, shape-checked and hex-validated before anything else sees it. Read-only: the client issues only eth_chainId,
+// eth_call, eth_getBlockByNumber, eth_getCode and the two transaction reads confined to tx-status.js. Licence: MIT.
 
 import { isHex, isHexN } from './bytes.js';
 import { sanitizeText } from './format.js';
