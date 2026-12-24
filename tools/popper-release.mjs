@@ -8,14 +8,13 @@
 // Exit codes: 0 = ok, 1 = a changed or unlisted artifact, or a file error, 2 = usage error. Licence: MIT.
 
 import { createHash } from 'node:crypto';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { keccak256Hex } from '../client/js/keccak.js';
 import {
   HASH_ALGORITHMS, ManifestError, MANIFEST_SCHEMA, manifestRoot, MAX_MANIFEST_BYTES, MAX_MANIFEST_ENTRIES, MAX_NAME_CHARS,
   MAX_VERSION_CHARS, parseManifest, serializeManifest,
 } from '../client/js/release-manifest.js';
 import { AUDIT_NOTE, CliError, parseStrict, readRegular, runCli, UsageError, writeNew } from './popper-claim-doc.mjs';
+import { isMain } from './lib/is-main.mjs';
 
 /** keccak256 is computed in memory in plain JS, so artifacts are capped. */
 export const MAX_ARTIFACT_BYTES = 64 * 1024 * 1024;
@@ -135,6 +134,6 @@ async function handle(argv) {
 
 export const main = (argv, io = {}) => runCli(argv, io, handle);
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
 }

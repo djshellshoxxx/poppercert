@@ -21,8 +21,6 @@
 //
 // Exit codes: 0 no failed item, 1 a failed item or runtime error, 2 usage error.
 
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { RpcClient, RpcError, validateRpcUrl, parseQuantity } from '../client/js/rpc.js';
 import { redactRpcUrl } from '../client/js/display.js';
 import { hashCode } from '../client/js/registry.js';
@@ -35,6 +33,7 @@ import { sanitizeLine } from '../client/js/format.js';
 import {
   EXPECTED_CONSTANTS, PROXY_SLOTS, ZERO_WORD, parseUint, normalizeStorageWord, checkDelegationBytecode,
 } from './verify-deployment.mjs';
+import { isMain } from './lib/is-main.mjs';
 
 const VERIFIER_GAS = Number(EXPECTED_CONSTANTS.VERIFIER_GAS);
 const VAULT_VIEW_GAS = Number(EXPECTED_CONSTANTS.VAULT_VIEW_GAS);
@@ -863,7 +862,7 @@ export async function main(argv, io = {}) {
   return report.exitCode;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   main(process.argv.slice(2)).then(
     (code) => void (process.exitCode = code),
     (e) => {

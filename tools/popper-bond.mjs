@@ -7,8 +7,6 @@
 // In no audit wave: needs an owner decision before real use.
 
 import { readFileSync, writeFileSync, chmodSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { RpcClient, RpcError, validateRpcUrl } from '../client/js/rpc.js';
 import { RegistryReader, describeFailure } from '../client/js/registry.js';
@@ -26,6 +24,7 @@ import { buildUnsignedTx, buildSafeBatch } from '../client/js/tx-export.js';
 import { GAS_WITHDRAW_SHARES, PLACEHOLDER_RPC } from '../client/js/claimant.js';
 import { preflightCreate, preflightTopUp, ADVISORY, MAX_CLAIM_PARAMS } from '../client/js/preflight.js';
 import { bondConditions } from '../client/js/conditions.js';
+import { isMain } from './lib/is-main.mjs';
 
 const AUDIT_NOTE = 'In no audit wave: needs an owner decision before real use.';
 const TIERS_URL = new URL('../client/tiers.json', import.meta.url);
@@ -529,6 +528,6 @@ export async function main(argv, io = {}) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
 }

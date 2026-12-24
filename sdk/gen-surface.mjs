@@ -4,9 +4,9 @@
 // Exit codes: 0 = ok, 1 = drift or runtime error, 2 = usage. In no audit wave: needs an owner decision before real use.
 // Licence: MIT.
 import { readFileSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as sdk from './index.mjs';
+import { isMain } from '../tools/lib/is-main.mjs';
 
 const FILE = fileURLToPath(new URL('./surface.json', import.meta.url));
 export const USAGE = [
@@ -58,6 +58,6 @@ export function main(argv, io = {}) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   process.exitCode = main(process.argv.slice(2));
 }

@@ -10,8 +10,6 @@
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { RpcClient, RpcError, validateRpcUrl } from '../client/js/rpc.js';
 import { RegistryReader, describeFailure } from '../client/js/registry.js';
@@ -27,6 +25,7 @@ import { decodeClaim, claimCaveat } from '../client/js/claims.js';
 import { deriveTimeline } from '../client/js/timeline.js';
 import { amountText } from '../client/js/display.js';
 import { PLACEHOLDER_RPC, holdbackWarning } from './lib/cli-builders.mjs';
+import { isMain } from './lib/is-main.mjs';
 
 const TIERS_URL = new URL('../client/tiers.json', import.meta.url);
 
@@ -533,6 +532,6 @@ export async function main(argv, io = {}) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
 }

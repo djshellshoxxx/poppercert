@@ -1,12 +1,17 @@
 // cli-contract.test.mjs - one table-driven contract for the operator CLIs: help, unknown options, key flags, JSON errors and
 // side-effect-free import. To cover another tool, add a row to TOOLS.
+// The last part needs no row: it lists every command-line entry point from the directories and starts each through a
+// symlink, where a wrong entry guard shows as a silent exit 0. Those runs happen in a throwaway copy of the repository,
+// without Foundry on PATH, so a generator that writes on any argument cannot touch the checkout.
 // Run: node --test tools/cli-contract.test.mjs
 // Licence: MIT.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { dirname, resolve } from 'node:path';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -92,3 +97,113 @@ for (const { file, usageArgs, failure } of TOOLS) {
     assert.equal(r.stderr, '');
   });
 }
+
+/* ------------------------------------------------- every entry point, started through a symlink */
+
+const root = resolve(here, '..');
+const mjs = (dir) => readdirSync(join(root, dir)).filter((f) => f.endsWith('.mjs') && !f.endsWith('.test.mjs')).map((f) => `${dir}/${f}`);
+const ENTRY_POINTS = [...mjs('tools'), ...mjs('client/tools'), 'sdk/gen-surface.mjs', ...mjs('examples')].sort();
+const UNKNOWN_OPTION = '--no-such-option-popper';
+
+/**
+ * Real gaps found by running the checks below, per file and half ('help' or 'unknown'). They are reported as todo. An
+ * entry whose check starts passing fails the test until it is removed from here.
+ */
+const UNGUARDED = 'entry guard compares argv[1] unresolved: through a symlink it does nothing and exits 0';
+const UNPARSED = 'does not parse its arguments: any argument starts the capture (anvil, then forge)';
+const KNOWN = {
+  'client/tools/capture-fixture.mjs': { help: UNPARSED, unknown: UNPARSED },
+  'client/tools/gen-extensions-abi.mjs': {
+    help: 'no --help: any argument other than --check rewrites client/js/extensions-abi.js',
+    unknown: 'does not refuse unknown arguments: it rewrites client/js/extensions-abi.js',
+  },
+  'client/tools/gen-storage-layout.mjs': { help: 'no --help: it prints the usage line as an error, exit 2' },
+  'client/tools/phase1.mjs': { help: 'a library module in a tools directory: it has no command line', unknown: 'a library module in a tools directory: it has no command line' },
+  'client/tools/pin-registry.mjs': { help: 'no --help: refused as an unknown argument, exit 2' },
+  'client/tools/verifier-codehashes.mjs': { help: UNGUARDED + ' (--check too); run directly it has no --help', unknown: UNGUARDED + '; run directly it accepts unknown arguments' },
+  ...Object.fromEntries(['popper-cert', 'popper-claim', 'popper-cli', 'popper-pools', 'popper-tx', 'popper-verify', 'rehearse-local', 'solvency-witness', 'watch-bonds']
+    .map((name) => [`tools/${name}.mjs`, { help: UNGUARDED, unknown: UNGUARDED }])),
+};
+
+/** path below `dir` -> size and modification time, so that any create, delete or rewrite shows. */
+function snapshot(dir, prefix = '', out = new Map()) {
+  for (const name of readdirSync(dir)) {
+    const path = join(dir, name);
+    const st = lstatSync(path);
+    if (st.isDirectory()) snapshot(path, `${prefix}${name}/`, out);
+    else out.set(prefix + name, `${st.size} ${st.mtimeMs}`);
+  }
+  return out;
+}
+
+function changedFiles(before, after) {
+  const names = new Set([...before.keys(), ...after.keys()]);
+  return [...names].filter((n) => before.get(n) !== after.get(n)).sort();
+}
+
+const gitStatus = () => spawnSync('git', ['status', '--porcelain', '--untracked-files=all'], { cwd: root, encoding: 'utf8' });
+
+test('every command-line entry point, started through a symlink: help works, an unknown option is refused, nothing is written', async (t) => {
+  const temp = mkdtempSync(join(tmpdir(), 'popper-entry-'));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const copy = join(temp, 'repo');
+  const cwd = join(temp, 'cwd');
+  const links = join(temp, 'links');
+  for (const d of [copy, cwd, links]) mkdirSync(d);
+  for (const part of ['tools', 'client', 'sdk', 'examples', 'deploy', 'docs', 'out', 'out-extensions']) {
+    if (existsSync(join(root, part))) cpSync(join(root, part), join(copy, part), { recursive: true });
+  }
+  // one link per directory (a symlinked parent) and one per file
+  const dirs = [...new Set(ENTRY_POINTS.map(dirname))];
+  for (const [i, dir] of dirs.entries()) symlinkSync(join(copy, dir), join(links, `dir${i}`), 'dir');
+  const linked = (file, i) => {
+    const flat = join(links, `${i}-${file.split('/').pop()}`);
+    symlinkSync(join(copy, file), flat);
+    return [flat, join(links, `dir${dirs.indexOf(dirname(file))}`, file.split('/').pop())];
+  };
+
+  const env = { PATH: dirname(process.execPath), HOME: cwd };
+  const statusBefore = gitStatus();
+  let files = snapshot(temp);
+
+  /** null when the half holds through both links, otherwise what went wrong. */
+  const problem = (paths, half) => {
+    for (const path of paths) {
+      const r = spawnSync(process.execPath, [path, half === 'help' ? '--help' : UNKNOWN_OPTION], { cwd, env, encoding: 'utf8', timeout: 60_000 });
+      const after = snapshot(temp);
+      const changed = changedFiles(files, after);
+      files = after;
+      if (changed.length) return `wrote or changed ${changed.join(', ')}`;
+      if (half === 'help') {
+        if (r.status !== 0) return `--help exit ${r.status}, not 0`;
+        if (!/usage|node (tools|client|sdk|examples)\//i.test(r.stdout)) return `--help exit 0 with ${r.stdout.length} bytes of stdout and no usage text`;
+      } else {
+        if (r.status !== 2) return `unknown option exit ${r.status}, not 2`;
+        if (!r.stderr.trim()) return 'unknown option exit 2 with an empty stderr';
+      }
+    }
+    return null;
+  };
+
+  for (const [i, file] of ENTRY_POINTS.entries()) {
+    const paths = linked(file, i);
+    files = snapshot(temp);
+    for (const half of ['help', 'unknown']) {
+      await t.test(`${file}: ${half === 'help' ? '--help through a symlink' : 'unknown option through a symlink'}`, (s) => {
+        const found = problem(paths, half);
+        const known = KNOWN[file]?.[half];
+        if (!known) return assert.equal(found, null);
+        assert.notEqual(found, null, `${file} now passes the ${half} check: remove it from KNOWN`);
+        s.todo(`${known} (${found})`);
+      });
+    }
+  }
+
+  await t.test('the KNOWN table names only entry points that exist', () => {
+    for (const file of Object.keys(KNOWN)) assert.ok(ENTRY_POINTS.includes(file), file);
+  });
+  await t.test('git status of the repository is the same before and after', (s) => {
+    if (statusBefore.status !== 0) return s.skip('not a git checkout');
+    assert.equal(gitStatus().stdout, statusBefore.stdout);
+  });
+});

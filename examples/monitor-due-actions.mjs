@@ -2,7 +2,7 @@
 // monitor-due-actions.mjs - SDK example: one read-only scan of the registry that prints the actions due right now.
 // The scan itself is tools/popper-keeper.mjs (imported, not rewritten). Exit codes: 0 = scan done, 1 = runtime or
 // disagreement, 2 = usage. In no audit wave: needs an owner decision before real use. Licence: MIT.
-import { resolve } from 'node:path';
+import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { address, format, rpc, sources } from '../sdk/index.mjs';
@@ -55,6 +55,8 @@ export async function main(argv, io = {}) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Real paths, so a symlinked start still runs: the check in tools/lib/is-main.mjs, inline because examples import only the SDK.
+const real = (p) => { try { return realpathSync(p); } catch { return null; } };
+if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
   process.exitCode = await main(process.argv.slice(2));
 }

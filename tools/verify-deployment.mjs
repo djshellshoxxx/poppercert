@@ -35,7 +35,6 @@
 
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { RpcClient, validateRpcUrl } from '../client/js/rpc.js';
 import { hashCode, describeFailure } from '../client/js/registry.js';
 import { encodeCall, decodeOutputs, selector } from '../client/js/abi.js';
@@ -47,6 +46,7 @@ import { sanitizeText, sanitizeLine } from '../client/js/format.js';
 import { PHASE1_VERIFIERS, artifactPath, REPO_ROOT } from '../client/tools/phase1.mjs';
 import { MANIFEST_NAME, PINNED_CONTRACTS, artifactFingerprint, comparePins, loadManifest } from './build-manifest.mjs';
 import { FEE_SINK_KINDS, checkDeployTx, checkFeeSink, parseTxHash } from './lib/deploy-tx-check.mjs';
+import { isMain } from './lib/is-main.mjs';
 
 /** Bad input, found before any network access. The CLI exits 2 for these and 1 for everything that fails later. */
 export class UsageError extends Error {}
@@ -1691,7 +1691,7 @@ export async function main(argv, deps = {}) {
   return report.exitCode;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   main(process.argv.slice(2)).then(
     (code) => void (process.exitCode = code),
     (e) => void (process.exitCode = reportError(e, process.argv.includes('--json'), 1)),

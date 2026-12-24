@@ -9,14 +9,13 @@
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
 import { createReadStream, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { parseAddress } from '../client/js/address.js';
 import { isHexN } from '../client/js/bytes.js';
 import { parseChainId } from '../client/js/config.js';
 import { sanitizeLine } from '../client/js/format.js';
 import { CLAIM_STATEMENT, MAX_CERTIFICATE_CHARS, CertificateError, canonicalJson, parseCertificate } from '../client/js/certificate.js';
 import { MANIFEST_STATEMENT, MAX_ENTRIES, MAX_MANIFEST_CHARS, ManifestError, buildManifest, manifestId, parseManifest, verifyManifest } from '../client/js/cert-manifest.js';
+import { isMain } from './lib/is-main.mjs';
 
 /** All certificate files of one run together: they are held in memory. */
 export const MAX_TOTAL_CHARS = 256 * 1024 * 1024;
@@ -224,6 +223,6 @@ export async function main(argv, io = {}) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
 }

@@ -13,12 +13,13 @@
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
 import { createHash } from 'node:crypto';
-import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bytesToHex, hexToBytes } from '../js/bytes.js';
 import { keccak256Hex } from '../js/keccak.js';
 import { verifyRuntimeBytecode } from '../../tools/verify-deployment.mjs';
+import { isMain } from '../../tools/lib/is-main.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ARTIFACT = resolve(here, '..', '..', 'out', 'PopperRegistry.sol', 'PopperRegistry.json');
@@ -102,16 +103,7 @@ function main(args) {
   return 0;
 }
 
-/** Node resolves symlinks in import.meta.url but not in argv[1]; without realpath a linked --check would exit 0 unchecked. */
-function isMain() {
-  try {
-    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
-  } catch (_) {
-    return false; // imported, for example from `node -e`
-  }
-}
-
-if (isMain()) {
+if (isMain(import.meta.url)) {
   try {
     process.exitCode = main(process.argv.slice(2));
   } catch (e) {

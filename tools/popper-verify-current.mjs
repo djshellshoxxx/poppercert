@@ -14,8 +14,6 @@
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
 import { createReadStream } from 'node:fs';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { RpcClient, validateRpcUrl } from '../client/js/rpc.js';
 import { hostKey } from '../client/js/sources.js';
 import { parseAddress } from '../client/js/address.js';
@@ -24,6 +22,7 @@ import { sanitizeLine, formatTimestamp } from '../client/js/format.js';
 import { CLAIM_STATEMENT, MAX_CERTIFICATE_CHARS, STATUS, CertificateError, parseCertificate, verifyCertificate } from '../client/js/certificate.js';
 import { COMPARE_STATUS, compareProven } from '../client/js/cert-compare.js';
 import { main as popperCert } from './popper-cert.mjs';
+import { isMain } from './lib/is-main.mjs';
 
 export const UNKNOWN = 'UNKNOWN';
 /** Older than this and the output warns that the endpoint may be behind (it does not change the status). */
@@ -290,6 +289,6 @@ export async function main(argv, io = {}) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
 }

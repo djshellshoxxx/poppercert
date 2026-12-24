@@ -2,8 +2,7 @@
 // verify-certificate.mjs - SDK example: check a popper-certificate/v1 file offline against a block hash you trust.
 // No network. Exit codes: 0 = PROVEN, 1 = anything else, 2 = usage.
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
-import { readFileSync, statSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { address, bytes, certificate, format } from '../sdk/index.mjs';
@@ -79,6 +78,8 @@ export function main(argv, io = {}) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Real paths, so a symlinked start still runs: the check in tools/lib/is-main.mjs, inline because examples import only the SDK.
+const real = (p) => { try { return realpathSync(p); } catch { return null; } };
+if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
   process.exitCode = main(process.argv.slice(2));
 }

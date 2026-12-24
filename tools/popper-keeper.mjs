@@ -14,8 +14,6 @@
 // Polling mode: after a first good scan, a transient RPC fault is reported and retried with backoff instead of exiting.
 // Licence: MIT.
 
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { RpcClient, RpcError } from '../client/js/rpc.js';
 import { REGISTRY_ABI } from '../client/js/registry-abi.js';
 import { encodeCall, decodeOutputs, topic0 } from '../client/js/abi.js';
@@ -42,6 +40,7 @@ import {
   validateConfig as validateWatchConfig,
   verifyStartup,
 } from './watch-bonds.mjs';
+import { isMain } from './lib/is-main.mjs';
 
 /* ------------------------------------------------------------------ constants & ABIs */
 
@@ -702,7 +701,7 @@ export async function main(argv, io = {}) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   main(process.argv.slice(2)).then(
     (code) => void (process.exitCode = code),
     (e) => {

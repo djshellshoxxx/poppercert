@@ -14,8 +14,8 @@
 
 import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { parseAddress, ZERO_ADDRESS } from '../client/js/address.js';
+import { isMain } from './lib/is-main.mjs';
 
 export const MAX_UINT96 = (1n << 96n) - 1n;
 /** Q1 (design §12, audit-prep §7): Base commit-deposit bounds, 0.005 ether and 1 ether. */
@@ -288,6 +288,6 @@ export function main(argv, io = { out: (s) => process.stdout.write(s), err: (s) 
   return res.ok ? 0 : 1;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   process.exitCode = main(process.argv.slice(2));
 }

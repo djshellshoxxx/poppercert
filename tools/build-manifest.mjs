@@ -28,6 +28,7 @@ import { isHexN, hexToBytes, bytesToHex } from '../client/js/bytes.js';
 import { keccak256 } from '../client/js/keccak.js';
 import { sanitizeLine } from '../client/js/format.js';
 import { PHASE1_VERIFIERS, artifactPath } from '../client/tools/phase1.mjs';
+import { isMain } from './lib/is-main.mjs';
 
 export const FORMAT = 'popper-build-manifest/v1';
 /** sha256 of the 0x-prefixed lower-case hex STRING of the registry runtime template (runbook Step 1). Never changes. */
@@ -428,6 +429,6 @@ export async function main(argv, io = {}) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
 }

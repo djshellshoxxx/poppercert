@@ -9,8 +9,6 @@
 //
 // Exit codes: 0 = every check passed (with --strict: and nothing is missing), 1 = a check failed or could not be made, 2 = usage. Licence: MIT.
 
-import { realpathSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { parseArgs as nodeParseArgs } from 'node:util';
 import { decodeOutputs, encodeCall, encode } from '../client/js/abi.js';
 import { parseAddress, toChecksumAddress } from '../client/js/address.js';
@@ -30,6 +28,7 @@ import {
   AttestError, KINDS, LIMITS, REPO_ROOT, attestCode, attestImmutables, checkArtifactSources, checkShape, claimHashImmutable, expectedWord,
   immutableOfType, listImmutables, loadExtensionArtifact, showValue,
 } from './lib/ext-attest.mjs';
+import { isMain } from './lib/is-main.mjs';
 
 /** PopperRegistry.MAX_CLAIM_PARAMS: createBond refuses anything longer, so a pool pinned to it could never launch. */
 export const MAX_CLAIM_PARAMS = 2048;
@@ -545,15 +544,6 @@ export async function main(argv, io = {}) {
   }
 }
 
-/** import.meta.url has symlinks resolved, argv[1] has not. Comparing them unresolved would do nothing and exit 0, which reads as a pass. */
-function startedDirectly() {
-  try {
-    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
-  } catch (_) {
-    return false; // imported, or started without a script file
-  }
-}
-
-if (startedDirectly()) {
+if (isMain(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
 }

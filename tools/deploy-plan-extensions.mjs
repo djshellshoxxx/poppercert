@@ -17,9 +17,9 @@
 
 import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { parseAddress, ZERO_ADDRESS } from '../client/js/address.js';
 import { parseBondId } from '../client/js/format.js';
+import { isMain } from './lib/is-main.mjs';
 
 export const MAX_UINT40 = (1n << 40n) - 1n;
 /** PopperRegistry constants. HuntPool reads them from the registry and needs deadline + both to fit uint40. */
@@ -317,6 +317,6 @@ export function main(argv, io = {}) {
   return res.ok ? 0 : 1;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   process.exitCode = main(process.argv.slice(2));
 }

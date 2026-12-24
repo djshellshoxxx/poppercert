@@ -2,7 +2,7 @@
 // build-unsigned-tx.mjs - SDK example: the unsigned transaction and the Safe Transaction Builder batch for one bond action.
 // No network, no keys: it prints JSON for you to review and sign elsewhere. Exit codes: 0 = ok, 1 = invalid input, 2 = usage.
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
-import { resolve } from 'node:path';
+import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { format, txExport } from '../sdk/index.mjs';
@@ -48,6 +48,8 @@ export function main(argv, io = {}) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Real paths, so a symlinked start still runs: the check in tools/lib/is-main.mjs, inline because examples import only the SDK.
+const real = (p) => { try { return realpathSync(p); } catch { return null; } };
+if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
   process.exitCode = main(process.argv.slice(2));
 }

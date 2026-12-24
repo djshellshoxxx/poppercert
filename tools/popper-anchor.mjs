@@ -13,8 +13,6 @@
 // Exit codes: 0 = ok, 1 = not proven, invalid file or runtime / RPC error, 2 = CLI usage error. Licence: MIT.
 
 import { createReadStream, existsSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { RpcClient, validateRpcUrl } from '../client/js/rpc.js';
 import { describeFailure } from '../client/js/registry.js';
@@ -24,6 +22,7 @@ import { keccak256Hex } from '../client/js/keccak.js';
 import { sanitizeLine } from '../client/js/format.js';
 import { CertificateError, canonicalJson, encodeHeader } from '../client/js/certificate.js';
 import { AnchorError, MAX_ANCHOR_CHARS, MAX_ANCHOR_HEADERS, anchorSource, buildAnchor, parseAnchor, verifyAnchor } from '../client/js/block-anchor.js';
+import { isMain } from './lib/is-main.mjs';
 
 const CHUNK = 25; // blocks per batch
 const RPC_OPTIONS = Object.freeze({ maxResponseBytes: 32 * 1024 * 1024, timeoutMs: 30_000, maxBatch: CHUNK }); // answers list every transaction hash
@@ -252,6 +251,6 @@ export async function main(argv, io = {}) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
 }

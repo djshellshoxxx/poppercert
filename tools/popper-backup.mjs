@@ -9,12 +9,11 @@
 // Exit codes: 0 = match, 1 = mismatch, file, RPC or disagreement error, 2 = usage error. Licence: MIT.
 
 import { statSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { CANARY_BACKUP_SCHEMA, MIN_CANARY_SECRET, parseCanaryBackup, parseClaimParams } from '../client/js/claim-build.js';
 import { countJsonKeys } from '../client/js/claim-doc.js';
 import { keccak256Hex } from '../client/js/keccak.js';
 import { AUDIT_NOTE, bondTarget, CliError, parseStrict, readBond, readRegular, runCli, sourceText, UsageError } from './popper-claim-doc.mjs';
+import { isMain } from './lib/is-main.mjs';
 
 const MAX_BACKUP_BYTES = 16 * 1024;
 
@@ -110,6 +109,6 @@ async function handle(argv, env) {
 
 export const main = (argv, io = {}) => runCli(argv, io, handle);
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
 }

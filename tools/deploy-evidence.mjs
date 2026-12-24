@@ -7,11 +7,10 @@
 // Exit codes: 0 = ok, 1 = runtime or a bundle that does not verify, 2 = usage.
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { sanitizeLine } from '../client/js/format.js';
 import { addEvidence, bundleStatus, initBundle, ROLES, verifyBundle } from './lib/evidence-chain.mjs';
+import { isMain } from './lib/is-main.mjs';
 
 class UsageError extends Error {}
 
@@ -138,6 +137,6 @@ export async function main(argv, io = {}) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
 }

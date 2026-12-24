@@ -13,8 +13,6 @@
 
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parseAddress, ZERO_ADDRESS } from '../client/js/address.js';
 import { ClaimBuildError } from '../client/js/claim-build.js';
@@ -28,6 +26,7 @@ import { describeFailure, RegistryReader } from '../client/js/registry.js';
 import { ManifestError } from '../client/js/release-manifest.js';
 import { RpcClient, RpcError, validateRpcUrl } from '../client/js/rpc.js';
 import { hostKey, SourceDisagreement, Sources } from '../client/js/sources.js';
+import { isMain } from './lib/is-main.mjs';
 
 export const AUDIT_NOTE = 'In no audit wave: needs an owner decision before real use.';
 export const TRUTH_NOTE = 'Matching hashes show which text was bonded, not that the text is true.';
@@ -309,6 +308,6 @@ async function handle(argv, env) {
 
 export const main = (argv, io = {}) => runCli(argv, io, handle);
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
 }

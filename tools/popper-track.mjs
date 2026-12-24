@@ -8,8 +8,6 @@
 // final at the timeout, sources disagreeing, wrong chain, unreadable RPC); 2 = usage.
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
-import { realpathSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { RpcClient, validateRpcUrl } from '../client/js/rpc.js';
 import { hostKey } from '../client/js/sources.js';
@@ -18,6 +16,7 @@ import { parseAddress } from '../client/js/address.js';
 import { sanitizeLine } from '../client/js/format.js';
 import { checkTransaction, parseTxHash, DEFAULT_CONFIRMATIONS } from '../client/js/tx-status.js';
 import { PLACEHOLDER_RPC } from './lib/cli-builders.mjs';
+import { isMain } from './lib/is-main.mjs';
 
 export const SCHEMA = 'popper-track/v1';
 export const DEFAULT_TIMEOUT_S = 600;
@@ -246,15 +245,6 @@ export async function main(argv, io = {}) {
   }
 }
 
-/** True when this file is the program, also through a symlink: skipping main there would exit 0 having checked nothing. */
-function isProgram() {
-  try {
-    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return false; // no script path (node -e, a REPL): imported, not run
-  }
-}
-
-if (isProgram()) {
+if (isMain(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
 }

@@ -7,8 +7,7 @@
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
 import { readFileSync, readdirSync, statSync } from 'node:fs';
-import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 
 import { RpcClient, RpcError, validateRpcUrl } from '../client/js/rpc.js';
@@ -22,6 +21,7 @@ import { BLOCK_SKEW_WARN_SECONDS } from '../client/js/commit-lookup.js';
 import { parseCommitBackup, publicView, CommitBackupError, MAX_BACKUP_BYTES } from '../client/js/commit-backup.js';
 import { journalEntry, settlePossible } from '../client/js/hunt-journal.js';
 import { buildCommit, holdbackWarning } from './lib/cli-builders.mjs';
+import { isMain } from './lib/is-main.mjs';
 
 const MAX_BACKUPS = 200;
 const MAX_DIR_ENTRIES = 5000;
@@ -453,7 +453,7 @@ export async function main(argv, io = {}) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   const argv = process.argv.slice(2);
   const stop = new AbortController();
   if (argv.includes('watch')) for (const s of ['SIGINT', 'SIGTERM']) process.once(s, () => stop.abort());

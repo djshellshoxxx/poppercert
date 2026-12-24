@@ -21,8 +21,6 @@
 // Licence: MIT.
 
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { resolve } from 'node:path';
 import { RpcClient } from '../js/rpc.js';
 import { RegistryReader, describeFailure } from '../js/registry.js';
 import { validateSettings } from '../js/config.js';
@@ -30,6 +28,7 @@ import { toChecksumAddress, ZERO_ADDRESS } from '../js/address.js';
 import { isHexN } from '../js/bytes.js';
 import { sanitizeLine } from '../js/format.js';
 import { MAX_BLOCK_SKEW, hostKey } from '../js/sources.js';
+import { isMain } from '../../tools/lib/is-main.mjs';
 
 const MAX_SAFE_CHAIN_ID = BigInt(Number.MAX_SAFE_INTEGER);
 const MAX_UINT96 = (1n << 96n) - 1n;
@@ -365,7 +364,7 @@ export async function main(argv, mkClient = (u) => new RpcClient(u)) {
   return 0;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   main(process.argv.slice(2)).then((c) => void (process.exitCode = c), (e) => {
     console.error('error: ' + sanitizeStderr(e && e.message ? e.message : String(e), 300));
     process.exitCode = 1;

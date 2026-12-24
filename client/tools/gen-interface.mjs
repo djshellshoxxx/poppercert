@@ -5,7 +5,7 @@
 // Exit codes: 0 = ok, 1 = stale or failed, 2 = usage.
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { signature, selector, topic0 } from '../js/abi.js';
@@ -220,6 +220,8 @@ export function main(argv, io = {}) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Real paths, so a symlinked start still runs: the check in tools/lib/is-main.mjs, inline because a test runs a copy of this file without tools/.
+const real = (p) => { try { return realpathSync(p); } catch { return null; } };
+if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
   process.exitCode = main(process.argv.slice(2));
 }
