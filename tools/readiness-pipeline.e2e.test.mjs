@@ -1,0 +1,382 @@
+// readiness-pipeline.e2e.test.mjs - does the output of one testnet-readiness tool get accepted by the next one?
+//
+// LOCAL ANVIL ONLY. One throwaway chain (chain id 84532, the Base Sepolia number, so the planner and the scripts behave as
+// they would there; it is NOT Base Sepolia and nothing here is testnet evidence). The registry and the four Phase-1
+// verifiers are deployed by script/Deploy.s.sol from a temporary copy of the project, through anvil's unlocked public test
+// accounts, so no key is held and no broadcast/ record lands in the checkout. Chain used by every step below:
+//   deploy-plan -> Deploy.s.sol -> build-manifest -> verify-deployment -> deploy-evidence -> pin-registry -> code-check
+//   -> target-probe, then the negatives for the chain as a whole.
+// The "second endpoint" is a loopback forwarder to the same node: it exercises the two-source code paths and is not an
+// independent source. Needs forge, anvil and a `forge build` (out/); skips without them unless CI_REQUIRE_BUILD is set.
+// Licence: MIT.
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
+import { createServer as createNetServer } from 'node:net';
+import { homedir, tmpdir } from 'node:os';
+import { delimiter, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { toChecksumAddress } from '../client/js/address.js';
+import { verifyRegistryCode } from '../client/js/code-check.js';
+import { parseTiers } from '../client/js/tiers.js';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const CHAIN = 84532;
+const MIN_DEP = 5_000_000_000_000_000n;
+const MAX_DEP = 1_000_000_000_000_000_000n;
+const PHASE1 = ['CanaryPreimageFalsifier', 'KeyCompromiseFalsifier', 'SignedReleaseFalsifier', 'OnChainInvariantFalsifier'];
+const VERIFIER_ENV = ['CANARY_VERIFIER', 'KEY_VERIFIER', 'RELEASE_VERIFIER', 'INVARIANT_VERIFIER'];
+const PATH = [join(homedir(), '.foundry', 'bin'), process.env.PATH || ''].join(delimiter);
+
+const have = (cmd) => {
+  try {
+    execFileSync(cmd, ['--version'], { env: { ...process.env, PATH }, stdio: 'ignore' });
+    return true;
+  } catch (_) {
+    return false;
+  }
+};
+const ready = have('forge') && have('anvil') && existsSync(join(ROOT, 'out', 'PopperRegistry.sol', 'PopperRegistry.json'));
+
+/** Built from scratch so no DEPLOY_SALT, FOUNDRY_*, ETH_* or proxy setting of the caller reaches forge or a tool. */
+const childEnv = (extra = {}) => ({ HOME: homedir(), PATH, NO_PROXY: '127.0.0.1,localhost', FOUNDRY_OFFLINE: 'true', ...extra });
+
+/** Asynchronous on purpose: the forwarder lives in this process, so a synchronous spawn would starve it. */
+const exec = (cmd, args, { cwd = ROOT, env = childEnv() } = {}) => new Promise((res, rej) => {
+  execFile(cmd, args, { cwd, env, timeout: 90_000, maxBuffer: 1 << 24 }, (err, stdout, stderr) => {
+    if (err && typeof err.code !== 'number') rej(new Error(`${cmd} ${args[0]}: ${err.killed ? 'timed out' : err.code}`));
+    else res({ code: err ? err.code : 0, stdout, stderr });
+  });
+});
+
+/** Run a repository tool the way an operator would. */
+const node = (script, args) => exec(process.execPath, [join(ROOT, script), ...args]);
+
+async function toolJson(script, args, code = 0) {
+  const r = await node(script, args);
+  assert.equal(r.code, code, `${script} exited ${r.code}: ${(r.stderr || r.stdout).slice(-600)}`);
+  return { ...r, json: JSON.parse(r.stdout) };
+}
+
+const freePort = () => new Promise((res, rej) => {
+  const s = createNetServer().on('error', rej);
+  s.listen(0, '127.0.0.1', () => {
+    const { port } = s.address();
+    s.close(() => res(port));
+  });
+});
+
+function startForwarder(target) {
+  const server = createHttpServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', async () => {
+      try {
+        const r = await fetch(target, { method: 'POST', headers: { 'content-type': 'application/json' }, body: Buffer.concat(chunks) });
+        res.writeHead(r.status, { 'content-type': 'application/json' });
+        res.end(await r.text());
+      } catch (_) {
+        res.writeHead(502).end();
+      }
+    });
+  });
+  return new Promise((res, rej) => {
+    server.on('error', rej);
+    server.listen(0, '127.0.0.1', () => res(server));
+  });
+}
+
+/** Turn a command line printed by deploy-plan into argv: quoted words stay together, $NAMES are filled in. */
+function argvOfPrinted(command, vars) {
+  const words = command.match(/"[^"]*"|\S+/g).map((w) => w.replace(/^"|"$/g, '').replace(/\$([A-Z_][A-Z0-9_]*)/g, (_, n) => {
+    assert.ok(Object.hasOwn(vars, n), `the printed command uses $${n}, which the plan does not list`);
+    return vars[n];
+  }));
+  assert.equal(words[0], 'node');
+  return words.slice(1);
+}
+
+test('live: the readiness tools accept each other\'s output on one local chain', { skip: !ready && !process.env.CI_REQUIRE_BUILD && 'needs forge, anvil and out/' }, async (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), 'popper-pipeline-'));
+  const file = (name, text) => {
+    writeFileSync(join(tmp, name), text);
+    return join(tmp, name);
+  };
+  const port = await freePort();
+  const url = `http://127.0.0.1:${port}`;
+  const anvil = spawn('anvil', ['--port', String(port), '--chain-id', String(CHAIN), '--silent'], { cwd: tmp, env: childEnv(), stdio: 'ignore' });
+  let server = null;
+  let miner = null;
+  // t.diagnostic keeps a trimmed transcript in the test output; docs/guides/testnet-readiness.md quotes it.
+  const note = (label, text) => t.diagnostic(`${label}: ${String(text).trim().slice(0, 900)}`);
+  try {
+    const rpc = async (method, params = []) => {
+      const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+      const j = await r.json();
+      if (j.error) throw new Error(`${method}: ${j.error.message}`);
+      return j.result;
+    };
+    for (const t0 = Date.now(); ; ) {
+      try {
+        assert.equal(Number(await rpc('eth_chainId')), CHAIN);
+        break;
+      } catch (e) {
+        if (Date.now() - t0 > 15_000) throw new Error('anvil not ready: ' + e.message);
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    }
+    // anvil can leave a transaction that arrives while it is mining in the pool, which hangs forge (see rehearse-local.mjs).
+    miner = setInterval(async () => {
+      try {
+        const pool = await rpc('txpool_status');
+        if (BigInt(pool.pending) + BigInt(pool.queued) > 0n) await rpc('evm_mine');
+      } catch (_) {
+        /* node shutting down */
+      }
+    }, 500);
+    server = await startForwarder(url);
+    const url2 = `http://127.0.0.1:${server.address().port}`;
+    const accounts = (await rpc('eth_accounts')).map(toChecksumAddress);
+    const [deployer, feeSink, otherSink] = [accounts[0], accounts[9], accounts[8]];
+
+    const project = join(tmp, 'project');
+    for (const part of ['foundry.toml', 'remappings.txt', 'src', 'script', 'extensions', 'lib', 'node_modules/@openzeppelin', 'out', 'cache']) {
+      if (existsSync(join(ROOT, part))) cpSync(join(ROOT, part), join(project, part), { recursive: true });
+    }
+    const forge = async (env, broadcast) => {
+      const r = await exec('forge', ['script', 'script/Deploy.s.sol:Deploy', '--rpc-url', url, '--unlocked', '--sender', deployer,
+        ...(broadcast ? ['--broadcast', '--slow'] : [])], { cwd: project, env: childEnv(env) });
+      assert.equal(r.code, 0, `forge script failed: ${(r.stderr || r.stdout).slice(-600)}`);
+      return r.stdout;
+    };
+    /** Deploy and read back addresses and transaction hashes, checked against the receipts. */
+    const deploy = async (env) => {
+      await forge(env, true);
+      const path = join(project, 'broadcast', 'Deploy.s.sol', String(CHAIN), 'run-latest.json');
+      const record = JSON.parse(readFileSync(path, 'utf8'));
+      const made = new Map();
+      for (const tx of record.transactions) {
+        const receipt = await rpc('eth_getTransactionReceipt', [tx.hash]);
+        assert.equal(receipt.status, '0x1');
+        assert.equal(toChecksumAddress(receipt.contractAddress), toChecksumAddress(tx.contractAddress));
+        made.set(tx.contractName, { address: toChecksumAddress(receipt.contractAddress), hash: tx.hash });
+      }
+      for (const name of ['PopperRegistry', ...PHASE1]) assert.ok(made.has(name), `no ${name} in the broadcast record`);
+      return { made, recordPath: path, registry: made.get('PopperRegistry') };
+    };
+
+    let planned;
+    let dryRunLog;
+    let core;
+    let vars;
+    let strictArgs;
+    let goodReport;
+    let reportFile;
+    let buildCheck;
+    let pinEntry;
+
+    await t.test('0. deploy-plan output drives the dry run and the broadcast of Deploy.s.sol', async () => {
+      const config = file('config.json', JSON.stringify({
+        name: 'Local pipeline', chainId: CHAIN, feeSink, minCommitDeposit: String(MIN_DEP), maxCommitDeposit: String(MAX_DEP),
+        allowContractSink: false, rpcEnvVar: 'RPC_URL',
+      }));
+      const r = await toolJson('tools/deploy-plan.mjs', ['--config', config, '--json']);
+      assert.equal(r.json.ok, true);
+      planned = r.json.plan;
+      assert.deepEqual(planned.unsetEnv, ['DEPLOY_SALT']);
+      assert.equal(planned.broadcast.allowed, true);
+      const env = { ...planned.env, ...planned.neutralEnv };
+      dryRunLog = await forge(env, false);
+      assert.equal(Number(await rpc('eth_blockNumber')), 0, 'the dry run sent a transaction');
+      core = await deploy(env);
+      note('plan env', JSON.stringify(env));
+      note('deployed', [...core.made].map(([n, d]) => `${n} ${d.address}`).join(', '));
+      vars = { RPC_URL: url, RPC_URL_2: url2, REGISTRY: core.registry.address };
+      PHASE1.forEach((n, i) => (vars[VERIFIER_ENV[i]] = core.made.get(n).address));
+    });
+
+    await t.test('a. build-manifest --check passes', async () => {
+      const r = await toolJson('tools/build-manifest.mjs', ['--check', '--json']);
+      assert.equal(r.json.ok, true);
+      buildCheck = file('build-check.json', r.stdout);
+      note('build-manifest', r.stdout);
+    });
+
+    await t.test('b. the verify command printed by the plan, with --deploy-tx and --fee-sink-kind, is strictOk', async () => {
+      strictArgs = argvOfPrinted(planned.followUp.verify, vars);
+      assert.equal(strictArgs.shift(), 'tools/verify-deployment.mjs');
+      const r = await toolJson('tools/verify-deployment.mjs', [...strictArgs, '--deploy-tx', core.registry.hash, '--fee-sink-kind', 'eoa']);
+      goodReport = r.json;
+      assert.equal(goodReport.strictOk, true);
+      assert.deepEqual(goodReport.warnings, []);
+      assert.equal(goodReport.failed, 0);
+      assert.equal(goodReport.summary.chainId, String(CHAIN));
+      assert.equal(goodReport.summary.sources, 2);
+      assert.equal(goodReport.summary.registry.toLowerCase(), core.registry.address.toLowerCase());
+      assert.match(goodReport.summary.registryCodehash, /^0x[0-9a-f]{64}$/);
+      assert.equal(goodReport.summary.feeSink.kind, 'eoa');
+      assert.equal(goodReport.summary.deployment.mode, 'CREATE');
+      assert.equal(goodReport.summary.artifacts.pinned, true);
+      reportFile = file('deployment.json', r.stdout);
+      note('verify-deployment', `strictOk=${goodReport.strictOk} checks=${goodReport.checks.map((c) => `${c.id}:${c.ok}`).join(' ')}`);
+    });
+
+    await t.test('c. deploy-evidence takes the report as it is, and a changed stored file fails verify', async () => {
+      const dir = join(tmp, 'bundle');
+      const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim();
+      const tool = 'tools/deploy-evidence.mjs';
+      await toolJson(tool, ['init', '--dir', dir, '--commit', commit, '--chain', String(CHAIN), '--registry', core.registry.address, '--json']);
+      const add = async (role, path) => (await toolJson(tool, ['add', '--dir', dir, '--role', role, path, '--json'])).json;
+      const added = await add('deployment-report', reportFile);
+      assert.equal(added.record.role, 'deployment-report');
+      // the other outputs an operator would file next to it
+      await add('build-check', buildCheck);
+      await add('dry-run-log', file('dry-run.txt', dryRunLog));
+      const last = await add('broadcast-receipts', core.recordPath);
+      const verified = (await toolJson(tool, ['verify', '--dir', dir, '--json'])).json;
+      assert.equal(verified.ok, true);
+      assert.equal(verified.records, 4);
+      assert.equal(verified.head, last.head);
+      const headed = (await toolJson(tool, ['verify', '--dir', dir, '--head', last.head, '--json'])).json;
+      assert.equal(headed.headChecked, true);
+      await toolJson(tool, ['verify', '--dir', dir, '--head', '0'.repeat(64), '--json'], 1);
+      const status = (await toolJson(tool, ['status', '--dir', dir, '--json'])).json;
+      const row = status.decisions.find((d) => d.id === 'verification-and-pinning');
+      assert.equal(row.state, 'open');
+      assert.ok(!row.missing.some((m) => m.role === 'deployment-report' || m.role === 'broadcast-receipts'));
+      assert.ok(row.missing.some((m) => m.role === 'pin-check'));
+      note('evidence status', status.decisions.map((d) => `${d.id}=${d.state}`).join(', '));
+      note('evidence head', last.head);
+
+      const copy = join(tmp, 'bundle-tampered');
+      cpSync(dir, copy, { recursive: true });
+      const stored = join(copy, 'evidence', readdirSync(join(copy, 'evidence')).find((n) => n.includes('deployment-report')));
+      const original = readFileSync(stored, 'utf8');
+      const changed = original.replace(/("strictOk":\s*)true/, '$1false');
+      assert.notEqual(changed, original);
+      writeFileSync(stored, changed);
+      const broken = (await toolJson(tool, ['verify', '--dir', copy, '--head', last.head, '--json'], 1)).json;
+      assert.ok(broken.problems.some((p) => p.kind === 'modified'));
+      note('tampered bundle', broken.problems.map((p) => `${p.kind} ${p.detail}`).join('; '));
+    });
+
+    await t.test('d. pin-registry accepts that report and refuses a failed one; the client parses the entry', async () => {
+      const pinArgs = argvOfPrinted(planned.followUp.pin, vars);
+      assert.equal(pinArgs.shift(), 'client/tools/pin-registry.mjs');
+      const r = await node('client/tools/pin-registry.mjs', [...pinArgs, '--report', reportFile]);
+      assert.equal(r.code, 0, r.stderr);
+      pinEntry = JSON.parse(r.stdout);
+      assert.equal(pinEntry.address, core.registry.address);
+      assert.equal(pinEntry.chainId, CHAIN);
+      assert.equal(pinEntry.codehash, goodReport.summary.registryCodehash);
+      assert.equal(pinEntry.audited, false);
+      assert.match(r.stderr, /matches the strict deployment report/);
+      note('pin-registry stderr', r.stderr);
+      note('pin entry', r.stdout);
+
+      const tiers = JSON.parse(readFileSync(join(ROOT, 'client', 'tiers.json'), 'utf8'));
+      tiers.registries = [...(tiers.registries ?? []), pinEntry];
+      const parsed = parseTiers(tiers);
+      assert.ok(JSON.stringify(parsed, (_, v) => (v instanceof Map ? [...v] : typeof v === 'bigint' ? String(v) : v)).toLowerCase()
+        .includes(core.registry.address.toLowerCase()), 'the client dropped the pin entry');
+
+      // the entry goes back into the bundle from step c
+      const added = await toolJson('tools/deploy-evidence.mjs', ['add', '--dir', join(tmp, 'bundle'), '--role', 'pin-check', file('pin-entry.json', r.stdout), '--json']);
+      assert.equal(added.json.record.role, 'pin-check');
+
+      // one failed check in an otherwise clean-looking report
+      const doctored = structuredClone(goodReport);
+      doctored.checks[doctored.checks.length - 1].ok = false;
+      const bad = await node('client/tools/pin-registry.mjs', [...pinArgs, '--report', file('one-failed.json', JSON.stringify(doctored))]);
+      assert.equal(bad.code, 1);
+      assert.equal(bad.stdout, '');
+      assert.match(bad.stderr, /it has a failed check/);
+    });
+
+    await t.test('e. the node\'s runtime code passes verifyRegistryCode with the constructor values', async () => {
+      const code = await rpc('eth_getCode', [core.registry.address, 'latest']);
+      const r = verifyRegistryCode(code, goodReport.summary.registryCodehash);
+      assert.equal(r.ok, true, r.code);
+      assert.equal(r.codeHashChecked, true);
+      assert.deepEqual(r.immutables, { feeSink: feeSink.toLowerCase(), minCommitDeposit: MIN_DEP, maxCommitDeposit: MAX_DEP });
+    });
+
+    await t.test('f. target-probe fails on a local node, and deploy-evidence refuses that report as probe evidence', async () => {
+      const r = await node('tools/target-probe.mjs', ['--rpc', url, '--rpc2', url2, '--chain', String(CHAIN), '--registry', core.registry.address,
+        '--account', feeSink, '--json']);
+      const probe = JSON.parse(r.stdout);
+      assert.equal(probe.tool, 'target-probe');
+      assert.equal(probe.chainId, String(CHAIN));
+      const failed = probe.items.filter((i) => i.result === 'fail').map((i) => i.id);
+      note('target-probe', `exit=${r.code} counts=${JSON.stringify(probe.counts)} failed=${failed.join(',') || 'none'}`);
+      for (const i of probe.items.filter((x) => x.result === 'fail')) note(`  ${i.id}`, i.detail);
+      // A plain anvil has no L1Block predeploy, which a chain with this id is expected to have.
+      assert.ok(failed.includes('opstack.l1block'));
+      assert.equal(probe.ok, false);
+      assert.equal(r.code, 1);
+
+      const dir = join(tmp, 'bundle');
+      const probeFile = file('probe.json', r.stdout);
+      const refused = await toolJson('tools/deploy-evidence.mjs', ['add', '--dir', dir, '--role', 'target-probe-report', probeFile, '--json'], 1);
+      assert.match(refused.json.error, /refused as target-probe-report: the probe has failed items/);
+      note('evidence refusal', refused.json.error);
+      // it can still be kept, without counting for any readiness row
+      await toolJson('tools/deploy-evidence.mjs', ['add', '--dir', dir, '--role', 'note', probeFile, '--json']);
+    });
+
+    await t.test('g. a wrong --deploy-tx fails the strict run, and pin-registry refuses that report', async () => {
+      const pinArgs = argvOfPrinted(planned.followUp.pin, vars).slice(1);
+      const wrong = [['another real transaction', core.made.get(PHASE1[0]).hash], ['an unknown hash', '0x' + '11'.repeat(32)]];
+      for (const [label, hash] of wrong) {
+        const r = await toolJson('tools/verify-deployment.mjs', [...strictArgs, '--deploy-tx', hash, '--fee-sink-kind', 'eoa'], 1);
+        assert.equal(r.json.strictOk, false, label);
+        assert.deepEqual(r.json.checks.filter((c) => !c.ok).map((c) => c.id), ['deploy_tx'], label);
+        note(`wrong tx (${label})`, r.json.checks.find((c) => c.id === 'deploy_tx').detail);
+        const pinned = await node('client/tools/pin-registry.mjs', [...pinArgs, '--report', file('wrong-tx.json', r.stdout)]);
+        assert.equal(pinned.code, 1);
+        assert.equal(pinned.stdout, '');
+        assert.match(pinned.stderr, /strictOk is not true/);
+      }
+    });
+
+    await t.test('g. a second registry with another fee sink does not pass anything pinned to the first', async () => {
+      const second = await deploy({ ...planned.env, ...planned.neutralEnv, FEE_SINK: otherSink });
+      assert.notEqual(second.registry.address, core.registry.address);
+      const secondVars = { ...vars, REGISTRY: second.registry.address };
+      PHASE1.forEach((n, i) => (secondVars[VERIFIER_ENV[i]] = second.made.get(n).address));
+
+      // the approved plan still names the first sink, so the strict run of the second deployment fails
+      const planArgs = argvOfPrinted(planned.followUp.verify, secondVars).slice(1);
+      const against = await toolJson('tools/verify-deployment.mjs', [...planArgs, '--deploy-tx', second.registry.hash], 1);
+      assert.equal(against.json.strictOk, false);
+      assert.deepEqual(against.json.checks.filter((c) => !c.ok).map((c) => c.id), ['constants_and_immutables', 'deploy_tx']);
+      note('second registry vs the plan', against.json.checks.filter((c) => !c.ok).map((c) => `${c.id}: ${c.detail}`).join(' | '));
+
+      // the first report does not pin the second address
+      const pinArgs = argvOfPrinted(planned.followUp.pin, secondVars).slice(1);
+      const pinned = await node('client/tools/pin-registry.mjs', [...pinArgs, '--report', reportFile]);
+      assert.equal(pinned.code, 1);
+      assert.equal(pinned.stdout, '');
+      assert.match(pinned.stderr, /different deployment \(registry address, registry code hash mismatch\)/);
+      note('second registry pin', pinned.stderr);
+
+      // even a clean report of the second one (verified against its own sink) does not fit the first one's bundle
+      const own = argvOfPrinted(planned.followUp.verify, secondVars).slice(1);
+      own[own.indexOf('--fee-sink') + 1] = otherSink;
+      const clean = await toolJson('tools/verify-deployment.mjs', own);
+      assert.equal(clean.json.strictOk, true);
+      const refused = await toolJson('tools/deploy-evidence.mjs', ['add', '--dir', join(tmp, 'bundle'), '--role', 'deployment-report',
+        file('second.json', clean.stdout), '--json'], 1);
+      assert.match(refused.json.error, /different registry than the bundle/);
+    });
+  } finally {
+    clearInterval(miner);
+    server?.closeAllConnections();
+    server?.close();
+    anvil.kill('SIGKILL');
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
