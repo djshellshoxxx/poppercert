@@ -1,7 +1,14 @@
 // pin-registry.test.js - the deployer tool that prints a pinned registry entry (README "Pin your registry").
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildRegistryEntry, parseArgs, readRegistryCode, normalizedHostKey, main } from '../tools/pin-registry.mjs';
+import { buildRegistryEntry, parseArgs, readRegistryCode, normalizedHostKey, parseDeploymentReport, reportMatches, main } from '../tools/pin-registry.mjs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createServer as createHttpServer } from 'node:http';
+import { createServer as createNetServer } from 'node:net';
+import { artifactPath, PHASE1_VERIFIERS } from '../tools/phase1.mjs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { parseTiers, classifyRegistry } from '../js/tiers.js';
 import { keccak256Hex } from '../js/keccak.js';
 import { hexToBytes, bytesToHex, bigintToBytes } from '../js/bytes.js';
@@ -272,4 +279,259 @@ test('buildRegistryEntry & main (L3): validates codehash/name/source and accepts
   }
 });
 
+/* ------------------------------------------------------------------ --report: a strict verify-deployment report gates the entry */
 
+const CODEHASH = keccak256Hex(hexToBytes(CODE));
+const CHECK_IDS = ['rpc_agreement', 'registry_bytecode', 'verifier_bytecodes', 'proxy_and_delegation', 'forbidden_opcodes', 'constants_and_immutables'];
+
+/** The shape `tools/verify-deployment.mjs --strict --json` prints (pin-registry.anvil.test.js checks it against the real tool). */
+function report(over = {}, summaryOver = {}) {
+  return {
+    ok: true,
+    strictOk: true,
+    exitCode: 0,
+    passed: CHECK_IDS.length,
+    failed: 0,
+    warnings: [],
+    summary: { registry: REG, sources: 2, rpcHosts: ['a.example', 'b.example'], chainId: '31337', registryCodehash: CODEHASH, ...summaryOver },
+    checks: CHECK_IDS.map((id) => ({ id, name: id, ok: true, detail: 'fine' })),
+    ...over,
+  };
+}
+const pretty = (o) => JSON.stringify(o, null, 2) + '\n';
+
+/** Run main() with console captured and the report written to a temp file (string = raw file text, object = pretty JSON). */
+async function pinWith(content, { args = [], client = mk({}) } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'pin-report-'));
+  const path = join(dir, 'SECRETPATH-deployment.json');
+  if (content !== null) writeFileSync(path, typeof content === 'string' || Buffer.isBuffer(content) ? content : pretty(content));
+  const out = [];
+  const err = [];
+  const origLog = console.log;
+  const origErr = console.error;
+  console.log = (s) => out.push(String(s));
+  console.error = (s) => err.push(String(s));
+  try {
+    const code = await main(['--rpc', 'https://a.example', '--rpc2', 'https://b.example', '--registry', REG, '--report', path, ...args], client);
+    return { code, out: out.join('\n'), err: err.join('\n'), path, dir };
+  } finally {
+    console.log = origLog;
+    console.error = origErr;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('--report: a matching strict report lets the same entry through, with no "not checked" warning', async () => {
+  const r = await pinWith(report());
+  assert.equal(r.code, 0, r.err);
+  const e = JSON.parse(r.out);
+  assert.equal(e.codehash, CODEHASH);
+  assert.equal(e.address.toLowerCase(), REG);
+  assert.equal(e.chainId, 31337);
+  assert.equal(e.audited, false);
+  assert.match(r.err, /matches the strict deployment report/);
+  assert.doesNotMatch(r.err, /not checked against a strict deployment report/);
+  // address and code hash compare case-insensitively; a compact report is the same report
+  const upper = report({}, { registry: '0x' + REG.slice(2).toUpperCase(), registryCodehash: '0x' + CODEHASH.slice(2).toUpperCase() });
+  assert.equal((await pinWith(JSON.stringify(upper))).code, 0);
+});
+
+test('--report: a newer verifier that lists more checks, all passing, is still accepted', async () => {
+  const extra = ['artifact_pin', 'fee_sink_code', 'deploy_tx'].map((id) => ({ id, name: id, ok: true, detail: 'fine' }));
+  const r = await pinWith(report({ checks: [...report().checks, ...extra], passed: 9 }));
+  assert.equal(r.code, 0, r.err);
+  assert.equal(JSON.parse(r.out).codehash, CODEHASH);
+});
+
+test('without --report the entry is still printed, with a clear warning on stderr only', async () => {
+  const out = [];
+  const err = [];
+  const origLog = console.log;
+  const origErr = console.error;
+  console.log = (s) => out.push(String(s));
+  console.error = (s) => err.push(String(s));
+  try {
+    assert.equal(await main(['--rpc', 'https://a.example', '--registry', REG], mk({})), 0);
+  } finally {
+    console.log = origLog;
+    console.error = origErr;
+  }
+  assert.match(err.join('\n'), /WARNING: this entry was not checked against a strict deployment report/);
+  assert.equal(JSON.parse(out.join('\n')).codehash, CODEHASH);
+});
+
+test('--report: anything short of a clean strict two-source report for this exact deployment is refused (exit 1, nothing printed)', async () => {
+  const failedCheck = report().checks.map((c, i) => (i === 2 ? { ...c, ok: false } : c));
+  const cases = {
+    strictOk: report({ strictOk: false }),
+    strictOkString: report({ strictOk: 'true' }),
+    ok: report({ ok: false }),
+    exitCode: report({ exitCode: 1 }),
+    failed: report({ failed: 1 }),
+    failedCheck: report({ checks: failedCheck }),
+    noChecks: report({ checks: [], passed: 0 }),
+    missingCheck: report({ checks: report().checks.slice(1), passed: 5 }),
+    repeatedCheck: report({ checks: [...report().checks, report().checks[0]], passed: 7 }),
+    repeatedExtraCheck: report({ checks: [...report().checks, { id: 'artifact_pin', ok: true }, { id: 'artifact_pin', ok: true }], passed: 8 }),
+    failedExtraCheck: report({ checks: [...report().checks, { id: 'fee_sink_code', ok: false }] }),
+    extraCheckWithoutId: report({ checks: [...report().checks, { ok: true }], passed: 7 }),
+    hostsNotStrings: report({}, { rpcHosts: [null, {}] }),
+    emptyHost: report({}, { rpcHosts: ['', 'b.example'] }),
+    warning: report({ warnings: ['single RPC endpoint only'] }),
+    warningsMissing: report({ warnings: undefined }),
+    oneSource: report({}, { sources: 1, rpcHosts: ['a.example'] }),
+    oneSourceTwoHosts: report({}, { sources: 1 }),
+    sameHostTwice: report({}, { rpcHosts: ['a.example', 'a.example'] }),
+    address: report({}, { registry: '0x' + 'bb'.repeat(20) }),
+    addressMissing: report({}, { registry: undefined }),
+    chain: report({}, { chainId: '1' }),
+    chainNumber: report({}, { chainId: 31337 }),
+    codehash: report({}, { registryCodehash: '0x' + '22'.repeat(32) }),
+    codehashNull: report({}, { registryCodehash: null }),
+    summaryMissing: report({ summary: undefined }),
+  };
+  for (const [name, content] of Object.entries(cases)) {
+    const r = await pinWith(content);
+    assert.equal(r.code, 1, name + ': ' + r.err);
+    assert.equal(r.out, '', name);
+    assert.match(r.err, /deployment report/, name);
+  }
+});
+
+test('--report: hostile or unreadable files fail closed and nothing from the file or its path is echoed', async () => {
+  const good = pretty(report());
+  const cases = {
+    missing: null,
+    empty: '',
+    notJson: 'SECRETCONTENT not json',
+    truncated: good.slice(0, good.length / 2),
+    array: '[SECRETCONTENT]',
+    nullDoc: 'null',
+    duplicateKey: good.replace('"strictOk": true', '"strictOk": false,\n  "strictOk": true'),
+    duplicateNestedKey: good.replace('"sources": 2', '"sources": 1,\n    "sources": 2'),
+    trailingData: good + '{}',
+    bom: '\ufeff' + good,
+    badUtf8: Buffer.concat([Buffer.from(good), Buffer.from([0xff])]),
+    tooBig: good + ' '.repeat(1 << 20),
+  };
+  for (const [name, content] of Object.entries(cases)) {
+    const r = await pinWith(content);
+    assert.equal(r.code, 1, name + ': ' + r.err);
+    assert.equal(r.out, '', name);
+    assert.match(r.err, /deployment report/, name);
+    assert.doesNotMatch(r.err, /SECRET/, name);
+    assert.ok(!r.err.includes(r.dir), name);
+  }
+});
+
+test('--report: a bad report is refused before any RPC is asked; a directory is not a report; an empty path is usage', async () => {
+  let asked = 0;
+  const counting = () => {
+    asked++;
+    return fakeNode({ registryCode: CODE });
+  };
+  assert.equal((await pinWith(report({ strictOk: false }), { client: counting })).code, 1);
+  assert.equal(asked, 0);
+  const origErr = console.error;
+  console.error = () => {};
+  try {
+    assert.equal(await main(['--rpc', 'https://a.example', '--registry', REG, '--report', tmpdir()], counting), 1);
+    assert.equal(await main(['--rpc', 'https://a.example', '--registry', REG, '--report', ''], counting), 2);
+    assert.equal(await main(['--rpc', 'https://a.example', '--registry', REG, '--report', 'x', '--report', 'y'], counting), 2);
+  } finally {
+    console.error = origErr;
+  }
+  assert.equal(asked, 0);
+});
+
+test('parseDeploymentReport / reportMatches: pure helpers', () => {
+  const r = parseDeploymentReport(pretty(report()));
+  assert.deepEqual(r, { address: REG, chainId: 31337n, codehash: CODEHASH });
+  assert.deepEqual(reportMatches(r, { chainId: 31337n, address: REG, codehash: CODEHASH }), []);
+  assert.deepEqual(reportMatches(r, { chainId: 1n, address: '0x' + 'bb'.repeat(20), codehash: '0x' + '22'.repeat(32) }), ['registry address', 'chain id', 'registry code hash']);
+});
+
+test('pin-registry never writes a file: it prints the entry for a human to place', async () => {
+  const tiers = join(import.meta.dirname, '..', 'tiers.json');
+  const before = readFileSync(tiers, 'utf8');
+  assert.equal((await pinWith(report())).code, 0);
+  assert.equal(readFileSync(tiers, 'utf8'), before);
+  assert.doesNotMatch(readFileSync(join(import.meta.dirname, '..', 'tools', 'pin-registry.mjs'), 'utf8'), /writeFile|appendFile|createWriteStream|renameSync|copyFile/);
+});
+
+/* ------------------------------------------------------------------ the real report, from the real verifier, on anvil */
+
+const ENV = { ...process.env, PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}` };
+const names = ['PopperRegistry', ...PHASE1_VERIFIERS.map((v) => v.name)];
+const missing = [
+  ...names.filter((n) => !existsSync(artifactPath(n))).map((n) => n + ' build'),
+  ...['anvil', 'cast'].filter((b) => spawnSync(b, ['--version'], { env: ENV }).status !== 0),
+];
+const skip = missing.length > 0 && !process.env.CI_REQUIRE_BUILD && 'missing: ' + missing.join(', ');
+// Anvil's public default account 0 (worthless outside a local node).
+const PK = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
+
+const listen = (server) => new Promise((res, rej) => server.once('error', rej).listen(0, '127.0.0.1', () => res(server.address().port)));
+/** Async, so the in-process second endpoint keeps answering while the child runs. */
+const node = (script, args) => new Promise((res) => {
+  execFile(process.execPath, [join(import.meta.dirname, script), ...args], { env: ENV, timeout: 60000 }, (e, stdout, stderr) => res({ code: e ? (e.code ?? 1) : 0, stdout, stderr }));
+});
+
+test('--report accepts what verify-deployment --strict --json really writes, and refuses it for another deployment', { skip }, async () => {
+  assert.deepEqual(missing, [], 'CI_REQUIRE_BUILD is set, so nothing may be missing');
+  const probe = createNetServer();
+  const port = await listen(probe);
+  await new Promise((res) => probe.close(res));
+  const url = `http://127.0.0.1:${port}`;
+  const anvil = spawn('anvil', ['--port', String(port), '--silent'], { stdio: 'ignore', env: ENV });
+  // Second endpoint: a forwarder on another loopback port, which the tools count as a second source.
+  const proxy = createHttpServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const up = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+    res.writeHead(up.status, { 'content-type': 'application/json' }).end(await up.text());
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'pin-real-'));
+  try {
+    const url2 = `http://127.0.0.1:${await listen(proxy)}`;
+    const cast = (...a) => execFileSync('cast', a, { env: ENV, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    for (const deadline = Date.now() + 20000; ; ) {
+      try {
+        cast('chain-id', '--rpc-url', url);
+        break;
+      } catch (e) {
+        if (Date.now() > deadline) throw e;
+        await new Promise((res) => setTimeout(res, 100));
+      }
+    }
+    const deploy = (name, args = '') => {
+      const code = JSON.parse(readFileSync(artifactPath(name), 'utf8')).bytecode.object + args;
+      return JSON.parse(cast('send', '--json', '--private-key', PK, '--rpc-url', url, '--create', code)).contractAddress;
+    };
+    const sink = '0x' + '11'.repeat(20);
+    const ctor = cast('abi-encode', 'c(address,uint256,uint256)', sink, '1000', '1000000').slice(2);
+    const registry = deploy('PopperRegistry', ctor);
+    const other = deploy('PopperRegistry', ctor);
+    const verifiers = PHASE1_VERIFIERS.map((v) => `${v.name}=${deploy(v.name)}`).join(',');
+
+    const verified = await node('../../tools/verify-deployment.mjs', ['--rpc', url, '--rpc2', url2, '--registry', registry, '--chain', '31337',
+      '--fee-sink', sink, '--min-deposit', '1000', '--max-deposit', '1000000', '--verifiers', verifiers, '--strict', '--json']);
+    assert.equal(verified.code, 0, verified.stdout + verified.stderr);
+    const file = join(dir, 'deployment.json');
+    writeFileSync(file, verified.stdout);
+
+    const pin = (address) => node('../tools/pin-registry.mjs', ['--rpc', url, '--rpc2', url2, '--registry', address, '--chain', '31337', '--report', file]);
+    const ok = await pin(registry);
+    assert.equal(ok.code, 0, ok.stderr);
+    assert.equal(JSON.parse(ok.stdout).address.toLowerCase(), registry.toLowerCase());
+    const wrong = await pin(other);
+    assert.equal(wrong.code, 1);
+    assert.equal(wrong.stdout, '');
+    assert.match(wrong.stderr, /different deployment \(registry address mismatch/);
+  } finally {
+    anvil.kill('SIGTERM');
+    proxy.closeAllConnections();
+    proxy.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
