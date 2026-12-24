@@ -167,6 +167,11 @@ export function validateCreateBondInput(input = {}, bounds = {}) {
   const metaRaw = typeof input.metadataRef === 'string' ? input.metadataRef.trim() : '';
   if (metaRaw.length > 256) return { ok: false, error: 'Metadata reference must be at most 256 characters' };
   if (/[\u0000-\u001f\u007f]/.test(metaRaw)) return { ok: false, error: 'Metadata reference must not contain control characters or newlines' };
+  // The ref is printed inside the createBond tuple literal that `cast` parses: `,` `(` `)` are its syntax, `"` and a wrapping `'`
+  // are stripped, `\` is an escape. Accepting them would either fail after the approve was sent or store another string than typed.
+  if (/[,()"\\]/.test(metaRaw) || metaRaw.startsWith("'") || metaRaw.endsWith("'")) {
+    return { ok: false, error: 'Metadata reference must not contain , ( ) " \\ or start or end with \'; percent-encode them (for example %2C)' };
+  }
 
   const unbondDaysParsed = parseUint(input.unbondingDays, 'Unbonding period (days)');
   if (!unbondDaysParsed.ok) return unbondDaysParsed;
@@ -231,8 +236,10 @@ export function buildCreateBondCommands({ registry, validated }) {
   const reg = regParsed.checksum;
   const v = validated;
   const rpcFlags = ` --rpc-url ${PLACEHOLDER_RPC} --account <keystore>`;
+  // An empty slot (`,,`) is a cast parser error that only shows after the approve was sent: spell the empty string out.
+  const metadataSlot = v.metadataRef === '' ? '""' : v.metadataRef;
   const tuple =
-    `(${v.vault},${v.verifier},${v.claimParams},${v.specHash},${v.metadataRef},` +
+    `(${v.vault},${v.verifier},${v.claimParams},${v.specHash},${metadataSlot},` +
     `${v.unbondingPeriod},${v.trancheBps},${v.commitDepositWei},${v.assets},${v.minSharesOut})`;
   const approveCmd =
     `# 1. Read vault.asset() and approve exact collateral amount\n` +

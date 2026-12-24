@@ -91,6 +91,32 @@ test('validateCreateBondInput warns on unchecksummed lowercase addresses', () =>
   assert.equal(res.warnings.length, 2);
 });
 
+test('validateCreateBondInput: metadata refs that the printed `cast` tuple literal cannot carry are rejected up front', () => {
+  const base = { vault: VAULT, verifier: VERIFIER, specHash: SPEC_HASH, unbondingDays: '30', commitDepositWei: '5000000000000000', assets: '1' };
+  // `,` `(` `)` are tuple syntax, `"` and wrapping `'` are stripped by cast, `\\` is an escape: a command built from them either
+  // fails after the approve was sent or stores a different string than the claimant typed.
+  for (const bad of ['a,b', 'a(b', 'a)b', 'say "hi"', "'wrapped'", "trailing'", "'leading", 'a\\b']) {
+    const res = validateCreateBondInput({ ...base, metadataRef: bad });
+    assert.equal(res.ok, false, `${JSON.stringify(bad)} must be rejected`);
+    assert.match(res.error, /percent-encode/i);
+  }
+  for (const good of ['ipfs://bafy/x?y=1&z=2', 'https://example.org/a b', "team's bond", 'caf\u00e9', '', 'a%2Cb']) {
+    assert.equal(validateCreateBondInput({ ...base, metadataRef: good }).ok, true, `${JSON.stringify(good)} must stay accepted`);
+  }
+});
+
+test('buildCreateBondCommands: an empty (optional) metadata ref is printed as an empty string literal, never as an empty tuple slot', () => {
+  const parsed = validateCreateBondInput({
+    vault: VAULT, verifier: VERIFIER, claimParams: '0x', specHash: SPEC_HASH, metadataRef: '',
+    unbondingDays: '14', trancheBps: '0', commitDepositWei: '5000000000000000', assets: '1',
+  });
+  assert.equal(parsed.ok, true);
+  const { createCmd } = buildCreateBondCommands({ registry: REG, validated: parsed.value });
+  // `cast` cannot parse `a,,b` ("parser error") after the approve was already sent; an empty string must be spelled `""`.
+  assert.ok(!/,,/.test(createCmd), 'no empty tuple slot');
+  assert.ok(createCmd.includes(`${SPEC_HASH},"",1209600,`), 'the empty string is spelled "" in the string slot');
+});
+
 test('buildCreateBondCommands and buildPullWithdrawCommands use safe placeholders and no private keys', () => {
   const parsed = validateCreateBondInput({
     vault: VAULT,
