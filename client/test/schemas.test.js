@@ -272,6 +272,11 @@ test('keeper-record: records of reportRecords over real actions.js results, plus
   });
   assert.equal(code, 1);
   valid('keeper-record', JSON.parse(out[0]), 'fatal error');
+  assert.deepEqual([JSON.parse(out[0]).ok, JSON.parse(out[0]).error], [false, JSON.parse(out[0]).message], 'the fatal record carries ok false and error');
+  const usage = [];
+  assert.equal(await keeperMain(['--no-such-option', '--json'], { writeOut: (l) => usage.push(l), writeErr: () => {} }), 2);
+  valid('keeper-record', JSON.parse(usage[0]), 'usage error');
+  invalid('keeper-record', { ok: true, error: 'x' }, 'ok true is not an error line');
   valid('keeper-record', { type: 'error', code: 'RPC_ERROR', transient: true, retryInMs: 12000, message: 'x' }, 'poll error (runKeeper)');
   valid('keeper-record', { type: 'shutdown', reason: 'SIGINT' }, 'shutdown (main)');
 

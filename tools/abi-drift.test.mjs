@@ -31,6 +31,8 @@ const ARTIFACTS = {
   coPool: 'out-extensions/CoUnderwritingPool.sol/CoUnderwritingPool.json',
   trustGate: 'out-extensions/PopperTrustGate.sol/PopperTrustGate.json',
   solvency: 'out-extensions/RegistrySolvencyFalsifier.sol/RegistrySolvencyFalsifier.json',
+  // not a deployed contract: the forge script whose entry points deploy-plan-extensions names with --sig
+  deployScript: 'out-extensions/DeployExtensions.s.sol/DeployExtensions.json',
 };
 const built = Object.values(ARTIFACTS).every((p) => existsSync(ROOT + p));
 const opts = { skip: !built && !process.env.CI_REQUIRE_BUILD && 'run forge build and FOUNDRY_PROFILE=extensions forge build first' };
@@ -119,11 +121,34 @@ function solvencyFunctions() {
   assert.equal(literal.length, count(text, /type: 'function'/g) - 1, 'a literal function fragment the pattern cannot read: update this test');
   return [...viaHelper, ...literal];
 }
-function cliFunctions() {
-  const text = src('tools/popper-cli.mjs');
+/** Literal `{ type: 'function', name, stateMutability: 'view', inputs, outputs }` fragments of one file; `helpers` is the
+ * number of `type: 'function'` occurrences that are a fragment-building helper and not a fragment. */
+function literalViews(file, helpers = 0) {
+  const text = src(file);
   const found = [...text.matchAll(/type: 'function',\s*name: '(\w+)',\s*stateMutability: 'view',\s*inputs: \[([^\]]*)\],\s*outputs: \[([^\]]*)\]/g)]
     .map(([, name, i, o]) => ({ name, inputs: [...i.matchAll(/type: '(\w+)'/g)].map((m) => m[1]), outputs: literalOutputs(o) }));
-  assert.equal(found.length, count(text, /type: 'function'/g), 'a function fragment the pattern cannot read: update this test');
+  assert.equal(found.length, count(text, /type: 'function'/g) - helpers, `${file}: a function fragment the pattern cannot read: update this test`);
+  return found;
+}
+const cliFunctions = () => literalViews('tools/popper-cli.mjs');
+/** popper-bond builds vault and token reads with view(name, [types], output = 'uint256') and has one literal write, redeem. */
+function bondFunctions() {
+  const text = src('tools/popper-bond.mjs');
+  const viaHelper = [...text.matchAll(/\bview\('(\w+)', (\[[^\]]*\])(?:, '(\w+)')?\)/g)]
+    .map(([, name, i, o]) => ({ name, inputs: json(i), outputs: [o ?? 'uint256'] }));
+  assert.equal(viaHelper.length, count(text, /\bview\(/g), 'tools/popper-bond.mjs: a view() call the pattern cannot read: update this test');
+  const writes = [...text.matchAll(/\{ type: 'function', name: '(\w+)', inputs: \[([^\]]*)\], outputs: \[\], stateMutability: 'nonpayable' \}/g)]
+    .map(([, name, i]) => ({ name, inputs: [...i.matchAll(/type: '(\w+)'/g)].map((m) => m[1]), outputs: null })); // only the call is encoded
+  assert.equal(writes.length, count(text, /type: 'function'/g) - 1, 'tools/popper-bond.mjs: a literal fragment the pattern cannot read: update this test');
+  return [...viaHelper, ...writes];
+}
+/** popper-journal builds its two credit reads with view1(name, [{ name, type }, ...]); the output is always uint256. */
+function journalFunctions() {
+  const text = src('tools/popper-journal.mjs');
+  const found = [...text.matchAll(/\bview1\('(\w+)', \[([^\]]*)\]\)/g)]
+    .map(([, name, i]) => ({ name, inputs: [...i.matchAll(/type: '(\w+)'/g)].map((m) => m[1]), outputs: ['uint256'] }));
+  assert.equal(found.length, count(text, /\bview1\(/g), 'tools/popper-journal.mjs: a view1() call the pattern cannot read: update this test');
+  assert.equal(count(text, /type: 'function'/g), 1, 'tools/popper-journal.mjs: a fragment outside view1(): update this test');
   return found;
 }
 
@@ -134,6 +159,18 @@ test('unexported view fragments in solvency-witness and popper-cli', opts, (t) =
   for (const [file, list] of [['tools/solvency-witness.mjs', solvency], ['tools/popper-cli.mjs', cli]]) {
     report(t, file, list.map((f) => [f.name, f.name === 'isFalsified' ? null : functionProblem(contractOf(f.name), f.name, f.inputs, f.outputs)]));
   }
+});
+
+test('unexported fragments in popper-bond, popper-hunt and popper-journal', opts, (t) => {
+  const bond = bondFunctions();
+  const hunt = literalViews('tools/popper-hunt.mjs');
+  const journal = journalFunctions();
+  assert.ok(bond.length >= 7 && hunt.length === 1 && journal.length === 2, 'the source patterns no longer find the fragments: update this test');
+  const token = new Set(['balanceOf', 'allowance']);
+  report(t, 'tools/popper-bond.mjs', bond.map((f) => [f.name, functionProblem(token.has(f.name) ? 'erc20' : 'erc4626', f.name, f.inputs, f.outputs)]));
+  // isFalsified is declared by every falsifier with the same shape; popper-hunt calls it on the bond's own verifier
+  report(t, 'tools/popper-hunt.mjs', hunt.map((f) => [f.name, functionProblem('falsifier', f.name, f.inputs, f.outputs)]));
+  report(t, 'tools/popper-journal.mjs', journal.map((f) => [f.name, functionProblem('registry', f.name, f.inputs, f.outputs)]));
 });
 
 test('verify-deployment getter table and the expected constants', opts, (t) => {
@@ -214,6 +251,6 @@ test('every quoted signature string names a real function with that argument lis
 
 test('coverage: hand-written ABI fragments live only in the files checked above', () => {
   const withAbi = TOOL_FILES.filter((f) => /type: '(function|event)'/.test(src(f)));
-  const checked = ['popper-cli', 'popper-keeper', 'solvency-witness', 'target-probe', 'verify-deployment', 'watch-bonds'].map((n) => `tools/${n}.mjs`);
+  const checked = ['popper-bond', 'popper-cli', 'popper-hunt', 'popper-journal', 'popper-keeper', 'solvency-witness', 'target-probe', 'verify-deployment', 'watch-bonds'].map((n) => `tools/${n}.mjs`);
   assert.deepEqual(withAbi.filter((f) => !checked.includes(f)), [], 'a tool declares its own ABI: add it to tools/abi-drift.test.mjs');
 });

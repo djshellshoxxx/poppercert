@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:keeper-record",
   "title": "popper-keeper NDJSON record",
-  "description": "One line of popper-keeper --json output (tools/popper-keeper.mjs: reportRecords at line 480, error and shutdown records in runKeeper and main; actions come from client/js/actions.js); validate each line on its own. One branch per record type. An action record may carry an optional tx member holding an unsigned transaction (same shape as unsigned-tx.schema.json). The cast member is text for a person to review, not something to pipe into a shell. Passing this schema means the file is well formed, it is NOT verification; the keeper decides what is due from reads of your RPC endpoints at one block (scanKeeper, client/js/actions.js), and the chain decides at inclusion time whether a call still succeeds.",
+  "description": "One line of popper-keeper --json output (tools/popper-keeper.mjs: reportRecords at line 490, error and shutdown records in runKeeper and main; actions come from client/js/actions.js); validate each line on its own. One branch per record type. The fatal error record that ends a run also carries ok false and an error member with the same text as message; a usage error is the bare line with only ok false and error. An action record may carry an optional tx member holding an unsigned transaction (same shape as unsigned-tx.schema.json). The cast member is text for a person to review, not something to pipe into a shell. Passing this schema means the file is well formed, it is NOT verification; the keeper decides what is due from reads of your RPC endpoints at one block (scanKeeper, client/js/actions.js), and the chain decides at inclusion time whether a call still succeeds.",
   "$defs": {
     "dec": {
       "type": "string",
@@ -461,6 +461,28 @@
           "type": "integer"
         },
         "kind": {
+          "type": "string"
+        },
+        "ok": {
+          "const": false
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "required": [
+        "ok",
+        "error"
+      ],
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "error": {
           "type": "string"
         }
       },
