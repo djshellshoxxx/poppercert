@@ -9,11 +9,12 @@ import { createServer } from 'node:net';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildUnsignedTx } from '../client/js/tx-export.js';
+import { foundryTestEnv } from './lib/test-env.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(here, '..');
 const CLI = resolve(here, 'popper-track.mjs');
-const ENV = { ...process.env, PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}` };
+const ENV = foundryTestEnv();
 // Anvil's public default account 0 (worthless outside a local node).
 const PK = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
 

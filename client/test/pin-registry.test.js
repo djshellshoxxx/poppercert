@@ -15,6 +15,7 @@ import { hexToBytes, bytesToHex, bigintToBytes } from '../js/bytes.js';
 import { selector } from '../js/abi.js';
 import { REGISTRY_ABI } from '../js/registry-abi.js';
 import { fakeNode, REG } from './helpers/fake-node.js';
+import { foundryTestEnv } from '../../tools/lib/test-env.mjs';
 
 const CODE = '0x6001600101';
 const mk = (opts) => () => fakeNode({ registryCode: CODE, ...opts });
@@ -459,9 +460,36 @@ test('pin-registry never writes a file: it prints the entry for a human to place
   assert.doesNotMatch(readFileSync(join(import.meta.dirname, '..', 'tools', 'pin-registry.mjs'), 'utf8'), /writeFile|appendFile|createWriteStream|renameSync|copyFile/);
 });
 
+test('--help alone prints the usage and exits 0; next to another argument it stays a usage error', async () => {
+  const run = async (argv) => {
+    const out = [], err = [];
+    const log = console.log, error = console.error;
+    console.log = (...a) => out.push(a.join(' '));
+    console.error = (...a) => err.push(a.join(' '));
+    try {
+      const code = await main(argv, () => { throw new Error('no endpoint may be asked'); });
+      return { code, out: out.join('\n'), err: err.join('\n') };
+    } finally {
+      console.log = log;
+      console.error = error;
+    }
+  };
+  for (const flag of ['--help', '-h']) {
+    const r = await run([flag]);
+    assert.equal(r.code, 0);
+    assert.match(r.out, /^usage: node tools\/pin-registry\.mjs --rpc <url> --registry/);
+    assert.match(r.out, /writes no file/);
+    assert.equal(r.err, '');
+  }
+  const mixed = await run(['--help', '--registry', REG]);
+  assert.equal(mixed.code, 2);
+  assert.equal(mixed.out, '');
+  assert.match(mixed.err, /unknown argument/);
+});
+
 /* ------------------------------------------------------------------ the real report, from the real verifier, on anvil */
 
-const ENV = { ...process.env, PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}` };
+const ENV = foundryTestEnv();
 const names = ['PopperRegistry', ...PHASE1_VERIFIERS.map((v) => v.name)];
 const missing = [
   ...names.filter((n) => !existsSync(artifactPath(n))).map((n) => n + ' build'),

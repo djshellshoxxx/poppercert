@@ -10,9 +10,10 @@ import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { createServer } from 'node:net';
 import { canonicalJson } from '../client/js/certificate.js';
 import { PHASE1_BY_CODEHASH } from '../client/js/phase1.js';
+import { foundryTestEnv } from './lib/test-env.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const ENV = { ...process.env, PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}` };
+const ENV = foundryTestEnv();
 const ready = existsSync(join(ROOT, 'out', 'PopperRegistry.sol', 'PopperRegistry.json'));
 
 const freePort = () => new Promise((res, rej) => {

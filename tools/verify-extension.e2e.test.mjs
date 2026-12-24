@@ -15,11 +15,12 @@ import { encode } from '../client/js/abi.js';
 import { bytesToHex, hexToBytes } from '../client/js/bytes.js';
 import { keccak256Hex } from '../client/js/keccak.js';
 import { KINDS, listImmutables, loadExtensionArtifact } from './lib/ext-attest.mjs';
+import { foundryTestEnv } from './lib/test-env.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(here, '..');
 const CLI = resolve(here, 'verify-extension.mjs');
-const ENV = { ...process.env, PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}` };
+const ENV = foundryTestEnv();
 // Anvil's public default accounts 0 and 1 (worthless outside a local node).
 const PK = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
 const PK_HUNTER = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';

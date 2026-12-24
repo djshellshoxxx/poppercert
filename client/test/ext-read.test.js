@@ -19,6 +19,7 @@ import { encode, encodeCall, selector, signature } from '../js/abi.js';
 import { bytesToHex } from '../js/bytes.js';
 import { proofDigestOf, commitHashLocal } from '../js/commit.js';
 import { predictEscrow } from '../../tools/popper-pools.mjs';
+import { foundryTestEnv } from '../../tools/lib/test-env.mjs';
 
 const a = (n) => '0x' + n.toString(16).padStart(2, '0').repeat(20);
 const [REG, POOL, TOKEN, VAULT, VERIFIER, ME, OTHER] = [0xaa, 0xb1, 0xc1, 0xd1, 0xe1, 0x01, 0x02].map(a);
@@ -332,7 +333,7 @@ test('the local CREATE2 address is the one popper-pools computes', () => {
 /* ------------------------------------------------------------------ against real contracts */
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const ENV = { ...process.env, PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}` };
+const ENV = foundryTestEnv();
 const poolArtifact = join(root, 'out-extensions', 'HuntPool.sol', 'HuntPool.json');
 const registryArtifact = join(root, 'out', 'PopperRegistry.sol', 'PopperRegistry.json');
 const foundry = spawnSync('anvil', ['--version'], { env: ENV }).status === 0;

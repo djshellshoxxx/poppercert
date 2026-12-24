@@ -7,11 +7,12 @@
 // Exit codes: 0 = valid, 1 = invalid (or unreadable), 2 = usage or unavailable.
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
-import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { sanitizeLine } from '../client/js/format.js';
+import { isMain } from './lib/is-main.mjs';
 
 export const AUDIT_NOTE = 'In no audit wave: needs an owner decision before real use.';
 const MAX_TIERS_BYTES = 1_000_000;
@@ -320,15 +321,6 @@ export async function main(argv, io = {}) {
   }
 }
 
-/** Real paths, so a tool started through a symlink still runs. */
-const isEntry = () => {
-  try {
-    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return false;
-  }
-};
-
-if (process.argv[1] && isEntry()) {
+if (isMain(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
 }

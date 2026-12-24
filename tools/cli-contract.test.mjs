@@ -119,9 +119,8 @@ const KNOWN = {
   },
   'client/tools/gen-storage-layout.mjs': { help: 'no --help: it prints the usage line as an error, exit 2' },
   'client/tools/phase1.mjs': { help: 'a library module in a tools directory: it has no command line', unknown: 'a library module in a tools directory: it has no command line' },
-  'client/tools/pin-registry.mjs': { help: 'no --help: refused as an unknown argument, exit 2' },
   'client/tools/verifier-codehashes.mjs': { help: UNGUARDED + ' (--check too); run directly it has no --help', unknown: UNGUARDED + '; run directly it accepts unknown arguments' },
-  ...Object.fromEntries(['popper-cert', 'popper-claim', 'popper-cli', 'popper-pools', 'popper-tx', 'popper-verify', 'rehearse-local', 'solvency-witness', 'watch-bonds']
+  ...Object.fromEntries(['popper-cert', 'popper-claim', 'popper-cli', 'popper-pools', 'popper-tx', 'rehearse-local', 'solvency-witness', 'watch-bonds']
     .map((name) => [`tools/${name}.mjs`, { help: UNGUARDED, unknown: UNGUARDED }])),
 };
 

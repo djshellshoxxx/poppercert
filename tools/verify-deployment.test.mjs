@@ -40,13 +40,11 @@ import { PHASE1_VERIFIERS, artifactPath } from '../client/tools/phase1.mjs';
 import { RpcClient } from '../client/js/rpc.js';
 import { selector } from '../client/js/abi.js';
 import { hexToBytes, bytesToHex, bigintToBytes } from '../client/js/bytes.js';
+import { foundryTestEnv } from './lib/test-env.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(here, '..');
-const ENV = {
-  ...process.env,
-  PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}`,
-};
+const ENV = foundryTestEnv();
 
 /* ------------------------------------------------------------------ helpers */
 

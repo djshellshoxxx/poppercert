@@ -13,8 +13,7 @@
 // Exit codes: 0 = ok (report: chain state proven and no supplied evidence speaks against it; inspect: self-consistent),
 // 1 = not proven, invalid, contradicted, an unusable evidence file or a runtime error, 2 = CLI usage error. In no audit wave: needs an owner decision before real use. Licence: MIT.
 
-import { createReadStream, realpathSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { createReadStream } from 'node:fs';
 import { CertificateError, MAX_CERTIFICATE_CHARS, parseCertificate } from '../client/js/certificate.js';
 import { EVIDENCE_INPUTS, ReportError, buildReport, errorVerdict, verifyForReport } from '../client/js/cert-report.js';
 import { CODE_CHECK_NOTE, verifyRegistryCode } from '../client/js/code-check.js';
@@ -26,6 +25,7 @@ import { hexToBytes, isHex, isHexN } from '../client/js/bytes.js';
 import { keccak256Hex } from '../client/js/keccak.js';
 import { parseChainId } from '../client/js/config.js';
 import { formatTimestamp, sanitizeLine } from '../client/js/format.js';
+import { isMain } from './lib/is-main.mjs';
 
 const MAX_TIERS_BYTES = 1_000_000;
 const MAX_CODE_BYTES = 2 + 2 * 65536 + 2; // 0x, 64 KiB of code, and the line ending cast prints
@@ -490,15 +490,6 @@ export async function main(argv, io = {}) {
   }
 }
 
-/** True when this file is the program, also through a symlink: skipping main there would exit 0 having checked nothing. */
-function isProgram() {
-  try {
-    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return false; // no script path (node -e, a REPL): imported, not run
-  }
-}
-
-if (isProgram()) {
+if (isMain(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
 }

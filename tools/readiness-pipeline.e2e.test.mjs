@@ -42,7 +42,8 @@ const have = (cmd) => {
 const ready = have('forge') && have('anvil') && existsSync(join(ROOT, 'out', 'PopperRegistry.sol', 'PopperRegistry.json'));
 
 /** Built from scratch so no DEPLOY_SALT, FOUNDRY_*, ETH_* or proxy setting of the caller reaches forge or a tool. */
-const childEnv = (extra = {}) => ({ HOME: homedir(), PATH, NO_PROXY: '127.0.0.1,localhost', FOUNDRY_OFFLINE: 'true', ...extra });
+// RUST_LOG=off: Foundry can print a log line after the JSON of `cast send --json` (CI sets the same)
+const childEnv = (extra = {}) => ({ HOME: homedir(), PATH, NO_PROXY: '127.0.0.1,localhost', FOUNDRY_OFFLINE: 'true', RUST_LOG: 'off', ...extra });
 
 /** Asynchronous on purpose: the forwarder lives in this process, so a synchronous spawn would starve it. */
 const exec = (cmd, args, { cwd = ROOT, env = childEnv() } = {}) => new Promise((res, rej) => {

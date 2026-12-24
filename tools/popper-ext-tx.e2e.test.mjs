@@ -16,12 +16,13 @@ import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { createServer } from 'node:net';
 
 import { PLACEHOLDER_RPC } from '../client/js/claimant.js';
+import { foundryTestEnv } from './lib/test-env.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(here, '..');
 const POOLS = resolve(here, 'popper-pools.mjs');
 const CLI = resolve(here, 'popper-ext-tx.mjs');
-const ENV = { ...process.env, PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}` };
+const ENV = foundryTestEnv();
 
 // Anvil's public default accounts (worthless outside a local node).
 const PK_PLEDGER = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80'; // account 0

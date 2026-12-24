@@ -13,11 +13,12 @@ import { createServer } from 'node:net';
 
 import { decodeOutputs } from '../client/js/abi.js';
 import { REGISTRY_ABI } from '../client/js/registry-abi.js';
+import { foundryTestEnv } from './lib/test-env.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(here, '..');
 const CLI = resolve(here, 'popper-pool-keeper.mjs');
-const ENV = { ...process.env, PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}` };
+const ENV = foundryTestEnv();
 
 // Anvil's public default accounts (worthless outside a local node).
 const PK_PLEDGER = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';

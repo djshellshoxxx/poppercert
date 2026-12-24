@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CLIENT_TOOLS, COMMAND, findVolatile, generate, listTools, main } from '../../tools/gen-cli-docs.mjs';
+import { EXTENSION_FIELDS } from '../js/ext-tx-export.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const read = (...p) => readFileSync(join(root, ...p), 'utf8');
@@ -78,6 +79,8 @@ function acceptedFlags(source) {
   for (const m of src.matchAll(/\[((?:\s*'--[a-z0-9-]+',?)+\s*)\]\.includes\(/g)) add(quoted(m[1].replaceAll("'--", "'")));
   // VALUES.includes(name) || name === 'json'
   add([...src.matchAll(/\.includes\(name\) \|\| name === '([a-z][a-z0-9-]*)'/g)].map((m) => m[1]));
+  // one flag per field of the extension actions, taken from the client's own table (popper-ext-tx)
+  if (/Object\.values\(EXTENSION_FIELDS\)\.flat\(\)\.map\(flagOf\)/.test(src)) add(Object.values(EXTENSION_FIELDS).flat().map((f) => f.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase())));
   // the shared parser in popper-claim-doc.mjs adds --json to whatever table it is given
   if (/^import \{[^}]*\bparseStrict\b[^}]*\} from '\.\/popper-claim-doc\.mjs'/m.test(src)) found.add('json');
   found.delete('help');
@@ -97,12 +100,18 @@ const UNDOCUMENTED = {
 
 /** Long options a help text mentions that belong to another program, not to the tool's own parser. */
 const OTHER_PROGRAMS = {
-  'deploy-evidence.mjs': ['strict'], // "verify-deployment --strict --json output"
+  'deploy-evidence.mjs': ['strict', 'rpc', 'rpc2'], // "verify-deployment --strict --json output", "probe with --rpc and --rpc2"
   'popper-anchor.mjs': ['block-hash', 'registry'], // "popper-cert.mjs verify ... --registry ... --block-hash"
   'popper-claim.mjs': ['proof-format'], // "popper-cli hunter commit --proof-format hex"
+  'popper-config-check.mjs': ['head'], // "use deploy-evidence verify --head to detect a rewrite"
+  'popper-doctor.mjs': ['check'], // "runs every generator with --check"
   'popper-cli.mjs': ['account'], // the printed cast command
+  // "run node tools/verify-extension.mjs --kind ... --address ... --registry ... --rpc ... first", "popper-pools hunt reveal --backup"
+  'popper-ext-tx.mjs': ['backup', 'kind', 'address', 'registry', 'rpc'],
   'popper-keeper.mjs': ['account'],
+  'popper-pool-keeper.mjs': ['account'],
   'popper-pools.mjs': ['account'],
+  'popper-verify.mjs': ['block'], // "cast code <registry> --block <certificate block>"
   'verify-deployment.mjs': ['slow'], // forge script --slow
 };
 

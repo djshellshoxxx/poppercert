@@ -291,12 +291,19 @@ export async function readRegistryCode(urls, registry, mkClient = (u) => new Rpc
   };
 }
 
+export const USAGE = 'usage: node tools/pin-registry.mjs --rpc <url> --registry <0x..> [--chain <id>] [--rpc2 <url>] [--name <text>] [--source <url>] [--report <deployment.json>]';
+
 export async function main(argv, mkClient = (u) => new RpcClient(u)) {
+  // help only when it is the whole command line: next to other arguments it stays an error, so a typo cannot read as success
+  if (argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h')) {
+    console.log(USAGE + '\nPrints the tiers.json "registries" entry for a deployed registry. Reads only; writes no file. Exit 0 entry printed, 1 refused or failed, 2 usage.');
+    return 0;
+  }
   let args;
   try {
     args = parseArgs(argv);
   } catch (e) {
-    console.error('error: ' + sanitizeStderr(e && e.message ? e.message : String(e)) + '\nusage: node tools/pin-registry.mjs --rpc <url> --registry <0x..> [--chain <id>] [--rpc2 <url>] [--name <text>] [--source <url>] [--report <deployment.json>]');
+    console.error('error: ' + sanitizeStderr(e && e.message ? e.message : String(e)) + '\n' + USAGE);
     return 2;
   }
   const v = validateSettings({ rpc: args.rpc, rpc2: args.rpc2, registry: args.registry, chain: args.chain ?? '1' });

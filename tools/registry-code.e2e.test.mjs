@@ -11,9 +11,10 @@ import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { verifyRegistryCode } from '../client/js/code-check.js';
+import { foundryTestEnv } from './lib/test-env.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const ENV = { ...process.env, PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}` };
+const ENV = foundryTestEnv();
 delete ENV.FOUNDRY_PROFILE; // the frozen bytecode is the default profile
 const ready = existsSync(join(ROOT, 'out', 'PopperRegistry.sol', 'PopperRegistry.json')) &&
   ['anvil', 'forge', 'cast'].every((bin) => spawnSync(bin, ['--version'], { env: ENV }).status === 0);

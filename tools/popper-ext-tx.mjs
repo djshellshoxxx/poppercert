@@ -8,14 +8,14 @@
 //
 // Exit codes: 0 = ok, 1 = invalid input or a file that could not be written, 2 = usage. Licence: MIT.
 
-import { writeFileSync, chmodSync, realpathSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import { writeFileSync, chmodSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { parseChainId } from '../client/js/config.js';
 import { parseAddress } from '../client/js/address.js';
 import { sanitizeLine } from '../client/js/format.js';
 import { buildSafeBatch } from '../client/js/tx-export.js';
 import { buildExtensionTx, EXTENSION_ACTIONS, EXTENSION_FIELDS, REVEAL_NOT_EXPORTED, isRevealAction } from '../client/js/ext-tx-export.js';
+import { isMain } from './lib/is-main.mjs';
 
 class UsageError extends Error {}
 
@@ -140,15 +140,6 @@ export async function main(argv, io = {}) {
   }
 }
 
-/** True when this file is the program, also through a symlink: skipping main there would exit 0 having done nothing. */
-function isProgram() {
-  try {
-    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return false; // no script path (node -e, a REPL): imported, not run
-  }
-}
-
-if (isProgram()) {
+if (isMain(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
 }

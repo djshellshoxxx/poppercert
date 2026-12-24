@@ -7,8 +7,6 @@
 // Exit codes: 0 = everything asked for was read, 1 = runtime / RPC / disagreement / something not checked, 2 = usage.
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
-import { realpathSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { RpcClient, validateRpcUrl } from '../client/js/rpc.js';
 import { RegistryReader } from '../client/js/registry.js';
@@ -22,6 +20,7 @@ import { isHexN } from '../client/js/bytes.js';
 import { PLACEHOLDER_RPC } from '../client/js/claimant.js';
 import { formatTimestamp, sanitizeLine } from '../client/js/format.js';
 import { fetchRangeLogs, normalizedHostKey } from './watch-bonds.mjs';
+import { isMain } from './lib/is-main.mjs';
 
 export const LIMITS = Object.freeze({ pools: 20, accounts: 20, commitsPerPool: 200, logs: 2_000, maxRange: 2_000, headSkew: 12n });
 
@@ -484,15 +483,6 @@ export async function main(argv, io = {}) {
   }
 }
 
-/** True when this file is the program, also through a symlink: skipping main there would exit 0 having checked nothing. */
-function isProgram() {
-  try {
-    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return false;
-  }
-}
-
-if (isProgram()) {
+if (isMain(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
 }

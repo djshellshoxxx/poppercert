@@ -13,6 +13,7 @@ import { buildCanaryBackup } from '../client/js/claim-build.js';
 import { utf8ToBytes } from '../client/js/bytes.js';
 import { keccak256Hex } from '../client/js/keccak.js';
 import { fakeNode, REG, VERIFIER } from '../client/test/helpers/fake-node.js';
+import { foundryTestEnv } from './lib/test-env.mjs';
 
 const CANARY = '0x' + '11'.repeat(32);
 const TEXT = 'The contract never loses funds.\n';
@@ -214,7 +215,7 @@ test('--help ends with the audit note', async () => {
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(here, '..');
-const ENV = { ...process.env, PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}` };
+const ENV = foundryTestEnv();
 const built_ = existsSync(join(ROOT, 'out/PopperRegistry.sol/PopperRegistry.json'));
 const freePort = () => new Promise((res, rej) => {
   const s = createServer().on('error', rej);

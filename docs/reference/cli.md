@@ -63,7 +63,8 @@ Roles:
 
 deployment-report: verify-deployment --strict --json output with strictOk true, same chain id and registry as the
   bundle (so the bundle needs --registry at init), covering all four Phase-1 verifiers.
-target-probe-report: target-probe --json output for the same chain id with no failed item.
+target-probe-report: target-probe --json output for the same chain id with no failed item. A report made from a
+  single RPC source is kept, but status does not count it: probe with --rpc and --rpc2 on different hosts.
 A failed or unrelated report can still be kept under the role "note".
 
 add refuses files that look like they hold secrets or API keys. That check reads plain text only and can miss things,
@@ -189,6 +190,8 @@ Usage:
   --chain <id>           chain id you expect (default: the one the manifest names, which is only declared)
   --out <file>           build writes here; an existing file is never overwritten
 
+verify reports a certificate file that does not parse as UNPARSABLE_FILE and still checks the others; build stops at it.
+
 Exit codes: 0 = ok, 1 = not authentic, incomplete, not proven or runtime error, 2 = usage error.
 An authentic manifest says which certificates were listed together, never that a claim is true.
 In no audit wave: needs an owner decision before real use.
@@ -308,13 +311,100 @@ hunter commit:    --bond --hunter --proof-file <path> --out <backup.json> [--pro
                   (never overwritten). Keep it secret until reveal. --salt on the command line lands in shell history: prefer the random default.
                   With --rpc the proof is first checked LOCALLY against the bond claim; a proof that cannot falsify is refused.
 hunter reveal:    --backup <backup.json> | (--bond --hunter --proof-file <path> --salt 0x..)     [--registry --chain]
-                  Needs --rpc (checks the commit is revealable) or an explicit --offline: a reveal publishes the proof.
+                  Needs --rpc (checks the commit is revealable) or an explicit --offline (nothing is checked): a reveal publishes the proof.
+                  With --backup (a file, not a pipe) the printed command reads the proof and the salt from it (jq); neither is printed.
+                  The registry accepts a reveal only from 600 s after the commit was mined (maturity) until 24 h later (the
+                  reveal window). A reveal that reverts (too early, too late, bond closed, proof not accepted, too little gas)
+                  still publishes the proof and the salt.
 hunter resolve:   --backup <backup.json> | (--bond --hunter --commit-hash 0x..)                [--registry]
 status:           <bondId> [--who <0x..>] [--tiers <tiers.json>]
 
 Every printed command uses https://rpc.example.org and --account <keystore>; the RPC URL you pass is never printed.
 Sends carry --chain <id> whenever the chain id is known (--rpc, --chain or --backup).
 Exit codes: 0 = ok, 1 = runtime/RPC/disagreement/action-not-legal error, 2 = CLI usage or input error.
+```
+
+## tools/popper-config-check.mjs
+
+```text
+popper-config-check: is this file well formed? Offline and read-only: no network, no keys, nothing is written.
+
+  node tools/popper-config-check.mjs <kind> <file> [--json]
+  node tools/popper-config-check.mjs evidence <dir> [--json]
+  node tools/popper-config-check.mjs schema <schema name> <file> [--json]
+
+Kinds:
+  tiers              tiers.json as the client would load it (ignored registry entries are a warning)
+  deploy             core deployment config (tools/deploy-plan.mjs; no plan is printed)
+  deploy-extensions  extension deployment config (tools/deploy-plan-extensions.mjs; deadlines are judged against now)
+  commit-backup      popper-commit-backup/v1: integrity only; proof, salt and digests are never printed
+  canary-backup      popper-canary-secret/v1: integrity only; the secret is never printed
+  claim-doc          popper-claim-doc/v1 (does not look at the claim text; see popper-claim-doc verify)
+  release-manifest   popper-release-manifest/v1
+  cert-manifest      popper-certificate-manifest/v1 (the certificates themselves are not read)
+  anchor             popper-block-anchor/v1: the headers link up to the hash the file itself declares, nothing more
+  evidence           a tools/deploy-evidence.mjs bundle directory (use deploy-evidence verify --head to detect a rewrite)
+  schema             any JSON file against docs/schemas/<schema name>.schema.json: shape only, one JSON value per file
+
+Backup files that are readable or writable by group or others get a warning (chmod 600).
+"Valid" is a statement about the file. It is not a check against a chain, and never that a claim is true: a bond that has
+not been falsified is never proof that its claim is true.
+Exit codes: 0 = valid, 1 = invalid or unreadable, 2 = usage, or the kind is unavailable in this checkout.
+
+In no audit wave: needs an owner decision before real use.
+```
+
+## tools/popper-doctor.mjs
+
+```text
+popper-doctor: is this checkout and toolchain ready? Read-only: installs, builds, fetches and changes nothing.
+
+  node tools/popper-doctor.mjs [--base <git ref>] [--json]
+
+  --base  also check that src/, lib/, foundry.toml and remappings.txt are unchanged against this ref (committed or not)
+  --json  one JSON object: {ok, checks: [{id, status, reason, fix}], note}
+
+Checks: Node 22 or later; forge, cast and anvil on PATH; forge at the version pinned in .github/workflows/ci.yml;
+JS dependencies at the locked versions; an artifact for every .sol file under src/ and extensions/ (presence only);
+and --check on every generator found, including the build manifest (frozen registry hash and compiler settings).
+Each check is PASS, FAIL or SKIPPED, with the command that fixes a FAIL. SKIPPED is not a pass: read the reason.
+It does not run any tests, and a clean report says nothing about whether the contracts are correct.
+Exit codes: 0 = no check failed, 1 = a check failed or the run broke, 2 = usage.
+
+In no audit wave: needs an owner decision before real use.
+```
+
+## tools/popper-ext-tx.mjs
+
+```text
+popper-ext-tx: export an unsigned HuntPool or HuntCommitEscrow transaction. Never signs or sends, never reads a network.
+
+  node tools/popper-ext-tx.mjs export <action> --contract <0x..> --chain <id> [fields] [--safe [--safe-address <0x..>]] [--out <new file>] [--json]
+
+  --contract      the pool (also for hunt.approve, where it is the spender) or, for escrow.*, the escrow
+  --safe          write a Safe Transaction Builder batch. For hunt.pledge it holds approve and pledge, so give --token too
+  --out <file>    write to a new file (mode 0600, never overwritten) instead of stdout
+  --json          one JSON line
+  actions and fields (amounts in raw token units, or wei):
+    hunt.approve        --token --amount
+    hunt.pledge         --amount
+    hunt.commit         --commit-nonce --commit-hash --deposit-wei
+    hunt.resolve        --committer --commit-nonce
+    hunt.claimBounty    --to
+    hunt.claimShares    --to --amount
+    hunt.withdrawEth    --commit-nonce --to --amount
+    hunt.refund         --to
+    escrow.withdrawEth  --to --amount
+
+hunt.commit: take --commit-nonce and --commit-hash from the backup that `popper-pools hunt commit` writes. The hash is
+bound to the escrow of (signing account, nonce), the deposit must equal the bond commitDepositWei, and there is no --safe.
+No reveal: use node tools/popper-pools.mjs hunt reveal --backup <file>.
+No actions yet for CoUnderwritingPool or PopperTrustGate.
+Only the inputs are checked, not the chain state: the contract may still revert the call. The contract at --contract is
+NOT checked: run node tools/verify-extension.mjs --kind hunt-pool|hunt-escrow --address <0x..> --registry <0x..> --rpc <url> first.
+Commit-reveal does not remove sequencer censorship, transaction-ordering risk or state-only verifier front-running.
+Exit codes: 0 ok, 1 invalid input or unwritable file, 2 usage.
+In no audit wave: needs an owner decision before real use.
 ```
 
 ## tools/popper-hunt.mjs
@@ -403,6 +493,43 @@ Printed commands use a placeholder RPC (https://rpc.example.org) and `--account 
 one: this tool never broadcasts. Exit codes: 0 = scan done, 1 = runtime / RPC / disagreement error, 2 = usage error.
 ```
 
+## tools/popper-pool-keeper.mjs
+
+```text
+popper-pool-keeper: what is due on your hunt pools, and where did your commit go. Read-only: no keys, no signing, no sending.
+
+  node tools/popper-pool-keeper.mjs scan --pools <0x..,0x..> --registry <0x..> --rpc <url> [options]
+  node tools/popper-pool-keeper.mjs commits --pool <0x..> --committer <0x..> --from-block <n> --rpc <url> [--to-block <n>]
+
+Common options:
+  --rpc <url>          https JSON-RPC endpoint (plain http only for localhost / 127.0.0.1)
+  --rpc2 <url>         a second endpoint on another host; any disagreement is an error
+  --chain <id>         the chain id you expect
+  --max-range <n>      block span of one log request (default 2000)
+  --json               one JSON line on stdout
+  --help, -h           this text
+
+scan options:
+  --accounts <a,b>     addresses you sign for: looks up their refundPledge (at most 20)
+  --from-block <n>     read the pools' commit logs from block n. Without it commits are not looked for, so resolveCommit,
+                       withdrawEth and an open reveal window are not reported
+  --unsigned           each command also carries an UNSIGNED transaction (client/js/ext-tx-export.js)
+
+scan prints resolveCommit, refundPledge, claimBounty, claimRegistryShares and withdrawEth when the pool state allows them. The
+recipient in a printed command is the signing account itself; change it if you want the funds elsewhere. An OPTIONAL
+resolveCommit burns a forfeited deposit. A reveal is never printed: the scan only says when a window is open.
+commits finds the nonce and escrow of your commits. It cannot recover the proof or the salt: without the backup you cannot
+reveal. The ETH deposit then comes back only if the bond closes before the reveal window ends or its verifier code changes.
+Otherwise it is burned once somebody resolves the commit after the window.
+
+This tool has not checked the code of any pool. Run tools/verify-extension.mjs first: a look-alike can answer every read.
+A bond that has not been falsified is never proof that its claim is true. Commit-reveal does not remove sequencer censorship,
+transaction-ordering risk or front-running of a verifier that only looks at chain state.
+Printed commands use a placeholder RPC (https://rpc.example.org) and --account <keystore>. Review each one.
+Exit codes: 0 = read, 1 = runtime, RPC, disagreement or something not checked, 2 = usage.
+In no audit wave: needs an owner decision before real use.
+```
+
 ## tools/popper-pools.mjs
 
 ```text
@@ -419,8 +546,10 @@ Usage: node tools/popper-pools.mjs <hunt|underwrite|gate> <action> [options]
   hunt refund --pool <p> --to <a>
   underwrite status --pool <p> --rpc <url> [--from <a>]
   underwrite fund --pool <p> [--first-loss <n>] [--premium <n>]     (sponsor)
-  underwrite deposit --pool <p> --amount <n>
-  underwrite launch --pool <p> --claim-params 0x.. [--verifier <a>] [--spec-hash 0x..] [--uri s] [--min-shares n]
+  underwrite deposit --pool <p> --amount <n> [--claim-params 0x..]   (checks a state-only claim before you deposit)
+  underwrite withdraw --pool <p> --amount <n|all> --to <a> [--from <a>]   (underwriter, only before the launch)
+  underwrite launch --pool <p> --claim-params 0x.. --min-underwritten <n> [--verifier <a>] [--spec-hash 0x..] [--uri s] [--min-shares n]
+              (sponsor; --min-underwritten: revert if less is underwritten when the launch is mined, 0 accepts any amount)
   underwrite unbond | finalize --pool <p>
   underwrite claim | refund --pool <p> --to <a> [--from <a>] [--role underwriter|sponsor]
   gate check --gate <a> --registry <a> --bond <id> [--policy <file.json> | policy flags]
@@ -497,9 +626,14 @@ popper-tx: track a transaction, or export an unsigned one. Read-only: never sign
     sweepFees        --vault
     commitChallenge  --bond --commit-hash --deposit-wei
     resolveCommit    --bond --hunter --commit-hash
-    revealAndFalsify --backup <commit backup json> --out <new file>   (no Safe export: a proposal would publish the proof)
+    revealAndFalsify --backup <commit backup json> --out <new file> [--bond] (--rpc <url> [--rpc2 <url>] [--force] | --offline)
+                     --rpc refuses a commit that is not revealable now; --force writes the file anyway; --offline checks nothing.
+                     No Safe export: a proposal would publish the proof.
+                     The registry accepts a reveal only from 600 s after the commit was mined (maturity) until 24 h later (the
+                     reveal window). A reveal that reverts (too early, too late, bond closed, proof not accepted, too little gas)
+                     still publishes the proof and the salt.
 
-Export checks the inputs only, not the chain state: the registry may still revert it.
+For every other action export checks the inputs only, not the chain state: the registry may still revert it.
 ```
 
 ## tools/popper-verify-current.mjs
@@ -531,7 +665,8 @@ popper-verify - offline verification report for a popper-certificate file.
 
 Usage:
   node tools/popper-verify.mjs inspect <file | ->
-  node tools/popper-verify.mjs report <file | -> --registry <0x..> --block-hash <0x..> [--chain <id>] [--tiers <file>] [--json]
+  node tools/popper-verify.mjs report <file | -> --registry <0x..> --block-hash <0x..> [--chain <id>] [--tiers <file>] [--json] [evidence]
+  node tools/popper-verify.mjs report <file | -> --registry <0x..> --anchor <file> --trusted-hash <0x..> [the same options]
 
   --registry <0x..>    address of the Popper registry you expect, from anywhere but the certificate
   --block-hash <0x..>  block hash you trust, from anywhere but the certificate (own node, several explorers)
@@ -539,8 +674,19 @@ Usage:
   --tiers <file>       tiers.json used to label verifiers; whoever wrote it controls those labels
   --json               the report as one JSON object (popper-verification-report/v1)
 
-Offline only. A proven report is about chain state at one block, never about the truth of the claim.
-Exit codes: 0 = ok, 1 = not proven, invalid or runtime error, 2 = usage error.
+Optional evidence, each a file, each filling one section of the report:
+  --registry-code <file>  runtime code of the registry (cast code <registry> --block <certificate block>): is it the frozen
+                          PopperRegistry build, and which immutables does it hold
+  --anchor <file>         from popper-anchor.mjs collect, instead of --block-hash: derives the hash of the certificate block
+  --trusted-hash <0x..>   with --anchor: hash of the newer block it starts at, from anywhere but that file
+  --current <file>        from popper-verify-current.mjs --json for this same certificate. You trust the node it asked
+  --manifest <file>       from popper-cert-manifest.mjs build: is this certificate listed in it
+  --manifest-id <0x..>    with --manifest: the id you expect, from anywhere but that file
+An evidence file that cannot be read or used is class EVIDENCE_INVALID, which says nothing about the certificate.
+
+Offline only. The report has no time and no file names in it: the same inputs give the same output.
+A proven report is about chain state at one block, never about the truth of the claim.
+Exit codes: 0 = ok, 1 = not proven, invalid, contradicted by the evidence, evidence not usable or runtime error, 2 = usage error.
 In no audit wave: needs an owner decision before real use.
 ```
 
@@ -656,7 +802,8 @@ Options:
   --quiet-heartbeats           Suppress periodic heartbeat lines in streaming mode
   --help, -h                   Show this help message
 
-Follow mode also lists bonds already UNBONDING at startup (newest 5000 bonds at most).
+Follow mode also watches bonds already UNBONDING at startup (newest 5000 bonds at most). It prints only their number
+([SEED], or the "seed" record with --json) and names each one when its UNBONDING_SOON alert fires.
 --once reports only events inside the scanned block range.
 BLOCK_DATA_OMITTED: one block could not be read in full (too large, timeout or server error); its BondMetadata was left
 out, all other events are shown.

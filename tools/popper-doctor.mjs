@@ -9,12 +9,13 @@
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
 import { execFile } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { sanitizeLine } from '../client/js/format.js';
+import { isMain } from './lib/is-main.mjs';
 
 export const MIN_NODE_MAJOR = 22;
 export const AUDIT_NOTE = 'In no audit wave: needs an owner decision before real use.';
@@ -335,15 +336,6 @@ export async function main(argv, io = {}) {
   }
 }
 
-/** Real paths, so a tool started through a symlink still runs. */
-const isEntry = () => {
-  try {
-    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return false;
-  }
-};
-
-if (process.argv[1] && isEntry()) {
+if (isMain(import.meta.url)) {
   process.exitCode = await main(process.argv.slice(2));
 }

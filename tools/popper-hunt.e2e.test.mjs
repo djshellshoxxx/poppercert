@@ -12,10 +12,11 @@ import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { createServer } from 'node:net';
 import { NOTICE } from './popper-hunt.mjs';
+import { foundryTestEnv } from './lib/test-env.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(here, '..');
-const ENV = { ...process.env, PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}` };
+const ENV = foundryTestEnv();
 const PK_CLAIMANT = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80'; // anvil account 0
 const HUNTER = '0x70997970C51812dc3A010C7d01b50e0d17dc79C8'; // anvil account 1
 const BUILT = existsSync(join(ROOT, 'out', 'PopperRegistry.sol', 'PopperRegistry.json'));

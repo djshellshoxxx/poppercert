@@ -19,9 +19,10 @@ import {
   CREATE2_FACTORY, CREATE2_FACTORY_CODE, checkDeployTx, checkFeeSink, classifyAccountCode, create2Address, createAddress, encodeConstructorArgs, parseTxHash,
 } from './lib/deploy-tx-check.mjs';
 import { formatReport, verifyDeployment } from './verify-deployment.mjs';
+import { foundryTestEnv } from './lib/test-env.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const ENV = { ...process.env, PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}` };
+const ENV = foundryTestEnv();
 
 /* ------------------------------------------------------------------ scripted node */
 

@@ -14,9 +14,10 @@ import { RpcClient } from '../client/js/rpc.js';
 import { bigintToBytes, bytesToHex } from '../client/js/bytes.js';
 import { encodeHeader } from '../client/js/certificate.js';
 import { HISTORY_CONTRACT, HISTORY_SPEC_CODE_HASH, deriveByHistoryContract, historySlot } from '../client/js/block-anchor.js';
+import { foundryTestEnv } from './lib/test-env.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const ENV = { ...process.env, PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}` };
+const ENV = foundryTestEnv();
 const ready = existsSync(join(ROOT, 'out', 'PopperRegistry.sol', 'PopperRegistry.json')) && spawnSync('anvil', ['--version'], { env: ENV }).status === 0;
 const skip = !ready && !process.env.CI_REQUIRE_BUILD && 'needs Foundry and a finished forge build';
 const quantity = (n) => '0x' + n.toString(16);
