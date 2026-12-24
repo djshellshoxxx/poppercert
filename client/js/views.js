@@ -18,6 +18,7 @@ import {
 } from './commit.js';
 import { REVEAL_GAS } from './commit-lookup.js';
 import { renderCommitLookup } from './views-commit.js';
+import { renderClaimBuilder } from './views-claim-builder.js';
 import { bytesToHex, isHex } from './bytes.js';
 import { amountText, capitalDaysText, tierName } from './display.js';
 import { claimCaveat } from './claims.js';
@@ -832,6 +833,11 @@ export function renderClaimant(ctx) {
     el('p', { text: 'Build copyable Foundry cast commands locally in your browser. This page never signs, never connects a wallet, and never broadcasts transactions.' }),
     boundsLine ? el('p', { class: 'muted mono', text: 'Active registry bounds: ' + boundsLine }) : null,
     el('p', { class: 'banner banner-amber', role: 'note', text: 'Immutable risk disclosure: once deployed, a bond\'s vault, verifier, claimParams, unbondingPeriod, trancheBps, and commitDepositWei cannot be changed. Always verify verifier bytecode and run a dry-run simulation first.' }),
+    renderClaimBuilder({ onBuilt: (claimParams) => {
+      inputs.claimParams.value = claimParams;
+      // Commands that are already on screen carry the earlier claim: never leave them there to be copied.
+      setChildren(out, out.firstChild ? el('div', { class: 'banner banner-amber', role: 'note', text: 'The claim changed: generate the commands again.' }) : null);
+    } }),
     el('form', { class: 'claimant-form', on: { submit: (e) => { e.preventDefault(); generate(); } } },
       field('Vault address (ERC-4626, EIP-55)', inputs.vault),
       field('Verifier address (IFalsifier, EIP-55)', inputs.verifier),
