@@ -82,6 +82,22 @@ test('transaction hand-off modules: read-only, no network / storage / wallet of 
   assert.deepEqual(txReaders, ['js/tx-status.js']);
 });
 
+test('certificate check: read-only, no network or storage of its own, and no trust input read from the file', () => {
+  const added = ['js/views-cert.js', 'js/certificate.js'];
+  for (const f of added) assert.ok(jsFiles.includes(f), f);
+  assert.deepEqual(scan(added, [
+    ['send or sign', /sendTransaction|sendRawTransaction|signTransaction|signTypedData|eth_send|eth_sign|personal_/],
+    ['wallet', /ethereum\s*[.[]|window\s*\.\s*ethereum/],
+    ['log scan', /eth_getLogs|eth_getFilter|eth_newFilter|eth_subscribe/],
+    ['own network', /\bfetch\b|XMLHttpRequest|WebSocket|sendBeacon|EventSource/],
+    ['storage or history', /localStorage|sessionStorage|indexedDB|document\.cookie|history\s*\.\s*(push|replace)State|location\s*\.\s*hash\s*=/],
+  ]), []);
+  const view = read('js/views-cert.js');
+  // no RPC method of its own (only the typed chainId / blockAt helpers), and no option filled from the certificate
+  assert.ok(!/\.request\s*\(|\.batch\s*\(|ethCall|getCode/.test(view));
+  assert.ok(!/(trustedBlockHash|expectedRegistry|expectedChainId)\s*[:=]\s*(cert|verdict)\b/.test(view));
+});
+
 test('HTML: strict CSP meta, no inline script/style/handlers, no external resources', () => {
   assert.ok(htmlFiles.includes('index.html') && htmlFiles.includes('badge.html'));
   for (const f of htmlFiles) {
