@@ -1,4 +1,4 @@
-// app.js - controller: settings form, connection, hash routing (#/, #/bond/<id>, #/hunt), error display.
+// app.js - controller: settings form, connection, hash routing (#/, #/bond/<id>, #/hunt, #/claimant, #/tx), error display.
 // Read-only: the only network traffic is JSON-RPC reads to the user-supplied endpoint(s) plus same-origin tiers.json.
 // Licence: MIT.
 
@@ -16,6 +16,7 @@ import { formatTimestamp, formatDuration, formatNative, formatPercent, rawUnits,
 import { BPS } from './metrics.js';
 import { redactRpcUrl } from './display.js';
 import { renderList, renderListSkeleton, renderDetail, renderHunt, renderClaimant, decorate, PAGE_SIZE } from './views.js';
+import { renderTx, stopTxViews } from './views-tx.js';
 import { isCompact, settingsOpen, detailsOpen, settingsBrief } from './layout.js';
 
 const $ = (id) => document.getElementById(id);
@@ -133,6 +134,7 @@ function fillForm(inputs, notes, v, fromLink) {
 async function startConnect(settings, source) {
   const conn = ++state.connSeq;
   state.renderSeq++; // anything still rendering for the previous connection is now stale
+  stopTxViews();
   state.settings = settings;
   state.source = source;
   state.sources = null;
@@ -342,6 +344,8 @@ function parseRoute() {
   if (bond) return { name: 'bond', id: parseBondId(bond[1]) };
   if (path === '/hunt') return { name: 'hunt' };
   if (path === '/claimant') return { name: 'claimant' };
+  const tx = /^\/tx(?:\/([^/]*))?$/.exec(path);
+  if (tx) return { name: 'tx', hash: (tx[1] || '').slice(0, 80) }; // the page validates it and says what is wrong
   const p = /^[1-9][0-9]{0,9}$/.test(q.get('page') || '') ? Number(q.get('page')) : 1;
   return { name: 'list', page: p };
 }
@@ -360,6 +364,7 @@ async function renderRoute() {
   const token = ++state.renderSeq;
   const conn = state.connSeq;
   const stale = () => token !== state.renderSeq || conn !== state.connSeq;
+  stopTxViews(); // leaving (or redrawing) the transaction page ends its auto-refresh
   if (state.sources && state.info) renderStatus(); // the verdict and the age are as of NOW, not as of the connect (DCO-2)
   if (!state.sources || blocked()) {
     setChildren(main);
@@ -376,7 +381,7 @@ async function renderRoute() {
       if (conn === state.connSeq) renderStatus();
     },
   };
-  const nav = el('nav', { 'aria-label': 'Sections', class: 'section-nav' }, navLink('Bonds', '#/'), ' | ', navLink('Claimant CLI', '#/claimant'), ' | ', navLink('How to hunt', '#/hunt'));
+  const nav = el('nav', { 'aria-label': 'Sections', class: 'section-nav' }, navLink('Bonds', '#/'), ' | ', navLink('Claimant CLI', '#/claimant'), ' | ', navLink('How to hunt', '#/hunt'), ' | ', navLink('Transaction status', '#/tx'));
   const page = el('div', { class: 'route' }); // detached until complete
   setChildren(main, nav, renderListSkeleton()); // synchronous, before any await
   try {
@@ -384,6 +389,8 @@ async function renderRoute() {
       page.append(el('h2', { id: 'view-title', tabindex: -1, text: 'How to hunt' }), renderHunt(ctx));
     } else if (route.name === 'claimant') {
       page.append(el('h2', { id: 'view-title', tabindex: -1, text: 'Claimant CLI (read-only)' }), renderClaimant(ctx));
+    } else if (route.name === 'tx') {
+      page.append(el('h2', { id: 'view-title', tabindex: -1, text: 'Transaction status' }), renderTx(ctx, { hash: route.hash }));
     } else if (route.name === 'bond') {
       if (route.id === null) page.append(el('p', { class: 'banner banner-amber', text: 'Invalid bond id in the URL.' }));
       else {
@@ -403,7 +410,7 @@ async function renderRoute() {
   if (stale()) return;
   // This view reads the block pinned at connect (never "latest"): say so, and say it loudly once that block is no longer fresh.
   const age = connectionVerdict().age;
-  if (age.level !== 'ok') page.prepend(el('div', { class: 'banner banner-amber', role: 'note' }, el('strong', { text: 'WARNING: ' }), `This view shows chain data as of block ${state.info.block.number} (${age.text}). It does not update by itself: press "Refresh from chain" before relying on it.`));
+  if (age.level !== 'ok' && route.name !== 'tx') page.prepend(el('div', { class: 'banner banner-amber', role: 'note' }, el('strong', { text: 'WARNING: ' }), `This view shows chain data as of block ${state.info.block.number} (${age.text}). It does not update by itself: press "Refresh from chain" before relying on it.`));
   setChildren(main, nav, page);
   const t = $('view-title');
   if (t) t.focus();

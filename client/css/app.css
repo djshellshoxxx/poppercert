@@ -207,3 +207,7 @@ footer { margin-top: 2rem; font-size: .85rem; }
 .act-head { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
 .act-when, .act-reason, .act-cli { margin-top: .2rem; font-size: .9rem; }
 .chip-muted { background: transparent; color: var(--muted); border-color: var(--muted); }
+.tx-export { border-top: 1px solid var(--line); padding-top: .5rem; }
+.tx-data { max-height: 12rem; overflow-y: auto; }
+.tx-view input[type="text"] { width: 100%; }
+.tx-auto { display: flex; align-items: center; gap: .5rem; min-height: 44px; }

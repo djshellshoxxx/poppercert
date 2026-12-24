@@ -60,11 +60,26 @@ test('network, storage and wallet access are confined', () => {
 });
 
 test('only read-only RPC methods are ever issued', () => {
-  const allowed = new Set(['eth_chainId', 'eth_call', 'eth_getBlockByNumber', 'eth_getCode']);
+  // the two transaction reads are used by tx-status.js alone (checked below)
+  const allowed = new Set(['eth_chainId', 'eth_call', 'eth_getBlockByNumber', 'eth_getCode', 'eth_getTransactionReceipt', 'eth_getTransactionByHash']);
   const used = new Set();
   for (const f of jsFiles) for (const m of read(f).matchAll(/['"`](eth_[A-Za-z]+)['"`]/g)) used.add(m[1]);
   assert.deepEqual([...used].filter((m) => !allowed.has(m)), []);
   assert.ok(used.has('eth_call') && used.has('eth_getCode'));
+});
+
+test('transaction hand-off modules: read-only, no network / storage / wallet of their own, tx reads confined to tx-status.js', () => {
+  const added = ['js/tx-export.js', 'js/tx-status.js', 'js/views-tx.js'];
+  for (const f of added) assert.ok(jsFiles.includes(f), f);
+  assert.deepEqual(scan(added, [
+    ['send or sign', /sendTransaction|sendRawTransaction|signTransaction|signTypedData|eth_send|eth_sign|personal_/],
+    ['wallet', /ethereum\s*[.[]|window\s*\.\s*ethereum/],
+    ['log scan', /eth_getLogs|eth_getFilter|eth_newFilter|eth_subscribe/],
+    ['own network', /\bfetch\b|XMLHttpRequest|WebSocket|sendBeacon|EventSource/],
+    ['storage or history', /localStorage|sessionStorage|indexedDB|document\.cookie|history\s*\.\s*(push|replace)State|location\s*\.\s*hash\s*=/],
+  ]), []);
+  const txReaders = jsFiles.filter((f) => /eth_getTransaction/.test(read(f)));
+  assert.deepEqual(txReaders, ['js/tx-status.js']);
 });
 
 test('HTML: strict CSP meta, no inline script/style/handlers, no external resources', () => {
