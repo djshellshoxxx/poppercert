@@ -6,12 +6,13 @@ import assert from 'node:assert/strict';
 
 import {
   main, parseArgs, validateConfig, encodeProof, selectCandidates, estimateGas, intrinsicGas, UsageError,
-  MAX_WITNESS_ITEMS, VERIFIER_GAS, GAS_MODEL, FN_IS_FALSIFIED,
+  MAX_WITNESS_ITEMS, VERIFIER_GAS, GAS_MODEL, FN_IS_FALSIFIED, protectiveEntries, protect, revealGas,
 } from './solvency-witness.mjs';
 import { REGISTRY_ABI } from '../client/js/registry-abi.js';
 import { selector, encode, decode, topic0 } from '../client/js/abi.js';
 import { bytesToHex } from '../client/js/bytes.js';
 import { hashCode } from '../client/js/registry.js';
+import { GAS_REVEAL } from '../client/js/claimant.js';
 import { WATCHED_EVENTS } from './watch-bonds.mjs';
 
 const REG = '0x' + '11'.repeat(20);
@@ -46,7 +47,7 @@ function fakeRpc(world, seen = []) {
     if (sel === sig('getCommit', 'address', 'bytes32')) {
       const [hunter, hash] = args(['address', 'bytes32']);
       const c = world.commits?.[hunter.toLowerCase() + hash.toLowerCase()];
-      return enc(['uint256', 'uint96', 'uint40'], c ? [1n, c.deposit, 99n] : [0n, 0n, 0n]);
+      return enc(['uint256', 'uint96', 'uint40'], c ? [c.bondId ?? 1n, c.deposit, c.committedAt ?? 99n] : [0n, 0n, 0n]);
     }
     if (sel === sig('balanceOf', 'address') && (to === VAULT || to === acct(12))) return enc(['uint256'], [world.vaultBalance]);
     if (sel === sig('validateClaim', 'bytes')) return enc(['bool'], [true]);
@@ -95,7 +96,7 @@ function log(name, hunter, commitHash) {
 
 const shareWorld = () => ({
   bonds: [
-    bondValue({ claimant: acct(5), state: 1n, vault: VAULT, shares: 500n }),
+    bondValue({ claimant: acct(5), state: 1n, vault: VAULT, shares: 500n, trancheBps: 500n }),
     bondValue({ claimant: acct(6), state: 1n, vault: acct(9), shares: 10_000n }), // other vault: never counted
     bondValue({ claimant: acct(7), state: 1n, vault: VAULT, shares: 300n }),
   ],
@@ -133,13 +134,16 @@ test('healthy share ledger: exit 0, every holder counted, honest wording, no fil
   assert.ok(!r.seen.some((s) => s.params[0]?.data?.startsWith(selector(FN_IS_FALSIFIED))));
 });
 
-test('shortfall: exit 3, smallest witness in canonical order, proof only in the file', async () => {
+test('shortfall: exit 3, smallest witness plus protective holders in canonical order, proof only in the file', async () => {
   const world = { ...shareWorld(), vaultBalance: 700n };
   const r = await go(world, ['--vault', VAULT, '--json', '--out', 'p.hex']);
   assert.equal(r.code, 3, r.stderr);
   assert.equal(r.json.shortfall, '200');
-  assert.equal(r.json.witness.items, 2); // 500 + 300 > 700
-  const expected = enc(['uint8', 'uint256[]', 'address[]'], [1n, [1n, 3n], []]);
+  // 500 + 300 > 700; then FEE_SINK, both claimants (acct 7 holds nothing) and BURN_ADDRESS
+  assert.deepEqual([r.json.witness.protective.needed, r.json.witness.protective.added, r.json.witness.items], [2, 4, 6]);
+  assert.deepEqual(r.json.witness.protective.omitted, []);
+  assert.equal(r.json.witness.sum, '890');
+  const expected = enc(['uint8', 'uint256[]', 'address[]'], [1n, [1n, 3n], [acct(5), acct(7), SINK, DEAD].sort()]);
   assert.deepEqual(r.files, [{ p: 'p.hex', d: expected + '\n' }]);
   assert.ok(!r.stdout.includes(expected.slice(2)));
   assert.match(r.json.commands.at(-1).command, /popper-cli\.mjs hunter commit .*--proof-file p\.hex --proof-format hex/);
@@ -160,7 +164,7 @@ test('ETH ledger: open commits and credits from logs, resolved commits ignored, 
   assert.equal(r.json.coverage.commitsSeen, 3);
   // threshold is balance + 100: 1000 + 400 is enough
   assert.equal(r.files[0].d.trim(), enc(['uint8', { type: 'tuple[]', components: [{ name: 'hunter', type: 'address' }, { name: 'commitHash', type: 'bytes32' }] }, 'address[]'],
-    [2n, [{ hunter: acct(3), commitHash: h32(3) }, { hunter: acct(8), commitHash: h32(1) }], []]));
+    [2n, [{ hunter: acct(3), commitHash: h32(3) }, { hunter: acct(8), commitHash: h32(1) }], [acct(3), acct(8), DEAD].sort()]));
 
   const below = await go({ ...world, ethBalance: 1400n }, ['--eth', '--bond', '1', '--json']);
   assert.equal(below.code, 3);
@@ -202,8 +206,7 @@ test('--local-rpc: loopback only, anvil only, and the only endpoint that receive
   assert.equal(r.code, 3, r.stderr);
   assert.equal(r.json.witness.simulated, true);
   const proofCalls = r.seen.filter((s) => s.params[0]?.data?.startsWith(selector(FN_IS_FALSIFIED)));
-  assert.equal(proofCalls.length, 1);
-  assert.equal(proofCalls[0].url, 'http://127.0.0.1:8545/');
+  assert.deepEqual(proofCalls.map((s) => [s.method, s.url]), ['eth_call', 'eth_estimateGas'].map((m) => [m, 'http://127.0.0.1:8545/']));
   assert.equal(BigInt(proofCalls[0].params[0].gas), BigInt(intrinsicGas(proofCalls[0].params[0].data) + VERIFIER_GAS));
 
   const geth = await go({ ...world, version: 'Geth/v1' }, argv);
@@ -313,7 +316,8 @@ test('ETH ledger: FEE_SINK credit counts without any log, and MIN_COMMIT_DEPOSIT
   const r = await go(world, ['--eth', '--json']);
   assert.equal(r.code, 3, r.stderr);
   assert.equal(r.json.liabilities, '100');
-  assert.equal(r.json.witness.items, 1);
+  assert.equal(r.json.witness.protective.needed, 1);
+  assert.equal(r.json.witness.items, 2); // the sink credit, and BURN_ADDRESS at zero
   const below = await go({ ...world, ethBalance: 90n }, ['--eth', '--json']);
   assert.equal(below.code, 3);
   assert.equal(below.json.witness, null);
@@ -332,4 +336,158 @@ test('gas model stays at or above the measured cost near the cap, and admits 8 b
   const of = (bonds, extra = []) => estimateGas([...bonds.map((len) => ({ gas: GAS_MODEL.bond + GAS_MODEL.claimByte * len })), ...extra]);
   const measured = [[of(Array(8).fill(64)), 290_800], [of([2048, 64, 64, 64]), 291_899], [of([], Array(38).fill({ gas: GAS_MODEL.commit })), 290_617]];
   for (const [est, real] of measured) assert.ok(est >= real && est <= VERIFIER_GAS, `${est} vs ${real}`);
+});
+
+const bond = (id, amount) => ({ type: 'bond', id: BigInt(id), amount: BigInt(amount), gas: GAS_MODEL.bond });
+const metaFor = (states, commits = []) => ({
+  feeSink: SINK, now: 1_000_000n, commits,
+  bonds: new Map(states.map(([claimant, state, unbondReadyAt = 0n], i) => [BigInt(i + 1), { claimant, state, unbondReadyAt, holdUntil: 0n }])),
+});
+
+test('protective entries: FEE_SINK, then claimants (settleable, unbonding, active), then hunters and BURN_ADDRESS', () => {
+  const meta = metaFor([[acct(1), 1n], [acct(2), 2n, 1_050_000n], [acct(3), 2n, 1_000_100n]], [{ hunter: acct(8), bondId: 2n }, { hunter: acct(9), bondId: 7n }]);
+  const got = protectiveEntries('shares', [bond(1, 10), bond(2, 20), bond(3, 30)], meta);
+  assert.deepEqual(got.map((e) => e.account), [SINK, acct(3), acct(2), acct(1), acct(8), DEAD]); // acct 9 commits to an unlisted bond
+  assert.match(got[1].why, /now or during maturity/);
+  assert.match(got[2].why, /from timestamp 1050000/);
+  assert.equal(got[4].moves, 20n);
+  assert.equal(got.at(-1).moves, 0n); // no tranche on any listed bond: nothing can go to BURN_ADDRESS
+});
+
+test('protective entries, ETH: BURN_ADDRESS first, then hunters on closed bonds, then the other listed hunters', () => {
+  const commit = (n, bondId, amount) => ({ type: 'commit', hunter: acct(n), commitHash: h32(n), amount: BigInt(amount), gas: GAS_MODEL.commit });
+  const meta = {
+    now: 100n,
+    commits: [1, 2, 3].map((n) => ({ hunter: acct(n), commitHash: h32(n), bondId: BigInt(n), committedAt: 1n })),
+    bonds: new Map([[1n, { closedAt: 0n }], [2n, { closedAt: 5n }]]),
+  };
+  const got = protectiveEntries('eth', [commit(1, 1, 50), commit(2, 2, 60)], meta);
+  assert.deepEqual(got.map((e) => e.account), [DEAD, acct(2), acct(1)]); // commit 3 is not listed
+  assert.equal(got[0].moves, 50n); // commit 2 is refunded to its hunter, it cannot be burned
+});
+
+test('protection respects the gas cap and 64 items, keeps existing credit values and names what was left out', () => {
+  const states = Array.from({ length: 8 }, (_, i) => [acct(i + 1), 1n]);
+  const witness = states.map((_, i) => bond(i + 1, 100));
+  const items = [...witness, { type: 'shareCredit', account: SINK, amount: 40n, gas: GAS_MODEL.shareCredit }];
+  const meta = metaFor(states);
+  for (const b of meta.bonds.values()) b.trancheBps = 500n;
+  const tight = protect('shares', witness, items, meta);
+  assert.ok(estimateGas(tight.witness) <= VERIFIER_GAS * 0.95);
+  assert.ok(tight.omitted.length > 0);
+  assert.equal(tight.added[0].account, SINK);
+  assert.equal(tight.witness.find((i) => i.account === SINK).amount, 40n); // the sink's real credit still counts
+  assert.equal(tight.added.length + tight.omitted.length, 10);
+
+  const credits = Array.from({ length: MAX_WITNESS_ITEMS }, (_, i) => item('shareCredit', i + 100, 1, GAS_MODEL.shareCredit));
+  const full = protect('shares', credits, credits, metaFor([]), Infinity);
+  assert.equal(full.witness.length, MAX_WITNESS_ITEMS);
+  assert.deepEqual(full.omitted, []); // nothing listed can move to FEE_SINK or BURN_ADDRESS, so nothing to warn about
+});
+
+test('a witness too large to protect says what is exposed and what that costs; expired commits are not live', async () => {
+  const world = {
+    ...shareWorld(), vaultBalance: 799n, logs: [log('ChallengeCommitted', acct(3), h32(3))], shareCredits: {},
+    bonds: Array.from({ length: 8 }, (_, i) => bondValue({ claimant: acct(50 + i), state: 1n, vault: VAULT, shares: 100n, trancheBps: 500n })),
+    commits: { [acct(3) + h32(3)]: { deposit: 1n, bondId: 1n } },
+  };
+  const r = await go(world, ['--vault', VAULT, '--json']);
+  assert.equal(r.code, 3, r.stderr);
+  const { protective, margin } = r.json.witness;
+  assert.equal(margin, '1');
+  assert.equal(protective.needed, 8);
+  assert.ok(protective.omitted.length > 0);
+  assert.equal(protective.omitted.at(-1).why.split(':')[0], 'BURN_ADDRESS');
+  const text = r.json.notes.join('\n');
+  assert.match(text, /NOT PROTECTED: \d+ receiver\(s\) did not fit.*by 1 vault shares.*that much or more.*forfeits its deposit/);
+  assert.ok(protective.omitted.some((o) => o.why.includes('live commit on bond 1'))); // committedAt 99, now 1000
+  const late = { ...world, commits: { [acct(3) + h32(3)]: { deposit: 1n, bondId: 1n, committedAt: 1n } } };
+  const real = fakeRpc(late);
+  const later = await go(late, ['--vault', VAULT, '--json'], {
+    fetch: async (url, init) => {
+      const body = JSON.parse(init.body);
+      const res = await real(url, init);
+      if (body.method !== 'eth_getBlockByNumber') return res;
+      const j = await res.json();
+      j.result.timestamp = q(200_000);
+      return new Response(JSON.stringify(j), { status: 200 });
+    },
+  });
+  assert.ok(!later.json.witness.protective.omitted.some((o) => o.why.includes('live commit')));
+});
+
+test('--local-rpc drops the lowest priority protective entries until the fork accepts the witness', async () => {
+  const world = short();
+  const node = fakeRpc(world);
+  let calls = 0;
+  const argv = ['--vault', VAULT, '--verifier', VERIFIER, '--local-rpc', 'http://127.0.0.1:8545', '--json'];
+  const r = await go(world, argv, {
+    fetch: async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.method === 'eth_call' && body.params[0].data.startsWith(selector(FN_IS_FALSIFIED)) && ++calls <= 2) {
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: enc(['bool'], [false]) }), { status: 200 });
+      }
+      return node(url, init);
+    },
+  });
+  assert.equal(r.code, 3, r.stderr);
+  assert.equal(r.json.witness.protective.added, 2); // 4 wanted: BURN_ADDRESS and the last claimant were dropped
+  assert.equal(r.json.witness.protective.omitted.at(-1).why.split(':')[0], 'BURN_ADDRESS');
+  assert.equal(r.json.witness.protective.omitted.length, 2);
+});
+
+test('protection: a bond that cannot settle before the last reveal takes no slot from one that can be attacked', () => {
+  const states = Array.from({ length: 8 }, (_, i) => [acct(i + 1), i < 4 ? 2n : 1n, i < 4 ? 9_000_000n : 0n]);
+  const witness = states.map((_, i) => bond(i + 1, 100));
+  const plan = protect('shares', witness, witness, metaFor(states));
+  const listed = new Set(plan.witness.map((i) => i.account));
+  for (let n = 1; n <= 4; n++) assert.ok(!listed.has(acct(n)) && !plan.omitted.some((e) => e.account === acct(n)), `unbonding ${n}`);
+  for (let n = 5; n <= 8; n++) assert.ok(listed.has(acct(n)), `active ${n}`);
+  // it can settle late in the reveal window: still exposed, and still ahead of the active claimants
+  const inside = protectiveEntries('shares', [bond(1, 10), bond(2, 10)], metaFor([[acct(1), 1n], [acct(2), 2n, 1_080_000n]]));
+  assert.deepEqual(inside.map((e) => e.account), [SINK, acct(2), acct(1), DEAD]);
+});
+
+test('protection, ETH: an expired commit on an open bond protects nobody but BURN_ADDRESS', () => {
+  const commit = (n, amount) => ({ type: 'commit', hunter: acct(n), commitHash: h32(n), amount: BigInt(amount), gas: GAS_MODEL.commit });
+  const meta = {
+    now: 1_000_000n, bonds: new Map([[1n, { closedAt: 0n }]]),
+    commits: [[5, 1n], [6, 999_000n]].map(([n, committedAt]) => ({ hunter: acct(n), commitHash: h32(n), bondId: 1n, committedAt })),
+  };
+  const got = protectiveEntries('eth', [commit(5, 50), commit(6, 40)], meta);
+  assert.deepEqual(got.map((e) => [e.account, e.moves]), [[DEAD, 90n], [acct(6), 40n]]);
+});
+
+test('protective amounts: one count per bond and account, tranche share for BURN_ADDRESS, fee cap for FEE_SINK', () => {
+  const meta = metaFor([[acct(8), 1n]], [1, 2, 3].map(() => ({ hunter: acct(8), bondId: 1n })));
+  meta.bonds.get(1n).trancheBps = 1500n;
+  const moves = Object.fromEntries(protectiveEntries('shares', [bond(1, 10_000)], meta).map((e) => [e.account, e.moves]));
+  assert.deepEqual(moves, { [SINK]: 547n, [acct(8)]: 10_000n, [DEAD]: 1500n });
+});
+
+/** An address without zero bytes, so calldata costs what a real one does. */
+const dense = (n) => '0x' + n.toString(16).padStart(2, '0').repeat(20);
+
+test('a filled witness with a tranche stays inside the reveal gas limit popper-cli prints', () => {
+  // Gas limits measured on anvil as needed by revealAndFalsify, 70 hunters, 61 items: the model must not be below them.
+  const items = [bond(1, 100), ...Array.from({ length: 60 }, (_, i) => ({ ...item('shareCredit', 0, 0, GAS_MODEL.shareCredit), account: dense(i + 1) }))];
+  assert.ok(revealGas('shares', items, false) >= 488_201 && revealGas('shares', items, true) >= 510_550);
+  const meta = metaFor([[acct(1), 1n]], Array.from({ length: 70 }, (_, i) => ({ hunter: dense(i + 1), bondId: 1n })));
+  meta.bonds.get(1n).trancheBps = 1500n;
+  const plan = protect('shares', [bond(1, 100)], [], meta);
+  assert.ok(revealGas('shares', plan.witness) <= GAS_REVEAL, String(revealGas('shares', plan.witness)));
+  assert.ok(plan.omitted.length > 0 && plan.witness.length > 30);
+});
+
+test('a value witness too dear for the printed reveal gas limit says which limit it needs', async () => {
+  const hunters = Array.from({ length: 37 }, (_, i) => dense(i + 1));
+  const world = {
+    bonds: [bondValue({ state: 1n })], minDeposit: 0n, ethBalance: 36n,
+    logs: hunters.map((h, i) => log('ChallengeCommitted', h, h32(i + 1))),
+    commits: Object.fromEntries(hunters.map((h, i) => [h + h32(i + 1), { deposit: 1n }])),
+  };
+  const r = await go(world, ['--eth', '--json']);
+  assert.equal(r.code, 3, r.stderr);
+  assert.ok(r.json.witness.revealGas > GAS_REVEAL);
+  assert.match(r.json.notes.join(' '), /REVEAL GAS LIMIT: .*--gas-limit 500000: raise it/);
 });

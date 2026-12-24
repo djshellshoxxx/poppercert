@@ -12,11 +12,12 @@ import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { createServer } from 'node:net';
 
-import { main, FN_IS_FALSIFIED } from './solvency-witness.mjs';
+import { main, FN_IS_FALSIFIED, encodeProof } from './solvency-witness.mjs';
 import { encodeCall, decodeOutputs, encode } from '../client/js/abi.js';
 import { keccak256Hex } from '../client/js/keccak.js';
 import { bytesToHex, hexToBytes } from '../client/js/bytes.js';
 import { PLACEHOLDER_RPC } from '../client/js/claimant.js';
+import { REGISTRY_ABI } from '../client/js/registry-abi.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const ENV = { ...process.env, PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}` };
@@ -25,6 +26,8 @@ const PK_CLAIMANT = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf
 const PK_HUNTER = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';
 const HUNTER = '0x70997970C51812dc3A010C7d01b50e0d17dc79C8';
 const DEPOSIT = 10n ** 15n; // MIN_COMMIT_DEPOSIT of the seeded registry
+const PK_THIRD = '0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a';
+const THIRD = '0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC';
 
 const freePort = () => new Promise((res, rej) => {
   const s = createServer();
@@ -194,4 +197,113 @@ test('solvency witness live: healthy, forced share and ETH shortfalls, and a rea
   const gone = await run(shares, 'gone.hex');
   assert.equal(gone.code, 1);
   assert.match(gone.stderr, /FALSIFIED/);
+});
+
+test('solvency witness live: protective entries survive skimYield and settle during maturity; a bare witness does not', async (t) => {
+  const port = await freePort();
+  const url = `http://127.0.0.1:${port}`;
+  const dir = mkdtempSync(join(tmpdir(), 'solvency-e2e-'));
+  const anvil = spawn('anvil', ['--port', String(port), '--silent'], { stdio: 'ignore', env: ENV });
+  t.after(() => {
+    anvil.kill();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  for (let i = 0; ; i++) {
+    try {
+      await rpc(url, 'eth_chainId');
+      break;
+    } catch (e) {
+      if (i > 200) throw e;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+  const sh = (cmd, args) => execFileSync(cmd, args, { cwd: ROOT, env: ENV, encoding: 'utf8', maxBuffer: 1 << 26 });
+  const cast = (args, key) => sh('cast', ['send', '--rpc-url', url, '--private-key', key, '--json', '--gas-limit', '3000000', ...args]);
+  const read = (to, signature, ...args) => sh('cast', ['call', to, signature, ...args, '--rpc-url', url]).trim();
+  const warp = async (seconds) => {
+    await rpc(url, 'evm_increaseTime', [seconds]);
+    await rpc(url, 'evm_mine');
+  };
+  execFileSync('forge', ['build'], { cwd: ROOT, env: { ...ENV, FOUNDRY_PROFILE: 'extensions' }, stdio: 'ignore' });
+  const seed = JSON.parse(sh('forge', ['script', 'script/SeedLocal.s.sol', '--rpc-url', url, '--broadcast']).split('SEED_JSON=')[1].split('\n')[0]);
+  const artifact = JSON.parse(readFileSync(join(ROOT, 'out-extensions/RegistrySolvencyFalsifier.sol/RegistrySolvencyFalsifier.json'), 'utf8'));
+  const verifier = JSON.parse(sh('cast', ['send', '--rpc-url', url, '--private-key', PK_CLAIMANT, '--json', '--create', artifact.bytecode.object])).contractAddress;
+  const claim = bytesToHex(encode([{ type: 'address' }, { type: 'address' }], [seed.registry, seed.vaultA]));
+  cast([seed.registry, 'createBond((address,address,bytes,bytes32,string,uint40,uint16,uint96,uint256,uint256))',
+    `(${seed.vaultA},${verifier},${claim},${keccak256Hex(new TextEncoder().encode('dogfood'))},ipfs://dogfood,1209600,0,${DEPOSIT},1000000000,0)`], PK_CLAIMANT);
+  const dogfood = String(BigInt(seed.bondCount) + 1n);
+
+  // Bond 1, the largest in vault A, is unbonding, past its 30 day timelock and has unskimmed yield: skimYield and settle are open to anyone.
+  cast([seed.registry, 'initiateUnbond(uint256)', '1'], PK_CLAIMANT);
+  cast([seed.vaultA, 'simulateYield(uint256)', '50000000000'], PK_CLAIMANT);
+  await warp(31 * 86_400);
+  const bondShares = async () => {
+    const data = encodeCall(REGISTRY_ABI.find((f) => f.name === 'getBond'), [1n]);
+    return decodeOutputs(REGISTRY_ABI.find((f) => f.name === 'getBond'), await rpc(url, 'eth_call', [{ to: seed.registry, data }, 'latest']))[0].shares;
+  };
+  const listed = await bondShares();
+  const slot = keccak256Hex(hexToBytes('0x' + seed.registry.slice(2).toLowerCase().padStart(64, '0') + '4'.padStart(64, '0')));
+  await rpc(url, 'anvil_setStorageAt', [seed.vaultA, slot, '0x' + (listed - 1n).toString(16).padStart(64, '0')]);
+  await rpc(url, 'evm_mine');
+
+  let stdout = '';
+  let stderr = '';
+  const path = join(dir, 'protected.hex');
+  const code = await main(['--rpc', url, '--registry', seed.registry, '--vault', seed.vaultA, '--from-block', '0', '--bond', dogfood,
+    '--out', path, '--local-rpc', url, '--json'], { stdout: (s) => (stdout += s), stderr: (s) => (stderr += s) });
+  assert.equal(code, 3, stderr);
+  const report = JSON.parse(stdout);
+  assert.equal(report.witness.simulated, true);
+  assert.equal(report.witness.protective.needed, 1, stdout);
+  assert.ok(report.witness.protective.added >= 3, stdout); // FEE_SINK, the claimant of bond 1, BURN_ADDRESS
+  assert.deepEqual(report.witness.protective.omitted, []);
+  const protectedProof = readFileSync(path, 'utf8').trim();
+  const bare = encodeProof('shares', [{ type: 'bond', id: 1n, amount: listed }]);
+
+  // Both hunters commit: the tool's witness with the printed popper-cli command, the bare one by hand.
+  const backup = join(dir, 'backup.json');
+  const command = report.commands.at(-1).command.replace(PLACEHOLDER_RPC, url).replace('<yourAddress>', HUNTER).replace('<new-backup.json>', backup);
+  const send = (out, key) => {
+    const lines = out.split('\n').filter((l) => l.startsWith('cast '));
+    assert.equal(lines.length, 1, out);
+    const script = join(dir, 'cmd.sh');
+    writeFileSync(script, lines[0].replace(PLACEHOLDER_RPC, url).replace('--account <keystore>', `--private-key ${key}`));
+    sh('bash', [script]);
+  };
+  const cli = spawnSync('bash', ['-c', command], { cwd: ROOT, env: ENV, encoding: 'utf8' });
+  assert.equal(cli.status, 0, cli.stderr);
+  send(cli.stdout, PK_HUNTER);
+  const salt = '0x' + '5a'.repeat(32);
+  const digest = keccak256Hex(hexToBytes(salt + bare.slice(2)));
+  const commitHash = read(seed.registry, 'commitHashOf(uint256,address,bytes32,bytes32)(bytes32)', dogfood, THIRD, digest, salt);
+  cast([seed.registry, 'commitChallenge(uint256,bytes32)', dogfood, commitHash, '--value', String(DEPOSIT)], PK_THIRD);
+
+  // During maturity an attacker moves the listed shares away, gas only.
+  const holds = async (proof) => {
+    const data = encodeCall(FN_IS_FALSIFIED, [claim, proof]);
+    return decodeOutputs(FN_IS_FALSIFIED, await rpc(url, 'eth_call', [{ to: verifier, data }, 'latest']))[0];
+  };
+  assert.equal(await holds(bare), true);
+  await warp(100);
+  cast([seed.registry, 'skimYield(uint256)', '1'], PK_THIRD);
+  assert.ok((await bondShares()) < listed - 1n, 'the skim took more than the margin');
+  assert.equal(await holds(bare), false, 'skimYield alone defeats the bare witness');
+  assert.equal(await holds(protectedProof), true);
+  cast([seed.registry, 'settle(uint256)', '1'], PK_THIRD);
+  assert.equal(await bondShares(), 0n);
+  assert.equal(await holds(protectedProof), true);
+  await warp(501);
+
+  const bareReveal = spawnSync('cast', ['call', seed.registry, 'revealAndFalsify(uint256,bytes,bytes32)', dogfood, bare, salt,
+    '--from', THIRD, '--gas-limit', '1000000', '--rpc-url', url], { env: ENV, encoding: 'utf8' });
+  assert.notEqual(bareReveal.status, 0);
+  assert.match(bareReveal.stderr, new RegExp(`NotFalsified|${keccak256Hex(new TextEncoder().encode('NotFalsified()')).slice(2, 10)}`));
+  const reveal = spawnSync('node', ['tools/popper-cli.mjs', 'hunter', 'reveal', '--backup', backup, '--rpc', url], { cwd: ROOT, env: ENV, encoding: 'utf8' });
+  assert.equal(reveal.status, 0, reveal.stderr);
+  send(reveal.stdout, PK_HUNTER);
+  let err = '';
+  const after = await main(['--rpc', url, '--registry', seed.registry, '--vault', seed.vaultA, '--from-block', '0', '--bond', dogfood],
+    { stdout: () => {}, stderr: (s) => (err += s) });
+  assert.equal(after, 1);
+  assert.match(err, /FALSIFIED/);
 });

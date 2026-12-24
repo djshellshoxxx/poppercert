@@ -7,6 +7,9 @@
 // witness, ABI-encodes the proof exactly as the verifier decodes it, writes it to a 0600 file and prints the hunter commit
 // command. It never signs and never sends. A clean result only covers the enumerated set at that block.
 //
+// Permissionless calls (skimYield, settle, revealAndFalsify, resolveCommit) and harvestYield move listed liabilities to other
+// credits, so the witness also lists those receivers, at zero credit if need be, while it fits (SOLV-2); what does not fit is named.
+//
 // The proof is never put in a request to --rpc / --rpc2 (design D23). The only node that ever sees it is --local-rpc, which
 // must be a loopback anvil or hardhat node (a fork of the pinned block).
 //
@@ -24,7 +27,7 @@ import { parseAddress, toChecksumAddress } from '../client/js/address.js';
 import { bytesToHex, hexToBytes, isHex, isHexN } from '../client/js/bytes.js';
 import { sanitizeLine, parseBondId } from '../client/js/format.js';
 import { describeFailure, hashCode } from '../client/js/registry.js';
-import { PLACEHOLDER_RPC } from '../client/js/claimant.js';
+import { PLACEHOLDER_RPC, GAS_REVEAL } from '../client/js/claimant.js';
 import { STATE, stateName } from '../client/js/metrics.js';
 import { hostKey } from '../client/js/sources.js';
 import { DisagreementError, DEFAULTS as WATCH_DEFAULTS, WATCHED_EVENTS, canonicalizeLogs, splitBlockRanges } from './watch-bonds.mjs';
@@ -35,7 +38,22 @@ export const MAX_WITNESS_ITEMS = 64;
 export const VERIFIER_GAS = 300_000;
 export const KIND_SHARE = 1n;
 export const KIND_ETH = 2n;
+const COMMIT_MATURITY = 600n;
+const REVEAL_WINDOW = 86_400n;
+/** A timelock that opens this soon after the pinned block counts as open: the reveal comes after the 10 minute maturity. */
+const SOON = COMMIT_MATURITY + 3_600n;
+/** Share of the gas cap the protective entries may fill: below it when nothing measures them, a little above when a fork does. */
+const FILL_ESTIMATED = 0.95;
+const FILL_SIMULATED = 1.05;
 const BURN_ADDRESS = '0x000000000000000000000000000000000000dead';
+/** Mirrored from PopperRegistry: the slash fee, and the most fee one skim can take (10% of a 90 day, 100%/year rate cap). */
+const SLASH_FEE_BPS = 300n;
+const MAX_SKIM_FEE_BPS = 247n;
+/**
+ * The gas limit a whole reveal needs, fitted on anvil (ACTIVE dogfood bond, fresh credit slots) to stay at or above what was
+ * measured: calldata + `before` + the larger of the registry's verifier-gas floor and (verifier gas + slash writes `after`).
+ */
+export const REVEAL_MODEL = Object.freeze({ before: 30_000, floor: Math.ceil((VERIFIER_GAS * 64) / 63) + 10_000, after: 122_000, tranche: 22_000 });
 const MAX_BONDS = 100_000n;
 const MAX_CANDIDATES = 100_000;
 const MAX_CHUNKS = 100_000n;
@@ -65,6 +83,8 @@ const FN_GET_COMMIT = {
   outputs: [{ name: '', type: 'tuple', components: [{ name: 'bondId', type: 'uint256' }, { name: 'deposit', type: 'uint96' }, { name: 'committedAt', type: 'uint40' }] }],
 };
 const FN_MIN_DEPOSIT = view('MIN_COMMIT_DEPOSIT', [], [['', 'uint256']]);
+/** Only ever encoded to price its calldata: the registry ABI of the read-only client does not carry it. */
+const FN_REVEAL = view('revealAndFalsify', [['bondId', 'uint256'], ['proof', 'bytes'], ['salt', 'bytes32']], []);
 const FN_BALANCE_OF = view('balanceOf', [['account', 'address']], [['', 'uint256']]);
 const FN_VALIDATE_CLAIM = view('validateClaim', [['claimParams', 'bytes']], [['ok', 'bool']]);
 export const FN_IS_FALSIFIED = view('isFalsified', [['claimParams', 'bytes'], ['proof', 'bytes']], [['', 'bool']]);
@@ -226,7 +246,7 @@ async function pinBlock(src, cfg) {
   if (block.number !== number) throw new RpcError('shape', 'the RPC answered with a different block than requested');
   if (block.hash === null) throw new RpcError('shape', 'the RPC omitted the block hash');
   if (cfg.fromBlock > number) throw new UsageError('--from-block is after the pinned block');
-  return { chainId, number, tag, hash: block.hash };
+  return { chainId, number, tag, hash: block.hash, timestamp: block.timestamp };
 }
 
 const isSplittable = (e) =>
@@ -303,8 +323,15 @@ export async function enumerate(src, cfg, pin) {
   };
   const items = [];
   const accounts = found.accounts;
+  const sink = String(feeSink).toLowerCase();
   accounts.add(BURN_ADDRESS);
-  accounts.add(String(feeSink).toLowerCase());
+  accounts.add(sink);
+  // Who can receive a listed liability: what protectiveEntries needs, read at the same block.
+  const meta = { feeSink: sink, now: pin.timestamp ?? 0n, bonds: new Map(), commits: [] };
+  const readCommits = async () => {
+    const got = await src.calls(found.commits.map((c) => ({ to: registry, fn: FN_GET_COMMIT, args: [c.hunter, c.commitHash] })), pin.tag);
+    return found.commits.map((c, i) => ({ ...c, ...got[i] }));
+  };
 
   if (cfg.mode === 'shares') {
     if (bondCount > MAX_BONDS) throw new Error(`bondCount ${bondCount} exceeds the enumeration limit ${MAX_BONDS}`);
@@ -316,30 +343,31 @@ export async function enumerate(src, cfg, pin) {
       if (String(b.vault).toLowerCase() !== cfg.vault) return;
       inVault++;
       accounts.add(String(b.claimant).toLowerCase());
+      meta.bonds.set(BigInt(i + 1), b);
       if (b.shares > 0n) items.push({ type: 'bond', id: BigInt(i + 1), amount: b.shares, gas: GAS_MODEL.bond + GAS_MODEL.claimByte * ((b.claimParams.length - 2) / 2) });
     });
     const list = [...accounts];
     const credits = await src.calls(list.map((a) => ({ to: registry, fn: FN_SHARE_CREDITS, args: [cfg.vault, a] })), pin.tag);
     credits.forEach((amount, i) => amount > 0n && items.push({ type: 'shareCredit', account: list[i], amount, gas: GAS_MODEL.shareCredit }));
+    meta.commits = (await readCommits()).filter((c) => c.committedAt > 0n && meta.now <= c.committedAt + COMMIT_MATURITY + REVEAL_WINDOW);
     Object.assign(coverage, { bondsInVault: inVault, shareCreditAccounts: list.length });
   } else {
     const list = [...accounts];
     const credits = await src.calls(list.map((a) => ({ to: registry, fn: FN_ETH_CREDITS, args: [a] })), pin.tag);
     credits.forEach((amount, i) => amount > 0n && items.push({ type: 'ethCredit', account: list[i], amount, gas: GAS_MODEL.ethCredit }));
-    const commits = await src.calls(found.commits.map((c) => ({ to: registry, fn: FN_GET_COMMIT, args: [c.hunter, c.commitHash] })), pin.tag);
-    let open = 0;
-    commits.forEach((c, i) => {
-      if (c.committedAt === 0n) return;
-      open++;
-      if (c.deposit > 0n) items.push({ type: 'commit', ...found.commits[i], amount: c.deposit, gas: GAS_MODEL.commit });
-    });
+    meta.commits = (await readCommits()).filter((c) => c.committedAt > 0n);
+    for (const c of meta.commits) if (c.deposit > 0n) items.push({ type: 'commit', hunter: c.hunter, commitHash: c.commitHash, amount: c.deposit, gas: GAS_MODEL.commit });
+    const ids = [...new Set(meta.commits.map((c) => c.bondId))].filter((id) => id > 0n && id <= bondCount);
+    const bonds = await src.calls(ids.map((id) => ({ to: registry, fn: FN_GET_BOND, args: [id] })), pin.tag);
+    ids.forEach((id, i) => meta.bonds.set(id, bonds[i]));
+    const open = meta.commits.length;
     Object.assign(coverage, { ethCreditAccounts: list.length, commitsSeen: found.commits.length, openCommits: open });
   }
 
   const balance = cfg.mode === 'shares'
     ? (await src.calls([{ to: cfg.vault, fn: FN_BALANCE_OF, args: [registry] }], pin.tag))[0]
     : await src.same('the registry ETH balance', async (c) => parseQuantity(await c.request('eth_getBalance', [registry, pin.tag]), 'balance'));
-  return { items, balance, code, coverage, minDeposit };
+  return { items, balance, code, coverage, minDeposit, meta };
 }
 
 /* ------------------------------------------------------------------ selection and encoding */
@@ -388,6 +416,109 @@ export function selectCandidates(items, threshold) {
   return out;
 }
 
+/**
+ * Holder entries that keep `witness` standing when calls move its listed items (SOLV-2), the cheapest attack first. Each is
+ * { account, why, moves }, where `moves` is an upper bound on what can go there out of the witness before the latest possible
+ * reveal (0: nothing listed can). Each listed item counts once per account, however many roles or commits the account has.
+ */
+export function protectiveEntries(mode, witness, meta) {
+  const found = new Map();
+  const add = (account, rank, why, key = null, amount = 0n) => {
+    let e = found.get(account);
+    if (!e) found.set(account, (e = { account, rank, why, per: new Map() }));
+    else if (rank < e.rank) Object.assign(e, { rank, why });
+    if (amount > (e.per.get(key) ?? 0n)) e.per.set(key, amount);
+  };
+  // The latest a hunter who commits to this witness can still reveal.
+  const horizon = meta.now + SOON + REVEAL_WINDOW;
+  if (mode === 'shares') {
+    const listed = witness.filter((i) => i.type === 'bond');
+    add(meta.feeSink, 0, 'FEE_SINK: anyone moves fee shares of a listed bond here with skimYield, gas only');
+    add(BURN_ADDRESS, 5, 'BURN_ADDRESS: receives the tranche when a listed bond is falsified');
+    for (const it of listed) {
+      const b = meta.bonds.get(it.id);
+      const tranche = BigInt(b?.trancheBps ?? 0n);
+      add(meta.feeSink, 0, '', it.id, (it.amount * (MAX_SKIM_FEE_BPS + SLASH_FEE_BPS) + 9_999n) / 10_000n);
+      add(BURN_ADDRESS, 5, '', it.id, (it.amount * tranche) / 10_000n);
+      if (!b) continue;
+      const claimant = String(b.claimant).toLowerCase();
+      const opens = b.unbondReadyAt > b.holdUntil ? b.unbondReadyAt : b.holdUntil;
+      if (b.state !== STATE.UNBONDING) add(claimant, 3, `claimant of bond ${it.id}: harvestYield moves its yield here (claimant only)`, it.id, it.amount);
+      else if (opens < meta.now + SOON) add(claimant, 1, `claimant of bond ${it.id}: anyone can settle it now or during maturity, gas only`, it.id, it.amount);
+      else if (opens < horizon) add(claimant, 2, `claimant of bond ${it.id}: anyone can settle it from timestamp ${opens}, gas only`, it.id, it.amount);
+      // else: it cannot settle before the last possible reveal, and harvestYield needs ACTIVE: nothing can reach the claimant.
+      for (const c of meta.commits) {
+        if (c.bondId === it.id) add(c.hunter, 4, `hunter with a live commit on bond ${it.id}: a valid reveal moves the bond here`, it.id, it.amount);
+      }
+    }
+  } else {
+    const listed = new Map(witness.filter((i) => i.type === 'commit').map((i) => [i.hunter + i.commitHash, i]));
+    const burnable = [];
+    for (const c of meta.commits) {
+      const key = c.hunter + c.commitHash;
+      const it = listed.get(key);
+      if (!it) continue;
+      const deadline = c.committedAt + COMMIT_MATURITY + REVEAL_WINDOW;
+      const closedAt = meta.bonds.get(c.bondId)?.closedAt ?? 0n;
+      if (closedAt > 0n && closedAt <= deadline) add(c.hunter, 1, 'hunter of a listed commit on a closed bond: resolveCommit refunds it now, gas only', key, it.amount);
+      else {
+        // Past its deadline on a bond that did not close in time, the deposit can only go to BURN_ADDRESS.
+        if (deadline >= meta.now) add(c.hunter, 2, 'hunter of a listed commit: a reveal or a closing bond moves the deposit to this credit', key, it.amount);
+        if (deadline < horizon) burnable.push([key, it.amount]);
+      }
+    }
+    add(BURN_ADDRESS, burnable.length ? 0 : 6, 'BURN_ADDRESS: anyone moves an expired listed deposit here with resolveCommit, gas only');
+    for (const [key, amount] of burnable) add(BURN_ADDRESS, 6, '', key, amount);
+  }
+  return [...found.values()]
+    .map(({ per, ...e }) => ({ ...e, moves: [...per.values()].reduce((a, x) => a + x, 0n) }))
+    .sort((a, b) => a.rank - b.rank || cmp(b.moves, a.moves) || cmp(a.account, b.account));
+}
+
+/** Estimated gas limit of the reveal that carries this witness. `tranche`: the dogfood bond burns one (one more fresh write). */
+export function revealGas(mode, items, tranche = true, verifierGas = estimateGas(items)) {
+  const data = encodeCall(FN_REVEAL, [1n, encodeProof(mode, items), '0x' + 'ff'.repeat(32)]);
+  const after = REVEAL_MODEL.after + (tranche ? REVEAL_MODEL.tranche : 0);
+  return intrinsicGas(data) + REVEAL_MODEL.before + Math.max(REVEAL_MODEL.floor, verifierGas + after);
+}
+
+/**
+ * Append the protective entries to a value witness while the 64-item cap, `gasLimit` (verifier) and the reveal gas limit
+ * popper-cli prints allow. Value items are never dropped, and existing credits keep their value.
+ */
+export function protect(mode, witness, items, meta, gasLimit = VERIFIER_GAS * FILL_ESTIMATED, tranche = true) {
+  const type = mode === 'shares' ? 'shareCredit' : 'ethCredit';
+  const out = [...witness];
+  const added = [];
+  const omitted = [];
+  for (const e of protectiveEntries(mode, witness, meta)) {
+    if (out.some((i) => i.type === type && i.account === e.account)) continue;
+    const item = items.find((i) => i.type === type && i.account === e.account) ?? { type, account: e.account, amount: 0n, gas: GAS_MODEL[type] };
+    if (out.length < MAX_WITNESS_ITEMS && estimateGas([...out, item]) <= gasLimit && revealGas(mode, [...out, item], tranche) <= GAS_REVEAL) {
+      out.push(item);
+      added.push(e);
+    } else if (e.moves > 0n) omitted.push(e);
+  }
+  return { witness: out, value: witness, added, omitted };
+}
+
+/** Protected candidates, best first: reveals at the printed gas limit, then the hardest most exposed gap, then the fewest gaps. */
+export function rankProtected(mode, candidates, items, meta, gasLimit, tranche = true) {
+  const worst = (p) => (p.omitted.length ? p.omitted[0].rank : 99);
+  const over = (p) => Number(revealGas(mode, p.witness, tranche) > GAS_REVEAL);
+  return candidates.map((w) => protect(mode, w, items, meta, gasLimit, tranche))
+    .sort((a, b) => over(a) - over(b) || worst(b) - worst(a) || a.omitted.length - b.omitted.length);
+}
+
+/** `plan` without its last protective entry: what a fork that rejects the witness (usually out of gas) drops first. */
+function shrink(plan) {
+  const last = plan.added[plan.added.length - 1];
+  return {
+    witness: plan.witness.slice(0, -1), value: plan.value, added: plan.added.slice(0, -1),
+    omitted: last.moves > 0n ? [last, ...plan.omitted].sort((a, b) => a.rank - b.rank) : plan.omitted,
+  };
+}
+
 /** Canonical `abi.encode(uint8 kind, uint256[] | CommitRef[], address[])` with strictly ascending keys. */
 export function encodeProof(mode, items) {
   if (items.length < 1 || items.length > MAX_WITNESS_ITEMS) throw new RangeError(`a witness has 1..${MAX_WITNESS_ITEMS} items`);
@@ -423,7 +554,7 @@ async function readDogfood(src, cfg, pin) {
   if (cfg.verifier !== null && cfg.verifier !== verifier) throw new Error('--verifier differs from the verifier of --bond');
   const [ok] = await src.calls([{ to: verifier, fn: FN_VALIDATE_CLAIM, args: [claim] }], pin.tag);
   if (!ok) throw new Error(`the verifier of --bond ${cfg.bondId} rejects its own claim parameters`);
-  return { verifier, claimParams: claim, depositWei: b.commitDepositWei };
+  return { verifier, claimParams: claim, depositWei: b.commitDepositWei, tranche: b.trancheBps > 0n };
 }
 
 /** The calldata gas the node charges before the callee runs, so that exactly VERIFIER_GAS reaches the verifier. */
@@ -456,6 +587,19 @@ async function simulate(local, cfg, target, proof, balanceOverride) {
     return isHex(out) && decodeOutputs(FN_IS_FALSIFIED, out)[0] === true;
   } catch (e) {
     if (e instanceof RpcError && (e.kind === 'revert' || /gas/i.test(e.message))) return false;
+    throw e;
+  }
+}
+
+/** What the verifier really burns on the fork (a real vault can cost more than the model), or null when it cannot say. */
+async function verifierCost(local, cfg, target, proof, balanceOverride) {
+  const data = encodeCall(FN_IS_FALSIFIED, [target.claimParams, proof]);
+  const params = [{ to: target.verifier, data }, 'latest'];
+  if (balanceOverride !== null) params.push({ [cfg.registry]: { balance: '0x' + balanceOverride.toString(16) } });
+  try {
+    return Number(parseQuantity(await local.request('eth_estimateGas', params), 'gas')) - intrinsicGas(data);
+  } catch (e) {
+    if (e instanceof RpcError) return null;
     throw e;
   }
 }
@@ -557,26 +701,40 @@ export async function run(cfg, io = {}) {
 
   let chosen = null;
   let simulated = false;
+  let measuredGas = 0;
+  const tranche = dogfood ? dogfood.tranche : true;
   const claimParams = dogfood ? dogfood.claimParams : '0x' + word(cfg.registry) + (cfg.vault ? word(cfg.vault) : '0'.repeat(64));
   if (cfg.localRpc) {
     try {
       const local = await openLocal(cfg, pin, ledger, mkClient);
       const target = { verifier, claimParams };
-      for (const w of candidates) {
-        if (await simulate(local, cfg, target, encodeProof(cfg.mode, w), floor > 0n ? ledger.balance + floor : null)) {
-          chosen = w;
-          simulated = true;
-          break;
+      const override = floor > 0n ? ledger.balance + floor : null;
+      for (let plan of rankProtected(cfg.mode, candidates, ledger.items, ledger.meta, VERIFIER_GAS * FILL_SIMULATED, tranche)) {
+        for (;;) {
+          const proof = encodeProof(cfg.mode, plan.witness);
+          if (await simulate(local, cfg, target, proof, override)) {
+            const cost = Math.max(estimateGas(plan.witness), (await verifierCost(local, cfg, target, proof, override)) ?? 0);
+            if (plan.added.length === 0 || revealGas(cfg.mode, plan.witness, tranche, cost) <= GAS_REVEAL) {
+              chosen = plan;
+              simulated = true;
+              measuredGas = cost;
+              break;
+            }
+          }
+          if (plan.added.length === 0) break;
+          plan = shrink(plan);
         }
+        if (chosen) break;
       }
       if (!chosen) notes.push(`simulation: no candidate witness returned true within ${VERIFIER_GAS} gas; no proof written`);
     } catch (e) {
       notes.push(`simulation not done, no proof written: --local-rpc: ${reason(e)}`);
     }
   } else {
-    chosen = candidates.find((w) => estimateGas(w) <= VERIFIER_GAS) ?? null;
+    const fit = candidates.filter((w) => estimateGas(w) <= VERIFIER_GAS);
+    chosen = rankProtected(cfg.mode, fit, ledger.items, ledger.meta, VERIFIER_GAS * FILL_ESTIMATED, tranche)[0] ?? null;
     if (!chosen) notes.push(`every candidate witness is estimated above ${VERIFIER_GAS} gas; no proof written (--local-rpc measures the real cost)`);
-    else if (estimateGas(chosen) > VERIFIER_GAS * 0.9) notes.push(`the gas estimate is within 10% of the ${VERIFIER_GAS} cap: simulate before committing`);
+    else if (estimateGas(chosen.witness) > VERIFIER_GAS * 0.9) notes.push(`the gas estimate is within 10% of the ${VERIFIER_GAS} cap: simulate before committing`);
   }
 
   if (!simulated) {
@@ -587,7 +745,8 @@ export async function run(cfg, io = {}) {
   }
   if (!chosen) return { report, code: 3 };
 
-  const proof = encodeProof(cfg.mode, chosen);
+  const { witness, value, added, omitted } = chosen;
+  const proof = encodeProof(cfg.mode, witness);
   const path = cfg.out ?? `solvency-proof-${cfg.mode}-${pin.number}.hex`;
   const write = io.writeNewFile ?? ((p, d) => {
     writeFileSync(p, d, { flag: 'wx', mode: 0o600 });
@@ -602,10 +761,28 @@ export async function run(cfg, io = {}) {
     return { report, code: 3 };
   }
   report.witness = {
-    items: chosen.length, sum: sum(chosen, (i) => i.amount), proofFile: path, proofBytes: (proof.length - 2) / 2,
-    estimatedGas: estimateGas(chosen), simulated,
+    items: witness.length, sum: sum(witness, (i) => i.amount), proofFile: path, proofBytes: (proof.length - 2) / 2,
+    estimatedGas: estimateGas(witness), simulated,
+    revealGas: revealGas(cfg.mode, witness, tranche, Math.max(estimateGas(witness), measuredGas)),
+    margin: sum(witness, (i) => i.amount) - ledger.balance - floor,
+    protective: {
+      needed: value.length, added: added.length,
+      omitted: omitted.map((e) => ({ account: toChecksumAddress(e.account), why: e.why, movesUpTo: e.moves })),
+    },
   };
-  notes.push('keep the proof file secret until the reveal; a change to any listed liability, or new liquidity, before the reveal can defeat it');
+  if (report.witness.revealGas > GAS_REVEAL) {
+    notes.push(`REVEAL GAS LIMIT: the reveal of this witness needs about ${Math.ceil(report.witness.revealGas / 10_000) * 10_000} gas, but popper-cli prints`
+      + ` --gas-limit ${GAS_REVEAL}: raise it in the printed reveal command, or the reveal runs out of gas`);
+  }
+  if (omitted.length > 0) {
+    notes.push(`NOT PROTECTED: ${omitted.length} receiver(s) did not fit (${MAX_WITNESS_ITEMS} items, ${VERIFIER_GAS} verifier gas, reveal gas limit`
+      + ` ${GAS_REVEAL}). The witness exceeds the balance${floor > 0n ? ' and your deposit' : ''} by ${report.witness.margin} ${unit}; if calls move that much or`
+      + ' more out of it before your reveal,'
+      + ' the reveal fails with NotFalsified and an unrevealed commit forfeits its deposit');
+    for (const e of report.witness.protective.omitted.slice(0, 8)) notes.push(`NOT PROTECTED ${e.account}, at most ${e.movesUpTo} can go there: ${e.why}`);
+    if (omitted.length > 8) notes.push(`NOT PROTECTED: ${omitted.length - 8} more (all listed with --json)`);
+  }
+  notes.push('keep the proof file secret until the reveal; new liquidity, a new liability or a commit made after this block can still defeat it');
   if (unknownVerifier) return { report, code: 3 };
   if (verifier === null) notes.push('the verifier of the dogfood bond was NOT checked: pass --bond before committing');
   report.commands.push({
@@ -631,7 +808,7 @@ export function formatReport(r) {
   ];
   if (r.witness) {
     const w = r.witness;
-    L.push(`witness      ${w.items} item(s), sum ${w.sum}, ${w.proofBytes} proof bytes, ~${w.estimatedGas} gas (estimate)`
+    L.push(`witness      ${w.items} item(s) (${w.protective.needed} prove the shortfall, ${w.protective.added} only protect it), sum ${w.sum}, ${w.proofBytes} proof bytes, ~${w.estimatedGas} gas (estimate)`
       + (w.simulated ? `, isFalsified true on the local fork under ${VERIFIER_GAS} gas` : ', NOT simulated'));
     L.push(`proof file   ${w.proofFile} (mode 0600)`);
   }

@@ -59,7 +59,7 @@ const coState = (over = {}) => ({
  * A node answering by (to, selector) from plain state objects. `hunt.predict` / `hunt.hashFor` default to the honest local
  * formulas; every request body is appended to `log` so tests can prove what was, and was not, sent.
  */
-function mockNode({ hunt = huntState(), co = coState(), registry = {}, gateResult = [true, 0n], bondOver = {}, commit = null, balance = 10n ** 30n, noCode = [], log = [], lie = {} } = {}) {
+function mockNode({ hunt = huntState(), co = coState(), registry = {}, gateResult = [true, 0n], bondOver = {}, commit = null, balance = 10n ** 30n, noCode = [], log = [], lie = {}, maxDeposit = null, falsified = null, live = null } = {}) {
   const tables = new Map();
   const put = (to, abi, name, impl) => {
     const fn = abi.find((i) => i.type === 'function' && i.name === name);
@@ -85,6 +85,10 @@ function mockNode({ hunt = huntState(), co = coState(), registry = {}, gateResul
   put(REG, REGISTRY_ABI, 'REVEAL_WINDOW', () => [86_400n]);
   for (const t of [TOKEN]) put(t, ERC20_ABI, 'balanceOf', () => [balance]);
   put(GATE, TRUST_GATE_ABI, 'evaluate', () => gateResult);
+  const fn = (name, inputs, outputs) => [{ type: 'function', name, inputs: inputs.map((type) => ({ type })), outputs: outputs.map((type) => ({ type })) }];
+  if (maxDeposit !== null) put(VAULT, fn('maxDeposit', ['address'], ['uint256']), 'maxDeposit', () => [maxDeposit]);
+  if (falsified !== null) put(VERIFIER, fn('isFalsified', ['bytes', 'bytes'], ['bool']), 'isFalsified', () => [falsified]);
+  if (live !== null) put(REG, REGISTRY_ABI, 'slashableAssets', () => [true, live]);
 
   const answer = (r) => {
     const ok = (result) => ({ jsonrpc: '2.0', id: r.id, result });
@@ -429,4 +433,104 @@ test('--json carries the limit statements and the claim preview; a missing bond 
   );
   assert.deepEqual(claim.body.preview, { vaultShares: '7', assets: '9' });
   assert.match(decodeFailMask(1n << 4n)[0].text, /does not exist/);
+});
+
+const warned = (r, re) => r.body.warnings.some((w) => re.test(w));
+const funded = (over = {}) => coState({ sponsorFirstLoss: 10n, premiumAssets: 100n, totalUnderwritten: 1n, ...over });
+const launchArgs = ['underwrite', 'launch', '--pool', CO, '--claim-params', '0x1234', '--from', SPONSOR];
+const depositArgs = ['underwrite', 'deposit', '--pool', CO, '--amount', '1', '--from', ME];
+
+test('underwrite: a total small against the premium is called out with the defence, at launch and on deposit', async () => {
+  for (const argv of [launchArgs, depositArgs]) {
+    const small = await json(argv, mockNode({ co: funded() }));
+    assert.equal(small.code, 0, small.err);
+    assert.ok(warned(small, /against a premium of 100.*dust deposit.*sponsor underwrites too.*MAX_UNDERWRITER_ASSETS/), small.out);
+    const enough = await json(argv, mockNode({ co: funded({ totalUnderwritten: 100n }) }));
+    assert.ok(!warned(enough, /dust deposit/), enough.out);
+  }
+  const zero = await json(launchArgs, mockNode({ co: funded({ totalUnderwritten: 0n }) }));
+  assert.ok(warned(zero, /only 0 base units/));
+});
+
+test('underwrite: rounding to zero shares is called out without --min-shares and on deposit', async () => {
+  const at = async (extra) => warned(await json([...launchArgs, ...extra], mockNode({ co: funded() })), /--min-shares is 0.*rounds to nothing/);
+  assert.ok(await at([]));
+  assert.ok(!(await at(['--min-shares', '1'])));
+  assert.ok(warned(await json(depositArgs, mockNode({ co: funded() })), /sponsor alone picks minShares.*less than one vault share pays out nothing/));
+});
+
+test('underwrite: a total above vault.maxDeposit is refused at launch and warned on deposit and fund', async () => {
+  const over = () => mockNode({ co: funded({ totalUnderwritten: 200n }), maxDeposit: 209n });
+  const refused = await json(launchArgs, over());
+  assert.equal(refused.body.error.code, 'NOT_LEGAL', refused.out);
+  assert.match(refused.body.error.message, /210 base units.*maxDeposit\(registry\) = 209/);
+  const forced = await json([...launchArgs, '--force'], over());
+  assert.equal(forced.code, 0, forced.err);
+  assert.ok(warned(forced, /maxDeposit.*--force/));
+  const exact = await json(launchArgs, mockNode({ co: funded({ totalUnderwritten: 200n }), maxDeposit: 210n }));
+  assert.equal(exact.code, 0, exact.err);
+  assert.ok(!warned(exact, /maxDeposit/));
+  for (const argv of [depositArgs, ['underwrite', 'fund', '--pool', CO, '--first-loss', '1', '--from', SPONSOR]]) {
+    const r = await json(argv, over());
+    assert.equal(r.code, 0, r.err);
+    assert.ok(warned(r, /launchBond would revert/), r.out);
+  }
+  const unreadable = await json(launchArgs, mockNode({ co: funded() }));
+  assert.equal(unreadable.code, 0, unreadable.err);
+  assert.ok(warned(unreadable, /maxDeposit\(registry\) could not be read/));
+});
+
+test('underwrite: an already false claim is reported only for proof-ignoring verifiers, and no other verifier is called', async () => {
+  const stateOnly = { stateOnlyCodehashes: [HASH] };
+  const go = async (argv, node, extra = stateOnly) => {
+    const r = await run([...argv, '--json'], node, extra);
+    return { ...r, body: JSON.parse(r.out) };
+  };
+  for (const argv of [launchArgs, [...depositArgs, '--claim-params', '0x1234']]) {
+    const bad = await go(argv, mockNode({ co: funded(), falsified: true }));
+    assert.equal(bad.code, 0, bad.err);
+    assert.ok(warned(bad, /ALREADY FALSE/), bad.out);
+    assert.ok(!warned(await go(argv, mockNode({ co: funded(), falsified: false })), /ALREADY FALSE/));
+    assert.ok(!warned(await go(argv, mockNode({ co: funded() })), /ALREADY FALSE/), 'a reverting verifier is not falsified');
+    const log = [];
+    assert.ok(!warned(await go(argv, mockNode({ co: funded(), falsified: true, log }), {}), /ALREADY FALSE/));
+    assert.ok(!log.join('').includes(selector({ name: 'isFalsified', inputs: [{ type: 'bytes' }, { type: 'bytes' }] })), 'not a state-only verifier: not called');
+  }
+  const hint = await go(depositArgs, mockNode({ co: funded(), falsified: true }));
+  assert.ok(warned(hint, /pass --claim-params/));
+  const wrong = await go([...depositArgs, '--claim-params', '0x99'], mockNode({ co: funded() }));
+  assert.match(wrong.body.error.message, /ClaimParamsMismatch/);
+  assert.equal((await run([...depositArgs, '--claim-params', '0x1'])).code, 2);
+});
+
+test('a far deadline is called out on pledge, deposit and fund, a near one is not', async () => {
+  const far = NOW + 91n * 86_400n;
+  const cases = [
+    [['hunt', 'pledge', '--pool', POOL, '--amount', '1', '--from', ME], (d) => ({ hunt: huntState({ DEADLINE: d }) })],
+    [depositArgs, (d) => ({ co: coState({ FUNDING_DEADLINE: d }) })],
+    [['underwrite', 'fund', '--pool', CO, '--premium', '1', '--from', SPONSOR], (d) => ({ co: coState({ FUNDING_DEADLINE: d }) })],
+  ];
+  for (const [argv, state] of cases) {
+    assert.ok(warned(await json(argv, mockNode(state(far))), /no early exit/), argv.join(' '));
+    assert.ok(!warned(await json(argv, mockNode(state(NOW + 89n * 86_400n))), /no early exit/), argv.join(' '));
+  }
+});
+
+test('hunt pools state the self-slash break-even beside the insider warning, with numbers from the bond', async () => {
+  const pledge = ['hunt', 'pledge', '--pool', POOL, '--amount', '801', '--from', ME];
+  const node = () => mockNode({ hunt: huntState({ totalPledged: 1000n }), bondOver: { trancheBps: 1500n }, live: 10_000n });
+  const r = await json(pledge, node());
+  assert.equal(r.code, 0, r.err);
+  assert.ok(warned(r, /3% plus the burned tranche/));
+  assert.ok(warned(r, /3\.00% \+ 15\.00% tranche\) of 10000 \(live bond value\) = 1800 .*side bounty is 1801: ABOVE/), r.out);
+  const under = await json([...pledge.slice(0, 5), '800', '--from', ME], node());
+  assert.ok(warned(under, /side bounty is 1800: not above it/), under.out);
+  const fallback = await json(pledge, mockNode());
+  assert.ok(warned(fallback, /nominal principal, live value unreadable\) = 3 /), fallback.out);
+  const other = await json(pledge, mockNode({ bondOver: { asset: VAULT } }));
+  assert.ok(warned(other, /another token .*market value/), other.out);
+  const status = await json(['hunt', 'status', '--pool', POOL], node());
+  assert.match(status.body.limits.join('\n'), /insider-provable[\s\S]*self-slash costs 3%[\s\S]*= 1800 /);
+  const offline = await json(['hunt', 'pledge', '--pool', POOL, '--amount', '5', '--token', TOKEN]);
+  assert.ok(warned(offline, /3% plus the burned tranche/) && !warned(offline, /break-even now/));
 });

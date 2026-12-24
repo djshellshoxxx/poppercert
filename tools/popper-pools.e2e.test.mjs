@@ -16,8 +16,8 @@ import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { createServer as createNetServer } from 'node:net';
 
 import { keccak256Hex } from '../client/js/keccak.js';
-import { utf8ToBytes } from '../client/js/bytes.js';
-import { decodeOutputs } from '../client/js/abi.js';
+import { utf8ToBytes, bytesToHex } from '../client/js/bytes.js';
+import { decodeOutputs, encode } from '../client/js/abi.js';
 import { REGISTRY_ABI } from '../client/js/registry-abi.js';
 import { PLACEHOLDER_RPC } from '../client/js/claimant.js';
 import { FAIL_BITS } from './popper-pools.mjs';
@@ -52,6 +52,20 @@ async function rpc(url, method, params = []) {
   const j = await r.json();
   if (j.error) throw new Error(`${method}: ${JSON.stringify(j.error)}`);
   return j.result;
+}
+
+/** Runtime code: delegatecall everything to `impl`, but answer maxDeposit with `cap` and revert a larger deposit. */
+function cappedVaultCode(impl, cap) {
+  const word = cap.toString(16).padStart(64, '0');
+  const sel = (signature) => keccak256Hex(utf8ToBytes(signature)).slice(2, 10);
+  const build = (fwd, okAt, max) =>
+    `5f3560e01c80 63${sel('maxDeposit(address)')}14 60${max}57 63${sel('deposit(uint256,address)')}14 1560${fwd}57 7f${word} 600435 11 1560${fwd}57 5f5ffd`
+    + ` 5b365f5f37 5f5f365f73${impl.slice(2)}5af4 3d5f5f3e 60${okAt}57 3d5ffd 5b3d5ff3 5b7f${word}5f5260205ff3`;
+  const bytes = (hex) => hex.replaceAll(' ', '').length / 2;
+  const plain = build('00', '00', '00').replaceAll(' ', '');
+  const at = (needle) => bytes(plain.slice(0, plain.indexOf(needle))).toString(16).padStart(2, '0');
+  const code = build(at('5b365f5f37'), at('5b3d5ff3'), at('5b7f'));
+  return '0x' + code.replaceAll(' ', '');
 }
 
 test('popper-pools live E2E: printed hunt, underwrite and gate commands work, and every refusal is a real revert', async (t) => {
@@ -103,9 +117,9 @@ test('popper-pools live E2E: printed hunt, underwrite and gate commands work, an
     const huntPool = async (bondId, lifetime) => deploy('HuntPool', 'f(address,uint256,address,uint40)', [REG, String(bondId), USD, String((await now()) + lifetime)]);
     const claimParams = keccak256Hex(utf8ToBytes('underwritten proof'));
     const specHash = keccak256Hex(utf8ToBytes('underwritten spec'));
-    const coPool = async (deadlineIn) =>
+    const coPool = async (deadlineIn, { vault = VAULT, verifier = seed.honestVerifier, params = claimParams } = {}) =>
       deploy('CoUnderwritingPool', 'f((address,address,address,address,bytes32,bytes32,uint256,uint256,uint256,uint40,uint40,uint16,uint40,uint96))', [
-        `(${REG},${VAULT},${SPONSOR},${seed.honestVerifier},${keccak256Hex(Buffer.from(claimParams.slice(2), 'hex'))},${specHash},${1_000n * ONE},${10_000n * ONE},${100n * ONE},${(await now()) + deadlineIn},${30 * DAY},500,${14 * DAY},${DEPOSIT})`,
+        `(${REG},${vault},${SPONSOR},${verifier},${keccak256Hex(Buffer.from(params.slice(2), 'hex'))},${specHash},${1_000n * ONE},${10_000n * ONE},${100n * ONE},${(await now()) + deadlineIn},${30 * DAY},500,${14 * DAY},${DEPOSIT})`,
       ]);
 
     const hunt1 = await huntPool(3, 30 * DAY); // bond 3: proof "the black swan"
@@ -330,6 +344,35 @@ test('popper-pools live E2E: printed hunt, underwrite and gate commands work, an
       assert.equal(usd(UW), uw - 5_000n * ONE + 100n * ONE, 'the premium goes to the underwriter');
       assert.equal(usd(SPONSOR), sp - 1_100n * ONE);
       refused(['underwrite', 'claim', '--pool', uw1, '--to', UW, '--from', UW], PK_UW, /already claimed/);
+    });
+    /* ------------------------------------------------------------ underwrite: launch hazards */
+
+    await t.test('a vault that cannot take the pooled collateral: deposit warns, launch is refused and really reverts', async () => {
+      // A vault with its own storage that runs the seeded vault's code, but reports and enforces maxDeposit = 5,000.
+      const capped = cast('to-check-sum-address', '0x' + 'ca'.repeat(20));
+      await rpc(url, 'anvil_setCode', [capped, cappedVaultCode(VAULT, 5_000n * ONE)]);
+      const pool = await coPool(7 * DAY, { vault: capped });
+      run(['underwrite', 'fund', '--pool', pool, '--first-loss', String(1_000n * ONE), '--premium', String(100n * ONE), '--from', SPONSOR], PK_SPONSOR);
+      const deposit = ok(['underwrite', 'deposit', '--pool', pool, '--amount', String(5_000n * ONE), '--from', UW]);
+      assert.ok(deposit.warnings.some((w) => /launchBond would revert/.test(w)), deposit.warnings.join('; '));
+      for (const { r } of runPrinted(deposit, PK_UW)) assert.equal(r.status, 0, r.stderr);
+      refused(['underwrite', 'launch', '--pool', pool, '--claim-params', claimParams, '--from', SPONSOR], PK_SPONSOR, /exceed vault\.maxDeposit\(registry\) = 5000000000/);
+    });
+
+    await t.test('a claim that is already false is reported from state, before a deposit and at launch', async () => {
+      const invariant = (bound) =>
+        bytesToHex(encode([{ type: 'address' }, { type: 'bytes32' }, { type: 'bytes' }, { type: 'uint8' }, { type: 'uint256' }],
+          [VAULT, cast('keccak', cast('code', VAULT, '--rpc-url', url)), cast('sig', 'totalAssets()'), 3n, bound])); // totalAssets() >= bound
+      for (const [bound, isFalse] of [[10n ** 30n, true], [0n, false]]) {
+        const params = invariant(bound);
+        const pool = await coPool(7 * DAY, { verifier: seed.invariantVerifier, params });
+        fundBoth(pool);
+        const bodies = [
+          ok(['underwrite', 'deposit', '--pool', pool, '--amount', '1', '--claim-params', params, '--from', UW]),
+          ok(['underwrite', 'launch', '--pool', pool, '--claim-params', params, '--from', SPONSOR]),
+        ];
+        for (const body of bodies) assert.equal(body.warnings.some((w) => w.includes('ALREADY FALSE')), isFalse, body.warnings.join('; '));
+      }
     });
   } finally {
     anvil.kill('SIGTERM');
