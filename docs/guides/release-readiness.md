@@ -79,9 +79,11 @@ The first treats any argument other than `--check` as "write the file", the seco
 | `client-e2e` | Chrome against a local anvil, `client/e2e/e2e.mjs` | skipped for prose-only pull requests |
 | `audit-freeze-invariants` | 5,000 runs by 200 calls per invariant property | manual `audit-freeze` dispatch only |
 
-The workflow's comments name `contracts`, `static-analysis` and `client` as required checks. A change to the Base Sepolia
-runbook counts as code. A push to main that touches only other prose starts no run at all, and a skipped job shows as
-passed, so look at what really ran.
+The workflow's comments name `contracts`, `static-analysis` and `client` as required checks. Some prose counts as code,
+because a test that only the `contracts` job runs reads it: the Base Sepolia runbook, everything under `docs/reference/`
+and `docs/schemas/`, and the READMEs of `sdk/`, `examples/`, `tools/` and `tools/py/`. A push to main that touches only
+other prose starts no run at all, and a skipped job shows as passed, so look at what really ran. The rebuild from a clean
+copy runs with the tool tests on main, nightly and manual runs, not on pull requests.
 
 - [ ] Every job but the manual one ran, and is green, on the exact commit to be released. Shown by: the run of
       [ci.yml](../../.github/workflows/ci.yml) on that commit, started by hand if the push started none. State: not
