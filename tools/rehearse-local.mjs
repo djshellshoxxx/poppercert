@@ -60,7 +60,9 @@ export function parseArgs(argv) {
       const v = argv[++i];
       if (v === undefined || v === '' || v.startsWith('--')) throw new UsageError(`missing value for ${a}`);
       out[a.slice(2)] = v;
-    } else throw new UsageError(`unknown argument: ${sanitizeLine(String(a).split('=')[0], 40)}`);
+    } else if (!String(a).startsWith('--')) throw new UsageError('unexpected argument (secrets are never accepted on the command line)');
+    // only what looks like a flag name is echoed: anything else may be a pasted secret
+    else throw new UsageError('unknown argument' + (/^--[a-z][a-z0-9-]{0,30}$/.test(a) ? `: ${a}` : ''));
   }
   if (out.host !== '127.0.0.1' && out.host !== 'localhost') {
     throw new UsageError('--host must be a loopback host (127.0.0.1 or localhost): this tool never talks to any other network');

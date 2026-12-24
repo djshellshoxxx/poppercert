@@ -21,8 +21,11 @@ These contracts are unaudited.
 - [`script/DeployTestVault.s.sol`](../script/DeployTestVault.s.sol) deploys a worthless token and vault for testnet
   rehearsals (chain IDs 31337 and 84532 only).
 - [`tools/popper-pools.mjs`](../tools/popper-pools.mjs) reads pool and gate state and prints `cast` commands for
-  `HuntPool`, `CoUnderwritingPool` and `PopperTrustGate`. It never signs or sends, and it does not verify the pool or
-  gate bytecode.
+  `HuntPool`, `CoUnderwritingPool` and `PopperTrustGate`. It never signs or sends. It does not verify the pool or gate
+  bytecode: a look-alike contract can answer every read and keep what you send, a revealed proof included, so take the address
+  from a source you trust.
+  `hunt commit --rpc` checks the proof locally before a deposit is paid, and `hunt reveal` needs `--rpc` (the commit must be
+  revealable and its window must not be ending) or an explicit `--offline`, and a backup that is a regular file.
 - [`tools/solvency-witness.mjs`](../tools/solvency-witness.mjs) builds the witness for `RegistrySolvencyFalsifier`
   (exit 3 means a shortfall was found). A clean result covers only the accounts it enumerated, at one block.
 

@@ -26,6 +26,18 @@ test('only loopback hosts are accepted and no RPC URL can be passed', () => {
   }
 });
 
+test('an unknown argument is never echoed: it may be a pasted secret', () => {
+  const secret = 'ab'.repeat(32);
+  for (const argv of [[secret], ['0x' + secret], ['--0x' + secret], ['--' + secret], ['--rpc=https://node.example/' + secret], ['-' + secret], ['a\nb']]) {
+    assert.throws(() => parseArgs(argv), (e) => e instanceof UsageError && !e.message.includes('abab') && !/node\.example|\n/.test(e.message), argv[0]);
+  }
+  assert.throws(() => parseArgs(['--rpc', 'https://node.example']), /unknown argument: --rpc$/, 'the name of a flag is not a secret');
+  const r = spawnSync(process.execPath, [TOOL, secret], { encoding: 'utf8', timeout: 10_000 });
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /unexpected argument/);
+  assert.ok(!(r.stdout + r.stderr).includes('abab'));
+});
+
 test('CLI exits 2 on a non-loopback host before starting anything', () => {
   const r = spawnSync(process.execPath, [TOOL, '--host', 'sepolia.base.org'], { encoding: 'utf8', timeout: 10_000 });
   assert.equal(r.status, 2);

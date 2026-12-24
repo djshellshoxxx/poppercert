@@ -6,9 +6,11 @@
 // eth_getBlockByNumber, eth_getCode, eth_call, nothing else) to refuse what the contract would revert, and PRINTS `cast` commands
 // for a person to review and run with their own keystore. It never holds a key, never signs, never sends. Printed commands use the
 // placeholder RPC https://rpc.example.org and `--account <keystore>`; the RPC URL you pass is never echoed. The only file it writes
-// is the hunt commit backup (--out, mode 0600, never overwritten). A proof, salt or proof digest never goes into an RPC call, and the
-// printed reveal reads them from the backup file with jq. The one verifier call it makes is isFalsified with an EMPTY proof, and only
-// for a verifier known to ignore the proof. The tool does not verify a pool's bytecode: use addresses you trust.
+// is the hunt commit backup (--out, mode 0600, never overwritten). A proof, salt or proof digest never goes into an RPC call: the proof
+// is checked locally (client/js/proof-check.js) against the bond claim, and the printed reveal reads it from the backup file with jq.
+// The one verifier call it makes is isFalsified with an EMPTY proof, and only for a verifier known to ignore the proof.
+// A reveal follows the rule every tool shares (tools/lib/reveal-rule.mjs): --rpc and a REVEALABLE commit, or an explicit --offline.
+// The tool does not verify a pool's or gate's bytecode, and says so: use addresses you trust.
 //
 // Exit codes: 0 = ok, 1 = runtime / RPC / not-legal / policy-failed error, 2 = CLI usage or input error. Licence: MIT.
 
@@ -16,19 +18,27 @@ import { readFileSync, writeFileSync, chmodSync, statSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { UsageError, CliError } from './popper-cli.mjs';
+import { UsageError, CliError, enforce, isRereadable } from './popper-cli.mjs';
+import { judgeReveal, revealModeProblem, revealRiskHelp, REVEAL_NOT_CHECKED } from './lib/reveal-rule.mjs';
+import { holdbackWarning } from './lib/cli-builders.mjs';
 import { RpcClient, RpcError, validateRpcUrl } from '../client/js/rpc.js';
 import { hashCode, describeFailure } from '../client/js/registry.js';
 import { hostKey } from '../client/js/sources.js';
 import { encode, encodeCall, decodeOutputs, describeRevert, signature, AbiError } from '../client/js/abi.js';
-import { keccak256 } from '../client/js/keccak.js';
+import { keccak256, keccak256Hex } from '../client/js/keccak.js';
 import { parseAddress, toChecksumAddress, ZERO_ADDRESS } from '../client/js/address.js';
 import { isHex, isHexN, hexToBytes, bytesToHex, concatBytes, utf8ToBytes } from '../client/js/bytes.js';
 import { parseChainId } from '../client/js/config.js';
 import { parseBondId, sanitizeLine, formatTimestamp, formatDuration } from '../client/js/format.js';
-import { proofDigestOf, commitHashLocal, buildCommitBackup, classifyCommitStatus, crossCheckVector, COMMIT_BACKUP_WARNING } from '../client/js/commit.js';
-import { PLACEHOLDER_RPC, GAS_CREATE_OR_VAULT, GAS_UNBOND, GAS_WITHDRAW_SHARES, GAS_WITHDRAW_ETH } from '../client/js/claimant.js';
-import { STATE, stateName } from '../client/js/metrics.js';
+import { proofDigestOf, commitHashLocal, buildCommitBackup, crossCheckVector, COMMIT_BACKUP_WARNING, REVEAL_RISK } from '../client/js/commit.js';
+import { checkProofLocally, rawProofMistakes } from '../client/js/proof-check.js';
+import { BURN_ADDRESS } from '../client/js/actions.js';
+import {
+  PLACEHOLDER_RPC, GAS_CREATE_OR_VAULT, GAS_UNBOND, GAS_WITHDRAW_SHARES, GAS_WITHDRAW_ETH, MAX_AMOUNT, MAX_CLAIM_PARAMS, MAX_SHELL_PROOF_BYTES,
+  MAX_UINT96, sendFlags, shellQuote,
+} from '../client/js/claimant.js';
+import { EMPTY_TIERS, parseTiers, claimKindForCodehash } from '../client/js/tiers.js';
+import { STATE, stateName, DEFAULT_SLASH_FEE_BPS } from '../client/js/metrics.js';
 import { PHASE1_BY_CODEHASH } from '../client/js/phase1.js';
 import { REGISTRY_ABI, REGISTRY_ERRORS } from '../client/js/registry-abi.js';
 import { HUNT_POOL_ABI, CO_POOL_ABI, TRUST_GATE_ABI, ERC20_ABI, EXTENSION_ERRORS, HUNT_COMMIT_ESCROW_CREATION_CODE } from '../client/js/extensions-abi.js';
@@ -38,18 +48,16 @@ export { UsageError, CliError };
 /* ------------------------------------------------------------------ constants */
 
 const MAX_UINT256 = (1n << 256n) - 1n;
-const MAX_UINT128 = (1n << 128n) - 1n;
 const MAX_PROOF_BYTES = 1 << 20;
-// The printed reveal passes the proof as one argument (Linux: 131072 characters each, so about 65,500 bytes of proof).
-const MAX_REVEAL_PROOF_BYTES = 65_000;
-const MAX_CLAIM_PARAMS = 2048; // PopperRegistry.MAX_CLAIM_PARAMS: createBond reverts ClaimParamsTooLarge above it
+/** Longest printed error or warning: room for a command with a claim and a file path in it. */
+const MAX_MESSAGE = 1000;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 const MAX_JSON_BYTES = 4 << 20;
 const MAX_POLICY_BYTES = 1 << 16;
 const UINT_RE = /^(?:0|[1-9][0-9]{0,77})$/;
 export const HUNT_BACKUP_SCHEMA = 'popper-hunt-backup/v1';
+const DEFAULT_TIERS_URL = new URL('../client/tiers.json', import.meta.url);
 
-const SLASH_FEE_BPS = 300n; // PopperRegistry.SLASH_FEE_BPS
 /** A pledge or funding deadline further away than this is called out: pledgers and the sponsor have no early exit. */
 const FAR_DEADLINE = 90n * 86_400n;
 /** Verifiers that ignore the proof, so that one eth_call with an empty proof answers from state alone (by pinned codehash). */
@@ -125,12 +133,16 @@ const BREAK_EVEN =
   'limit: a self-slash costs 3% plus the burned tranche of the bond value (core T1): on an insider-provable claim, pledges worth more than that make it profitable, so do not pledge above it';
 const DRAWDOWN =
   'limit: seniority is counted in vault SHARES, not value. A vault loss (lower assets per share) is borne pro rata by underwriters and sponsor alike; first loss does not protect against it';
+const UNVERIFIED_POOL =
+  'the bytecode of this pool was NOT verified: a look-alike contract can answer every read of this tool correctly and still keep whatever you send or approve to it, or the proof of a reveal without falsifying the bond. Take the address only from a source you trust';
+const UNVERIFIED_GATE =
+  'the bytecode at --gate and --registry was NOT verified: a look-alike contract can report a pass for any bond. Take both addresses only from a source you trust';
 const UNCHALLENGED = 'a bond that is still open is only "not falsified so far"; it says nothing about whether the claim is true';
 
 /* ------------------------------------------------------------------ flags */
 
 const NET = ['rpc', 'rpc2', 'chain'];
-const BOOL_FLAGS = new Set(['json', 'help', 'force']);
+const BOOL_FLAGS = new Set(['json', 'help', 'force', 'offline']);
 const POLICY_KEYS = Object.freeze({
   'required-vault': ['requiredVault', 'address'],
   'verifier-codehash': ['expectedVerifierCodehash', 'bytes32'],
@@ -167,7 +179,8 @@ export const DEFAULT_POLICY = Object.freeze({
 });
 
 const spec = (value, required = []) => ({ value: [...NET, ...value], required });
-const SPECS = {
+/** One entry per command: the value flags it accepts (--help names every one) and those it cannot do without. */
+export const SPECS = {
   'hunt status': spec(['pool', 'from', 'nonce'], ['pool', 'rpc']),
   'hunt pledge': spec(['pool', 'amount', 'token', 'from'], ['pool', 'amount']),
   'hunt commit': spec(['pool', 'from', 'proof-file', 'proof-format', 'nonce', 'out', 'registry', 'bond', 'deposit-wei'], ['pool', 'from', 'proof-file', 'out']),
@@ -200,47 +213,62 @@ export const USAGE = [
   'Popper extension pools CLI - zero-dep, non-custodial, read-only. Prints `cast` commands; never signs or sends.',
   '',
   'Usage: node tools/popper-pools.mjs <hunt|underwrite|gate> <action> [options]',
-  '  hunt status --pool <p> --rpc <url> [--from <a>] [--nonce 0x..]',
-  '  hunt pledge --pool <p> --amount <n> [--token <a>] [--from <a>]',
-  '  hunt commit --pool <p> --from <a> --proof-file <path|-> --out <backup.json> [--proof-format raw|hex] [--nonce 0x..]',
-  '              (offline also: --registry --bond --deposit-wei --chain)',
-  '  hunt reveal --backup <backup.json>          hunt resolve --backup <f> | --pool <p> --from <a> --nonce 0x..',
-  '  hunt claim-bounty --pool <p> --to <a>       hunt claim-shares --pool <p> --to <a> --amount <n|all>',
-  '  hunt withdraw-eth --pool <p> --nonce 0x.. --to <a> --amount <n|all> [--from <a>]',
-  '  hunt refund --pool <p> --to <a>',
-  '  underwrite status --pool <p> --rpc <url> [--from <a>]',
-  '  underwrite fund --pool <p> [--first-loss <n>] [--premium <n>]     (sponsor)',
-  '  underwrite deposit --pool <p> --amount <n> [--claim-params 0x..]   (checks a state-only claim before you deposit)',
-  '  underwrite withdraw --pool <p> --amount <n|all> --to <a> [--from <a>]   (underwriter, only before the launch)',
-  '  underwrite launch --pool <p> --claim-params 0x.. --min-underwritten <n> [--verifier <a>] [--spec-hash 0x..] [--uri s] [--min-shares n]',
-  '              (sponsor; --min-underwritten: revert if less is underwritten when the launch is mined, 0 accepts any amount)',
-  '  underwrite unbond | finalize --pool <p>',
-  '  underwrite claim | refund --pool <p> --to <a> [--from <a>] [--role underwriter|sponsor]',
-  '  gate check --gate <a> --registry <a> --bond <id> [--policy <file.json> | policy flags]',
-  `  gate check policy flags: ${Object.keys(POLICY_KEYS).map((k) => '--' + k).join(' ')}`,
-  '  gate decode --mask <n>',
+  '  hunt status          --pool <a> --rpc <url> [--from <a>] [--nonce 0x..]',
+  '  hunt pledge          --pool <a> --amount <n> [--from <a>] [--token <a>]   (--token, the bounty token, is needed without --rpc)',
+  '  hunt commit          --pool <a> --from <a> --proof-file <path|-> --out <new backup.json> [--proof-format raw|hex] [--nonce 0x..]',
+  '                       [--registry <a>] [--bond <id>] [--deposit-wei <n>]   (these three and --chain are needed without --rpc)',
+  '                       With --rpc the proof is first checked LOCALLY against the bond claim; one that cannot falsify is refused.',
+  '  hunt reveal          --backup <backup.json> [--pool <a>]',
+  '                       Needs --rpc (checks the commit is revealable) or an explicit --offline (nothing is checked): a reveal publishes',
+  '                       the proof. The printed command reads the proof and the salt from the backup with jq; neither is printed. So',
+  '                       --backup must be a regular file, not a pipe or /dev/stdin.',
+  ...revealRiskHelp('                       '),
+  '  hunt resolve         --backup <backup.json> | --pool <a> --from <committer> --nonce 0x..',
+  '  hunt claim-bounty    --pool <a> --to <a> [--from <a>]',
+  '  hunt claim-shares    --pool <a> --to <a> --amount <n|all> [--from <a>]',
+  '  hunt withdraw-eth    --pool <a> --nonce 0x.. --to <a> --amount <n|all> [--from <a>]',
+  '  hunt refund          --pool <a> --to <a> [--from <a>]',
+  '  underwrite status    --pool <a> --rpc <url> [--from <a>]',
+  '  underwrite fund      --pool <a> [--first-loss <n>] [--premium <n>] [--from <a>] [--asset <a>]     (sponsor)',
+  '  underwrite deposit   --pool <a> --amount <n> [--claim-params 0x..] [--from <a>] [--asset <a>]',
+  '                       --claim-params: checks a state-only claim before you deposit. --asset, the pool asset, is needed without --rpc.',
+  '  underwrite withdraw  --pool <a> --amount <n|all> --to <a> [--from <a>]     (underwriter, only before the launch)',
+  '  underwrite launch    --pool <a> --claim-params 0x.. --min-underwritten <n> [--min-shares <n>] [--uri <s>] [--from <a>]     (sponsor)',
+  '                       [--verifier <a>] [--spec-hash 0x..]   (both are needed without --rpc)',
+  '                       --min-underwritten: revert if less is underwritten when the launch is mined, 0 accepts any amount.',
+  '  underwrite unbond    --pool <a> [--from <a>]',
+  '  underwrite finalize  --pool <a>',
+  '  underwrite claim     --pool <a> --to <a> [--from <a>] [--role underwriter|sponsor]',
+  '  underwrite refund    --pool <a> --to <a> [--from <a>] [--role underwriter|sponsor]',
+  '  gate check           --gate <a> --registry <a> --bond <id> [--policy <file.json> | policy flags]',
+  `                       policy flags: ${Object.keys(POLICY_KEYS).slice(0, 7).map((k) => '--' + k).join(' ')}`,
+  `                       ${Object.keys(POLICY_KEYS).slice(7).map((k) => '--' + k).join(' ')}`,
+  '  gate decode          --mask <n>',
   '',
   'Common: --rpc <url> (read-only checks; refuses what the contract would revert), --rpc2 <url> (cross-check, different host),',
-  '        --chain <id>, --force (print anyway), --json, --help. Amounts are integers in token base units.',
-  '        --from is the address that will SIGN the printed command.',
+  '        --chain <id>, --offline (hunt reveal only), --force (print anyway), --json, --help. Amounts are integers in token base units;',
+  '        "all" needs --rpc and --from (claim-shares: only --rpc). --from is the address that will SIGN the printed command.',
   '',
-  `Every printed command uses ${PLACEHOLDER_RPC} and --account <keystore>. The printed reveal needs jq.`,
+  'Addresses: this tool does NOT verify the bytecode at --pool or --gate. A look-alike contract can answer every read and keep what you',
+  '        send, a revealed proof included, or pass any bond. Take these addresses only from a source you trust, such as your own deployment.',
+  '        --to is refused when the contract would revert or the payout would be lost: the pool, its registry, vault, token and commit',
+  '        escrow, and the burn address (without --rpc only the pool and the burn address are known).',
+  '',
+  `Every printed command uses ${PLACEHOLDER_RPC} and --account <keystore>; the RPC URL you pass is never printed.`,
+  'Sends carry --chain <id> whenever the chain id is known (--rpc, --chain or --backup). The printed reveal needs jq.',
   'Exit codes: 0 = ok, 1 = runtime/RPC/not-legal/policy-failed error, 2 = CLI usage or input error.',
 ].join('\n');
 
-const redact = (token) => {
-  const s = String(token);
-  const eq = s.indexOf('=');
-  return sanitizeLine(eq === -1 ? s : s.slice(0, eq), 60);
-};
+/** Only what looks like the name of a flag is echoed: anything else may be a pasted secret. */
+const unknownFlag = (token) => 'unknown argument' + (/^--[a-z][a-z0-9-]{0,30}$/.test(token) ? `: ${token}` : '');
 
 export function parseArgs(argv) {
-  const out = { group: null, action: null, flags: {}, json: false, help: false, force: false };
+  const out = { group: null, action: null, flags: {}, json: false, help: false, force: false, offline: false };
   let i = 0;
   if (argv.length > 0 && !String(argv[0]).startsWith('-')) {
     out.group = String(argv[0]);
     i = 1;
-    if (!Object.prototype.hasOwnProperty.call(GROUPS, out.group)) throw new UsageError(`unknown command: ${redact(out.group)}`);
+    if (!Object.prototype.hasOwnProperty.call(GROUPS, out.group)) throw new UsageError(`unknown command, expected one of: ${Object.keys(GROUPS).join(', ')}`);
     if (argv.length > 1 && !String(argv[1]).startsWith('-')) {
       out.action = String(argv[1]);
       i = 2;
@@ -249,7 +277,7 @@ export function parseArgs(argv) {
   const seen = new Set();
   for (; i < argv.length; i++) {
     const token = String(argv[i]) === '-h' ? '--help' : String(argv[i]);
-    if (!token.startsWith('--')) throw new UsageError(`unexpected argument: ${redact(token)}`);
+    if (!token.startsWith('--')) throw new UsageError('unexpected argument (secrets are never accepted on the command line)');
     const key = token.slice(2);
     if (BOOL_FLAGS.has(key)) {
       if (seen.has(key)) throw new UsageError(`duplicate flag: --${key}`);
@@ -257,7 +285,7 @@ export function parseArgs(argv) {
       out[key] = true;
       continue;
     }
-    if (!ALL_VALUE_FLAGS.has(key)) throw new UsageError(`unknown argument: ${redact(token)}`);
+    if (!ALL_VALUE_FLAGS.has(key)) throw new UsageError(unknownFlag(token));
     if (seen.has(key)) throw new UsageError(`duplicate flag: --${key}`);
     if (i + 1 >= argv.length) throw new UsageError(`missing value for --${key}`);
     const v = String(argv[++i]).trim();
@@ -332,6 +360,7 @@ function makeEnv(io) {
       }),
     random: io.randomBytes || ((n) => new Uint8Array(randomBytes(n))),
     stateOnly: io.stateOnlyCodehashes || STATE_ONLY,
+    now: io.now || Date.now,
   };
 }
 
@@ -355,18 +384,20 @@ function readJson(env, path, max, label) {
   }
 }
 
-export function shellQuote(s) {
-  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : "'" + String(s).replace(/'/g, "'\\''") + "'";
-}
-
 /* ------------------------------------------------------------------ RPC session (read-only) */
 
 const ALL_ERRORS = [...EXTENSION_ERRORS, ...REGISTRY_ERRORS];
 const fnOf = (abi, name) => abi.find((i) => i.type === 'function' && i.name === name);
 
-async function openSession(cfg, env) {
-  const clients = [cfg.rpc, cfg.rpc2].filter(Boolean).map((u) => env.mkClient(u));
-  const ids = await Promise.all(clients.map((c) => c.chainId()));
+async function openSession(cfg, env, warnings) {
+  let clients = [cfg.rpc, cfg.rpc2].filter(Boolean).map((u) => env.mkClient(u));
+  const answers = await Promise.allSettled(clients.map((c) => c.chainId()));
+  if (answers[0].status === 'rejected') throw answers[0].reason;
+  if (answers[1]?.status === 'rejected') {
+    enforce(cfg, warnings, [{ code: 'NOT_CROSS_CHECKED', message: `the second endpoint did not answer (${describeFailure(answers[1].reason)}), so nothing was cross-checked: retry, or drop --rpc2 to rely on one endpoint` }]);
+    clients = clients.slice(0, 1);
+  }
+  const ids = answers.slice(0, clients.length).map((a) => a.value);
   if (ids.some((x) => x !== ids[0])) throw new CliError('the two RPC endpoints report different chains', 'DISAGREEMENT');
   if (cfg.chain !== null && ids[0] !== cfg.chain) throw new CliError(`the RPC reports chain id ${ids[0]} but --chain is ${cfg.chain}`, 'CHAIN_MISMATCH');
   const heads = await Promise.all(clients.map((c) => c.latestBlock()));
@@ -436,15 +467,13 @@ function gate(cfg, warnings, ok, message) {
   throw new CliError(`${message} (use --force to print the command anyway)`, 'NOT_LEGAL');
 }
 
-const SEND = ` --rpc-url ${PLACEHOLDER_RPC} --account <keystore>`;
-
-/** A `cast send` line; the signature comes from the generated ABI so it can not drift from the contract. */
-function send(to, abi, name, args, gasLimit, value = null) {
+/** A `cast send` line for the chain of `res` (pinned when known); the signature comes from the generated ABI so it can not drift from the contract. */
+function send(res, to, abi, name, args, gasLimit, value = null) {
   const sig = signature(fnOf(abi, name));
-  return `cast send ${to} "${sig}"${args.map((a) => ' ' + a).join('')}${value === null ? '' : ' --value ' + value} --gas-limit ${gasLimit}${SEND}`;
+  return `cast send ${to} "${sig}"${args.map((a) => ' ' + a).join('')}${value === null ? '' : ' --value ' + value} --gas-limit ${gasLimit}${sendFlags(res.chainId)}`;
 }
 
-const approveLine = (token, spender, amount) => send(token, ERC20_ABI, 'approve', [spender, amount], GAS.APPROVE);
+const approveLine = (res, token, spender, amount) => send(res, token, ERC20_ABI, 'approve', [spender, amount], GAS.APPROVE);
 
 function makeResult(command, cfg, ctx) {
   return { command, chainId: ctx ? ctx.chainId : cfg.chain, check: ctx ? ctx.check : null, warnings: [...cfg.warnings], lines: [], commands: [] };
@@ -466,7 +495,7 @@ async function maybeSession(cfg, env, res, what) {
     res.warnings.push(`offline: ${what} was not checked on chain (pass --rpc to check it)`);
     return null;
   }
-  const ctx = await openSession(cfg, env);
+  const ctx = await openSession(cfg, env, res.warnings);
   res.chainId = ctx.chainId;
   res.check = ctx.check;
   return ctx;
@@ -514,13 +543,34 @@ async function tryCall(ctx, to, abi, name, args) {
   }
 }
 
+/**
+ * Where a payout goes. The contracts refuse the zero address, themselves and sometimes the commit escrow; they pay every other address, also
+ * a contract that can never pay out again. Without `ctx` only the pool and the burn address are known.
+ * @param {{eth?: boolean, reverts?: Array<[string, string]>, stuck?: Array<[string, string]>}} known [address, what it is]: `reverts` makes
+ *        the call revert, `stuck` keeps what it gets (ETH: it refuses it or keeps it)
+ */
+async function checkRecipient(cfg, ctx, res, { eth = false, reverts = [], stuck = [] } = {}) {
+  const { to } = cfg;
+  const is = ([address]) => same(address, to);
+  const bad = [[cfg.pool, 'the pool itself (InvalidRecipient)'], ...reverts].find(is);
+  gate(cfg, res.warnings, !bad, `--to must not be ${bad?.[1]}`);
+  const lost = bad ? null : [[BURN_ADDRESS, 'the burn address'], ...stuck].find(is);
+  if (lost) {
+    enforce(cfg, res.warnings, [{ code: 'LOSES_FUNDS', message: `--to ${to} is ${lost[1]}: ${eth ? 'ETH' : 'tokens'} sent there can never be moved again, so the payout would be ${eth && lost[0] !== BURN_ADDRESS ? 'refused or ' : ''}lost` }]);
+  }
+  if (!ctx || bad || lost) return;
+  const { size } = await ctx.code(to);
+  if (size === 0 || size === 23) return; // a plain account, or one with an EIP-7702 delegation: its key can still sign
+  res.warnings.push(`--to is a contract: ${eth ? 'the withdrawal reverts (EthTransferFailed) unless it accepts a plain ETH transfer' : 'make sure it can send ERC-20 tokens onward, or the payout is stuck in it'}`);
+}
+
 const bps = (n) => `${n / 100n}.${String(n % 100n).padStart(2, '0')}%`;
 
 /** The self-slash break-even of this bond in numbers (POOL-5). `pledged` is the side bounty including what is about to be pledged. */
 async function breakEven(ctx, info, b, pledged) {
   const live = await tryCall(ctx, info.registry, REGISTRY_ABI, 'slashableAssets', [info.BOND_ID]);
   const value = live && live[0] ? live[1] : b.principalAssets;
-  const cost = (value * (SLASH_FEE_BPS + b.trancheBps)) / 10_000n;
+  const cost = (value * (DEFAULT_SLASH_FEE_BPS + b.trancheBps)) / 10_000n;
   const asset = toChecksumAddress(b.asset);
   const head = `break-even now: (3.00% + ${bps(b.trancheBps)} tranche) of ${value} (${live && live[0] ? 'live bond value' : 'nominal principal, live value unreadable'}) = ${cost} base units of ${asset}`;
   if (asset !== info.token) return `${head}; the bounty is another token (${info.token}), so compare ${pledged} base units of it at market value`;
@@ -605,7 +655,7 @@ function loadBackup(env, path) {
   if (escrow !== hunter.checksum || proofDigest !== o.proofDigest.toLowerCase() || commitHash !== o.commitHash.toLowerCase()) {
     throw bad('the stored escrow, digest or commit hash does not match its own fields: the file is corrupted or edited');
   }
-  return { chainId, pool: pool.checksum, registry: registry.checksum, bondId, committer: committer.checksum, escrow, nonce, commitHash, proofBytes: proof.length };
+  return { chainId, pool: pool.checksum, registry: registry.checksum, bondId, committer: committer.checksum, escrow, nonce, commitHash, proof };
 }
 
 /* ------------------------------------------------------------------ hunt actions */
@@ -648,11 +698,15 @@ async function huntStatus(cfg, env) {
     const escrow = await ctx.one(cfg.pool, HUNT_POOL_ABI, 'escrowOf', [cfg.from, cfg.nonce]);
     if (escrow === ZERO_ADDRESS) L.push('  your commit  none under this --nonce');
     else {
-      const c = await classify(ctx, cfg.pool, info, cfg.from, cfg.nonce, b, intact);
+      const { commitHash } = await ctx.one(cfg.pool, HUNT_POOL_ABI, 'getPoolCommit', [cfg.from, cfg.nonce]);
+      const c = await judgeCommit(ctx, env, info, escrow, commitHash, b, intact);
       status.commit = { escrow: toChecksumAddress(escrow), status: c.status, ethCredit: await ctx.one(cfg.pool, HUNT_POOL_ABI, 'ethCreditOf', [cfg.from, cfg.nonce]) };
       L.push(`  your commit  ${c.status}: ${c.summary} (escrow ${status.commit.escrow}, ETH credit ${status.commit.ethCredit} wei)`);
+      // What `hunt reveal` would say beyond the summary: a window that ends now, or an old block.
+      res.warnings.push(...c.problems.filter((p) => p.code !== 'NOT_LEGAL').map((p) => p.message), ...c.warnings);
     }
   }
+  limit(res, UNVERIFIED_POOL);
   limit(res, 'pledges are locked until canRefund(); any commit posted before the deadline can push that up to about 24 h past it');
   limit(res, INSIDER_HUNT);
   limit(res, BREAK_EVEN);
@@ -663,15 +717,69 @@ async function huntStatus(cfg, env) {
   return res;
 }
 
-/** Registry view of a pool commit, using the commit hash the pool already stores (public once mined). */
-async function classify(ctx, pool, info, committer, nonce, bond, intact) {
-  const pc = await ctx.one(pool, HUNT_POOL_ABI, 'getPoolCommit', [committer, nonce]);
-  const escrow = await ctx.one(pool, HUNT_POOL_ABI, 'escrowOf', [committer, nonce]);
-  const raw = await ctx.one(info.registry, REGISTRY_ABI, 'getCommit', [escrow, pc.commitHash]);
-  const maturity = await ctx.one(info.registry, REGISTRY_ABI, 'COMMIT_MATURITY');
-  const window_ = await ctx.one(info.registry, REGISTRY_ABI, 'REVEAL_WINDOW');
-  return classifyCommitStatus({ commit: raw.bondId === info.BOND_ID ? raw : null, bond, commitMaturity: maturity, revealWindow: window_, verifierChanged: !intact, nowSeconds: ctx.now });
+/**
+ * Judge one pool commit by the rule every tool shares. The registry records it under its escrow (the hunter there), never under the person
+ * who sent it. Only public data is sent: the escrow and the commit hash. openSession and `same` already refused an endpoint that was silent
+ * or disagreed, so every endpoint left has answered every read.
+ */
+async function judgeCommit(ctx, env, info, escrow, commitHash, bond, intact) {
+  const [commit, commitMaturity, revealWindow] = await Promise.all([
+    ctx.one(info.registry, REGISTRY_ABI, 'getCommit', [escrow, commitHash]),
+    ctx.one(info.registry, REGISTRY_ABI, 'COMMIT_MATURITY'),
+    ctx.one(info.registry, REGISTRY_ABI, 'REVEAL_WINDOW'),
+  ]);
+  const wallClock = BigInt(Math.floor(env.now() / 1000));
+  const judged = judgeReveal({
+    commit, bondId: info.BOND_ID, bond, verifier: intact ? 'ok' : 'changed', commitMaturity, revealWindow,
+    block: { number: ctx.block, timestamp: ctx.now }, wallClock,
+    endpoints: { asked: ctx.check.sources, answered: ctx.check.sources }, resolveWith: '`hunt resolve`',
+  });
+  if (judged.status === 'REVEALABLE' && (wallClock > ctx.now ? wallClock : ctx.now) > info.DEADLINE) {
+    // The shared rule says that a missed window can be followed by a new commit. This pool takes none after its DEADLINE.
+    const last = `the pool deadline ${formatTimestamp(info.DEADLINE)} has passed, so this pool takes no new commit (DeadlinePassed): if this window is missed,`
+      + ' you can only commit on the registry itself (tools/popper-cli.mjs hunter commit), without the side bounty';
+    const over = judged.problems.find((p) => p.code === 'WINDOW_OVER');
+    if (over) over.message += `. But ${last}`;
+    else judged.warnings.push(last);
+  }
+  return judged;
 }
+
+/* ------------------------------------------------------------------ the local proof check */
+
+/** Will this proof falsify the claim of this bond? Pure: no part of the proof goes into an RPC call. An unreadable tiers.json only narrows it. */
+function checkProof(env, bond, proof) {
+  let tiers = EMPTY_TIERS;
+  try {
+    tiers = parseTiers(JSON.parse(Buffer.from(env.readFile(fileURLToPath(DEFAULT_TIERS_URL), MAX_JSON_BYTES)).toString('utf8')));
+  } catch (_) {
+    /* the Phase-1 verifiers are hardcoded in the client */
+  }
+  return checkProofLocally({ kind: claimKindForCodehash(tiers, bond.verifierCodehash), claimParams: bond.claimParams, proof });
+}
+
+const badProof = (why) => ({ code: 'BAD_PROOF', message: `the proof fails the local check, its reveal would revert and publish it (${why})` });
+
+function showProofCheck(res, check) {
+  res.proofCheck = check;
+  res.lines.push(`local proof check: ${check.status.toUpperCase()}: ${check.reason}`);
+}
+
+/** Refuse a proof that cannot falsify, and a canary backup file in place of the secret in it. `bond` is null offline: nothing to check against. */
+function assertProof(cfg, env, res, bond, proof) {
+  const check = bond && checkProof(env, bond, proof);
+  const mistakes = cfg.proofFormat === 'raw' ? rawProofMistakes(proof, { proofFile: shellQuote(cfg.proofFile), claimParams: bond?.claimParams }) : [];
+  const hints = mistakes.map((m) => `${m.problem}: ${m.fix}${bond && m.fixedProof && checkProof(env, bond, m.fixedProof).status === 'ok' ? ' (the corrected bytes pass)' : ''}`);
+  if (check?.status === 'bad') {
+    enforce(cfg, res.warnings, [badProof([check.reason, ...hints].join('; '))]);
+  } else if (check?.status !== 'ok' && !(bond && keccak256Hex(proof) === bond.claimParams.toLowerCase())) {
+    // Not judged. (An unknown verifier may be bonded to the hash of these very bytes: then they are meant.)
+    mistakes.forEach((m, i) => (m.code === 'CANARY_BACKUP' ? enforce(cfg, res.warnings, [{ code: 'BAD_PROOF', message: hints[i] }]) : res.warnings.push(hints[i])));
+  }
+  if (check) showProofCheck(res, check);
+}
+
+/* ------------------------------------------------------------------ hunt actions that send */
 
 async function huntPledge(cfg, env) {
   const res = makeResult('hunt pledge', cfg, null);
@@ -685,32 +793,34 @@ async function huntPledge(cfg, env) {
     const b = await assertCanEnter(cfg, ctx, res, info, 'the pledge');
     farDeadline(ctx, res, info.DEADLINE, 'pool deadline', 'there is no upper bound and no early exit, the money stays locked until then');
     if (openBond(b)) numbers = await breakEven(ctx, info, b, info.totalPledged + cfg.amount);
-    gate(cfg, res.warnings, info.totalPledged + cfg.amount <= MAX_UINT128, 'the pool total would exceed MAX_AMOUNT (AmountTooLarge)');
+    gate(cfg, res.warnings, info.totalPledged + cfg.amount <= MAX_AMOUNT, 'the pool total would exceed MAX_AMOUNT (AmountTooLarge)');
     await assertBalance(cfg, ctx, res, token, cfg.from, cfg.amount);
   } else if (token === null) {
     throw new UsageError('--token <address> is required without --rpc (the token to approve)');
   }
-  res.warnings.push(INSIDER_HUNT, BREAK_EVEN, ...(numbers ? [numbers] : []), 'a pledge is locked until canRefund() is true; if someone wins, the whole pledge goes to the winner');
-  add(res, 'Pledge to the side bounty (approve, then pledge)', `${approveLine(token, cfg.pool, cfg.amount)}\n${send(cfg.pool, HUNT_POOL_ABI, 'pledge', [cfg.amount], GAS.PLEDGE)}`);
+  res.warnings.push(UNVERIFIED_POOL, INSIDER_HUNT, BREAK_EVEN, ...(numbers ? [numbers] : []), 'a pledge is locked until canRefund() is true; if someone wins, the whole pledge goes to the winner');
+  add(res, 'Pledge to the side bounty (approve, then pledge)', `${approveLine(res, token, cfg.pool, cfg.amount)}\n${send(res, cfg.pool, HUNT_POOL_ABI, 'pledge', [cfg.amount], GAS.PLEDGE)}`);
   return res;
 }
 
 async function huntCommit(cfg, env) {
   const res = makeResult('hunt commit', cfg, null);
-  const ctx = await maybeSession(cfg, env, res, 'the pool, the bond, the deposit and the escrow address');
+  const ctx = await maybeSession(cfg, env, res, 'the pool, the bond, the deposit, the escrow address and whether the proof can falsify the claim');
   let { registry, bondId, depositWei: deposit } = cfg;
   let chainId = cfg.chain;
-  let info = null;
+  let bond = null;
   if (ctx) {
     chainId = ctx.chainId;
-    info = await huntInfo(ctx, cfg.pool);
+    const info = await huntInfo(ctx, cfg.pool);
     if (registry !== null && registry !== info.registry) throw new CliError(`--registry differs from the pool REGISTRY (${info.registry})`, 'POOL_MISMATCH');
     if (bondId !== null && bondId !== info.BOND_ID) throw new CliError(`--bond differs from the pool BOND_ID (${info.BOND_ID})`, 'POOL_MISMATCH');
     registry = info.registry;
     bondId = info.BOND_ID;
-    const b = await assertCanEnter(cfg, ctx, res, info, 'the commit');
-    if (deposit !== null && deposit !== b.commitDepositWei) gate(cfg, res.warnings, false, `--deposit-wei ${deposit} differs from the bond commitDepositWei ${b.commitDepositWei} (WrongDeposit)`);
-    deposit = b.commitDepositWei;
+    bond = await assertCanEnter(cfg, ctx, res, info, 'the commit');
+    if (deposit !== null && deposit !== bond.commitDepositWei) gate(cfg, res.warnings, false, `--deposit-wei ${deposit} differs from the bond commitDepositWei ${bond.commitDepositWei} (WrongDeposit)`);
+    deposit = bond.commitDepositWei;
+    const holdback = holdbackWarning(bond, ctx.now);
+    if (holdback) res.warnings.push(holdback);
   } else {
     for (const [n, v] of [['registry', registry], ['bond', bondId], ['deposit-wei', deposit], ['chain', chainId]]) {
       if (v === null) throw new UsageError(`hunt commit needs --${n} without --rpc`);
@@ -734,11 +844,12 @@ async function huntCommit(cfg, env) {
   } else {
     proof = new Uint8Array(readCapped(env, cfg.proofFile, MAX_PROOF_BYTES, '--proof-file'));
   }
-  if (proof.length > MAX_REVEAL_PROOF_BYTES) {
-    const why = `the proof is ${proof.length} bytes: the printed reveal passes it as one command line argument, which fails above about ${MAX_REVEAL_PROOF_BYTES} bytes`;
+  if (proof.length > MAX_SHELL_PROOF_BYTES) {
+    const why = `the proof is ${proof.length} bytes: the printed reveal passes it as one command line argument, which fails above ${MAX_SHELL_PROOF_BYTES} bytes`;
     if (!cfg.force) throw new CliError(`${why}, so the deposit would pay for a reveal this tool cannot run (use --force if you will reveal by other means)`, 'PROOF');
     res.warnings.push(`${why} (printed anyway because of --force)`);
   }
+  assertProof(cfg, env, res, bond, proof);
   const salt = bytesToHex(env.random(32));
   const proofDigest = proofDigestOf(proof, salt);
   const commitHash = commitHashLocal({ chainId, registry, bondId, hunter: escrow, proofDigest, salt });
@@ -766,7 +877,7 @@ async function huntCommit(cfg, env) {
     throw new CliError(`cannot write --out (${sanitizeLine(e && e.code ? String(e.code) : 'error', 20)})`, 'FILE');
   }
   if (proof.length === 0) res.warnings.push('the proof is empty: only a state-only verifier can accept it, and then ANY mature commit can race the first valid reveal');
-  res.warnings.push('the tool cannot check that the proof falsifies the claim: that would disclose it');
+  res.warnings.push(UNVERIFIED_POOL);
   res.commitHash = commitHash;
   res.commitNonce = nonce;
   res.escrow = escrow;
@@ -774,43 +885,67 @@ async function huntCommit(cfg, env) {
   res.lines.push(
     `commitHash ${commitHash}  (bond #${bondId}, escrow ${escrow}, chain ${chainId})`,
     `backup written to ${shellQuote(cfg.out)} (mode 0600; ${COMMIT_BACKUP_WARNING})`,
-    `next: wait 600 s after the commit is mined, then within 24 h run: node tools/popper-pools.mjs hunt reveal --backup ${shellQuote(cfg.out)}`,
+    `next: wait 600 s after the commit is mined, then within 24 h run: node tools/popper-pools.mjs hunt reveal --backup ${shellQuote(cfg.out)} --rpc <url>`,
+    'next: send the reveal it prints only when it reports the commit REVEALABLE: a reveal that reverts still publishes the proof',
   );
-  add(res, 'Step 1 of 2 - post the blinded commitment through the pool', send(cfg.pool, HUNT_POOL_ABI, 'commitChallenge', [nonce, commitHash], GAS.COMMIT, deposit),
+  add(res, 'Step 1 of 2 - post the blinded commitment through the pool', send(res, cfg.pool, HUNT_POOL_ABI, 'commitChallenge', [nonce, commitHash], GAS.COMMIT, deposit),
     `Sign with the keystore of ${cfg.from} (the escrow address is derived from the signer). --value is the bond commit deposit. The proof is not in this command.`);
   return res;
 }
 
+/** What the pool itself has against a reveal, beside the registry: another reveal that won, or no such commit. Its DEADLINE closes commits, not reveals. */
+async function poolProblems(ctx, info, b, judged) {
+  const no = (message) => ({ code: 'NOT_LEGAL', message });
+  const problems = [];
+  if (info.won && same(info.winningEscrow, b.escrow)) {
+    problems.push(no('the pool is already won by this commit (AlreadyWon): collect with `hunt claim-bounty`, `hunt claim-shares` and `hunt withdraw-eth`'));
+  } else if (info.won) {
+    problems.push(no(`the pool is already won by ${toChecksumAddress(info.winner)} (AlreadyWon): another reveal came first${judged.canResolve ? `. ${judged.summary} Use \`hunt resolve\`.` : ''}`));
+  }
+  const escrow = await ctx.one(b.pool, HUNT_POOL_ABI, 'escrowOf', [b.committer, b.nonce]);
+  if (escrow === ZERO_ADDRESS) return [...problems, no('the pool has no commit for this address and nonce (NoSuchCommit): send the commit first')];
+  if (!same(escrow, b.escrow)) throw new CliError('the pool uses another escrow than the one this commit is bound to (a different contract build or not a HuntPool): do not reveal', 'CREATE2_MISMATCH');
+  const { commitHash } = await ctx.one(b.pool, HUNT_POOL_ABI, 'getPoolCommit', [b.committer, b.nonce]);
+  if (!same(commitHash, b.commitHash)) problems.push(no('the on-chain commit hash differs from this backup (NoSuchCommit): it belongs to another proof or salt'));
+  return problems;
+}
+
 async function huntReveal(cfg, env) {
+  const mode = revealModeProblem(cfg, 'hunt reveal');
+  if (mode !== null) throw new UsageError(mode);
+  if (!isRereadable(cfg.backup)) {
+    throw new CliError('--backup must be a regular file, not a pipe or /dev/stdin: the printed command reads this path again when you run it. Save the backup in a file only you can read (umask 077) and use that path', 'FILE');
+  }
   const res = makeResult('hunt reveal', cfg, null);
   const b = loadBackup(env, cfg.backup);
   if (cfg.pool !== null && cfg.pool !== b.pool) throw new UsageError('--pool differs from the pool stored in --backup');
   if (cfg.chain !== null && cfg.chain !== b.chainId) throw new UsageError('--chain differs from the chain id stored in --backup');
-  const ctx = await maybeSession(cfg, env, res, 'the pool and the commit status (maturity and window)');
-  res.chainId = b.chainId;
-  if (ctx) {
+  if (cfg.rpc) {
+    const ctx = await maybeSession(cfg, env, res);
     if (ctx.chainId !== b.chainId) throw new CliError(`the RPC reports chain id ${ctx.chainId} but the backup was made for chain ${b.chainId}`, 'CHAIN_MISMATCH');
     const info = await huntInfo(ctx, b.pool);
     if (info.registry !== b.registry || info.BOND_ID !== b.bondId) throw new CliError('the pool REGISTRY / BOND_ID differ from the backup', 'POOL_MISMATCH');
-    gate(cfg, res.warnings, !info.won, 'the pool is already won (AlreadyWon)');
-    const escrow = await ctx.one(b.pool, HUNT_POOL_ABI, 'escrowOf', [b.committer, b.nonce]);
-    if (escrow === ZERO_ADDRESS) {
-      gate(cfg, res.warnings, false, 'the pool has no commit for this address and nonce (NoSuchCommit): send the commit first');
-    } else {
-      const pc = await ctx.one(b.pool, HUNT_POOL_ABI, 'getPoolCommit', [b.committer, b.nonce]);
-      gate(cfg, res.warnings, pc.commitHash.toLowerCase() === b.commitHash, 'the on-chain commit hash differs from this backup (NoSuchCommit): it belongs to another proof or salt');
-      const bond = await getBond(ctx, b.registry, b.bondId);
-      const c = await classify(ctx, b.pool, info, b.committer, b.nonce, bond, await verifierIntact(ctx, bond));
-      gate(cfg, res.warnings, c.status === 'REVEALABLE' && openBond(bond), `commit ${c.status}, bond ${stateName(bond.state)}: ${c.summary}${c.canResolve ? ' Use `hunt resolve`.' : ''}`);
-      res.lines.push(`commit ${c.status}: ${c.summary}`);
-    }
+    const bond = await getBond(ctx, b.registry, b.bondId);
+    const intact = await verifierIntact(ctx, bond);
+    const judged = await judgeCommit(ctx, env, info, b.escrow, b.commitHash, bond, intact);
+    const problems = [...(await poolProblems(ctx, info, b, judged)), ...judged.problems];
+    const check = intact ? checkProof(env, bond, b.proof) : null;
+    if (check?.status === 'bad') problems.push(badProof(check.reason));
+    enforce(cfg, res.warnings, problems);
+    res.warnings.push(...judged.warnings);
+    res.commitStatus = judged.status;
+    res.lines.push(`commit ${judged.status}: ${judged.summary}`);
+    if (check) showProofCheck(res, check);
+  } else {
+    res.chainId = b.chainId;
+    res.warnings.push(REVEAL_NOT_CHECKED);
   }
-  if (b.proofBytes > MAX_REVEAL_PROOF_BYTES) res.warnings.push(`the proof is ${b.proofBytes} bytes: your shell may reject it as one command line argument`);
-  res.warnings.push('this command publishes the proof when sent: use a private relay or private mempool where available', 'the tool cannot check that the verifier accepts the proof');
+  if (b.proof.length > MAX_SHELL_PROOF_BYTES) res.warnings.push(`the proof is ${b.proof.length} bytes, more than Linux takes as one argument (${MAX_SHELL_PROOF_BYTES}): the printed command fails with "Argument list too long"`);
+  res.warnings.push(REVEAL_RISK, 'once sent, the proof is public: use a private relay or private mempool where available', UNVERIFIED_POOL);
   const file = cfg.backup.startsWith('-') ? './' + cfg.backup : cfg.backup;
   const read = (k) => `"$(jq -r .${k} ${shellQuote(file)})"`;
   add(res, 'Step 2 of 2 - reveal and falsify through the pool (first valid reveal wins)',
-    send(b.pool, HUNT_POOL_ABI, 'revealAndFalsify', [b.nonce, read('proofHex'), read('salt')], revealGas(b.proofBytes)),
+    send(res, b.pool, HUNT_POOL_ABI, 'revealAndFalsify', [b.nonce, read('proofHex'), read('salt')], revealGas(b.proof.length)),
     `Sign with the keystore of ${b.committer}. Run from the directory where the backup path resolves; needs jq.`);
   return res;
 }
@@ -823,6 +958,7 @@ async function huntResolve(cfg, env) {
     if (pool !== null || from !== null || nonce !== null) throw new UsageError('--backup already holds pool, committer and nonce: do not combine them');
     ({ pool, committer: from, nonce, chainId: madeFor } = loadBackup(env, cfg.backup));
     if (cfg.chain !== null && cfg.chain !== madeFor) throw new UsageError('--chain differs from the chain id stored in --backup');
+    res.chainId = madeFor;
   } else if (pool === null || from === null || nonce === null) {
     throw new UsageError('hunt resolve needs --backup <file> or --pool, --from <committer> and --nonce');
   }
@@ -830,19 +966,24 @@ async function huntResolve(cfg, env) {
   if (ctx) {
     if (madeFor !== null && ctx.chainId !== madeFor) throw new CliError(`the RPC reports chain id ${ctx.chainId} but the backup was made for chain ${madeFor}`, 'CHAIN_MISMATCH');
     const info = await huntInfo(ctx, pool);
-    if ((await ctx.one(pool, HUNT_POOL_ABI, 'escrowOf', [from, nonce])) === ZERO_ADDRESS) {
+    const escrow = await ctx.one(pool, HUNT_POOL_ABI, 'escrowOf', [from, nonce]);
+    if (escrow === ZERO_ADDRESS) {
       gate(cfg, res.warnings, false, 'the pool has no commit for this address and nonce (NoSuchCommit)');
     } else {
       const bond = await getBond(ctx, info.registry, info.BOND_ID);
-      const c = await classify(ctx, pool, info, from, nonce, bond, await verifierIntact(ctx, bond));
+      const { commitHash } = await ctx.one(pool, HUNT_POOL_ABI, 'getPoolCommit', [from, nonce]);
+      const c = await judgeCommit(ctx, env, info, escrow, commitHash, bond, await verifierIntact(ctx, bond));
       gate(cfg, res.warnings, c.canResolve, `commit ${c.status}: ${c.summary}`);
       res.lines.push(`commit ${c.status}: ${c.summary}`);
     }
   }
-  add(res, 'Resolve an unrevealed pool commit (permissionless)', send(pool, HUNT_POOL_ABI, 'resolveCommit', [from, nonce], GAS.RESOLVE),
+  add(res, 'Resolve an unrevealed pool commit (permissionless)', send(res, pool, HUNT_POOL_ABI, 'resolveCommit', [from, nonce], GAS.RESOLVE),
     'Refund path: the deposit is credited to the escrow (then `hunt withdraw-eth`). Forfeit path: the window expired and the deposit is burned.');
   return res;
 }
+
+/** Contracts of a hunt pool that keep whatever ERC-20 tokens or vault shares they are sent: they pay out by their own ledgers only. */
+const holders = (info) => [[info.registry, 'the registry'], [info.vault, 'the bond vault'], [info.token, 'the bounty token contract']];
 
 function requireWinner(cfg, res, info, from) {
   gate(cfg, res.warnings, info.won && (from === null || same(from, info.winner)),
@@ -852,16 +993,16 @@ function requireWinner(cfg, res, info, from) {
 
 async function huntClaimBounty(cfg, env) {
   const res = makeResult('hunt claim-bounty', cfg, null);
-  gate(cfg, res.warnings, !same(cfg.to, cfg.pool), '--to must not be the pool itself (InvalidRecipient)');
-  const ctx = await maybeSession(cfg, env, res, 'the winner and the bounty');
+  const ctx = await maybeSession(cfg, env, res, 'the winner, the bounty and the recipient');
+  const info = ctx && (await huntInfo(ctx, cfg.pool));
+  await checkRecipient(cfg, ctx, res, info ? { stuck: [...holders(info), [info.winningEscrow, 'the winning commit escrow']] } : {});
   if (ctx) {
-    const info = await huntInfo(ctx, cfg.pool);
     requireWinner(cfg, res, info, cfg.from);
     gate(cfg, res.warnings, !info.bountyClaimed, 'the bounty was already claimed (BountyAlreadyClaimed)');
     gate(cfg, res.warnings, info.bountyClaimed || info.totalPledged > 0n, 'there is no bounty to claim (ZeroAmount)');
     res.lines.push(`bounty ${info.totalPledged} base units of ${info.token}`);
   }
-  add(res, 'Claim the ERC-20 side bounty (winner only, once)', send(cfg.pool, HUNT_POOL_ABI, 'claimBounty', [cfg.to], GAS.CLAIM_TOKEN));
+  add(res, 'Claim the ERC-20 side bounty (winner only, once)', send(res, cfg.pool, HUNT_POOL_ABI, 'claimBounty', [cfg.to], GAS.CLAIM_TOKEN));
   return res;
 }
 
@@ -869,17 +1010,19 @@ async function huntClaimShares(cfg, env) {
   const res = makeResult('hunt claim-shares', cfg, null);
   let amount = cfg.amount;
   if (amount === 'all' && !cfg.rpc) throw new UsageError('--amount all needs --rpc');
-  gate(cfg, res.warnings, !same(cfg.to, cfg.pool), '--to must not be the pool itself (InvalidRecipient)');
-  const ctx = await maybeSession(cfg, env, res, 'the winner and the share balance');
+  const ctx = await maybeSession(cfg, env, res, 'the winner, the share balance and the recipient');
+  const info = ctx && (await huntInfo(ctx, cfg.pool));
+  await checkRecipient(cfg, ctx, res, info ? {
+    reverts: [[info.winningEscrow, 'the winning escrow (InvalidRecipient)'], [info.registry, 'the registry (ShareAccountingMismatch)']],
+    stuck: holders(info),
+  } : {});
   if (ctx) {
-    const info = await huntInfo(ctx, cfg.pool);
     requireWinner(cfg, res, info, cfg.from);
-    gate(cfg, res.warnings, !same(cfg.to, info.winningEscrow), '--to must not be the winning escrow (InvalidRecipient)');
     if (amount === 'all') amount = info.poolRegistryShares;
     gate(cfg, res.warnings, amount > 0n && amount <= info.poolRegistryShares, `the pool holds ${info.poolRegistryShares} shares but ${amount} was asked (InsufficientCredit)`);
     res.lines.push(`vault shares of ${info.vault}: ${info.poolRegistryShares}`);
   }
-  add(res, 'Claim the slashed vault shares (winner only)', send(cfg.pool, HUNT_POOL_ABI, 'claimRegistryShares', [cfg.to, amount], GAS.CLAIM_SHARES));
+  add(res, 'Claim the slashed vault shares (winner only)', send(res, cfg.pool, HUNT_POOL_ABI, 'claimRegistryShares', [cfg.to, amount], GAS.CLAIM_SHARES));
   return res;
 }
 
@@ -887,30 +1030,32 @@ async function huntWithdrawEth(cfg, env) {
   const res = makeResult('hunt withdraw-eth', cfg, null);
   let amount = cfg.amount;
   if (amount === 'all' && (!cfg.rpc || cfg.from === null)) throw new UsageError('--amount all needs both --from <committer> and --rpc');
-  gate(cfg, res.warnings, !same(cfg.to, cfg.pool), '--to must not be the pool itself (InvalidRecipient)');
-  const ctx = await maybeSession(cfg, env, res, 'the ETH credit');
+  const ctx = await maybeSession(cfg, env, res, 'the ETH credit and the recipient');
+  const info = ctx && (await huntInfo(ctx, cfg.pool));
+  const escrow = ctx && cfg.from !== null ? await ctx.one(cfg.pool, HUNT_POOL_ABI, 'escrowOf', [cfg.from, cfg.nonce]) : null;
+  await checkRecipient(cfg, ctx, res, info ? {
+    eth: true, reverts: [[info.registry, 'the registry, which takes no plain ETH (EthTransferFailed)'], ...(escrow ? [[escrow, 'the escrow (InvalidRecipient)']] : [])],
+    stuck: holders(info),
+  } : { eth: true });
   if (ctx) {
-    await huntInfo(ctx, cfg.pool);
     if (cfg.from === null) res.warnings.push('no --from: the commit credit was not checked; this must be signed by the committer');
     else {
-      const escrow = await ctx.one(cfg.pool, HUNT_POOL_ABI, 'escrowOf', [cfg.from, cfg.nonce]);
       gate(cfg, res.warnings, escrow !== ZERO_ADDRESS, 'the pool has no commit for this address and nonce (NoSuchCommit)');
-      gate(cfg, res.warnings, !same(cfg.to, escrow), '--to must not be the escrow (InvalidRecipient)');
       const credit = await ctx.one(cfg.pool, HUNT_POOL_ABI, 'ethCreditOf', [cfg.from, cfg.nonce]);
       if (amount === 'all') amount = credit;
       gate(cfg, res.warnings, amount > 0n && amount <= credit, `the commit has ${credit} wei of credit but ${amount} was asked (InsufficientCredit)`);
     }
   }
-  add(res, 'Withdraw the refunded or returned commit deposit (committer only)', send(cfg.pool, HUNT_POOL_ABI, 'withdrawEth', [cfg.nonce, cfg.to, amount], GAS.WITHDRAW_ETH));
+  add(res, 'Withdraw the refunded or returned commit deposit (committer only)', send(res, cfg.pool, HUNT_POOL_ABI, 'withdrawEth', [cfg.nonce, cfg.to, amount], GAS.WITHDRAW_ETH));
   return res;
 }
 
 async function huntRefund(cfg, env) {
   const res = makeResult('hunt refund', cfg, null);
-  gate(cfg, res.warnings, !same(cfg.to, cfg.pool), '--to must not be the pool itself (InvalidRecipient)');
-  const ctx = await maybeSession(cfg, env, res, 'canRefund() and your pledge');
+  const ctx = await maybeSession(cfg, env, res, 'canRefund(), your pledge and the recipient');
+  const info = ctx && (await huntInfo(ctx, cfg.pool));
+  await checkRecipient(cfg, ctx, res, info ? { stuck: holders(info) } : {});
   if (ctx) {
-    const info = await huntInfo(ctx, cfg.pool);
     const why = info.won
       ? 'the pool has a winner: pledges belong to the winner'
       : `the bond is still open; refunds open once it closes, or strictly after both the deadline ${formatTimestamp(info.DEADLINE)} and holdUntil ${info.holdUntil === 0n ? '(none)' : formatTimestamp(info.holdUntil)}`;
@@ -922,7 +1067,7 @@ async function huntRefund(cfg, env) {
       res.lines.push(`your pledge ${mine} base units of ${info.token}`);
     }
   }
-  add(res, 'Refund your pledge (only while canRefund() is true)', send(cfg.pool, HUNT_POOL_ABI, 'refundPledge', [cfg.to], GAS.REFUND));
+  add(res, 'Refund your pledge (only while canRefund() is true)', send(res, cfg.pool, HUNT_POOL_ABI, 'refundPledge', [cfg.to], GAS.REFUND));
   return res;
 }
 
@@ -970,6 +1115,7 @@ async function underwriteStatus(cfg, env) {
       L.push(`  as sponsor   claimable now: ${s} vault shares, ${a} asset units`);
     }
   }
+  limit(res, UNVERIFIED_POOL);
   limit(res, `underwriters risk 100% of their collateral on falsification and get back only their share of the premium; ${fundsRule(p)}`);
   limit(res, DRAWDOWN);
   limit(res, INSIDER_POOL);
@@ -978,6 +1124,9 @@ async function underwriteStatus(cfg, env) {
   res.status = status;
   return res;
 }
+
+/** The same for an underwriting pool. */
+const coHolders = (p) => [[p.REGISTRY, 'the registry'], [p.VAULT, 'the vault'], [p.ASSET, 'the asset token contract']];
 
 /** When the money comes back, for the state the pool is in. */
 function fundsRule(p) {
@@ -1025,16 +1174,16 @@ async function underwriteFund(cfg, env) {
   if (p) {
     requireFunding(cfg, ctx, res, p);
     requireSponsor(cfg, res, p, cfg.from);
-    gate(cfg, res.warnings, p.sponsorFirstLoss + first + p.totalUnderwritten <= MAX_UINT128 && p.premiumAssets + premium <= MAX_UINT128, 'the totals would exceed MAX_AMOUNT (AmountTooLarge)');
+    gate(cfg, res.warnings, p.sponsorFirstLoss + first + p.totalUnderwritten <= MAX_AMOUNT && p.premiumAssets + premium <= MAX_AMOUNT, 'the totals would exceed MAX_AMOUNT (AmountTooLarge)');
     await assertBalance(cfg, ctx, res, asset, cfg.from, first + premium);
     farDeadline(ctx, res, p.FUNDING_DEADLINE, 'funding deadline', 'there is no early exit for the sponsor, without a launch first loss and premium stay locked until then');
     const room = await vaultRoom(ctx, res, p);
     const total = p.sponsorFirstLoss + first + p.totalUnderwritten;
     if (room !== null && total > room) res.warnings.push(overRoom(total, room));
   }
-  res.warnings.push('first loss and premium are locked: they come back only through cancel (after the deadline without launch) or settlement; the premium goes to underwriters on settlement.'
+  res.warnings.push(UNVERIFIED_POOL, 'first loss and premium are locked: they come back only through cancel (after the deadline without launch) or settlement; the premium goes to underwriters on settlement.'
     + ' Underwriters can leave before the launch, the sponsor cannot');
-  add(res, 'Sponsor: fund first loss and premium (approve, then fundSponsor)', `${approveLine(asset, cfg.pool, first + premium)}\n${send(cfg.pool, CO_POOL_ABI, 'fundSponsor', [first, premium], GAS.FUND)}`);
+  add(res, 'Sponsor: fund first loss and premium (approve, then fundSponsor)', `${approveLine(res, asset, cfg.pool, first + premium)}\n${send(res, cfg.pool, CO_POOL_ABI, 'fundSponsor', [first, premium], GAS.FUND)}`);
   return res;
 }
 
@@ -1059,10 +1208,10 @@ async function underwriteDeposit(cfg, env) {
       res.warnings.push('the verifier answers from chain state alone: pass --claim-params to check that the claim is not already false before you deposit');
     }
   }
-  res.warnings.push('underwriters risk 100% of this deposit if the bond is falsified. You can take it back with `underwrite withdraw` until the sponsor launches;'
+  res.warnings.push(UNVERIFIED_POOL, 'underwriters risk 100% of this deposit if the bond is falsified. You can take it back with `underwrite withdraw` until the sponsor launches;'
     + ' from then on it stays locked until the pool is finalized. A sponsor who learns first that the claim is false can still launch', DRAWDOWN, INSIDER_POOL);
   res.warnings.push('the sponsor alone picks minShares at launch: a stake worth less than one vault share can pay out nothing (check the vault totalSupply before depositing)');
-  add(res, 'Underwrite: deposit senior collateral (approve, then underwrite)', `${approveLine(asset, cfg.pool, cfg.amount)}\n${send(cfg.pool, CO_POOL_ABI, 'underwrite', [cfg.amount], GAS.FUND)}`);
+  add(res, 'Underwrite: deposit senior collateral (approve, then underwrite)', `${approveLine(res, asset, cfg.pool, cfg.amount)}\n${send(res, cfg.pool, CO_POOL_ABI, 'underwrite', [cfg.amount], GAS.FUND)}`);
   return res;
 }
 
@@ -1070,11 +1219,11 @@ async function underwriteWithdraw(cfg, env) {
   const res = makeResult('underwrite withdraw', cfg, null);
   let amount = cfg.amount;
   if (amount === 'all' && (!cfg.rpc || cfg.from === null)) throw new UsageError('--amount all needs both --from <underwriter> and --rpc');
-  gate(cfg, res.warnings, !same(cfg.to, cfg.pool), '--to must not be the pool itself (InvalidRecipient)');
-  const ctx = await maybeSession(cfg, env, res, 'the pool state and your stake');
+  const ctx = await maybeSession(cfg, env, res, 'the pool state and your stake and the recipient');
+  const p = ctx && (await poolInfo(ctx, cfg.pool));
+  await checkRecipient(cfg, ctx, res, p ? { stuck: coHolders(p) } : {});
   let tooLateToLaunch = false;
   if (ctx) {
-    const p = await poolInfo(ctx, cfg.pool);
     tooLateToLaunch = p.state === FUNDING && ctx.now > p.FUNDING_DEADLINE;
     // Unlike the other funding steps this one has no deadline: it works until somebody cancels the pool.
     const instead = p.state === CANCELED ? 'use `underwrite refund`' : 'a launched stake comes back only through settlement (`underwrite claim`)';
@@ -1090,7 +1239,7 @@ async function underwriteWithdraw(cfg, env) {
   res.warnings.push(tooLateToLaunch
     ? 'the funding deadline has passed, so a launch is no longer possible: this reverts (WrongState) only if somebody cancels the pool first, then use `underwrite refund`'
     : 'this works only if it is mined before the launch: a sponsor who sees it pending can launch first, then it reverts (WrongState) and the stake is at risk until settlement');
-  add(res, 'Underwriter: take back part or all of your own stake', send(cfg.pool, CO_POOL_ABI, 'withdrawUnderwriting', [amount, cfg.to], GAS.WITHDRAW_STAKE));
+  add(res, 'Underwriter: take back part or all of your own stake', send(res, cfg.pool, CO_POOL_ABI, 'withdrawUnderwriting', [amount, cfg.to], GAS.WITHDRAW_STAKE));
   return res;
 }
 
@@ -1136,8 +1285,8 @@ async function underwriteLaunch(cfg, env) {
     res.warnings.push(`--min-shares ${cfg.minShares} counts shares for the whole deposit. Quote it for the first loss plus --min-underwritten${smallest}:`
       + ' quoted for a larger total, a small withdrawal before the launch makes it revert (SlippageExceeded). It is then a loose price bound if more is underwritten');
   }
-  res.warnings.push('launching bonds all pooled collateral; --uri is published in an event log, never stored and never checked');
-  add(res, 'Sponsor: launch the bond with the pooled collateral', send(cfg.pool, CO_POOL_ABI, 'launchBond', [verifier, cfg.claimParams, specHash, shellQuote(cfg.uri), cfg.minShares, min], GAS.LAUNCH));
+  res.warnings.push(UNVERIFIED_POOL, 'launching bonds all pooled collateral; --uri is published in an event log, never stored and never checked');
+  add(res, 'Sponsor: launch the bond with the pooled collateral', send(res, cfg.pool, CO_POOL_ABI, 'launchBond', [verifier, cfg.claimParams, specHash, shellQuote(cfg.uri), cfg.minShares, min], GAS.LAUNCH));
   return res;
 }
 
@@ -1154,7 +1303,7 @@ async function underwriteUnbond(cfg, env) {
       gate(cfg, res.warnings, ctx.now >= open || (cfg.from !== null && same(cfg.from, p.SPONSOR)), `before ${formatTimestamp(open)} only the sponsor ${p.SPONSOR} may unbond; pass --from if that is you (UnauthorizedOrTermActive)`);
     }
   }
-  add(res, 'Start unbonding (irreversible; sponsor any time, anyone after the term)', send(cfg.pool, CO_POOL_ABI, 'initiateUnbond', [], GAS.UNBOND));
+  add(res, 'Start unbonding (irreversible; sponsor any time, anyone after the term)', send(res, cfg.pool, CO_POOL_ABI, 'initiateUnbond', [], GAS.UNBOND));
   return res;
 }
 
@@ -1171,7 +1320,7 @@ async function underwriteFinalize(cfg, env) {
       gate(cfg, res.warnings, p.canFinalize, `bond #${p.bondId} is ${stateName(b.state)}${wait} (NotFinalizable)`);
     }
   }
-  add(res, 'Settle if ready and split the outcome (permissionless)', send(cfg.pool, CO_POOL_ABI, 'finalize', [], GAS.FINALIZE),
+  add(res, 'Settle if ready and split the outcome (permissionless)', send(res, cfg.pool, CO_POOL_ABI, 'finalize', [], GAS.FINALIZE),
     'A paused or blocklisting vault delays this, and with it the premium claims.');
   return res;
 }
@@ -1179,12 +1328,12 @@ async function underwriteFinalize(cfg, env) {
 /** claim (any terminal state) and refund (canceled or cancellable pool) share the role logic. */
 async function underwriteClaimOrRefund(cfg, env, refund) {
   const res = makeResult(refund ? 'underwrite refund' : 'underwrite claim', cfg, null);
-  gate(cfg, res.warnings, !same(cfg.to, cfg.pool), '--to must not be the pool itself (InvalidRecipient)');
-  const ctx = await maybeSession(cfg, env, res, 'the pool state and your stake');
+  const ctx = await maybeSession(cfg, env, res, 'the pool state and your stake and the recipient');
+  const p = ctx && (await poolInfo(ctx, cfg.pool));
+  await checkRecipient(cfg, ctx, res, p ? { stuck: coHolders(p) } : {});
   let role = cfg.role;
   let cancel = false;
   if (ctx) {
-    const p = await poolInfo(ctx, cfg.pool);
     if (refund) {
       cancel = p.state === FUNDING && ctx.now > p.FUNDING_DEADLINE;
       const open = `funding is open until ${formatTimestamp(p.FUNDING_DEADLINE)}; an underwriter can leave with \`underwrite withdraw\``;
@@ -1221,13 +1370,13 @@ async function underwriteClaimOrRefund(cfg, env, refund) {
     }
   }
   if (role === null) throw new UsageError('--role underwriter|sponsor is required when --from and --rpc do not decide it');
-  if (cancel) add(res, 'Cancel the unlaunched pool (permissionless, once)', send(cfg.pool, CO_POOL_ABI, 'cancelFunding', [], GAS.CANCEL));
+  if (cancel) add(res, 'Cancel the unlaunched pool (permissionless, once)', send(res, cfg.pool, CO_POOL_ABI, 'cancelFunding', [], GAS.CANCEL));
   const name = role === 'sponsor' ? 'claimSponsor' : 'claimUnderwriter';
   const note =
     refund && !ctx
-      ? `If the pool is still FUNDING after its deadline, first send: ${send(cfg.pool, CO_POOL_ABI, 'cancelFunding', [], GAS.CANCEL)} (it reverts if already canceled)`
+      ? `If the pool is still FUNDING after its deadline, first send: ${send(res, cfg.pool, CO_POOL_ABI, 'cancelFunding', [], GAS.CANCEL)} (it reverts if already canceled)`
       : null;
-  add(res, `${refund ? 'Take back your deposit' : 'Claim your payout'} as ${role} (pull payment, once)`, send(cfg.pool, CO_POOL_ABI, name, [cfg.to], GAS.CLAIM_POOL), note);
+  add(res, `${refund ? 'Take back your deposit' : 'Claim your payout'} as ${role} (pull payment, once)`, send(res, cfg.pool, CO_POOL_ABI, name, [cfg.to], GAS.CLAIM_POOL), note);
   return res;
 }
 
@@ -1282,6 +1431,7 @@ async function gateCheck(cfg, env) {
   if (policy.requireUnchallenged) res.warnings.push('requireUnchallenged is on: anyone can hold this check failed for one commit deposit per reveal window, with a random hash; do not put it on a path that must stay live');
   for (const [name] of Object.values(POLICY_KEYS)) res.lines.push(`policy ${name} = ${policy[name]}`);
   const ctx = await maybeSession(cfg, env, res, 'the bond against the policy');
+  res.warnings.push(UNVERIFIED_GATE);
   const caveat = `a pass describes on-chain state at one block; ${UNCHALLENGED}`;
   if (!ctx) {
     res.limits = [caveat];
@@ -1334,7 +1484,7 @@ const HANDLERS = {
     },
     huntStatus,
   ],
-  'hunt pledge': [(r) => ({ amount: r.uint('amount', { positive: true, max: MAX_UINT128 }), token: r.address('token'), from: r.address('from') }), huntPledge],
+  'hunt pledge': [(r) => ({ amount: r.uint('amount', { positive: true, max: MAX_AMOUNT }), token: r.address('token'), from: r.address('from') }), huntPledge],
   'hunt commit': [
     (r) => {
       const proofFormat = r.raw('proof-format') ?? 'raw';
@@ -1352,7 +1502,7 @@ const HANDLERS = {
         out: backupPath(r, 'out'),
         registry: r.address('registry'),
         bondId,
-        depositWei: r.uint('deposit-wei', { positive: true, max: (1n << 96n) - 1n }),
+        depositWei: r.uint('deposit-wei', { positive: true, max: MAX_UINT96 }),
       };
     },
     huntCommit,
@@ -1364,9 +1514,9 @@ const HANDLERS = {
   'hunt withdraw-eth': [(r) => ({ to: r.address('to'), from: r.address('from'), nonce: r.hex32('nonce'), amount: r.amountOrAll('amount') }), huntWithdrawEth],
   'hunt refund': [(r) => ({ to: r.address('to'), from: r.address('from') }), huntRefund],
   'underwrite status': [(r) => ({ from: r.address('from') }), underwriteStatus],
-  'underwrite fund': [(r) => ({ firstLoss: r.uint('first-loss', { max: MAX_UINT128 }), premium: r.uint('premium', { max: MAX_UINT128 }), asset: r.address('asset'), from: r.address('from') }), underwriteFund],
+  'underwrite fund': [(r) => ({ firstLoss: r.uint('first-loss', { max: MAX_AMOUNT }), premium: r.uint('premium', { max: MAX_AMOUNT }), asset: r.address('asset'), from: r.address('from') }), underwriteFund],
   'underwrite deposit': [
-    (r) => ({ amount: r.uint('amount', { positive: true, max: MAX_UINT128 }), asset: r.address('asset'), claimParams: r.raw('claim-params') === null ? null : claimParamsValue(r.raw('claim-params')), from: r.address('from') }),
+    (r) => ({ amount: r.uint('amount', { positive: true, max: MAX_AMOUNT }), asset: r.address('asset'), claimParams: r.raw('claim-params') === null ? null : claimParamsValue(r.raw('claim-params')), from: r.address('from') }),
     underwriteDeposit,
   ],
   'underwrite withdraw': [(r) => ({ amount: r.amountOrAll('amount'), to: r.address('to'), from: r.address('from') }), underwriteWithdraw],
@@ -1435,7 +1585,7 @@ function emitHuman(env, res) {
   const cmt = (s) => env.out(`# ${s}`);
   cmt(`popper-pools ${res.command}${res.chainId !== null && res.chainId !== undefined ? `  chain ${res.chainId}` : ''}`);
   if (res.check) cmt(`read-only RPC check: block ${res.check.block}; ${res.check.text}`);
-  for (const w of res.warnings) cmt(`WARNING: ${sanitizeLine(w, 600)}`);
+  for (const w of res.warnings) cmt(`WARNING: ${sanitizeLine(w, MAX_MESSAGE)}`);
   const plain = res.command.endsWith('status') || res.command.startsWith('gate');
   for (const l of res.lines) env.out(plain && !res.commands.length ? l : `# ${l}`);
   for (const c of res.commands) {
@@ -1463,8 +1613,9 @@ export async function main(argv, io = {}) {
     const key = `${parsed.group} ${parsed.action}`;
     const reader = makeReader(parsed.flags, key);
     const [normalize, run] = HANDLERS[key];
+    if (parsed.offline && key !== 'hunt reveal') throw new UsageError(`--offline is not valid for "${key}"`);
     const pool = parsed.group === 'gate' ? {} : { pool: reader.address('pool') };
-    const cfg = { ...readNet(reader), ...pool, ...normalize(reader), force: parsed.force, warnings: reader.warnings };
+    const cfg = { ...readNet(reader), ...pool, ...normalize(reader), force: parsed.force, offline: parsed.offline, warnings: reader.warnings };
     const res = await run(cfg, env);
     const { exitCode = 0, lines, ...rest } = res;
     if (json) env.out(JSON.stringify({ ok: exitCode === 0, ...rest }, jsonReplacer));
@@ -1473,7 +1624,7 @@ export async function main(argv, io = {}) {
   } catch (e) {
     const usage = e instanceof UsageError;
     const code = usage ? 'USAGE' : e instanceof CliError ? e.code : e instanceof RpcError ? 'RPC_ERROR' : 'ERROR';
-    const message = sanitizeLine(usage || e instanceof CliError ? e.message : describeFailure(e), 500);
+    const message = sanitizeLine(usage || e instanceof CliError ? e.message : describeFailure(e), MAX_MESSAGE);
     if (json) env.out(JSON.stringify({ ok: false, error: { code, message } }));
     env.err(`error: ${message}` + (usage ? '\nrun with --help for usage' : ''));
     return usage ? 2 : 1;

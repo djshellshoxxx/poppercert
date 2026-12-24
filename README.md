@@ -32,7 +32,7 @@ Capital-Seconds*. There is no owner, proxy, pause switch, allowlist, oracle, gov
 | `tools/popper-claim.mjs` | encodes `claimParams` and proofs, raw signing digests and release manifest roots; never signs or sends |
 | `tools/popper-cert.mjs` | exports and verifies portable bond certificates (chain state of one bond at one block) |
 | `tools/popper-tx.mjs` | tracks a transaction (exit code 0 only when it succeeded and is final), or exports an unsigned one (and a Safe batch) |
-| `tools/popper-pools.mjs` | reads `HuntPool`, `CoUnderwritingPool` and `PopperTrustGate` state and prints `cast` commands |
+| `tools/popper-pools.mjs` | reads `HuntPool`, `CoUnderwritingPool` and `PopperTrustGate` state and prints `cast` commands; does not verify their bytecode |
 | `tools/solvency-witness.mjs` | checks the registry's share or ETH ledger and builds a solvency proof on a shortfall |
 | `tools/target-probe.mjs` | read-only measurements on a target chain for the deployment checklist |
 | `tools/rehearse-local.mjs` | runs the runbook flow on a throwaway local anvil; not testnet evidence |
@@ -106,6 +106,11 @@ Behaviour worth knowing:
   gives the count) and alerts when they enter the warning window. It reports `BLOCK_DATA_OMITTED`, reorg and capping alerts.
 - `popper-keeper` retries transient RPC failures after one good scan; watch for repeated `error` records. It still exits 1
   on endpoint disagreement, a chain id mismatch, other HTTP 4xx and oversized replies.
+- `popper-pools hunt commit` and `hunt reveal` follow the same rules as `popper-cli`: a local proof check with `--rpc`, and a
+  reveal only with `--rpc` or an explicit `--offline`, from a backup that is a regular file (no pipe, no `/dev/stdin`).
+- `popper-pools` refuses a `--to` that would revert or lose the payout (pool, registry, vault, token, commit escrow, burn
+  address; `--force` overrides). It does not verify the bytecode at `--pool` or `--gate`: take those addresses only from a
+  source you trust.
 - `popper-pools underwrite launch` needs `--min-underwritten <n>`: the launch reverts if less is underwritten when it is
   mined. `0` accepts any amount and lets a dust deposit take the whole premium. `popper-pools underwrite withdraw` takes
   an underwriter's own stake back, only before the launch.

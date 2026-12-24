@@ -4,11 +4,12 @@
 // popper-pools only PRINTS `cast` commands. This seeds a real registry (script/SeedLocal.s.sol), deploys HuntPool,
 // CoUnderwritingPool and PopperTrustGate from out-extensions/, executes every printed command verbatim (only the placeholder RPC URL
 // and `--account <keystore>` are swapped for the local node and a well-known Anvil key), and checks that every action the CLI
-// refuses really reverts on chain when forced. Licence: MIT.
+// refuses really reverts on chain when forced. The CLI talks to the node through a logging proxy, which shows that no proof, salt or
+// digest ever reaches an RPC. Licence: MIT.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,7 +20,9 @@ import { keccak256Hex } from '../client/js/keccak.js';
 import { utf8ToBytes, bytesToHex } from '../client/js/bytes.js';
 import { decodeOutputs, encode } from '../client/js/abi.js';
 import { REGISTRY_ABI } from '../client/js/registry-abi.js';
+import { HUNT_POOL_ABI } from '../client/js/extensions-abi.js';
 import { PLACEHOLDER_RPC } from '../client/js/claimant.js';
+import { buildCanaryBackup } from '../client/js/claim-build.js';
 import { FAIL_BITS } from './popper-pools.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -33,6 +36,8 @@ const PK_HUNTER = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b7
 const PK_UW = '0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a'; // account 4
 const UW = '0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65';
 const BURN = '0x000000000000000000000000000000000000dEaD';
+/** A plain account that pays no gas here. */
+const PAYEE = '0x00000000000000000000000000000000000B0b01';
 const DEPOSIT = '10000000000000000';
 const ONE = 1_000_000n;
 const DAY = 86_400;
@@ -54,6 +59,23 @@ async function rpc(url, method, params = []) {
   return j.result;
 }
 
+/** A JSON-RPC proxy that appends every request body to a file. A process of its own: the test blocks while a CLI runs. */
+const PROXY = `
+  const { createServer } = require('node:http');
+  const { appendFileSync } = require('node:fs');
+  const [target, log] = process.argv.slice(1);
+  createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', async () => {
+      appendFileSync(log, Buffer.concat(chunks).toString('utf8') + '\\n');
+      try {
+        const r = await fetch(target, { method: 'POST', headers: { 'content-type': 'application/json' }, body: Buffer.concat(chunks) });
+        res.writeHead(r.status, { 'content-type': 'application/json' }).end(await r.text());
+      } catch (_) { res.writeHead(502).end(); }
+    });
+  }).listen(0, '127.0.0.1', function () { console.log(this.address().port); });`;
+
 /** Runtime code: delegatecall everything to `impl`, but answer maxDeposit with `cap` and revert a larger deposit. */
 function cappedVaultCode(impl, cap) {
   const word = cap.toString(16).padStart(64, '0');
@@ -74,6 +96,9 @@ test('popper-pools live E2E: printed hunt, underwrite and gate commands work, an
   const url = `http://127.0.0.1:${port}`;
   const workDir = mkdtempSync(join(tmpdir(), 'popper-pools-e2e-'));
   const anvil = spawn('anvil', ['--port', String(port), '--silent'], { stdio: 'ignore', env: ENV });
+  const wireLog = join(workDir, 'wire.log');
+  const proxy = spawn(process.execPath, ['-e', PROXY, url, wireLog], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const proxyUrl = `http://127.0.0.1:${String(await new Promise((res) => proxy.stdout.once('data', res))).trim()}`;
 
   try {
     for (let i = 0; ; i++) {
@@ -140,7 +165,7 @@ test('popper-pools live E2E: printed hunt, underwrite and gate commands work, an
       }
       return { code: r.status, body, stderr: r.stderr, stdout: r.stdout };
     };
-    const withRpc = (args) => [...args, '--rpc', url, '--chain', '31337'];
+    const withRpc = (args) => [...args, '--rpc', proxyUrl, '--chain', '31337'];
     const ok = (args) => {
       const r = cli(withRpc(args));
       assert.equal(r.code, 0, `popper-pools ${args.join(' ')} -> exit ${r.code}: ${r.stderr || r.stdout}`);
@@ -149,6 +174,7 @@ test('popper-pools live E2E: printed hunt, underwrite and gate commands work, an
     const runPrinted = (body, pk) =>
       body.commands.map((c) => {
         assert.ok(c.command.includes(PLACEHOLDER_RPC), 'printed command must use the placeholder RPC');
+        for (const l of c.command.split('\n').filter((x) => x.startsWith('cast send'))) assert.match(l, / --chain 31337$/, 'every send pins the chain');
         const script = c.command.replaceAll(PLACEHOLDER_RPC, url).replaceAll('--account <keystore>', `--private-key ${pk}`);
         const sends = (script.match(/\bcast send\b/g) || []).length;
         const r = spawnSync('bash', ['-c', `set -euo pipefail\n${script}`], { encoding: 'utf8', env: ENV, cwd: workDir });
@@ -161,15 +187,31 @@ test('popper-pools live E2E: printed hunt, underwrite and gate commands work, an
       }
     };
     /** The CLI must refuse, and the same command forced must fail on chain. */
-    const refused = (args, pk, why) => {
+    const refused = (args, pk, why, code = 'NOT_LEGAL') => {
       const r = cli(withRpc(args));
       assert.equal(r.code, 1, `expected a refusal for ${args.join(' ')}: ${r.stdout}`);
-      assert.equal(r.body.error.code, 'NOT_LEGAL', r.body.error.message);
+      assert.equal(r.body.error.code, code, r.body.error.message);
       assert.match(r.body.error.message, why);
       const runs = runPrinted(ok([...args, '--force']), pk);
       const last = runs[runs.length - 1].r;
       const reverted = /^status\s+0\b/m.test(last.stdout) || (last.status !== 0 && /revert/i.test(last.stderr));
       assert.ok(reverted, `forced command should revert on chain:\n${runs[runs.length - 1].script}\n${last.stdout}\n${last.stderr}`);
+    };
+    /** The CLI must refuse because the money would be gone; forced, the contract really sends it there. */
+    const lost = async (args, pk, balance) => {
+      const r = cli(withRpc(args));
+      assert.equal(r.code, 1, r.stdout);
+      assert.equal(r.body.error.code, 'LOSES_FUNDS', r.body.error.message);
+      const snapshot = await rpc(url, 'evm_snapshot');
+      const before = balance();
+      for (const { r: sent, script } of runPrinted(ok([...args, '--force']), pk)) assert.match(sent.stdout, /^status\s+1 \(success\)/m, `${script}\n${sent.stderr}`);
+      assert.ok(balance() > before, `${args.join(' ')}: the recipient got it`);
+      await rpc(url, 'evm_revert', [snapshot]);
+    };
+    const secrets = [];
+    const keepSecrets = (path) => {
+      const b = JSON.parse(readFileSync(path, 'utf8'));
+      secrets.push(b.proofHex.slice(2), b.salt.slice(2), b.proofDigest.slice(2));
     };
     const gateArgs = (bond, ...extra) => ['gate', 'check', '--gate', gateAddr, '--registry', REG, '--bond', String(bond), ...extra];
 
@@ -221,7 +263,11 @@ test('popper-pools live E2E: printed hunt, underwrite and gate commands work, an
       run(['hunt', 'pledge', '--pool', hunt1, '--amount', String(1_000n * ONE), '--from', SPONSOR], PK_SPONSOR);
       run(['hunt', 'pledge', '--pool', hunt2, '--amount', String(500n * ONE), '--from', SPONSOR], PK_SPONSOR);
       const body = ok(['hunt', 'commit', '--pool', hunt1, '--from', HUNTER, '--proof-file', proof, '--out', backup]);
+      assert.equal(body.proofCheck.status, 'unknown', 'the tool does not know the mock verifier of this bond');
+      keepSecrets(backup);
       nonce = body.commitNonce;
+      // Printed but not sent yet: the reveal is refused, and forced it reverts.
+      refused(['hunt', 'reveal', '--backup', backup], PK_HUNTER, /no commit for this address and nonce/);
       assert.equal(statSync(backup).mode & 0o777, 0o600);
       const hex = Buffer.from('the black swan').toString('hex');
       assert.ok(!JSON.stringify(body).includes(hex), 'the proof must not be in the commit output');
@@ -238,10 +284,14 @@ test('popper-pools live E2E: printed hunt, underwrite and gate commands work, an
       const bigProof = join(workDir, 'big.bin');
       writeFileSync(bigProof, Buffer.alloc(30_000, 7));
       run(['hunt', 'commit', '--pool', bigPool, '--from', HUNTER, '--proof-file', bigProof, '--out', bigBackup], PK_HUNTER);
+      keepSecrets(bigBackup);
     });
 
     await t.test('before maturity and before a win: reveal, bounty claim and refund are refused and revert', () => {
       refused(['hunt', 'reveal', '--backup', backup], PK_HUNTER, /MATURING/);
+      const bare = cli(['hunt', 'reveal', '--backup', backup]);
+      assert.equal(bare.code, 2, 'neither --rpc nor --offline');
+      assert.equal(cli(['hunt', 'reveal', '--backup', backup, '--offline']).code, 0);
       refused(['hunt', 'claim-bounty', '--pool', hunt1, '--to', HUNTER, '--from', HUNTER], PK_HUNTER, /no winner/);
       refused(['hunt', 'refund', '--pool', hunt1, '--to', SPONSOR, '--from', SPONSOR], PK_SPONSOR, /canRefund\(\) is false/);
     });
@@ -258,6 +308,19 @@ test('popper-pools live E2E: printed hunt, underwrite and gate commands work, an
       assert.ok(won > 0n);
 
       refused(['hunt', 'claim-bounty', '--pool', hunt1, '--to', SPONSOR, '--from', SPONSOR], PK_SPONSOR, /not the pool winner/);
+      refused(['hunt', 'reveal', '--backup', backup], PK_HUNTER, /already won by this commit/);
+      // Recipients: what the contracts refuse, and what they accept although nothing gets out of there again.
+      const escrow = call(hunt1, 'winningEscrow()(address)');
+      const bounty = (to) => ['hunt', 'claim-bounty', '--pool', hunt1, '--to', to, '--from', HUNTER];
+      const claimShares = (to) => ['hunt', 'claim-shares', '--pool', hunt1, '--to', to, '--amount', 'all', '--from', HUNTER];
+      const eth = (to) => ['hunt', 'withdraw-eth', '--pool', hunt1, '--nonce', nonce, '--to', to, '--amount', 'all', '--from', HUNTER];
+      for (const args of [bounty, claimShares, eth]) refused(args(hunt1), PK_HUNTER, /InvalidRecipient/);
+      for (const args of [claimShares, eth]) refused(args(escrow), PK_HUNTER, /InvalidRecipient/);
+      refused(claimShares(REG), PK_HUNTER, /ShareAccountingMismatch/);
+      refused(eth(REG), PK_HUNTER, /EthTransferFailed/);
+      for (const to of [REG, VAULT, USD, escrow, BURN]) await lost(bounty(to), PK_HUNTER, () => usd(to));
+      for (const to of [VAULT, USD, BURN]) await lost(claimShares(to), PK_HUNTER, () => shares(to));
+      await lost(eth(BURN), PK_HUNTER, () => BigInt(cast('balance', BURN, '--rpc-url', url)));
       const [usdBefore, sharesBefore] = [usd(HUNTER), shares(HUNTER)];
       run(['hunt', 'claim-bounty', '--pool', hunt1, '--to', HUNTER, '--from', HUNTER], PK_HUNTER);
       run(['hunt', 'claim-shares', '--pool', hunt1, '--to', HUNTER, '--amount', 'all', '--from', HUNTER], PK_HUNTER);
@@ -283,6 +346,7 @@ test('popper-pools live E2E: printed hunt, underwrite and gate commands work, an
       writeFileSync(junk, 'does not falsify anything');
       const junkBackup = join(workDir, 'junk.json');
       run(['hunt', 'commit', '--pool', hunt2, '--from', HUNTER, '--proof-file', junk, '--out', junkBackup], PK_HUNTER);
+      keepSecrets(junkBackup);
       refused(['hunt', 'resolve', '--backup', junkBackup], PK_UW, /MATURING|REVEALABLE/);
       refused(['hunt', 'refund', '--pool', hunt2, '--to', SPONSOR, '--from', SPONSOR], PK_SPONSOR, /canRefund\(\) is false/);
 
@@ -292,10 +356,63 @@ test('popper-pools live E2E: printed hunt, underwrite and gate commands work, an
       assert.equal(big(REG, 'ethCredits(address)(uint256)', BURN), burn + BigInt(DEPOSIT));
       refused(['hunt', 'commit', '--pool', hunt2, '--from', HUNTER, '--proof-file', junk, '--out', join(workDir, 'late.json')], PK_HUNTER, /deadline .* has passed/);
       refused(['hunt', 'pledge', '--pool', hunt2, '--amount', '1', '--from', SPONSOR], PK_SPONSOR, /deadline .* has passed/);
+      refused(['hunt', 'reveal', '--backup', junkBackup], PK_HUNTER, /no longer|NOT_FOUND/);
+      const refund = (to) => ['hunt', 'refund', '--pool', hunt2, '--to', to, '--from', SPONSOR];
+      refused(refund(hunt2), PK_SPONSOR, /InvalidRecipient/);
+      for (const to of [REG, VAULT, USD, BURN]) await lost(refund(to), PK_SPONSOR, () => usd(to));
       const before = usd(SPONSOR);
       run(['hunt', 'refund', '--pool', hunt2, '--to', SPONSOR, '--from', SPONSOR], PK_SPONSOR);
       assert.equal(usd(SPONSOR), before + 500n * ONE);
       refused(['hunt', 'refund', '--pool', hunt2, '--to', SPONSOR, '--from', SPONSOR], PK_SPONSOR, /no pledge/);
+    });
+
+    await t.test('a canary bond: wrong proofs are refused before the deposit, a commit still reveals after the pool deadline, a second hunter gets the deposit back', async () => {
+      const pool = await huntPool(7, 3_000); // bond 7: the real CanaryPreimageFalsifier
+      const file = (name) => join(workDir, name);
+      const commit = (who, proof, out, ...extra) => ['hunt', 'commit', '--pool', pool, '--from', who, '--proof-file', file(proof), '--out', file(out), ...extra];
+      const badProof = (args, re) => {
+        const r = cli(withRpc(args));
+        assert.equal(r.code, 1, r.stdout);
+        assert.equal(r.body.error.code, 'BAD_PROOF', r.body.error.message);
+        assert.match(r.body.error.message, re);
+        return r.body.error.message;
+      };
+      // The secret backup popper-claim writes, in place of the secret: refused, and the command it names makes the file to commit.
+      writeFileSync(file("canary's.json"), JSON.stringify(buildCanaryBackup(utf8ToBytes('seed-local canary secret'))));
+      const fix = /(node tools\/popper-claim\.mjs .* --out )<new file>.*\(the corrected bytes pass\)/.exec(badProof(commit(HUNTER, "canary's.json", 'first.json'), /popper-canary-secret\/v1/));
+      assert.ok(fix, 'the error names the command');
+      execFileSync('bash', ['-c', `${fix[1]}'${file('canary.hex')}'`], { cwd: REPO_ROOT, env: ENV, stdio: 'pipe' });
+      writeFileSync(file('wrong.bin'), 'not the canary secret');
+      badProof(commit(SPONSOR, 'wrong.bin', 'wrong.json'), /does not equal the canary hash/);
+      for (const f of ['first.json', 'wrong.json']) assert.ok(!existsSync(file(f)), 'refused: no backup is written');
+
+      const first = ok(commit(HUNTER, 'canary.hex', 'first.json', '--proof-format', 'hex'));
+      const second = ok(commit(UW, 'canary.hex', 'second.json', '--proof-format', 'hex'));
+      const wrong = ok(commit(SPONSOR, 'wrong.bin', 'wrong.json', '--force'));
+      assert.deepEqual([first, second, wrong].map((b) => b.proofCheck.status), ['ok', 'ok', 'bad']);
+      for (const [body, pk] of [[first, PK_HUNTER], [second, PK_UW], [wrong, PK_SPONSOR]]) for (const { r } of runPrinted(body, pk)) assert.equal(r.status, 0, r.stderr);
+      ['first.json', 'second.json', 'wrong.json'].map(file).forEach(keepSecrets);
+
+      await warp(3_600);
+      assert.ok(big(pool, 'DEADLINE()(uint40)') < BigInt(await now()), 'the pool takes no more pledges and commits');
+      const reveal = (backupFile) => ['hunt', 'reveal', '--backup', file(backupFile)];
+      refused(reveal('wrong.json'), PK_SPONSOR, /would revert and publish it/, 'BAD_PROOF'); // mature, and still not worth sending
+      // The last block of the window: the registry would still accept this valid proof in it, but a reveal is mined in the next one.
+      const beforeTheEnd = await rpc(url, 'evm_snapshot');
+      const [{ committedAt }] = decodeOutputs(HUNT_POOL_ABI.find((f) => f.name === 'getPoolCommit'), call(pool, 'getPoolCommit(address,bytes32)', HUNTER, first.commitNonce));
+      const deadline = Number(committedAt) + 600 + DAY;
+      await rpc(url, 'evm_setNextBlockTimestamp', [deadline]);
+      await rpc(url, 'evm_mine', []);
+      await rpc(url, 'evm_setNextBlockTimestamp', [deadline + 1]); // left alone, Anvil can give two blocks the same second; a real chain does not
+      refused(reveal('first.json'), PK_HUNTER, /reveal window closes at .*now by the newest block.*But the pool deadline .*DeadlinePassed/, 'WINDOW_OVER');
+      assert.equal(await rpc(url, 'evm_revert', [beforeTheEnd]), true);
+      run(reveal('first.json'), PK_HUNTER);
+      refused(reveal('second.json'), PK_UW, /already won by 0x[0-9a-fA-F]{40} \(AlreadyWon\).*`hunt resolve`/);
+      run(['hunt', 'resolve', '--backup', file('second.json')], PK_HUNTER);
+      const balance = () => BigInt(cast('balance', PAYEE, '--rpc-url', url));
+      const before = balance();
+      run(['hunt', 'withdraw-eth', '--pool', pool, '--nonce', second.commitNonce, '--to', PAYEE, '--amount', 'all', '--from', UW], PK_UW);
+      assert.equal(balance(), before + BigInt(DEPOSIT));
     });
 
     /* ------------------------------------------------------------ underwrite: cancel */
@@ -346,6 +463,9 @@ test('popper-pools live E2E: printed hunt, underwrite and gate commands work, an
       assert.equal(status.stateName, 'SETTLED_WITHDRAWN');
       const senior = (bondShares * 5_000n + 5_999n) / 6_000n; // ceil(initShares * underwritten / bonded)
       assert.equal(status.you.claimShares, String(senior));
+      const claim = (to) => ['underwrite', 'claim', '--pool', uw1, '--to', to, '--from', UW];
+      refused(claim(uw1), PK_UW, /InvalidRecipient/);
+      for (const to of [REG, VAULT, USD, BURN]) await lost(claim(to), PK_UW, () => shares(to));
       const [spShares, uwShares] = [shares(SPONSOR), shares(UW)];
       run(['underwrite', 'claim', '--pool', uw1, '--to', UW, '--from', UW], PK_UW);
       run(['underwrite', 'claim', '--pool', uw1, '--to', SPONSOR, '--from', SPONSOR], PK_SPONSOR);
@@ -365,6 +485,7 @@ test('popper-pools live E2E: printed hunt, underwrite and gate commands work, an
       refused(withdraw(5_000n * ONE + 1n), PK_UW, /InsufficientStake/);
       refused(withdraw(1, SPONSOR, SPONSOR), PK_SPONSOR, /stake of 0 .*InsufficientStake/); // first loss and premium stay
       refused(withdraw(1, pool), PK_UW, /InvalidRecipient/);
+      for (const to of [REG, VAULT, USD, BURN]) await lost(withdraw(1, to), PK_UW, () => usd(to));
       const hunterBefore = usd(HUNTER);
       run(withdraw(2_000n * ONE, HUNTER), PK_UW);
       assert.equal(usd(HUNTER), hunterBefore + 2_000n * ONE);
@@ -430,7 +551,16 @@ test('popper-pools live E2E: printed hunt, underwrite and gate commands work, an
         for (const body of bodies) assert.equal(body.warnings.some((w) => w.includes('ALREADY FALSE')), isFalse, body.warnings.join('; '));
       }
     });
+
+    await t.test('no proof, salt or digest of any commit above went through the RPC of the CLI', () => {
+      const wire = readFileSync(wireLog, 'utf8').toLowerCase();
+      assert.ok(wire.includes('eth_call') && secrets.length === 18);
+      const { commitHash } = JSON.parse(readFileSync(backup, 'utf8'));
+      assert.ok(wire.includes(commitHash.slice(2)), 'the log sees what is sent: the commit was looked up by its public hash');
+      for (const s of secrets) assert.ok(!wire.includes(s.toLowerCase()), 'a secret reached the RPC');
+    });
   } finally {
+    proxy.kill('SIGTERM');
     anvil.kill('SIGTERM');
     rmSync(workDir, { recursive: true, force: true });
   }
