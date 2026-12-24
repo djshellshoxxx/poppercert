@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import * as certificate from '../js/certificate.js';
 import * as tiersModule from '../js/tiers.js';
 import * as claims from '../js/claims.js';
-import { FAILURE_CLASS, REPORT_FORMAT, ReportError, buildReport, classifyFailure, errorVerdict, verifyForReport } from '../js/cert-report.js';
+import { EVIDENCE_INPUTS, FAILURE_CLASS, REPORT_FORMAT, ReportError, buildReport, classifyFailure, errorVerdict, verifyForReport } from '../js/cert-report.js';
 import { bigintToBytes, bytesToHex } from '../js/bytes.js';
 import { REGISTRY, VAULT, VERIFIER, makeBond, makeChain } from './helpers/fake-chain.js';
 
@@ -155,7 +155,12 @@ test('registry code, current state and anchor inputs are accepted in their exact
   assert.deepEqual(r.registryCode.immutables, { feeSink: '0x' + 'aa'.repeat(20), minCommitDeposit: '5', maxCommitDeposit: '10' });
   r = reportOf(make(), { registryCodeCheck: { status: 'MISMATCH', code: 'LENGTH', immutables: null } });
   assert.deepEqual([r.ok, r.status, r.failure.class, r.failure.code], [false, 'INVALID', 'IDENTITY_MISMATCH', 'REGISTRY_CODE']);
-  assert.deepEqual([r.historicalState.basis, r.authenticity.provenAgainstTrustedHash], ['claimed', false]);
+  // the storage proof is another question and its answer does not change
+  assert.deepEqual([r.historicalState.basis, r.authenticity.status, r.authenticity.provenAgainstTrustedHash], ['proven', 'PROVEN', true]);
+  assert.match(r.failure.message, /not the frozen PopperRegistry build/);
+  assert.ok(r.warnings.some((w) => /registry code check failed/.test(w)));
+  r = reportOf(make(), { registryCodeCheck: { status: 'MISMATCH', code: 'CODE_HASH', immutables: null } });
+  assert.match(r.failure.message, /does not have the code hash/);
   r = reportOf(make(), { current: { status: 'CLOSED', changed: ['state', 'closedAt'], blockNumber: 200n, blockHash: HASH } });
   assert.deepEqual(r.currentState, { status: 'CLOSED', changed: ['state', 'closedAt'], blockNumber: '200', blockHash: HASH });
   r = reportOf(make(), { current: { status: 'UNKNOWN', changed: [], blockNumber: null, blockHash: null } });
@@ -208,6 +213,8 @@ test('optional inputs that contradict themselves or the certified block (100) ar
     cur({ blockNumber: 99 }), // "current" from before the certified block
     cur({ status: 'CLOSED', changed: ['state'], blockNumber: 99 }),
     cur({ blockNumber: 100 }), // another block at the same height is a fork, not the same state
+    cur({ status: 'CHANGED', changed: ['shares'], blockNumber: 100, blockHash: certified }), // one block holds one state
+    cur({ status: 'CLOSED', changed: ['state'], blockNumber: 100, blockHash: certified }),
     { registryCodeCheck: { status: 'MATCH', code: 'TEMPLATE', immutables: null } },
     anchor('PARENT_CHAIN', 50, 30), // an older block cannot lead to the certified one
     anchor('PARENT_CHAIN', 130, 29),
@@ -217,12 +224,16 @@ test('optional inputs that contradict themselves or the certified block (100) ar
   const goods = [
     cur({ blockNumber: 100, blockHash: certified }),
     cur({ status: 'CLOSED' }), // it was closed already
-    cur({ status: 'IMPOSSIBLE', blockNumber: 99 }), // reporting exactly such a contradiction is what this status is for
-    cur({ status: 'IMPOSSIBLE', blockNumber: 100 }),
     anchor('PARENT_CHAIN', 100, 0),
     anchor('HISTORY_CONTRACT', 130, 30),
   ];
   for (const opts of goods) assert.equal(reportOf(make(), opts).ok, true, JSON.stringify(opts));
+  // reporting exactly such a contradiction is what IMPOSSIBLE is for: accepted as input, and the report is not ok
+  for (const blockNumber of [99, 100, 200]) {
+    const r = reportOf(make(), cur({ status: 'IMPOSSIBLE', blockNumber }));
+    assert.deepEqual([r.ok, r.status, r.failure.class, r.failure.code], [false, 'INVALID', 'EVIDENCE_CONTRADICTS', 'CURRENT_IMPOSSIBLE']);
+    assert.deepEqual([r.authenticity.status, r.authenticity.provenAgainstTrustedHash], ['PROVEN', true]);
+  }
 });
 
 test('a verdict made from an error reports its class and nothing else', () => {
@@ -232,4 +243,53 @@ test('a verdict made from an error reports its class and nothing else', () => {
   assert.equal(r.claim.status, 'NOT_PROVEN');
   assert.equal(buildReport(errorVerdict('FILE', 'x')).failure.class, 'TOOL_ERROR');
   assert.throws(() => parseCertificate('{"a":1,"a":2}'), { code: 'CANONICAL' });
+});
+
+test('manifest section: listed keeps the report ok, anything else fails it with its own code', () => {
+  assert.deepEqual(reportOf(make()).manifest, { status: 'NOT_CHECKED' });
+  const listed = { status: 'LISTED', manifestId: HASH, code: null };
+  let r = reportOf(make(), { manifest: listed });
+  assert.deepEqual([r.ok, r.manifest], [true, listed]);
+  assert.equal(r.claim.status, 'NOT_PROVEN');
+  for (const [status, code, want] of [['NOT_LISTED', 'EXTRA_FILE', 'MANIFEST_NOT_LISTED'], ['NOT_AUTHENTIC', 'MANIFEST_ID', 'MANIFEST_NOT_AUTHENTIC']]) {
+    r = reportOf(make(), { manifest: { status, manifestId: HASH, code } });
+    assert.deepEqual([r.ok, r.status, r.failure.class, r.failure.code, r.authenticity.status], [false, 'INVALID', 'EVIDENCE_CONTRADICTS', want, 'PROVEN']);
+  }
+  const bads = [null, {}, { ...listed, more: 1 }, { ...listed, status: 'OK' }, { ...listed, manifestId: '0x1' }, { ...listed, code: 'EXTRA_FILE' }, { ...listed, status: 'NOT_LISTED' }, { ...listed, status: 'NOT_LISTED', code: 'a b' }];
+  for (const manifest of bads) assert.throws(() => reportOf(make(), { manifest }), ReportError, JSON.stringify(manifest));
+});
+
+test('evidence that could not be used fails the report without touching the certificate, and is never dropped silently', () => {
+  assert.deepEqual(reportOf(make()).evidenceProblems, []);
+  const p = (over) => ({ input: 'current', status: 'UNUSABLE', code: 'EVIDENCE_FORMAT', message: 'not\nvalid', ...over });
+  let r = reportOf(make(), { evidenceProblems: [p()] });
+  assert.deepEqual([r.ok, r.status, r.failure.class, r.authenticity.status, r.historicalState.basis], [false, 'INVALID', 'EVIDENCE_INVALID', 'PROVEN', 'proven']);
+  assert.match(r.failure.message, /^--current: not valid$/);
+  assert.deepEqual(r.currentState, { status: 'NOT_CHECKED' });
+  // the certificate's own failure comes first, a contradiction comes before an unusable file
+  const notLooked = p({ status: 'NOT_EVALUATED', code: null });
+  assert.equal(reportOf(make(), { evidenceProblems: [notLooked] }, { trustedBlockHash: HASH }).failure.class, 'ANCHOR_MISMATCH');
+  r = reportOf(make(), { evidenceProblems: [p()], registryCodeCheck: { status: 'MISMATCH', code: 'TEMPLATE', immutables: null } });
+  assert.equal(r.failure.code, 'REGISTRY_CODE');
+  const current = { status: 'SAME_STATE', changed: [], blockNumber: 200, blockHash: HASH };
+  const bads = [
+    [{}], 'x', [notLooked], [p(), p()], [p({ input: 'other' })], [p({ status: 'FINE' })], [p({ code: 'BOND' })], [p({ code: null })],
+    [p({ message: 1 })], [p({ more: 1 })], new Array(1), new Array(9).fill(p()),
+  ];
+  for (const evidenceProblems of bads) assert.throws(() => reportOf(make(), { evidenceProblems }), ReportError, JSON.stringify(evidenceProblems));
+  assert.throws(() => reportOf(make(), { current, evidenceProblems: [p()] }), ReportError, 'used and a problem at once');
+  assert.deepEqual([...EVIDENCE_INPUTS], ['registry-code', 'anchor', 'current', 'manifest']);
+});
+
+test('matching registry code never stands in for the registry address, and v1 members keep their names and order', () => {
+  const a = make();
+  const registryCodeCheck = { status: 'MATCH', code: null, immutables: null };
+  let r = buildReport(verifyForReport(a.cert, { trustedBlockHash: a.trust.trustedBlockHash }), { registryCodeCheck });
+  assert.deepEqual([r.ok, r.status], [false, STATUS.UNKNOWN_REGISTRY]);
+  r = reportOf(a, { registryCodeCheck });
+  assert.deepEqual(Object.keys(r), [
+    'format', 'ok', 'status', 'certificateId', 'authenticity', 'historicalState', 'currentState', 'claim', 'verifierIdentity', 'chainBinding',
+    'registryCode', 'anchor', 'manifest', 'evidenceProblems', 'warnings', 'failure',
+  ]);
+  assert.equal(JSON.stringify(r), JSON.stringify(reportOf(make(), { registryCodeCheck })));
 });

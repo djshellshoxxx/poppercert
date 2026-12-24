@@ -2,6 +2,14 @@
 // class. It wraps the result of certificate.js and never verifies on its own authority. The optional inputs (registry code
 // check, current state, anchor) are made by other modules, passed in by the caller and checked strictly here. No report ever
 // says anything about the truth of the claim: claim.status is always NOT_PROVEN. Pure, no I/O.
+//
+// Added to v1 when popper-verify learned to take optional evidence (no member was renamed or removed):
+//   members          manifest {status, manifestId, code}, evidenceProblems [{input, status, code, message}]
+//   failure classes  EVIDENCE_INVALID (an evidence file could not be used) and EVIDENCE_CONTRADICTS (it was used, and speaks
+//                    against the report). Neither is a failure of the certificate itself.
+// Two answers changed with it. authenticity and historicalState.basis now give the result of the block hash proof alone, so a
+// registry code MISMATCH no longer turns them around: read `status`, `ok` and `failure` for the report as a whole. And a current
+// state that is IMPOSSIBLE makes the report fail, where it used to be a warning only.
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
 import { CLAIM_STATEMENT, STATUS, VERDICT_FORMAT } from './certificate.js';
@@ -20,6 +28,8 @@ export const FAILURE_CLASS = Object.freeze({
   ANCHOR_MISMATCH: 'ANCHOR_MISMATCH', // consistent in itself, but not the block the reader trusts
   IDENTITY_MISMATCH: 'IDENTITY_MISMATCH', // another chain or registry than the reader expects
   STATE_IMPOSSIBLE: 'STATE_IMPOSSIBLE', // proven storage that a real registry cannot hold
+  EVIDENCE_INVALID: 'EVIDENCE_INVALID', // optional evidence that cannot be used; says nothing about the certificate
+  EVIDENCE_CONTRADICTS: 'EVIDENCE_CONTRADICTS', // optional evidence that was checked and does not go with the certificate
   TOOL_ERROR: 'TOOL_ERROR', // this tool or its inputs; says nothing about the certificate
 });
 
@@ -34,6 +44,8 @@ const byClass = {
   ANCHOR_MISMATCH: ['BLOCK_HASH'],
   IDENTITY_MISMATCH: ['CHAIN', 'REGISTRY', 'REGISTRY_CODE'],
   STATE_IMPOSSIBLE: ['BOND'],
+  EVIDENCE_INVALID: ['EVIDENCE_FILE', 'EVIDENCE_FORMAT', 'EVIDENCE_ANCHOR', 'EVIDENCE_OTHER_CERTIFICATE'],
+  EVIDENCE_CONTRADICTS: ['CURRENT_IMPOSSIBLE', 'MANIFEST_NOT_AUTHENTIC', 'MANIFEST_NOT_LISTED'],
   TOOL_ERROR: ['OPTIONS', 'INTERNAL', 'RPC', 'FILE', 'ERROR'],
 };
 const CODE_CLASS = new Map(Object.entries(byClass).flatMap(([c, codes]) => codes.map((code) => [code, FAILURE_CLASS[c]])));
@@ -138,6 +150,7 @@ function readCurrent(x, block) {
   if (block !== null && ['SAME_STATE', 'CHANGED', 'CLOSED'].includes(status)) {
     if (BigInt(out.blockNumber) < block.number) bad('current.blockNumber is before the certified block');
     if (BigInt(out.blockNumber) === block.number && out.blockHash !== block.hash) bad('current names another block at the certified height: that is a fork');
+    if (BigInt(out.blockNumber) === block.number && out.changed.length > 0) bad('current names a change within the certified block itself');
   }
   return out;
 }
@@ -160,6 +173,53 @@ function readAnchor(x, anchored, block) {
     bad('anchor does not lead to the certified block (fromNumber - depth)');
   }
   return out;
+}
+
+function readManifestCheck(x) {
+  if (x === undefined) return { status: 'NOT_CHECKED' };
+  exact(x, 'manifest', ['status', 'manifestId', 'code']);
+  const status = oneOf(x.status, ['LISTED', 'NOT_LISTED', 'NOT_AUTHENTIC'], 'manifest.status');
+  if (status === 'LISTED' ? x.code !== null : !(typeof x.code === 'string' && /^[A-Z_]{1,40}$/.test(x.code))) bad('manifest.code does not go with manifest.status');
+  return { status, manifestId: hex(x.manifestId, 32, 'manifest.manifestId'), code: x.code };
+}
+
+/** Names of the optional evidence, as used in evidenceProblems. */
+export const EVIDENCE_INPUTS = Object.freeze(['registry-code', 'anchor', 'current', 'manifest']);
+
+/**
+ * Evidence the reader gave that is in no section: UNUSABLE (with the reason) or NOT_EVALUATED, because the certificate was not
+ * proven and there was nothing to hold it against. Evidence is never dropped without a trace.
+ */
+function readProblems(x, given, proven) {
+  if (x === undefined) return [];
+  if (!Array.isArray(x) || x.length > EVIDENCE_INPUTS.length) bad('evidenceProblems must be a short list');
+  const out = Array.from(x, (p) => {
+    exact(p, 'evidenceProblems', ['input', 'status', 'code', 'message']);
+    oneOf(p.input, EVIDENCE_INPUTS, 'evidenceProblems.input');
+    oneOf(p.status, ['UNUSABLE', 'NOT_EVALUATED'], 'evidenceProblems.status');
+    if (p.status === 'UNUSABLE' ? classifyFailure(p.code) !== FAILURE_CLASS.EVIDENCE_INVALID : p.code !== null) bad('evidenceProblems.code does not go with its status');
+    if (p.status === 'NOT_EVALUATED' && proven) bad('evidence for a proven certificate must be evaluated');
+    if (typeof p.message !== 'string') bad('evidenceProblems.message must be text');
+    if (given[p.input] !== undefined) bad('one piece of evidence is both used and a problem');
+    return { input: p.input, status: p.status, code: p.code, message: sanitizeLine(p.message, 200) };
+  });
+  if (new Set(out.map((p) => p.input)).size !== out.length) bad('evidenceProblems names an input twice');
+  return out;
+}
+
+/** The first reason not to accept the report although the certificate itself did not fail, or null. Contradictions come first. */
+function evidenceFailure(registryCode, current, manifest, problems) {
+  const failure = (code, message) => ({ class: classifyFailure(code), code, message });
+  if (registryCode.status === 'MISMATCH') {
+    return failure('REGISTRY_CODE', registryCode.code === 'CODE_HASH'
+      ? 'the supplied registry code does not have the code hash that the certificate states'
+      : 'the supplied registry code is not the frozen PopperRegistry build');
+  }
+  if (current.status === 'IMPOSSIBLE') return failure('CURRENT_IMPOSSIBLE', 'the current state cannot follow from the certified one');
+  if (manifest.status === 'NOT_AUTHENTIC') return failure('MANIFEST_NOT_AUTHENTIC', 'the manifest does not have the manifest id you gave');
+  if (manifest.status === 'NOT_LISTED') return failure('MANIFEST_NOT_LISTED', 'the manifest does not list this certificate');
+  const unusable = problems.find((p) => p.status === 'UNUSABLE');
+  return unusable === undefined ? null : failure(unusable.code, `--${unusable.input}: ${unusable.message}`);
 }
 
 /* ------------------------------------------------------------------ sections */
@@ -227,10 +287,12 @@ function verifierIdentity(facts, tiers, warnings) {
 /**
  * Lay out a verdict (from verifyForReport / verifyAnyVersion / errorVerdict) as a report. All integers are decimal strings.
  * @param {object} verdict
- * @param {{tiers?: object, registryCodeCheck?: object, current?: object, anchor?: object}} [opts] bad input throws ReportError
+ * @param {{tiers?: object, registryCodeCheck?: object, current?: object, anchor?: object,
+ *   manifest?: {status: string, manifestId: string, code: string | null},
+ *   evidenceProblems?: {input: string, status: string, code: string | null, message: string}[]}} [opts] bad input throws ReportError
  */
 export function buildReport(verdict, opts = {}) {
-  exact(opts, 'options', [], ['tiers', 'registryCodeCheck', 'current', 'anchor']);
+  exact(opts, 'options', [], ['tiers', 'registryCodeCheck', 'current', 'anchor', 'manifest', 'evidenceProblems']);
   const tiers = opts.tiers ?? EMPTY_TIERS;
   const registryCode = readRegistryCode(opts.registryCodeCheck);
   const facts = verdict.proven ?? verdict.claimed;
@@ -239,11 +301,14 @@ export function buildReport(verdict, opts = {}) {
   const anchored = verdict.trust.blockHash === 'supplied';
   const anchor = readAnchor(opts.anchor, anchored, certified);
 
-  const failed = verdict.failure !== null;
-  let failure = failed ? { class: classifyFailure(verdict.failure.code), code: verdict.failure.code, message: verdict.failure.message } : null;
-  if (!failed && registryCode.status === 'MISMATCH') {
-    failure = { class: FAILURE_CLASS.IDENTITY_MISMATCH, code: 'REGISTRY_CODE', message: 'the registry code is not the expected build' };
-  }
+  const manifest = readManifestCheck(opts.manifest);
+  const given = { 'registry-code': opts.registryCodeCheck, anchor: opts.anchor, current: opts.current, manifest: opts.manifest };
+  const evidenceProblems = readProblems(opts.evidenceProblems, given, verdict.status === STATUS.PROVEN);
+
+  // The proof result is verdict.status and stays what it is. `status` is about the report as a whole.
+  const failure = verdict.failure !== null
+    ? { class: classifyFailure(verdict.failure.code), code: verdict.failure.code, message: verdict.failure.message }
+    : evidenceFailure(registryCode, current, manifest, evidenceProblems);
   const status = failure === null ? verdict.status : STATUS.INVALID;
 
   const warnings = [];
@@ -261,11 +326,13 @@ export function buildReport(verdict, opts = {}) {
     if (facts.vault === null) warnings.push('The file has no vault proof: the code of the vault at that block is not shown.');
     if (anchored) warnings.push('Finality of the block is not checked here: a block that is reorganised away proves nothing.');
   }
-  if (status === STATUS.UNANCHORED) warnings.push('No trusted block hash: the file agrees with itself, which says nothing about any real chain.');
-  if (status === STATUS.UNKNOWN_REGISTRY) warnings.push('No expected registry address: any contract can store bond-shaped data.');
+  if (verdict.status === STATUS.UNANCHORED) warnings.push('No trusted block hash: the file agrees with itself, which says nothing about any real chain.');
+  if (verdict.status === STATUS.UNKNOWN_REGISTRY) warnings.push('No expected registry address: any contract can store bond-shaped data.');
+  if (registryCode.status === 'MISMATCH') warnings.push('The registry code check failed. The storage proof is a separate question, but storage of another contract does not have to mean what it means in a Popper registry.');
   if (anchor.kind === 'RPC') warnings.push('The trusted block hash came from an RPC node, so you are trusting that node for it.');
   if (current.status === 'IMPOSSIBLE') warnings.push('The current state cannot follow from the certified one (a fork, a wrong node or a different contract).');
   if (current.status === 'UNKNOWN') warnings.push('The current state could not be checked.');
+  for (const p of evidenceProblems) warnings.push(`${p.status === 'UNUSABLE' ? 'Not used' : 'Not looked at'}, --${p.input}: ${p.message}`);
   for (const w of tiers.warnings) warnings.push(sanitizeLine(w, 200));
 
   return {
@@ -274,20 +341,22 @@ export function buildReport(verdict, opts = {}) {
     status,
     certificateId: verdict.certificateId,
     authenticity: {
-      status,
+      status: verdict.status, // of the proof alone; the status of the report is above
       trustedBlockHash: verdict.trust.blockHash, // was one supplied at all
-      provenAgainstTrustedHash: status === STATUS.PROVEN || status === STATUS.UNKNOWN_REGISTRY,
+      provenAgainstTrustedHash: verdict.status === STATUS.PROVEN || verdict.status === STATUS.UNKNOWN_REGISTRY,
       registryAddress: verdict.trust.registryAddress,
       block: facts === null ? null : { number: facts.block.number.toString(), hash: facts.block.hash },
       registry: facts === null ? null : { address: facts.registry.address, codeHash: facts.registry.codeHash },
     },
-    historicalState: historicalState(facts, verdict.protocolState, status === STATUS.PROVEN ? 'proven' : 'claimed', tiers),
+    historicalState: historicalState(facts, verdict.protocolState, verdict.status === STATUS.PROVEN ? 'proven' : 'claimed', tiers),
     currentState: current,
     claim: { status: 'NOT_PROVEN', statement: CLAIM_STATEMENT },
     verifierIdentity: identity,
     chainBinding,
     registryCode,
     anchor,
+    manifest,
+    evidenceProblems,
     warnings,
     failure,
   };

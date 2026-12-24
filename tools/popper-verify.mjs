@@ -5,21 +5,31 @@
 //   inspect  checks that a file is consistent with itself and shows what it says. Nothing is anchored to a real chain.
 //   report   the full popper-verification-report/v1 against a registry address and block hash the reader got elsewhere.
 //
-// Exit codes: 0 = ok (report: chain state proven; inspect: self-consistent), 1 = not proven, invalid or runtime error,
-// 2 = CLI usage error. In no audit wave: needs an owner decision before real use. Licence: MIT.
+// report can also take evidence that other tools or cast wrote to files: the registry's code, a chain of headers down to the
+// certificate's block, a look at the bond now, a manifest. Each file fills one section of the report and is only held against a
+// certificate that is PROVEN; otherwise the report says that it was not looked at. The report has no clock and no file names in
+// it: the same inputs give the same bytes.
+//
+// Exit codes: 0 = ok (report: chain state proven and no supplied evidence speaks against it; inspect: self-consistent),
+// 1 = not proven, invalid, contradicted, an unusable evidence file or a runtime error, 2 = CLI usage error. In no audit wave: needs an owner decision before real use. Licence: MIT.
 
-import { createReadStream } from 'node:fs';
-import { resolve } from 'node:path';
+import { createReadStream, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { CertificateError, MAX_CERTIFICATE_CHARS, parseCertificate } from '../client/js/certificate.js';
-import { buildReport, errorVerdict, verifyForReport } from '../client/js/cert-report.js';
+import { EVIDENCE_INPUTS, ReportError, buildReport, errorVerdict, verifyForReport } from '../client/js/cert-report.js';
+import { CODE_CHECK_NOTE, verifyRegistryCode } from '../client/js/code-check.js';
+import { AnchorError, MAX_ANCHOR_CHARS, anchorSource, parseAnchor, verifyAnchor } from '../client/js/block-anchor.js';
+import { MANIFEST_STATEMENT, MANIFEST_STATUS, MAX_MANIFEST_CHARS, ManifestError, parseManifest, verifyManifest } from '../client/js/cert-manifest.js';
 import { parseTiers } from '../client/js/tiers.js';
 import { parseAddress, toChecksumAddress } from '../client/js/address.js';
-import { isHexN } from '../client/js/bytes.js';
+import { hexToBytes, isHex, isHexN } from '../client/js/bytes.js';
+import { keccak256Hex } from '../client/js/keccak.js';
 import { parseChainId } from '../client/js/config.js';
 import { formatTimestamp, sanitizeLine } from '../client/js/format.js';
 
 const MAX_TIERS_BYTES = 1_000_000;
+const MAX_CODE_BYTES = 2 + 2 * 65536 + 2; // 0x, 64 KiB of code, and the line ending cast prints
+const MAX_CURRENT_BYTES = 64 * 1024;
 
 export class UsageError extends Error {}
 
@@ -28,7 +38,8 @@ export const USAGE = [
   '',
   'Usage:',
   '  node tools/popper-verify.mjs inspect <file | ->',
-  '  node tools/popper-verify.mjs report <file | -> --registry <0x..> --block-hash <0x..> [--chain <id>] [--tiers <file>] [--json]',
+  '  node tools/popper-verify.mjs report <file | -> --registry <0x..> --block-hash <0x..> [--chain <id>] [--tiers <file>] [--json] [evidence]',
+  '  node tools/popper-verify.mjs report <file | -> --registry <0x..> --anchor <file> --trusted-hash <0x..> [the same options]',
   '',
   '  --registry <0x..>    address of the Popper registry you expect, from anywhere but the certificate',
   '  --block-hash <0x..>  block hash you trust, from anywhere but the certificate (own node, several explorers)',
@@ -36,8 +47,19 @@ export const USAGE = [
   '  --tiers <file>       tiers.json used to label verifiers; whoever wrote it controls those labels',
   '  --json               the report as one JSON object (popper-verification-report/v1)',
   '',
-  'Offline only. A proven report is about chain state at one block, never about the truth of the claim.',
-  'Exit codes: 0 = ok, 1 = not proven, invalid or runtime error, 2 = usage error.',
+  'Optional evidence, each a file, each filling one section of the report:',
+  '  --registry-code <file>  runtime code of the registry (cast code <registry> --block <certificate block>): is it the frozen',
+  '                          PopperRegistry build, and which immutables does it hold',
+  '  --anchor <file>         from popper-anchor.mjs collect, instead of --block-hash: derives the hash of the certificate block',
+  '  --trusted-hash <0x..>   with --anchor: hash of the newer block it starts at, from anywhere but that file',
+  '  --current <file>        from popper-verify-current.mjs --json for this same certificate. You trust the node it asked',
+  '  --manifest <file>       from popper-cert-manifest.mjs build: is this certificate listed in it',
+  '  --manifest-id <0x..>    with --manifest: the id you expect, from anywhere but that file',
+  'An evidence file that cannot be read or used is class EVIDENCE_INVALID, which says nothing about the certificate.',
+  '',
+  'Offline only. The report has no time and no file names in it: the same inputs give the same output.',
+  'A proven report is about chain state at one block, never about the truth of the claim.',
+  'Exit codes: 0 = ok, 1 = not proven, invalid, contradicted by the evidence, evidence not usable or runtime error, 2 = usage error.',
   'In no audit wave: needs an owner decision before real use.',
 ].join('\n');
 
@@ -45,7 +67,7 @@ export const USAGE = [
 
 const SPECS = {
   inspect: { value: [], bool: [] },
-  report: { value: ['registry', 'block-hash', 'chain', 'tiers'], bool: ['json'] },
+  report: { value: ['registry', 'block-hash', 'chain', 'tiers', 'registry-code', 'anchor', 'trusted-hash', 'current', 'manifest', 'manifest-id'], bool: ['json'] },
 };
 
 /** Strict parser: unknown, duplicate, empty or misplaced arguments are errors; no argument value ever reaches a message. */
@@ -80,17 +102,25 @@ export function parseArgs(argv) {
   return { command, file, flags, help: false };
 }
 
+/** Checks everything about the flags that needs no file. `trustedBlockHash` is undefined when it is to come from --anchor. */
 function reportOptions(flags) {
-  for (const name of ['registry', 'block-hash']) if (flags[name] === undefined) throw new UsageError(`--${name} is required for "report"`);
+  if (flags.registry === undefined) throw new UsageError('--registry is required for "report"');
+  if (flags['block-hash'] === undefined && flags.anchor === undefined) throw new UsageError('--block-hash (or --anchor with --trusted-hash) is required for "report"');
+  if (flags['block-hash'] !== undefined && flags.anchor !== undefined) throw new UsageError('--block-hash and --anchor exclude each other');
+  for (const [file, value] of [['anchor', 'trusted-hash'], ['manifest', 'manifest-id']]) {
+    if ((flags[file] === undefined) !== (flags[value] === undefined)) throw new UsageError(`--${file} and --${value} go together`);
+  }
   const address = parseAddress(flags.registry);
   if (!address.ok) throw new UsageError('--registry is not a valid address (checksum enforced if mixed-case)');
-  if (!isHexN(flags['block-hash'], 32)) throw new UsageError('--block-hash must be 32 bytes of hex (0x + 64 hex characters)');
+  for (const name of ['block-hash', 'trusted-hash', 'manifest-id']) {
+    if (flags[name] !== undefined && !isHexN(flags[name], 32)) throw new UsageError(`--${name} must be 32 bytes of hex (0x + 64 hex characters)`);
+  }
   let expectedChainId;
   if (flags.chain !== undefined) {
     expectedChainId = parseChainId(flags.chain);
     if (expectedChainId === null) throw new UsageError('--chain must be a positive chain id (decimal or 0x hex)');
   }
-  return { expectedRegistry: address.address.toLowerCase(), trustedBlockHash: flags['block-hash'].toLowerCase(), expectedChainId };
+  return { expectedRegistry: address.address.toLowerCase(), trustedBlockHash: flags['block-hash']?.toLowerCase(), expectedChainId };
 }
 
 /* ------------------------------------------------------------------ files */
@@ -132,21 +162,191 @@ async function loadTiersFile(path, env) {
   return parseTiers(value);
 }
 
-/** The verdict for the certificate file, or for why it could not be checked. */
-async function verdictFor(path, options, env) {
+/** {cert} for a file that can be read as a certificate, or {verdict} saying why not. */
+async function loadCertificate(path, env) {
   let text;
   try {
     text = await env.readInput(path, MAX_CERTIFICATE_CHARS);
   } catch (e) {
-    if (e instanceof CertificateError) return errorVerdict(e.code, e.message);
-    return errorVerdict('FILE', `cannot read the certificate (${sanitizeLine(String(e?.code ?? 'error'), 20)})`);
+    if (e instanceof CertificateError) return { verdict: errorVerdict(e.code, e.message) };
+    return { verdict: errorVerdict('FILE', `cannot read the certificate (${sanitizeLine(String(e?.code ?? 'error'), 20)})`) };
   }
   try {
-    return verifyForReport(parseCertificate(text), options);
+    return { cert: parseCertificate(text) };
   } catch (e) {
-    if (e instanceof CertificateError) return errorVerdict(e.code, e.message);
+    if (e instanceof CertificateError) return { verdict: errorVerdict(e.code, e.message) };
+    return { verdict: errorVerdict('INTERNAL', 'the certificate could not be processed') };
+  }
+}
+
+function verdictFor(cert, options) {
+  try {
+    return verifyForReport(cert, options);
+  } catch (_) {
     return errorVerdict('INTERNAL', 'the certificate could not be processed');
   }
+}
+
+/* ------------------------------------------------------------------ optional evidence */
+
+/** An evidence file that cannot be used. `code` is one that cert-report.js puts in the class EVIDENCE_INVALID. */
+class EvidenceError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+}
+const unusable = (code, message) => {
+  throw new EvidenceError(code, message);
+};
+
+async function readEvidence(env, path, max) {
+  try {
+    return await env.readInput(path, max);
+  } catch (e) {
+    if (e instanceof CertificateError) unusable('EVIDENCE_FILE', 'the file is too large');
+    return unusable('EVIDENCE_FILE', `the file cannot be read (${sanitizeLine(String(e?.code ?? 'error'), 20)})`);
+  }
+}
+
+/** Step 1: the hash of the certificate's block, from the newer hash the reader trusts. */
+async function readAnchorFile(env, flags, cert) {
+  const text = await readEvidence(env, flags.anchor, MAX_ANCHOR_CHARS);
+  let anchor;
+  try {
+    anchor = parseAnchor(text);
+  } catch (e) {
+    if (e instanceof AnchorError) unusable('EVIDENCE_FORMAT', `not a usable anchor: ${e.message}`);
+    throw e;
+  }
+  const r = verifyAnchor(anchor, { trustedBlockHash: flags['trusted-hash'] });
+  if (!r.ok) unusable(r.code === 'FORMAT' ? 'EVIDENCE_FORMAT' : 'EVIDENCE_ANCHOR', `the anchor does not hold: ${r.message}`);
+  if (typeof cert.chainId === 'string' && cert.chainId !== r.declaredChainId.toString()) {
+    unusable('EVIDENCE_OTHER_CERTIFICATE', 'the anchor names another chain id than the certificate');
+  }
+  return { ...r, headers: anchor.headers }; // newest first, all of them proven
+}
+
+async function checkRegistryCode(env, path, facts) {
+  const text = (await readEvidence(env, path, MAX_CODE_BYTES)).replace(/\r?\n$/, '');
+  if (!isHex(text)) unusable('EVIDENCE_FORMAT', 'the registry code must be one line of 0x hex, as cast code prints it');
+  const { status, code, immutables } = verifyRegistryCode(text, facts.registry.codeHash);
+  return { status, code, immutables };
+}
+
+const isObject = (o) => o !== null && typeof o === 'object' && !Array.isArray(o);
+const hasExactly = (o, keys) => isObject(o) && Object.keys(o).sort().join() === [...keys].sort().join();
+const CURRENT_FIELDS = ['ok', 'currentState', 'current', 'reason', 'certificate', 'endpoints', 'warnings', 'trust', 'statement'];
+
+/**
+ * The `current` member of a popper-verify-current --json result, once it is certain that the result is for this certificate and,
+ * as far as the anchor reaches, for the chain of the block hash the reader trusts.
+ */
+async function readCurrentFile(env, path, verdict, derived) {
+  const text = await readEvidence(env, path, MAX_CURRENT_BYTES);
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch (_) {
+    unusable('EVIDENCE_FORMAT', 'not valid JSON');
+  }
+  if (hasDuplicateKeys(text)) unusable('EVIDENCE_FORMAT', 'a JSON key is given twice');
+  if (isObject(value) && Object.hasOwn(value, 'error')) unusable('EVIDENCE_FORMAT', 'it holds an error of popper-verify-current, not a comparison');
+  if (!hasExactly(value, CURRENT_FIELDS) || !hasExactly(value.certificate, ['bondId', 'blockNumber', 'blockHash', 'certificateId']) || !isObject(value.current)) {
+    unusable('EVIDENCE_FORMAT', 'not the output of popper-verify-current --json');
+  }
+  const { current, currentState, certificate } = value;
+  const agrees = isObject(currentState) && Object.keys(current).every((k) => JSON.stringify(current[k]) === JSON.stringify(currentState[k]));
+  if (!agrees || value.ok !== (current.status === 'SAME_STATE')) unusable('EVIDENCE_FORMAT', 'its members contradict each other');
+  // The file does not name the registry. The certificate id does: it is the hash of the whole certificate, registry included.
+  const { block, bondId } = verdict.proven;
+  if (
+    certificate.certificateId !== verdict.certificateId || certificate.bondId !== bondId.toString() ||
+    certificate.blockNumber !== block.number.toString() || certificate.blockHash !== block.hash
+  ) unusable('EVIDENCE_OTHER_CERTIFICATE', 'it is about another certificate');
+  try {
+    buildReport(verdict, { current }); // its strict checks, run here so that a failure is put down to this file
+  } catch (e) {
+    if (e instanceof ReportError) unusable('EVIDENCE_FORMAT', e.message);
+    throw e;
+  }
+  if (derived !== undefined && current.status !== 'IMPOSSIBLE' && current.blockNumber !== null) {
+    const steps = derived.from.number - BigInt(current.blockNumber); // back from the trusted block; negative is above it
+    if (steps >= 0n && steps <= BigInt(derived.depth) && keccak256Hex(hexToBytes(derived.headers[Number(steps)])) !== current.blockHash.toLowerCase()) {
+      unusable('EVIDENCE_FORMAT', 'it names a block that is not on the chain of the hash you trust: that is a fork');
+    }
+  }
+  return current;
+}
+
+async function checkManifest(env, flags, cert, verdict, options) {
+  const text = await readEvidence(env, flags.manifest, MAX_MANIFEST_CHARS);
+  let manifest;
+  try {
+    manifest = parseManifest(text);
+  } catch (e) {
+    if (e instanceof ManifestError) unusable('EVIDENCE_FORMAT', `not a usable manifest: ${e.message}`);
+    throw e;
+  }
+  const { number, hash } = verdict.proven.block;
+  const v = verifyManifest(manifest, [cert], {
+    trustedManifestId: flags['manifest-id'], expectedRegistry: options.expectedRegistry, expectedChainId: options.expectedChainId,
+    trustedBlockHashes: new Map([[number, hash]]),
+  });
+  const { manifestId } = v;
+  if (v.status !== MANIFEST_STATUS.AUTHENTIC) return { status: 'NOT_AUTHENTIC', manifestId, code: 'MANIFEST_ID' };
+  // v.ok also asks for every other listed file. Here only the entry of this one certificate counts.
+  const code = v.entries.find((e) => e.file === 0)?.code ?? 'EXTRA_FILE';
+  return code === 'OK' ? { status: 'LISTED', manifestId, code: null } : { status: 'NOT_LISTED', manifestId, code };
+}
+
+/** Read, check and lay out everything that was given. */
+async function makeReport(file, flags, options, env) {
+  let tiers;
+  if (flags.tiers !== undefined) {
+    try {
+      tiers = await loadTiersFile(flags.tiers, env);
+    } catch (_) {
+      // the message of a parse error can quote the file, so none of it is passed on
+      tiers = null;
+    }
+  }
+  const evidence = {};
+  const problems = [];
+  const attempt = async (input, body) => {
+    try {
+      return await body();
+    } catch (e) {
+      // anything unforeseen (absurdly deep nesting, say) is still a problem of this file, never of the certificate
+      const known = e instanceof EvidenceError;
+      problems.push({ input, status: 'UNUSABLE', code: known ? e.code : 'EVIDENCE_FORMAT', message: known ? e.message : 'the file could not be processed' });
+      return undefined;
+    }
+  };
+
+  let { cert, verdict } = tiers === null
+    ? { verdict: errorVerdict('FILE', 'cannot use the --tiers file (unreadable or not a valid tiers file)') }
+    : await loadCertificate(file, env);
+  let derived;
+  if (verdict === undefined) {
+    if (flags.anchor !== undefined) derived = await attempt('anchor', () => readAnchorFile(env, flags, cert));
+    verdict = verdictFor(cert, derived === undefined ? options : { ...options, trustedBlockHash: derived.blockHash });
+    if (derived !== undefined && verdict.trust.blockHash === 'supplied') evidence.anchor = anchorSource(derived);
+    if (derived !== undefined && verdict.failure?.code === 'BLOCK_HASH') {
+      verdict = { ...verdict, failure: { code: 'BLOCK_HASH', message: `the anchor ends at block ${derived.blockNumber}, which is not the block of this certificate` } };
+    }
+  }
+  if (verdict.status === 'PROVEN') {
+    if (flags['registry-code'] !== undefined) evidence.registryCodeCheck = await attempt('registry-code', () => checkRegistryCode(env, flags['registry-code'], verdict.proven));
+    if (flags.current !== undefined) evidence.current = await attempt('current', () => readCurrentFile(env, flags.current, verdict, derived));
+    if (flags.manifest !== undefined) evidence.manifest = await attempt('manifest', () => checkManifest(env, flags, cert, verdict, options));
+  } else {
+    const used = (input) => (input === 'anchor' && evidence.anchor !== undefined) || problems.some((p) => p.input === input);
+    for (const input of EVIDENCE_INPUTS.filter((name) => flags[name] !== undefined && !used(name))) {
+      problems.push({ input, status: 'NOT_EVALUATED', code: null, message: 'the certificate is not proven, so there is nothing to hold it against' });
+    }
+  }
+  return buildReport(verdict, { tiers: tiers ?? undefined, ...evidence, evidenceProblems: problems });
 }
 
 /* ------------------------------------------------------------------ human output */
@@ -156,20 +356,21 @@ const time = (t) => `${t} (${formatTimestamp(BigInt(t))})`;
 const checksum = (a) => toChecksumAddress(a);
 
 function authenticityLines(r) {
-  if (r.failure !== null) return ['1. authenticity: NOT established. Nothing in this file should be relied on.'];
   const a = r.authenticity;
+  if (a.status === 'INVALID') return ['1. authenticity: NOT established. Nothing in this file should be relied on.'];
   const lines = [{
     PROVEN: '1. authenticity: the file is proven against the block hash and registry address you gave.',
     UNKNOWN_REGISTRY: '1. authenticity: NOT established. No expected registry address: any contract can store bond-shaped data.',
     UNANCHORED: '1. authenticity: NOT CHECKED. No trusted block hash: the file agrees with itself, which says nothing about any real chain.',
-  }[r.status]];
+  }[a.status]];
+  if (r.registryCode.status === 'MISMATCH') lines.push(row('but', 'the registry code check failed (see "registry code" below). The block hash proof itself did not fail.'));
   lines.push(
     row('certificate id', r.certificateId),
     row('block', `${a.block.number} ${a.block.hash}`),
     row('registry', `${checksum(a.registry.address)}, code hash ${a.registry.codeHash}`),
     row('chain id', `${r.chainBinding.chainId} (${r.chainBinding.status === 'MATCHED' ? 'as you expected' : 'declared by the file only'})`),
   );
-  if (r.anchor.kind !== 'NONE') lines.push(row('block hash from', r.anchor.kind === 'READER_SUPPLIED' ? 'you (--block-hash)' : r.anchor.kind));
+  if (r.anchor.kind !== 'NONE') lines.push(row('block hash from', { READER_SUPPLIED: 'you (--block-hash)', PARENT_CHAIN: 'the anchor, derived from the newer hash you trust' }[r.anchor.kind] ?? r.anchor.kind));
   return lines;
 }
 
@@ -207,13 +408,40 @@ function historicalLines(r) {
 function currentLine(c) {
   if (c.status === 'NOT_CHECKED') return '3. current state: not checked. The bond may have been challenged, falsified or withdrawn since that block.';
   if (c.status === 'UNKNOWN') return '3. current state: UNKNOWN. It could not be checked.';
-  return `3. current state: ${c.status} at block ${c.blockNumber}${c.changed.length === 0 ? '' : ` (changed: ${c.changed.join(', ')})`}`;
+  const changed = c.changed.length === 0 ? '' : ` (changed: ${c.changed.join(', ')})`;
+  return `3. current state: ${c.status} at block ${c.blockNumber}${changed}. This part trusts the node that was asked; the certificate does not prove it.`;
 }
 
-/** Plain text, in a fixed order: authenticity, historical state, current state, truth of the claim. Decided by the report alone. */
+const SECTION = { 'registry-code': 'registryCode', anchor: 'anchor', current: 'currentState', manifest: 'manifest' };
+
+/** One line for a piece of evidence that is in the report. */
+function evidenceText(r, input) {
+  const x = r[SECTION[input]];
+  if (input === 'registry-code') {
+    if (x.status === 'MISMATCH') return `MISMATCH [${x.code}]. The supplied code is not the frozen PopperRegistry build with the code hash in the certificate.`;
+    const i = x.immutables;
+    const values = i === null ? '' : ` with feeSink ${checksum(i.feeSink)}, minCommitDeposit ${i.minCommitDeposit} wei, maxCommitDeposit ${i.maxCommitDeposit} wei`;
+    return `MATCH, the frozen PopperRegistry build${values}. That build is unaudited. ${CODE_CHECK_NOTE}`;
+  }
+  if (input === 'anchor') return `${x.kind} from block ${x.fromNumber} ${x.fromHash}, ${x.depth} blocks back. As good as your trust in that newer hash, and in that block being final.`;
+  if (input === 'current') return `${x.status}, see 3. It rests on the node that was asked.`;
+  return `${x.status}${x.code === null ? '' : ` [${x.code}]`}, manifest id ${x.manifestId}. ${MANIFEST_STATEMENT}`;
+}
+
+function evidenceLines(r) {
+  return ['optional evidence:', ...EVIDENCE_INPUTS.map((input) => {
+    const problem = r.evidenceProblems.find((p) => p.input === input);
+    const x = r[SECTION[input]];
+    const absent = input === 'anchor' ? x.fromHash === undefined : x.status === 'NOT_CHECKED';
+    return row(input.replace('-', ' '), problem ? `${problem.status.replace('_', ' ')}. ${problem.message}` : absent ? 'not given' : evidenceText(r, input));
+  })];
+}
+
+/** Plain text, in a fixed order: authenticity, historical state, current state, truth of the claim, optional evidence. Decided by the report alone. */
 export function renderReport(r) {
   let head;
-  if (r.failure !== null) head = `INVALID: ${r.failure.message} [${r.failure.code}]`;
+  // A failure of the evidence is not a failure of the certificate, and the first word already says so.
+  if (r.failure !== null) head = `${r.authenticity.status === 'INVALID' ? 'INVALID' : 'NOT OK'}: ${r.failure.message} [${r.failure.code}]`;
   else if (r.ok) head = `PROVEN chain state at block ${r.historicalState.blockNumber}`;
   else if (r.status === 'UNKNOWN_REGISTRY') head = 'NOT PROVEN: no expected registry address was given';
   else head = 'SELF-CONSISTENT, not verified: nothing here is anchored to a real chain';
@@ -225,6 +453,7 @@ export function renderReport(r) {
     currentLine(r.currentState),
     '4. truth of the claim: never proven by a certificate.',
     `   ${r.claim.statement}`,
+    ...evidenceLines(r),
   );
   if (r.warnings.length > 0) lines.push('warnings:', ...r.warnings.map((w) => '  - ' + w));
   return lines;
@@ -247,19 +476,9 @@ export async function main(argv, io = {}) {
     const { command, file, flags } = parsed;
     const inspect = command === 'inspect';
     const options = inspect ? {} : reportOptions(flags);
-    if (file === '-' && flags.tiers === '-') throw new UsageError('stdin can only be read once');
+    if ([file, flags.tiers, ...EVIDENCE_INPUTS.map((name) => flags[name])].filter((path) => path === '-').length > 1) throw new UsageError('stdin can only be read once');
 
-    let tiers;
-    let verdict = null;
-    if (flags.tiers !== undefined) {
-      try {
-        tiers = await loadTiersFile(flags.tiers, env);
-      } catch (_) {
-        // the message of a parse error can quote the file, so none of it is passed on
-        verdict = errorVerdict('FILE', 'cannot use the --tiers file (unreadable or not a valid tiers file)');
-      }
-    }
-    const report = buildReport(verdict ?? (await verdictFor(file, options, env)), { tiers });
+    const report = await makeReport(file, flags, options, env);
     env.out(flags.json ? JSON.stringify(report) : renderReport(report).join('\n'));
     return report.failure === null && (inspect || report.ok) ? 0 : 1;
   } catch (e) {
@@ -271,6 +490,15 @@ export async function main(argv, io = {}) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+/** True when this file is the program, also through a symlink: skipping main there would exit 0 having checked nothing. */
+function isProgram() {
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false; // no script path (node -e, a REPL): imported, not run
+  }
+}
+
+if (isProgram()) {
   process.exitCode = await main(process.argv.slice(2));
 }
