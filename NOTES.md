@@ -22,7 +22,7 @@ Pitfalls found
 
 CI
 - No third-party actions allowed. Foundry installed from pinned tarball (v1.5.1, sha256 in ci.yml).
-- Actions pinned by tag (checkout@v4, cache@v4); pin to commit SHAs once the GitHub API is reachable.
+- Actions are pinned by full commit SHA, with the major version in a comment.
 
 Environment
 - Agent proxy: raw.githubusercontent.com, registry.npmjs.org, binaries.soliditylang.org, pypi reachable. Do not probe other hosts.

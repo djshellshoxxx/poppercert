@@ -107,8 +107,9 @@ forge relative to the bounty, and not creatable by the hunter or vendor through 
 
 ## 6. Out of scope here
 
-Core audit scope is strictly `src/` and `client/`. Isolated second-order reference primitives (`PopperTrustGate`,
-`HuntPool`, `CoUnderwritingPool`, `RegistrySolvencyFalsifier`) live under `extensions/` (`FOUNDRY_PROFILE=extensions`)
+The sections above cover the core: `src/` and `client/`. The audit scope is wider and has two waves (design section 12
+items 12 and 19). Isolated second-order reference primitives (`PopperTrustGate`, `HuntPool`, `HuntCommitEscrow`,
+`CoUnderwritingPool`, `RegistrySolvencyFalsifier`) live under `extensions/` (`FOUNDRY_PROFILE=extensions`)
 with their own threat notes in `extensions/README.md`. The gate refuses an economic minimum without a pinned vault, and
 co-underwriters can leave a pool until its launch is mined, but not after it (design section 12 items 15 to 18). Canary
 pools, phase-2 verifiers (zkTLS, zkVM, AI weights, optimistic claims), and physical-goods claims remain out of scope for
