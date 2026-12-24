@@ -10,9 +10,10 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { main, USAGE } from './popper-ext-tx.mjs';
-import { buildExtensionTx, extFunction, EXTENSION_ACTIONS, EXTENSION_FIELDS, HUNT_ESCROW_ABI, REVEAL_NOT_EXPORTED } from '../client/js/ext-tx-export.js';
+import { buildExtensionTx, buildApprovedExtensionTxs, extFunction, EXTENSION_ACTIONS, EXTENSION_FIELDS, HUNT_ESCROW_ABI, REVEAL_NOT_EXPORTED } from '../client/js/ext-tx-export.js';
 import { HUNT_POOL_ABI } from '../client/js/extensions-abi.js';
 import { selector } from '../client/js/abi.js';
+import { KINDS } from './lib/ext-attest.mjs';
 
 const CLI = fileURLToPath(new URL('./popper-ext-tx.mjs', import.meta.url));
 const POOL = '0x90F79bf6EB2c4f870365E785982E1f101E93b906';
@@ -21,7 +22,9 @@ const B = '0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC';
 const N = '0x' + '77'.repeat(32);
 const H = '0x' + 'ab'.repeat(32);
 const BASE = ['--contract', POOL, '--chain', '31337'];
-const VALUES = { token: A, amount: '5', commitNonce: N, commitHash: H, depositWei: '10000', committer: A, to: B };
+const VALUES = { token: A, amount: '5', commitNonce: N, commitHash: H, depositWei: '10000', committer: A, to: B,
+  firstLoss: '1000', premium: '100', assets: '5', verifier: A, claimParams: '0x1234', specHash: H, uri: 'ipfs://spec', minShares: '7', minUnderwritten: '9',
+};
 const flagOf = (f) => '--' + f.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
 const fieldsOf = (action) => EXTENSION_FIELDS[action].flatMap((f) => [flagOf(f), VALUES[f]]);
 const REVEALS = [HUNT_POOL_ABI, HUNT_ESCROW_ABI].map((abi) => selector(extFunction(abi, 'revealAndFalsify')).slice(2));
@@ -40,7 +43,8 @@ test('every action of the builder is exported as the builder makes it, after the
     assert.equal(r.code, 0, `${action}: ${r.err}`);
     const params = Object.fromEntries(EXTENSION_FIELDS[action].map((f) => [f, VALUES[f]]));
     assert.deepEqual(JSON.parse(r.out), buildExtensionTx({ action, chainId: 31337n, contract: POOL, params }), action);
-    const kind = action.startsWith('escrow.') ? 'hunt-escrow' : 'hunt-pool';
+    const contract = action.startsWith('escrow.') ? 'HuntCommitEscrow' : action.startsWith('co.') ? 'CoUnderwritingPool' : 'HuntPool';
+    const [kind] = Object.entries(KINDS).find(([, k]) => k.contract === contract);
     assert.match(r.err.split('\n')[0], new RegExp(`NOT checked the contract at --contract.*tools/verify-extension\\.mjs --kind ${kind} `), action);
     // The builder's own warnings are repeated on stderr: a Safe batch has no place for them.
     const warned = r.err.split('\n').slice(1);
@@ -67,6 +71,32 @@ test('--safe for a pledge is approve then pledge; other actions are a batch of o
   const one = JSON.parse((await exp('hunt.refund', ['--safe'])).out);
   assert.equal(one.transactions.length, 1);
   for (const w of want.flatMap((t) => t.warnings)) assert.equal(r.err.split('\n').filter((l) => l === 'warning: ' + w).length, 1, w);
+});
+
+test('--safe for a co-pool deposit: approve of the exact amount first, then the call', async () => {
+  for (const [action, amount] of [['co.fundSponsor', '1100'], ['co.underwrite', '5']]) {
+    const r = await exp(action, ['--safe', '--token', A]);
+    assert.equal(r.code, 0, r.err);
+    const params = Object.fromEntries(EXTENSION_FIELDS[action].map((f) => [f, VALUES[f]]));
+    const want = buildApprovedExtensionTxs({ action, chainId: 31337n, contract: POOL, params, token: A });
+    assert.deepEqual(want[0], buildExtensionTx({ action: 'co.approve', chainId: 31337n, contract: POOL, params: { token: A, amount } }));
+    assert.deepEqual(JSON.parse(r.out).transactions, want.map((t) => ({ to: t.to, value: t.value, data: t.data })));
+    const missing = await exp(action, ['--safe']);
+    assert.deepEqual([missing.code, missing.out], [2, '']);
+    assert.match(missing.err, /needs --token/);
+    assert.equal((await exp(action, ['--token', A])).code, 2);
+  }
+  const launch = JSON.parse((await exp('co.launchBond', ['--safe'])).out);
+  assert.equal(launch.transactions.length, 1);
+});
+
+test('co.launchBond: --uri and --min-shares may be left out, --min-underwritten may not, and 0 is warned about', async () => {
+  const base = ['export', 'co.launchBond', ...BASE, '--verifier', A, '--claim-params', '0x1234', '--spec-hash', H];
+  assert.deepEqual([(await run(base)).code, (await run(base)).out], [1, '']);
+  const r = await run([...base, '--min-underwritten', '0']);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /minShares is 0/);
+  assert.match(r.err, /minUnderwritten is 0/);
 });
 
 test('--safe rules: the token is needed for a pledge only, and a commit has no batch', async () => {
@@ -142,9 +172,17 @@ test('no accepted command line carries reveal calldata, and the tool encodes not
   for (const action of EXTENSION_ACTIONS) {
     for (const flag of ['--data', '--action', '--proof', '--salt', '--backup']) assert.equal((await exp(action, [flag, smuggle])).code, 2, `${action} ${flag}`);
     for (const f of EXTENSION_FIELDS[action]) {
+      if (['claimParams', 'uri'].includes(f)) continue; // free-form fields, below
       const r = await run(['export', action, ...BASE, ...fieldsOf(action).map((v, i, all) => (all[i - 1] === flagOf(f) ? smuggle : v))]);
       assert.deepEqual([r.code, r.out], [1, ''], `${action} ${f}`);
     }
+  }
+  // The two free-form fields of a launch carry any bytes, but only as data: the call itself stays a launch.
+  const plain = JSON.parse((await exp('co.launchBond')).out);
+  for (const f of ['claimParams', 'uri']) {
+    const r = await run(['export', 'co.launchBond', ...BASE, ...fieldsOf('co.launchBond').map((v, i, all) => (all[i - 1] === flagOf(f) ? smuggle : v))]);
+    const t = JSON.parse(r.out);
+    assert.deepEqual([t.to, t.data.slice(0, 10)], [plain.to, plain.data.slice(0, 10)], f);
   }
   const source = readFileSync(CLI, 'utf8');
   assert.ok(!/abi\.js|encodeCall|extensions-abi|registry-abi|0x[0-9a-f]{8}/.test(source), 'calldata comes from ext-tx-export.js only');
@@ -153,7 +191,7 @@ test('no accepted command line carries reveal calldata, and the tool encodes not
 test('strict arguments, and errors never repeat a value', async () => {
   const secret = '0xf00dfacef00dfacef00dfacef00dface';
   const usage = [
-    [], ['status'], ['export'], ['export', 'co.underwrite', ...BASE], ['export', secret], ['export', 'hunt.pledge', 'extra', ...BASE],
+    [], ['status'], ['export'], ['export', 'co.launch', ...BASE], ['export', 'co.finalize', ...BASE, '--to', B], ['export', 'co.underwrite', ...BASE, '--amount', '1'], ['export', secret], ['export', 'hunt.pledge', 'extra', ...BASE],
     ['export', 'hunt.pledge', ...BASE, '--private-key', secret], ['export', 'hunt.pledge', ...BASE, '--amount', '1', '--amount', '2'],
     ['export', 'hunt.pledge', ...BASE, '--amount', '1', '--to', secret], ['export', 'hunt.pledge', '--chain', '1', '--amount', '1'],
     ['export', 'hunt.pledge', '--contract', secret, '--chain', '1'], ['export', 'hunt.pledge', '--contract', POOL, '--chain', secret],
@@ -182,10 +220,11 @@ test('--help lists every action and field and says what is not there', async () 
   assert.deepEqual([r.code, r.out], [0, USAGE]);
   for (const action of EXTENSION_ACTIONS) {
     const line = USAGE.split('\n').find((l) => l.trim().startsWith(action + ' '));
-    assert.deepEqual(line.trim().split(/\s+/).slice(1), EXTENSION_FIELDS[action].map(flagOf), action);
+    const fields = EXTENSION_FIELDS[action].map(flagOf);
+    assert.deepEqual(line.trim().split(/\s+/).slice(1), fields.length ? fields : ['(no', 'fields)'], action);
   }
   assert.match(USAGE, /No reveal: use node tools\/popper-pools\.mjs hunt reveal/);
-  assert.match(USAGE, /No actions yet for CoUnderwritingPool or PopperTrustGate/);
+  assert.match(USAGE, /No action for PopperTrustGate/);
   assert.match(USAGE, /NOT checked/);
   assert.ok(USAGE.endsWith('In no audit wave: needs an owner decision before real use.'));
 });

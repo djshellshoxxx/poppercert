@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// popper-ext-tx.mjs - writes an UNSIGNED transaction (or a Safe Transaction Builder batch) for one HuntPool or
-// HuntCommitEscrow call, so you can sign it with a hardware wallet or a Safe somewhere else. It never holds a key, signs,
+// popper-ext-tx.mjs - writes an UNSIGNED transaction (or a Safe Transaction Builder batch) for one HuntPool,
+// HuntCommitEscrow or CoUnderwritingPool call, so you can sign it with a hardware wallet or a Safe somewhere else. It never holds a key, signs,
 // sends or talks to a network, so it has NOT checked the contract at --contract: run tools/verify-extension.mjs first.
 // The actions and their fields come from client/js/ext-tx-export.js. There is no reveal here: reveals are prepared by
-// tools/popper-pools.mjs hunt reveal, and nothing else. Nothing for CoUnderwritingPool or PopperTrustGate yet.
+// tools/popper-pools.mjs hunt reveal, and nothing else. PopperTrustGate has no state-changing call, so it has no action.
 // In no audit wave: needs an owner decision before real use.
 //
 // Exit codes: 0 = ok, 1 = invalid input or a file that could not be written, 2 = usage. Licence: MIT.
@@ -14,7 +14,7 @@ import { parseChainId } from '../client/js/config.js';
 import { parseAddress } from '../client/js/address.js';
 import { sanitizeLine } from '../client/js/format.js';
 import { buildSafeBatch } from '../client/js/tx-export.js';
-import { buildExtensionTx, EXTENSION_ACTIONS, EXTENSION_FIELDS, REVEAL_NOT_EXPORTED, isRevealAction } from '../client/js/ext-tx-export.js';
+import { buildExtensionTx, buildApprovedExtensionTxs, EXTENSION_ACTIONS, EXTENSION_FIELDS, EXTENSION_PULLS, REVEAL_NOT_EXPORTED, isRevealAction } from '../client/js/ext-tx-export.js';
 import { isMain } from './lib/is-main.mjs';
 
 class UsageError extends Error {}
@@ -23,32 +23,36 @@ const flagOf = (field) => field.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
 const FIELD_FLAGS = [...new Set(Object.values(EXTENSION_FIELDS).flat().map(flagOf))];
 /** A commit is bound to the account that signs it, and that account has to reveal later: no Safe batch for it. */
 const NO_SAFE = new Set(['hunt.commit']);
+/** action prefix -> the verify-extension --kind of the contract it calls (KINDS in tools/lib/ext-attest.mjs). */
+const VERIFY_KIND = { hunt: 'hunt-pool', escrow: 'hunt-escrow', co: 'co-underwriting' };
 
 export const USAGE = [
-  'popper-ext-tx: export an unsigned HuntPool or HuntCommitEscrow transaction. Never signs or sends, never reads a network.',
+  'popper-ext-tx: export an unsigned HuntPool, HuntCommitEscrow or CoUnderwritingPool transaction. Never signs or sends, never reads a network.',
   '',
   '  node tools/popper-ext-tx.mjs export <action> --contract <0x..> --chain <id> [fields] [--safe [--safe-address <0x..>]] [--out <new file>] [--json]',
   '',
-  '  --contract      the pool (also for hunt.approve, where it is the spender) or, for escrow.*, the escrow',
-  '  --safe          write a Safe Transaction Builder batch. For hunt.pledge it holds approve and pledge, so give --token too',
+  '  --contract      the pool (also for hunt.approve and co.approve, where it is the spender) or, for escrow.*, the escrow',
+  '  --safe          write a Safe Transaction Builder batch. For ' + EXTENSION_PULLS.join(', '),
+  '                  it holds the exact approve and then the call, so give --token too (the BOUNTY_TOKEN or ASSET of the pool)',
   '  --out <file>    write to a new file (mode 0600, never overwritten) instead of stdout',
   '  --json          one JSON line',
   '  actions and fields (amounts in raw token units, or wei):',
-  ...EXTENSION_ACTIONS.map((a) => `    ${a.padEnd(20)}${EXTENSION_FIELDS[a].map((f) => '--' + flagOf(f)).join(' ')}`),
+  ...EXTENSION_ACTIONS.map((a) => `    ${a.padEnd(25)}${EXTENSION_FIELDS[a].map((f) => '--' + flagOf(f)).join(' ') || '(no fields)'}`),
   '',
   'hunt.commit: take --commit-nonce and --commit-hash from the backup that `popper-pools hunt commit` writes. The hash is',
   'bound to the escrow of (signing account, nonce), the deposit must equal the bond commitDepositWei, and there is no --safe.',
   'No reveal: use node tools/popper-pools.mjs hunt reveal --backup <file>.',
-  'No actions yet for CoUnderwritingPool or PopperTrustGate.',
+  'co.launchBond: --uri and --min-shares may be left out (empty, 0). --min-underwritten must be given. 0 turns a bound off, with a warning.',
+  'No action for PopperTrustGate: it has no state-changing call.',
   'Only the inputs are checked, not the chain state: the contract may still revert the call. The contract at --contract is',
-  'NOT checked: run node tools/verify-extension.mjs --kind hunt-pool|hunt-escrow --address <0x..> --registry <0x..> --rpc <url> first.',
+  `NOT checked: run node tools/verify-extension.mjs --kind ${Object.values(VERIFY_KIND).join('|')} --address <0x..> --registry <0x..> --rpc <url> first.`,
   'Commit-reveal does not remove sequencer censorship, transaction-ordering risk or state-only verifier front-running.',
   'Exit codes: 0 ok, 1 invalid input or unwritable file, 2 usage.',
   'In no audit wave: needs an owner decision before real use.',
 ].join('\n');
 
 /** The first thing printed about any transaction. Placeholders only: no argument is echoed. */
-const notChecked = (action) => `this tool has NOT checked the contract at --contract. Before signing, run: node tools/verify-extension.mjs --kind ${action.startsWith('escrow.') ? 'hunt-escrow' : 'hunt-pool'} --address <contract> --registry <registry> --rpc <url>`;
+const notChecked = (action) => `this tool has NOT checked the contract at --contract. Before signing, run: node tools/verify-extension.mjs --kind ${VERIFY_KIND[action.split('.')[0]]} --address <contract> --registry <registry> --rpc <url>`;
 
 /** True when the first action named after `export` is a reveal. */
 const asksForReveal = ([command, ...rest]) => command === 'export' && isRevealAction(rest.find((p) => isRevealAction(p) || EXTENSION_ACTIONS.includes(p)));
@@ -73,9 +77,9 @@ function parse(argv) {
 
 function exportTx(flags, action, env) {
   if (!EXTENSION_ACTIONS.includes(action)) throw new UsageError('export needs an action: ' + EXTENSION_ACTIONS.join(', '));
-  const pledgeBatch = !!flags.safe && action === 'hunt.pledge';
+  const withApprove = !!flags.safe && EXTENSION_PULLS.includes(action);
   const fields = EXTENSION_FIELDS[action];
-  const allowed = ['contract', 'chain', 'json', 'safe', 'safe-address', 'out', ...fields.map(flagOf), ...(pledgeBatch ? ['token'] : [])];
+  const allowed = ['contract', 'chain', 'json', 'safe', 'safe-address', 'out', ...fields.map(flagOf), ...(withApprove ? ['token'] : [])];
   const bad = Object.keys(flags).find((k) => !allowed.includes(k));
   if (bad) throw new UsageError(`--${bad} does not apply to this command`);
   if (flags.out === '') throw new UsageError('--out needs a file name');
@@ -85,12 +89,11 @@ function exportTx(flags, action, env) {
   if (chainId === null) throw new UsageError('--chain must be a positive chain id');
   if (flags['safe-address'] !== undefined && !flags.safe) throw new UsageError('--safe-address needs --safe');
   if (flags.safe && NO_SAFE.has(action)) throw new UsageError(`${action} has no --safe export: the account that commits must be the one that reveals, and a Safe would have to share its reveal first`);
-  if (pledgeBatch && flags.token === undefined) throw new UsageError('--safe for hunt.pledge needs --token (the bounty token to approve)');
+  if (withApprove && flags.token === undefined) throw new UsageError(`--safe for ${action} needs --token (the token of the pool, to approve)`);
 
-  const build = (name, params) => buildExtensionTx({ action: name, chainId, contract: flags.contract, params });
   const params = Object.fromEntries(fields.filter((f) => flags[flagOf(f)] !== undefined).map((f) => [f, flags[flagOf(f)]]));
-  const txs = [build(action, params)];
-  if (pledgeBatch) txs.unshift(build('hunt.approve', { token: flags.token, amount: params.amount }));
+  const req = { action, chainId, contract: flags.contract, params };
+  const txs = withApprove ? buildApprovedExtensionTxs({ ...req, token: flags.token }) : [buildExtensionTx(req)];
   const doc = flags.safe ? buildSafeBatch(txs, { safeAddress: flags['safe-address'] ?? null, createdAt: env.now() }) : txs[0];
 
   // Said before anything is written or printed.

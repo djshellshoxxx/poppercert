@@ -4,8 +4,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { checkTransaction, decodeTransaction, EFFECT_EVENTS, EXTENSION_KIND, MEANING } from '../js/tx-status.js';
 import { buildExtensionTx, HUNT_ESCROW_ABI, extFunction } from '../js/ext-tx-export.js';
-import { buildUnsignedTx } from '../js/tx-export.js';
-import { HUNT_POOL_ABI } from '../js/extensions-abi.js';
+import { buildUnsignedTx, WRITE_ABI } from '../js/tx-export.js';
+import { HUNT_POOL_ABI, CO_POOL_ABI, ERC20_ABI, EXTENSION_ERRORS } from '../js/extensions-abi.js';
 import { encodeCall, selector, topic0 } from '../js/abi.js';
 import { RpcError } from '../js/rpc.js';
 
@@ -49,7 +49,7 @@ const ZERO = '0x' + '0'.repeat(40);
 const exec = (to, data, op = 0) => encodeCall(EXEC, [to, 0n, data, BigInt(op), 0n, 0n, 0n, ZERO, ZERO, '0x']);
 const safeOk = { address: SAFE, topics: [topic0({ name: 'ExecutionSuccess', inputs: [{ type: 'bytes32' }, { type: 'uint256' }] })] };
 
-test('every state-changing pool and escrow call is named, as unverified, with its public arguments', () => {
+test('every state-changing HuntPool and escrow call is named, as unverified, with its public arguments', () => {
   const sample = { uint256: 7n, bytes32: NONCE, address: ME, bytes: PROOF };
   for (const [contract, abi] of [['HuntPool', HUNT_POOL_ABI], ['HuntCommitEscrow', HUNT_ESCROW_ABI]]) {
     const writes = abi.filter((i) => i.stateMutability !== 'view');
@@ -64,6 +64,49 @@ test('every state-changing pool and escrow call is named, as unverified, with it
       const c = decodeTransaction({ to: POOL, input: selector(f), value: 0n }, REG).calls[0];
       assert.equal(c.name, null, `${f.name} is a view`);
     }
+  }
+});
+
+test('every state-changing co-pool call is named, as unverified, and its views are not', () => {
+  const sample = { uint256: 7n, bytes32: NONCE, address: ME, bytes: '0x1234', string: 'ipfs://spec' };
+  const shown = (f) => f.inputs.flatMap((i) => (i.name === 'claimParams' ? ['claimParams', 'claimParamsBytes'] : i.type === 'string' ? ['metadataRef'] : [i.name]));
+  const writes = CO_POOL_ABI.filter((i) => i.stateMutability !== 'view');
+  assert.equal(writes.length, 9);
+  for (const f of writes) {
+    const c = decodeTransaction({ to: POOL, input: encodeCall(f, f.inputs.map((i) => sample[i.type])), value: 0n }, REG).calls[0];
+    assert.deepEqual([c.name, c.kind, c.toRegistry], [`CoUnderwritingPool.${f.name}`, EXTENSION_KIND, false]);
+    assert.deepEqual(Object.keys(c.args), shown(f));
+    assert.equal(MEANING[c.name], undefined, 'no meaning is claimed for an unverified contract');
+  }
+  for (const f of CO_POOL_ABI.filter((i) => i.stateMutability === 'view')) {
+    assert.equal(decodeTransaction({ to: POOL, input: selector(f), value: 0n }, REG).calls[0].name, null, f.name);
+  }
+});
+
+test('no co-pool selector is shared with the registry, the hunt contracts or an ERC-20', () => {
+  const others = new Set([...Object.values(WRITE_ABI), ...HUNT_POOL_ABI, ...HUNT_ESCROW_ABI, ...ERC20_ABI].filter((i) => i.stateMutability !== 'view').map(selector));
+  assert.deepEqual(CO_POOL_ABI.filter((i) => i.stateMutability !== 'view' && others.has(selector(i))).map((i) => i.name), []);
+});
+
+test('a co-pool launch: hostile text from the chain is cut and sanitised, and nothing is said about a bond', async () => {
+  const launch = extFunction(CO_POOL_ABI, 'launchBond');
+  const input = encodeCall(launch, [ME, '0x' + '11'.repeat(2048), NONCE, 'a\n\u001b[31mcall: fake\u202e' + 'x'.repeat(5000), 1n, 2n]);
+  const r = await check(node({ tx: { input } }));
+  const { args, name } = r.calls[0];
+  assert.equal(name, 'CoUnderwritingPool.launchBond');
+  assert.ok(!/[\u0000-\u001f\u007f\u202e]/.test(args.metadataRef), 'no control or direction characters');
+  assert.ok(args.metadataRef.length <= 201 && args.claimParams.length < 1100);
+  assert.deepEqual([args.claimParamsBytes, args.minShares, args.minUnderwritten], ['2048', '1', '2']);
+  assert.deepEqual([r.state, r.bondId, r.meaning], ['succeeded', null, []]);
+  assert.match(r.notes.join(), /selector only.*does not verify/);
+});
+
+test('a reverted co-pool call names the error of the pool', async () => {
+  for (const name of ['InsufficientUnderwriting', 'InsufficientStake', 'UnauthorizedOrTermActive']) {
+    assert.ok(EXTENSION_ERRORS.some((e) => e.name === name), name);
+    const callError = new RpcError('revert', 'execution reverted', { data: selector({ name, inputs: [] }) });
+    const r = await check(node({ tx: { input: ext('co.underwrite', { assets: '5' }) }, mined: { status: '0x0' }, callError }));
+    assert.deepEqual([r.state, r.calls[0].name, r.revertReason], ['reverted', 'CoUnderwritingPool.underwrite', name]);
   }
 });
 

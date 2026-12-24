@@ -13,7 +13,7 @@ import { isAddress, toChecksumAddress } from './address.js';
 import { REGISTRY_ERRORS } from './registry-abi.js';
 import { sanitizeLine } from './format.js';
 import { WRITE_ABI } from './tx-export.js';
-import { HUNT_POOL_ABI, EXTENSION_ERRORS } from './extensions-abi.js';
+import { HUNT_POOL_ABI, CO_POOL_ABI, EXTENSION_ERRORS } from './extensions-abi.js';
 import { HUNT_ESCROW_ABI, HUNT_ESCROW_ERRORS } from './ext-tx-export.js';
 
 export const DEFAULT_CONFIRMATIONS = 12;
@@ -121,7 +121,7 @@ const SELECTORS = new Map(Object.entries(WRITE_ABI).map(([name, item]) => [selec
 /** kind of a call named after its extension selector: any contract can carry that selector, so nothing is verified about it. */
 export const EXTENSION_KIND = 'extension-unverified';
 // Selector -> {contract, item} for every state-changing extension call. Add a contract by adding a row.
-const EXTENSION_SELECTORS = new Map([['HuntPool', HUNT_POOL_ABI], ['HuntCommitEscrow', HUNT_ESCROW_ABI]].flatMap(([contract, abi]) => abi
+const EXTENSION_SELECTORS = new Map([['HuntPool', HUNT_POOL_ABI], ['HuntCommitEscrow', HUNT_ESCROW_ABI], ['CoUnderwritingPool', CO_POOL_ABI]].flatMap(([contract, abi]) => abi
   .filter((i) => i.type === 'function' && !['view', 'pure'].includes(i.stateMutability)).map((item) => [selector(item), { contract, item }])));
 const SAFE_EXEC = {
   type: 'function',
@@ -209,12 +209,20 @@ function unpackMultiSend(hex) {
 
 const show = (a) => (a ? toChecksumAddress(a) : null);
 
-/** Arguments by name: a proof is reported by its length only, a salt not at all. */
+/** claimParams for display: anyone can put 2 KiB there, so only the start is shown, next to the real length. */
+const showClaimParams = (hex) => ({
+  claimParams: hex.length > 2 + 2 * MAX_SHOWN_BYTES ? hex.slice(0, 2 + 2 * MAX_SHOWN_BYTES) + '... (truncated)' : hex,
+  claimParamsBytes: String((hex.length - 2) / 2),
+});
+
+/** Arguments by name: a proof is reported by its length only, a salt not at all. Free text from the chain is sanitised, as for createBond. */
 function summariseArgs(inputs, values) {
   const args = {};
   inputs.forEach((input, i) => {
     const v = values[i];
     if (input.name === 'proof') args.proofBytes = String((v.length - 2) / 2);
+    else if (input.name === 'claimParams') Object.assign(args, showClaimParams(v));
+    else if (input.type === 'string') args.metadataRef = sanitizeLine(v, 200);
     else if (input.name !== 'salt') args[input.name] = input.type === 'address' ? show(v) : v.toString();
   });
   return args;
@@ -268,8 +276,7 @@ function describeCall(to, data, value, registry) {
     const c = values[0];
     call.args = {
       vault: show(c.vault), verifier: show(c.verifier),
-      claimParams: c.claimParams.length > 2 + 2 * MAX_SHOWN_BYTES ? c.claimParams.slice(0, 2 + 2 * MAX_SHOWN_BYTES) + '... (truncated)' : c.claimParams,
-      claimParamsBytes: String((c.claimParams.length - 2) / 2), specHash: c.specHash, metadataRef: sanitizeLine(c.metadataRef, 200),
+      ...showClaimParams(c.claimParams), specHash: c.specHash, metadataRef: sanitizeLine(c.metadataRef, 200),
       assets: c.assets.toString(), minShares: c.minShares.toString(), unbondingPeriod: c.unbondingPeriod.toString(),
       trancheBps: c.trancheBps.toString(), commitDepositWei: c.commitDepositWei.toString(),
     };
