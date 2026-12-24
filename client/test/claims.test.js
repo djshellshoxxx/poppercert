@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { decodeClaim, OP_SYMBOLS, claimCaveat, MAX_INVARIANT_CALLDATA } from '../js/claims.js';
+import { decodeClaim, OP_SYMBOLS, claimCaveat, foreignRegistryWarning, MAX_INVARIANT_CALLDATA } from '../js/claims.js';
 import { encode } from '../js/abi.js';
 import { bytesToHex, utf8ToBytes } from '../js/bytes.js';
 import { keccak256Hex } from '../js/keccak.js';
@@ -257,5 +257,88 @@ test('registrySolvency: dogfood bond renders cleanly with shipped tiers.json and
     assert.equal(vUnknown.assess.verifier.known, false);
     assert.ok(vUnknown.assess.flags.some((f) => f.code === 'UNAUDITED_VERIFIER'));
     assert.equal(vUnknown.claim, undefined);
+  });
+});
+
+test('decodeClaim refuses what validateClaim refuses for a reason visible in the bytes, and still shows the decoded fields', () => {
+  const ZERO = '0x' + '00'.repeat(20);
+  const ZERO32 = '0x' + '00'.repeat(32);
+  const inv = ['address', 'bytes32', 'bytes', 'uint8', 'uint256'];
+  const k = KEY.toLowerCase();
+  const cases = [
+    ['canary', ZERO32, /canary hash is zero/, { 'Canary hash': ZERO32 }],
+    ['canary', keccak256Hex(new Uint8Array(0)), /hash of an empty preimage/, { 'Canary hash': keccak256Hex(new Uint8Array(0)) }],
+    ['keyCompromise', enc(['address', 'bytes32'], [ZERO, H]), /key is the zero address/, { Key: ZERO, Tag: H }],
+    ['signedRelease', enc(['address', 'bytes32'], [ZERO, H]), /release key is the zero address/, { 'Release key': ZERO, 'Manifest root': H }],
+    ['signedRelease', enc(['address', 'bytes32'], [k, ZERO32]), /manifest root is zero/, { 'Release key': KEY, 'Manifest root': ZERO32 }],
+    ['onChainInvariant', enc(inv, [ZERO, H, '0x01e1d114', 3n, 1n]), /target is the zero address/, { Target: ZERO, Bound: '1' }],
+    ['onChainInvariant', enc(inv, [k, ZERO32, '0x01e1d114', 3n, 1n]), /target codehash is zero/, { Target: KEY, 'Target codehash': ZERO32 }],
+    ['onChainInvariant', enc(inv, [k, H, '0x01e1d114', 6n, 1n]), /op must be 0\.\.5/, { Target: KEY, Op: '6 (not an operator)' }],
+    ['onChainInvariant', enc(inv, [k, H, '0x0102', 0n, 1n]), /call data must be 4\.\./, { 'Call data': '0x0102' }],
+    ['registrySolvency', enc(['address', 'address'], [ZERO, k]), /registry is the zero address.*non-zero/, { Registry: ZERO, Vault: KEY }],
+  ];
+  for (const [kind, claimParams, why, shown] of cases) {
+    const r = decodeClaim(kind, claimParams);
+    assert.equal(r.ok, false, `${kind} ${why}`);
+    assert.equal(r.kind, kind);
+    assert.match(r.error, why);
+    const got = rows(r);
+    for (const [label, value] of Object.entries(shown)) assert.equal(got[label], value, `${kind} ${label}`);
+    assert.ok(!('Predicate' in got) || !/undefined/.test(got.Predicate));
+  }
+  // a claim whose bytes do not decode at all has nothing to show
+  assert.equal(decodeClaim('canary', '0x12').rows, undefined);
+  // the tag of a key claim and the vault of a solvency claim may be zero
+  assert.equal(decodeClaim('keyCompromise', enc(['address', 'bytes32'], [k, ZERO32])).ok, true);
+  assert.equal(decodeClaim('registrySolvency', enc(['address', 'address'], [k, ZERO])).ok, true);
+});
+
+test('SOLV-4: a solvency claim about another registry is named, and the caveat says that the witness is public', () => {
+  const VAULT = '0xDc64a140Aa3E981100a9becA4E685f962f0cF6C9';
+  const d = decodeClaim('registrySolvency', enc(['address', 'address'], [KEY.toLowerCase(), VAULT.toLowerCase()]));
+  assert.equal(foreignRegistryWarning(d, KEY), null);
+  assert.equal(foreignRegistryWarning(d, KEY.toLowerCase()), null, 'the letter case of the setting does not matter');
+  assert.match(foreignRegistryWarning(d, VAULT), new RegExp('names registry ' + KEY + ', not the registry this page reads \\(' + VAULT + '\\)'));
+  assert.equal(foreignRegistryWarning(decodeClaim('canary', H), VAULT), null);
+  assert.equal(foreignRegistryWarning(null, VAULT), null);
+  const caveat = claimCaveat('registrySolvency');
+  assert.match(caveat, /public chain state/);
+  assert.match(caveat, /anyone with a matured commit can race the hunter/);
+  assert.match(caveat, /accepts any contract as the registry/);
+});
+
+test('SOLV-4 and refused claims on the page: amber chip for a foreign registry, red reason next to the decoded fields', async () => {
+  const { renderDetail, decorate } = await import('../js/views.js');
+  const { RegistryReader } = await import('../js/registry.js');
+  const { parseTiers } = await import('../js/tiers.js');
+  const { fakeNode, strWord, word, REG } = await import('./helpers/fake-node.js');
+  const { withFakeDom, textOf, findAll } = await import('./helpers/fake-dom.js');
+  const tiers = parseTiers({ version: 1, registries: [], verifiers: [], vaults: [] });
+  const render = async (kind, claimParams, validated) => {
+    const rd = new RegistryReader(fakeNode({ decimals: word(6), symbol: strWord('mUSD') }), REG);
+    const info = await rd.connect();
+    const [v] = await rd.loadBonds([1n]);
+    v.claim = { kind, validated, validateError: null, decoded: decodeClaim(kind, claimParams), targetCodeMatches: null };
+    const ctx = { reader: rd, info, settings: { chainId: 31337n, registry: REG }, tiers, regAssess: { known: true, entry: null, flags: [] } };
+    decorate(ctx, [v]);
+    const block = findAll(renderDetail(ctx, v), (n) => n.attrs.class === 'claim')[0];
+    return { text: textOf(block), chips: findAll(block, (n) => /^chip /.test(n.attrs.class || '')).map((n) => [n.text, n.attrs.class]) };
+  };
+  await withFakeDom(async () => {
+    const pair = (reg) => enc(['address', 'address'], [reg.toLowerCase(), '0x' + '00'.repeat(20)]);
+    const own = await render('registrySolvency', pair(REG), true);
+    assert.ok(!own.chips.some(([t]) => t === 'OTHER REGISTRY'));
+    const other = await render('registrySolvency', pair(KEY), true);
+    assert.deepEqual(other.chips.find(([t]) => t === 'OTHER REGISTRY'), ['OTHER REGISTRY', 'chip chip-amber']);
+    assert.match(other.text, /names registry 0x5FbDB2315678afecb367f032d93F642f64180aa3/);
+    assert.match(other.text, /ETH-only solvency/, 'the decoded claim stays visible');
+
+    const refused = await render('keyCompromise', enc(['address', 'bytes32'], ['0x' + '00'.repeat(20), H]), false);
+    assert.match(refused.text, /the key is the zero address/);
+    assert.ok(refused.text.includes(H), 'the decoded tag is still shown');
+    assert.ok(refused.chips.some(([t, c]) => t === 'REFUSED CLAIM' && c === 'chip chip-red'));
+    assert.ok(!refused.chips.some(([t]) => t === 'NOT DECODED'));
+    const garbage = await render('keyCompromise', '0x12', false);
+    assert.ok(garbage.chips.some(([t]) => t === 'NOT DECODED'));
   });
 });

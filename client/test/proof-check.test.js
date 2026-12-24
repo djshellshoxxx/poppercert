@@ -204,4 +204,14 @@ test('rawProofMistakes: trailing CR / LF and 0x hex text read as raw, naming the
   const [h] = rawProofMistakes(utf8ToBytes('0x733363726574\n'));
   assert.equal(new TextDecoder().decode(h.fixedProof), 's3cret');
   assert.equal(h.fix, 'use --proof-format hex');
+  // each mistake is reported on its own: text kept on purpose still commits its line break
+  const codes = (s) => rawProofMistakes(utf8ToBytes(s)).map((m) => m.code);
+  assert.deepEqual(codes('0x733363726574\n'), ['HEX_TEXT', 'LINE_BREAK']);
+  assert.deepEqual(codes('0x733363726574'), ['HEX_TEXT']);
+  assert.deepEqual(codes('s3cret\n'), ['LINE_BREAK']);
+  // hex text of a large proof is recognised too, up to the 1 MiB any caller reads
+  for (const n of [32_767, 32_768, 65_536, 1 << 20]) {
+    const [m, ...rest] = rawProofMistakes(utf8ToBytes('0x' + 'ab'.repeat(n)));
+    assert.deepEqual([m.code, m.fixedProof.length, rest.length], ['HEX_TEXT', n, 0]);
+  }
 });

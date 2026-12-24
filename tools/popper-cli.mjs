@@ -33,6 +33,8 @@ import {
   COMMIT_BACKUP_WARNING,
 } from '../client/js/commit.js';
 import { checkProofLocally, rawProofMistakes } from '../client/js/proof-check.js';
+import { MAX_SHELL_PROOF_BYTES } from '../client/js/claimant.js';
+import { MAX_PROOF_BYTES as MAX_EXPORT_PROOF_BYTES } from '../client/js/tx-export.js';
 import { yieldLoadOpts } from '../client/js/yield-reads.js';
 import { settleStatus } from '../client/js/actions.js';
 import { VERIFIER_ABI } from '../client/js/registry-abi.js';
@@ -777,9 +779,13 @@ async function runCommit(cfg, env) {
 
   const proof = readProofFile(env, cfg.proofFile, cfg.proofFormat);
   const raw = cfg.proofFormat === 'raw';
+  const mistakes = raw ? rawProofMistakes(proof).map((m) => `${m.problem}: ${m.fix}`) : [];
+  if (proof.length > MAX_SHELL_PROOF_BYTES) {
+    refuse(cfg, warnings, [`the proof is ${proof.length} bytes: the reveal command would not run, because Linux takes at most ${MAX_SHELL_PROOF_BYTES} proof bytes as one argument, and a commit that cannot be revealed loses its deposit`, ...mistakes].join('; '), 'PROOF_SIZE');
+  }
   let proofCheck = null;
   if (bond) proofCheck = checkProof(cfg, env, warnings, bond, proof, raw);
-  else if (raw) warnings.push(...rawProofMistakes(proof).map((m) => `${m.problem}: ${m.fix}`));
+  else warnings.push(...mistakes);
   const salt = cfg.salt ?? bytesToHex(env.random(32));
   const proofDigest = proofDigestOf(proof, salt);
   const commitHash = commitHashLocal({ chainId, registry: cfg.registry, bondId: cfg.bondId, hunter: cfg.hunter, proofDigest, salt });
@@ -961,6 +967,7 @@ async function runReveal(cfg, env) {
   }
   const res = result('hunter reveal', cfg, ctx, { bondId: cfg.bondId });
   let vault = null;
+  let claimParams = null;
   if (ctx) {
     if (commitHash === null) throw new CliError('cannot locate the commit', 'COMMIT_HASH');
     const status = await classifyOnChain(ctx, cfg.bondId, cfg.hunter, commitHash, warnings);
@@ -973,15 +980,20 @@ async function runReveal(cfg, env) {
       res.lines.push(`local proof check: ${res.proofCheck.status.toUpperCase()}: ${res.proofCheck.reason}`);
     }
     vault = view.bond ? toChecksumAddress(view.bond.vault) : null;
+    claimParams = view.bond?.claimParams ?? null;
   } else {
     offlineNote(cfg, warnings, 'the commit status (maturity and reveal window)');
+  }
+  const proofBytes = (proofHex.length - 2) / 2;
+  if (proofBytes > MAX_SHELL_PROOF_BYTES) {
+    warnings.push(`the proof is ${proofBytes} bytes, more than Linux takes as one argument (${MAX_SHELL_PROOF_BYTES}), so the printed command fails with "Argument list too long". For up to ${MAX_EXPORT_PROOF_BYTES} bytes write the transaction to a file instead: node tools/popper-tx.mjs export revealAndFalsify --registry ${cfg.registry} --chain ${res.chainId ?? '<id>'} --backup <commit backup json> --out <new file>`);
   }
   warnings.push(`the printed command contains the proof: once sent it is public. Sign it with the keystore of ${cfg.hunter}, the address the commit is bound to.`);
   res.warnings = warnings;
   res.hunter = cfg.hunter;
   if (commitHash) res.commitHash = commitHash;
   res.next = ['once the reveal is mined, the payout and your deposit are only credited to you in the registry:', ...collectSteps(cfg, res.chainId, vault ?? '<vault>')];
-  res.commands = buildReveal({ registry: cfg.registry, bondId: cfg.bondId, proofHex, salt, chainId: res.chainId });
+  res.commands = buildReveal({ registry: cfg.registry, bondId: cfg.bondId, proofHex, salt, claimParams, chainId: res.chainId });
   return res;
 }
 

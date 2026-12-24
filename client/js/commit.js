@@ -13,6 +13,7 @@ import { keccak256 } from './keccak.js';
 import { bytesToHex, utf8ToBytes, isHexN, isHex, hexToBytes, concatBytes } from './bytes.js';
 import { isAddress, parseAddress, toChecksumAddress } from './address.js';
 import { parseBondId, formatDuration, formatTimestamp } from './format.js';
+import { STATE, stateName } from './metrics.js';
 
 /** keccak256 of the domain string; a constant of the protocol. */
 export const COMMIT_DOMAIN_HASH = bytesToHex(keccak256(utf8ToBytes('POPPER/Commit/v1')));
@@ -200,4 +201,26 @@ export function classifyCommitStatus({ commit, bond = null, commitMaturity, reve
     canResolve: false,
     summary: `Reveal window is open (${formatDuration(deadline - now)} left until ${formatTimestamp(deadline)}). Reveal promptly through a private relay or private mempool where available.`,
   };
+}
+
+/**
+ * CJ-5: may a commit be placed on this bond? commitChallenge reverts unless the bond is ACTIVE or UNBONDING (NotSlashable) and its verifier
+ * still has the pinned code (VerifierCodeChanged). commitHashOf does not look at the bond at all, so a MATCH of the cross-check says
+ * nothing about it. Pure. `view` is a loaded bond view, or null when it could not be read.
+ * `at` names the block the view was read at (" as of block N (time, age)"): a bond can be made, and a state can change, after it.
+ * `newestFailed` says why the newest block could not be read; a bond that is missing at an older one may then exist by now.
+ * @returns {{level: 'red'|'amber', text: string}|null} red: no commit is possible; amber: not known; null: nothing against it
+ */
+export function commitProblem(view, bondId, { at = '', newestFailed = null } = {}) {
+  const name = 'Bond #' + bondId;
+  if (!view || !view.bond) return { level: 'amber', text: `${name} could not be read, so its state is not known. A commit reverts unless the bond is ACTIVE or UNBONDING with an unchanged verifier: check that before you send.` };
+  const { state, verifierCodehash } = view.bond;
+  if (state === STATE.NONE && newestFailed !== null) {
+    return { level: 'amber', text: `${name} does not exist${at}, and the newest block could not be read (${newestFailed}), so a bond made since then is not ruled out. Compute again to ask once more. A commit on a bond that does not exist reverts.` };
+  }
+  if (state === STATE.NONE) return { level: 'red', text: `${name} does not exist in this registry${at}. No command is printed. If it was made just now, wait for the receipt of that transaction and compute again.` };
+  if (state !== STATE.ACTIVE && state !== STATE.UNBONDING) return { level: 'red', text: `${name} is ${stateName(state)}${at}: it can no longer be challenged (commitChallenge reverts NotSlashable). No command is printed.` };
+  if (!view.verifierCode) return { level: 'amber', text: `The verifier code of bond #${bondId} could not be read${at}. A commit reverts if that code has changed: check it before you send.` };
+  if (view.verifierCode.hash !== String(verifierCodehash).toLowerCase()) return { level: 'red', text: `The verifier code of bond #${bondId} has changed since the bond was made: it can no longer be challenged (commitChallenge reverts VerifierCodeChanged). No command is printed.${at && ` Read${at}.`}` };
+  return null;
 }

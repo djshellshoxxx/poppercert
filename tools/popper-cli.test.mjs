@@ -497,12 +497,12 @@ async function makeBackup(extraNode = {}) {
   return { path: out, backup: JSON.parse(readFileSync(out, 'utf8')) };
 }
 
-test('hunter reveal from a backup prints revealAndFalsify with the proof, the salt and the 500,000 gas limit; a tampered backup is refused', async () => {
+test('hunter reveal from a backup prints revealAndFalsify with the proof, the salt and a sufficient gas limit; a tampered backup is refused', async () => {
   const { path, backup } = await makeBackup();
   const r = await run(['hunter', 'reveal', '--backup', path, '--offline']);
   assert.equal(r.code, 0, r.err);
   assert.equal(GAS_REVEAL, 500_000);
-  assert.ok(r.out.includes(`cast send ${REGISTRY} "revealAndFalsify(uint256,bytes,bytes32)" 1 ${backup.proofHex} ${backup.salt} --gas-limit 500000 --rpc-url ${PLACEHOLDER} --account <keystore>`));
+  assert.ok(r.out.includes(`cast send ${REGISTRY} "revealAndFalsify(uint256,bytes,bytes32)" 1 ${backup.proofHex} ${backup.salt} --gas-limit 642000 --rpc-url ${PLACEHOLDER} --account <keystore>`), 'offline the claim length is unknown: the limit covers the longest one');
   assert.match(r.out, new RegExp(`Sign it with the keystore of ${HUNTER}`));
   const manual = await run(['hunter', 'reveal', ...withReg('--bond', '1', '--hunter', HUNTER, '--proof-file', writeProof('flow-proof-bytes'), '--salt', backup.salt), '--offline']);
   assert.equal(manual.code, 0);
@@ -544,6 +544,10 @@ test('hunter reveal with --rpc checks the commit window (maturing, revealable, f
 
   const live = await reveal({ commits: commitAt(NOW - 700) });
   assert.equal(live.code, 0, live.err);
+  assert.match(live.out, /--gas-limit 500000 /);
+  assert.match(live.out, /500,000 gas/);
+  const longClaim = await reveal({ commits: commitAt(NOW - 700), bondOverrides: { claimParams: '0x' + 'ab'.repeat(2048) } });
+  assert.match(longClaim.out, /--gas-limit 642000 /, 'the claimParams of the bond are part of the reveal cost');
   assert.match(live.out, /commit REVEALABLE: Reveal window is open/);
   const maturing = await reveal({ commits: commitAt(NOW - 100) });
   assert.equal(maturing.code, 1);
@@ -694,6 +698,27 @@ test('hunter commit refuses a proof that cannot falsify (no backup, no command),
   assert.equal(forced.r.code, 0, forced.r.err);
   assert.match(forced.r.out, /WARNING: the proof fails the local check.*printed anyway because of --force\)/);
   assert.ok(!/would revert this today/.test(forced.r.out), 'the registry would accept a commit: do not claim otherwise');
+});
+
+test('a proof too long for one shell argument: hunter commit refuses it, hunter reveal says that the command will not run and names the export', async () => {
+  const commitSize = async (content, ...extra) => {
+    const out = tmpPath('big.json');
+    const r = await run(['hunter', 'commit', ...withReg('--bond', '1', '--hunter', HUNTER, '--proof-file', writeProof(content), '--out', out, '--chain', '31337', '--deposit-wei', '1', ...extra)]);
+    return { r, out };
+  };
+  assert.equal((await commitSize('x'.repeat(65_534))).r.code, 0);
+  const big = await commitSize('x'.repeat(65_535));
+  assert.equal(big.r.code, 1);
+  assert.match(big.r.err, /the proof is 65535 bytes.*at most 65534 proof bytes as one argument.*loses its deposit/);
+  assert.ok(!existsSync(big.out) && !big.r.out.includes('cast send'));
+  assert.match((await commitSize('0x' + 'ab'.repeat(40_000))).r.err, /0x hex text.*--proof-format hex/, 'the likely reason is still named');
+
+  const forced = await commitSize('x'.repeat(65_535), '--force');
+  assert.equal(forced.r.code, 0, forced.r.err);
+  const reveal = await run(['hunter', 'reveal', '--backup', forced.out, '--offline']);
+  assert.equal(reveal.code, 0, reveal.err);
+  assert.match(reveal.out, /WARNING: the proof is 65535 bytes.*Argument list too long.*up to 65536 bytes.*popper-tx\.mjs export revealAndFalsify --registry 0x\w{40} --chain 31337 --backup <commit backup json> --out <new file>/);
+  assert.doesNotMatch((await run(['hunter', 'reveal', '--backup', (await commitSize('short')).out, '--offline'])).out, /Argument list too long/);
 });
 
 test('an unknown verifier is not judged but a trailing newline is still pointed out; reveal re-checks the proof', async () => {

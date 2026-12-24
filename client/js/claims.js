@@ -9,12 +9,15 @@
 
 import { decode, encode } from './abi.js';
 import { isHex, hexToBytes, bytesToHex } from './bytes.js';
-import { toChecksumAddress } from './address.js';
+import { toChecksumAddress, ZERO_ADDRESS } from './address.js';
+import { keccak256Hex } from './keccak.js';
 
 /** `op` codes of OnChainInvariantFalsifier: `v <op> bound` must HOLD, falsified when it does not. */
 export const OP_SYMBOLS = Object.freeze(['<', '<=', '>', '>=', '==', '!=']);
 export const MAX_INVARIANT_CALLDATA = 512;
-const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
+const ZERO_WORD = '0x' + '00'.repeat(32);
+/** keccak256 of the empty string: no admissible canary proof (1..1024 bytes) can match it, so the verifier refuses it. */
+const EMPTY_HASH = keccak256Hex(new Uint8Array(0));
 
 const T = (type) => ({ type });
 
@@ -24,8 +27,10 @@ function bytesOf(claimParams) {
 }
 
 /**
- * Decode `claimParams` for `kind`. Never throws.
- * @returns {{ok: true, kind: string, rows: Array<[string, string]>, selector?: string} | {ok: false, kind: string, error: string}}
+ * Decode `claimParams` for `kind`. Never throws. `ok` means: decodes, and the verifier's validateClaim has no reason to refuse it that is
+ * visible in the bytes (what depends on chain state, such as code at an address, is not checked here). A claim that decodes but is refused
+ * is `ok: false` with BOTH the reason and the rows, so a view can show what the claim says next to why nobody can ever falsify it.
+ * @returns {{ok: true, kind: string, rows: Array<[string, string]>, selector?: string} | {ok: false, kind: string, error: string, rows?: Array<[string, string]>}}
  */
 export function decodeClaim(kind, claimParams) {
   try {
@@ -34,17 +39,18 @@ export function decodeClaim(kind, claimParams) {
       case 'canary': {
         if (b.length !== 32) return fail(kind, `expected exactly 32 bytes (one bytes32), got ${b.length}`);
         const [h] = decode([T('bytes32')], b);
-        return ok(kind, [['Canary hash', h]]);
+        return judge(kind, [['Canary hash', h]], h === ZERO_WORD ? 'the canary hash is zero' : h === EMPTY_HASH ? 'the canary hash is the hash of an empty preimage' : null);
       }
       case 'keyCompromise': {
         if (b.length !== 64) return fail(kind, `expected exactly 64 bytes (address key, bytes32 tag), got ${b.length}`);
         const [key, tag] = decode([T('address'), T('bytes32')], b);
-        return ok(kind, [['Key', toChecksumAddress(key)], ['Tag', tag]]);
+        return judge(kind, [['Key', toChecksumAddress(key)], ['Tag', tag]], key === ZERO_ADDRESS ? 'the key is the zero address' : null);
       }
       case 'signedRelease': {
         if (b.length !== 64) return fail(kind, `expected exactly 64 bytes (address releaseKey, bytes32 manifestRoot), got ${b.length}`);
         const [key, root] = decode([T('address'), T('bytes32')], b);
-        return ok(kind, [['Release key', toChecksumAddress(key)], ['Manifest root', root]]);
+        return judge(kind, [['Release key', toChecksumAddress(key)], ['Manifest root', root]],
+          key === ZERO_ADDRESS ? 'the release key is the zero address' : root === ZERO_WORD ? 'the manifest root is zero' : null);
       }
       case 'onChainInvariant':
         return decodeInvariant(b);
@@ -62,19 +68,16 @@ function decodeRegistrySolvency(b) {
   const kind = 'registrySolvency';
   if (b.length !== 64) return fail(kind, `expected exactly 64 bytes (address registry, address vault), got ${b.length}`);
   const [registry, vault] = decode([T('address'), T('address')], b);
-  if (registry.toLowerCase() === ZERO_ADDRESS) {
-    return fail(kind, 'registry address must be non-zero (the verifier rejects zero registry)');
-  }
-  const isEthOnly = vault.toLowerCase() === ZERO_ADDRESS;
+  const isEthOnly = vault === ZERO_ADDRESS;
   const regCheck = toChecksumAddress(registry);
   const vaultCheck = toChecksumAddress(vault);
-  const r = ok(kind, [
+  const r = judge(kind, [
     ['Registry', regCheck],
     ['Vault', isEthOnly ? `${vaultCheck} (ETH-only solvency; share insolvency disabled)` : vaultCheck],
     ['Mode', isEthOnly
       ? 'ETH-only solvency (live commits + ethCredits <= registry.balance)'
       : 'Share + ETH solvency (bond shares + shareCredits <= vault.balanceOf(registry), plus ETH ledger)'],
-  ]);
+  ], registry === ZERO_ADDRESS ? 'the registry is the zero address (it must be non-zero)' : null);
   r.registry = regCheck;
   r.vault = vaultCheck;
   r.ethOnly = isEthOnly;
@@ -90,27 +93,40 @@ function decodeInvariant(b) {
   const again = bytesToHex(encode(types, [target, codehash, callData, op, bound]));
   if (again !== bytesToHex(b)) return fail(kind, 'not canonical ABI encoding (the verifier would reject this claim)');
   const cd = hexToBytes(callData);
-  if (cd.length < 4 || cd.length > MAX_INVARIANT_CALLDATA) return fail(kind, `call data must be 4..${MAX_INVARIANT_CALLDATA} bytes, got ${cd.length}`);
-  if (op > 5n) return fail(kind, 'op must be 0..5');
   const sel = callData.slice(0, 10);
   const sym = OP_SYMBOLS[Number(op)];
-  const r = ok(kind, [
+  const refused = target === ZERO_ADDRESS ? 'the target is the zero address'
+    : codehash === ZERO_WORD ? 'the target codehash is zero'
+      : cd.length < 4 || cd.length > MAX_INVARIANT_CALLDATA ? `call data must be 4..${MAX_INVARIANT_CALLDATA} bytes, got ${cd.length}`
+        : sym === undefined ? 'op must be 0..5' : null;
+  const r = judge(kind, [
     ['Target', toChecksumAddress(target)],
     ['Target codehash', codehash],
     ['Selector', sel],
     ['Call data', callData],
-    ['Op', `${sym}  (${op})`],
+    ['Op', sym === undefined ? `${op} (not an operator)` : `${sym}  (${op})`],
     ['Bound', bound.toString()],
-    ['Predicate', `returned word ${sym} ${bound} must hold; the bond is falsified when it does not`],
-  ]);
+    ...(refused ? [] : [['Predicate', `returned word ${sym} ${bound} must hold; the bond is falsified when it does not`]]),
+  ], refused);
   r.target = toChecksumAddress(target);
   r.targetCodehash = codehash;
   r.selector = sel;
   return r;
 }
 
-const ok = (kind, rows) => ({ ok: true, kind, rows });
 const fail = (kind, error) => ({ ok: false, kind, error });
+/** Decoded rows, plus the verifier's reason to refuse the claim when it has one. */
+const judge = (kind, rows, refused) => (refused ? { ok: false, kind, error: refused + ': the verifier refuses this claim, so no proof can falsify it', rows } : { ok: true, kind, rows });
+
+/**
+ * SOLV-4: the solvency verifier accepts any contract as its registry. A claim about another registry than the one this page reads says
+ * nothing about the bonds here, and one about a contract that is no registry can never be falsified. Returns the warning, or null.
+ */
+export function foreignRegistryWarning(decoded, registry) {
+  if (!decoded || !decoded.registry || typeof registry !== 'string' || decoded.registry.toLowerCase() === registry.toLowerCase()) return null;
+  return `This claim names registry ${decoded.registry}, not the registry this page reads (${toChecksumAddress(registry)}). It says nothing about the solvency of `
+    + 'the registry that holds this bond, and if that address is not a PopperRegistry the claim can never be falsified.';
+}
 
 /**
  * Human note per kind, shown with the decoded claim. These are the claim-design caveats a bond reader needs: what the
@@ -127,7 +143,7 @@ export function claimCaveat(kind) {
     case 'onChainInvariant':
       return 'A current-block spot predicate: it says nothing about history and can be flipped for one block by anyone who can move the target value (flash loan, donation). Treat the bond as contestable. "Anyone who can move the target value" includes the claimant if it controls the target (owner-set gauge, upgradeable proxy, multisig oracle): then it is insider-provable in practice (~10 min self-slash).';
     case 'registrySolvency':
-      return 'Design §11b dogfood solvency verifier (non-authoritative extension, Wave 2 audit pending). Inside VERIFIER_GAS (300,000), a cold witness fits up to ~8 compact bonds, 1 max-2048B bond, or 64 credit holders in one reveal, so shortfalls smaller than an omitted tail on a crowded vault cannot be proved in a single reveal. During COMMIT_MATURITY (10 min), a defender can pad balance by creating a new liability outside the committed witness. For ETH insolvency on the same registry, the shortfall must exceed this bond\'s commitDepositWei. Share insolvency assumes the pinned vault does not rebase down or confiscate registry shares.';
+      return 'Design §11b dogfood solvency verifier (non-authoritative extension, Wave 2 audit pending). Inside VERIFIER_GAS (300,000), a cold witness fits up to ~8 compact bonds, 1 max-2048B bond, or 64 credit holders in one reveal, so shortfalls smaller than an omitted tail on a crowded vault cannot be proved in a single reveal. During COMMIT_MATURITY (10 min), a defender can pad balance by creating a new liability outside the committed witness. For ETH insolvency on the same registry, the shortfall must exceed this bond\'s commitDepositWei. Share insolvency assumes the pinned vault does not rebase down or confiscate registry shares. The witness is public chain state, so there is no secret to protect it: anyone with a matured commit can race the hunter with the same witness. The verifier accepts any contract as the registry, so compare the registry above with the one that holds this bond.';
     default:
       return '';
   }

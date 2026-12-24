@@ -10,7 +10,7 @@ import { parseAddress, ZERO_ADDRESS } from './address.js';
 import { isHex, isHexN, hexToBytes, bytesToHex, utf8ToBytes } from './bytes.js';
 import { keccak256 } from './keccak.js';
 import { parseBondId, sanitizeLine } from './format.js';
-import { validateCreateBondInput, GAS_CREATE_OR_VAULT, GAS_UNBOND, GAS_WITHDRAW_SHARES, GAS_WITHDRAW_ETH, GAS_REVEAL, SECONDS_PER_DAY } from './claimant.js';
+import { validateCreateBondInput, GAS_CREATE_OR_VAULT, GAS_UNBOND, GAS_WITHDRAW_SHARES, GAS_WITHDRAW_ETH, SECONDS_PER_DAY, revealGasLimit } from './claimant.js';
 import { GAS_RESOLVE_COMMIT, MAX_AMOUNT } from './actions.js';
 
 /** Suggested limit for an ERC-20 approve (no protocol floor applies). */
@@ -62,7 +62,7 @@ export const ACTION_GAS = Object.freeze({
   sweepFees: GAS_WITHDRAW_SHARES,
   commitChallenge: GAS_COMMIT,
   resolveCommit: GAS_RESOLVE_COMMIT,
-  revealAndFalsify: GAS_REVEAL,
+  revealAndFalsify: revealGasLimit(), // longest claim, 1 KiB proof; buildUnsignedTx computes it from the actual bytes
 });
 
 export const REVEAL_WARNING = 'SECRET: this data contains your proof and salt. Anyone who sees it before it is mined can copy them. Send it only through a private relay or private mempool where one is available, never paste it into a chat, a ticket or a shared service, and sign it with the same account that committed.';
@@ -101,24 +101,6 @@ function bondId(raw) {
 function hex32(raw, label) {
   if (!isHexN(raw, 32)) throw new TxError(`${label} must be 32 bytes of hex (0x + 64 characters)`);
   return raw.toLowerCase();
-}
-
-/**
- * Gas limit for a reveal. GAS_REVEAL covers a proof up to 1 KiB. A larger one adds its calldata, the copying, hashing and
- * memory the registry spends on it, and must also reach the EIP-7623 calldata floor (10 gas per token, non-zero = 4).
- */
-export function revealGas(proof, data) {
-  const words = Math.ceil((proof.length - 2) / 64);
-  if (words <= 32) return GAS_REVEAL;
-  let zero = 0;
-  let nonZero = 0;
-  for (let i = 2; i < data.length; i += 2) {
-    if (data[i] === '0' && data[i + 1] === '0') zero++;
-    else nonZero++;
-  }
-  const spent = GAS_REVEAL + 16 * nonZero + 4 * zero + 24 * words + Math.ceil((words * words) / 64);
-  const floor = 21_000 + 10 * (zero + 4 * nonZero);
-  return Math.ceil(Math.max(spent, floor) / 1000) * 1000;
 }
 
 function proofHex(raw) {
@@ -188,9 +170,12 @@ const BUILDERS = {
     const b = bondId(q.bondId);
     const proof = proofHex(q.proof);
     const salt = hex32(q.salt, 'Salt');
+    // claimParams of the bond (public, optional): the registry reads them from storage, so their length is part of the gas limit.
+    const claimParams = q.claimParams ?? null;
+    if (claimParams !== null && !isHex(claimParams)) throw new TxError('claimParams must be even-length 0x hex');
     warnings.push(REVEAL_WARNING);
     if (proof.length > 2 + 2 * 1024) warnings.push('Large proof: the suggested gas limit is raised to cover it. Set that limit yourself; do not use an automatic wallet estimate, which can fall short and leave the proof public with nothing falsified.');
-    return { args: [b, proof, salt], gas: (data) => revealGas(proof, data), description: `revealAndFalsify: reveal the proof against bond #${b} (contains secrets until mined)` };
+    return { args: [b, proof, salt], gas: revealGasLimit({ proof, claimParams }), description: `revealAndFalsify: reveal the proof against bond #${b} (contains secrets until mined)` };
   },
 };
 
@@ -217,7 +202,7 @@ export function buildUnsignedTx({ action, chainId, registry, params = {} }) {
     to: built.to || reg,
     value: (built.value ?? 0n).toString(),
     data,
-    gas: String(built.gas ? built.gas(data) : ACTION_GAS[action]),
+    gas: String(built.gas ?? ACTION_GAS[action]),
     description: built.description,
     action,
     secret: action === 'revealAndFalsify',

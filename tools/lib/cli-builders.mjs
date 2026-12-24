@@ -12,8 +12,10 @@ import {
   GAS_WITHDRAW_ETH,
   GAS_REVEAL,
   PLACEHOLDER_RPC,
-  buildCreateBondCommands as buildCreateBondBase,
+  buildCreateBondCommands,
   validateCreateBondInput,
+  revealGasLimit,
+  sendFlags as send,
 } from '../../client/js/claimant.js';
 import { skimOutcome, harvestOutcome, settleStatus, DEFAULT_COMMIT_MATURITY } from '../../client/js/actions.js';
 import { STATE, stateName } from '../../client/js/metrics.js';
@@ -26,6 +28,7 @@ export {
   GAS_WITHDRAW_ETH,
   GAS_REVEAL,
   PLACEHOLDER_RPC,
+  buildCreateBondCommands,
   validateCreateBondInput,
 };
 
@@ -33,9 +36,6 @@ export {
 export const MAX_UNBONDING_SECONDS = 365n * 86_400n;
 export const MAX_AMOUNT = (1n << 128n) - 1n;
 
-const SEND = ` --rpc-url ${PLACEHOLDER_RPC} --account <keystore>`;
-/** Every send carries --chain when the chain id is known: cast then refuses to sign for any other network the RPC may be on. */
-const send = (chainId) => SEND + (typeof chainId === 'bigint' ? ` --chain ${chainId}` : '');
 const CALL = ` --rpc-url ${PLACEHOLDER_RPC}`;
 
 /** Checksummed address or TypeError. Builders refuse anything that is not a valid address instead of printing it. */
@@ -53,13 +53,6 @@ function uint(value, label) {
 function hex32(value, label) {
   if (typeof value !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(value)) throw new TypeError(`${label} must be 32-byte hex`);
   return value.toLowerCase();
-}
-
-/** client/js/claimant.js buildCreateBondCommands plus --chain on its two sends (anchored at line end, so no argument is touched). */
-export function buildCreateBondCommands({ registry, validated, chainId = null }) {
-  const built = buildCreateBondBase({ registry, validated });
-  const pin = (text) => text.split('\n').map((l) => (l.endsWith(SEND) ? l.slice(0, -SEND.length) + send(chainId) : l)).join('\n');
-  return { ...built, approveCmd: pin(built.approveCmd), createCmd: pin(built.createCmd) };
 }
 
 /* ------------------------------------------------------------------ claimant / keeper actions */
@@ -169,14 +162,18 @@ export function buildCommit({ registry, bondId, commitHash, depositWei, chainId 
   }];
 }
 
-/** Step 2 of 2: revealAndFalsify(bondId, proof, salt). The proof appears here because this IS the reveal. */
-export function buildReveal({ registry, bondId, proofHex, salt, chainId = null }) {
+/**
+ * Step 2 of 2: revealAndFalsify(bondId, proof, salt). The proof appears here because this IS the reveal. `claimParams` is the bond's
+ * (null when offline): its length is part of the gas limit.
+ */
+export function buildReveal({ registry, bondId, proofHex, salt, claimParams = null, chainId = null }) {
   const reg = addr(registry, 'registry');
   if (typeof proofHex !== 'string' || !/^0x(?:[0-9a-fA-F]{2})*$/.test(proofHex)) throw new TypeError('proofHex must be even-length 0x hex');
+  const gas = revealGasLimit({ proof: proofHex, claimParams });
   return [{
     title: 'Step 2 of 2 - reveal and falsify (hunter; first valid reveal wins)',
-    note: `Must be signed by the same hunter address that committed, after commit maturity (600 s) and before the reveal window closes (24 h). Explicit ${GAS_REVEAL.toLocaleString('en-US')} gas limit per NOTES.md (verifier floor check). This command publishes the proof: send it through a private relay or private mempool where available.`,
-    command: `cast send ${reg} "revealAndFalsify(uint256,bytes,bytes32)" ${uint(bondId, 'bondId')} ${proofHex.toLowerCase()} ${hex32(salt, 'salt')} --gas-limit ${GAS_REVEAL}${send(chainId)}`,
+    note: `Must be signed by the same hunter address that committed, after commit maturity (600 s) and before the reveal window closes (24 h). Keep the explicit limit of ${gas.toLocaleString('en-US')} gas: it covers a verifier that uses its whole allowance, ${claimParams === null ? 'the longest claim a bond can hold' : 'the claim of this bond'} and this proof. An automatic estimate can fall short, which publishes the proof and falsifies nothing. This command publishes the proof: send it through a private relay or private mempool where available.`,
+    command: `cast send ${reg} "revealAndFalsify(uint256,bytes,bytes32)" ${uint(bondId, 'bondId')} ${proofHex.toLowerCase()} ${hex32(salt, 'salt')} --gas-limit ${gas}${send(chainId)}`,
   }];
 }
 

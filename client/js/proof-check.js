@@ -18,7 +18,6 @@ export const MAX_MERKLE_DEPTH = 32;
 
 const SECP256K1_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
 const HALF_N = SECP256K1_N >> 1n;
-const ZERO_WORD = '0x' + '00'.repeat(32);
 const RELEASE_TYPES = ['bytes32', 'bytes32', 'bytes32', 'bytes32', 'bytes', 'bytes32[]'].map((type) => ({ type }));
 
 const ok = (reason) => ({ status: 'ok', reason });
@@ -86,7 +85,7 @@ function checkSignedRelease(claim, proof) {
 
 function checkInvariant(claim) {
   const d = decodeClaim('onChainInvariant', bytesToHex(claim));
-  if (!d.ok || /^0x0{40}$/.test(d.target) || d.targetCodehash === ZERO_WORD) return badClaim('is not a canonical invariant claim');
+  if (!d.ok) return badClaim('is not a canonical invariant claim');
   return ok('this verifier ignores the proof; whether the predicate is false on chain was not checked');
 }
 
@@ -124,19 +123,24 @@ export function checkProofLocally({ kind, claimParams, proof }) {
   }
 }
 
+/** The longest raw proof that is looked at as 0x hex text: the hex form of a 1 MiB proof, the most any caller reads. */
+const MAX_HEX_TEXT = 2 + (1 << 21);
+
 /**
- * Likely mistakes in a proof read from a file as raw bytes. Returns [{problem, fix, fixedProof}]: a trailing CR / LF, or 0x hex
- * TEXT whose decoded bytes were probably meant. `fixedProof` is what the file would have meant, for a second local check.
+ * Likely mistakes in a proof read from a file as raw bytes. Returns [{code, problem, fix, fixedProof}]: 0x hex TEXT whose decoded bytes were
+ * probably meant, and a trailing CR / LF. Each is reported on its own: who keeps the text on purpose still commits the line break. `code` ('HEX_TEXT' | 'LINE_BREAK') is for callers with their own wording (`fix` names
+ * popper-cli flags). `fixedProof` is what the file would have meant, for a second local check.
  */
 export function rawProofMistakes(proof) {
   const out = [];
   let end = proof.length;
   while (end > 0 && (proof[end - 1] === 10 || proof[end - 1] === 13)) end--;
-  const text = end >= 4 && end <= 1 << 16 ? new TextDecoder().decode(proof.subarray(0, end)).trim() : '';
+  const text = end >= 4 && end <= MAX_HEX_TEXT ? new TextDecoder().decode(proof.subarray(0, end)).trim() : '';
   if (/^0x(?:[0-9a-fA-F]{2})+$/.test(text)) {
-    out.push({ problem: 'the proof file holds 0x hex text, which the raw format takes literally', fix: 'use --proof-format hex', fixedProof: hexToBytes(text) });
-  } else if (end < proof.length) {
-    out.push({ problem: 'the proof ends in a newline / CR, which is part of the proof', fix: "write the file without it (printf '%s'), or give 0x hex with --proof-format hex", fixedProof: proof.subarray(0, end) });
+    out.push({ code: 'HEX_TEXT', problem: 'the proof file holds 0x hex text, which the raw format takes literally', fix: 'use --proof-format hex', fixedProof: hexToBytes(text) });
+  }
+  if (end < proof.length) {
+    out.push({ code: 'LINE_BREAK', problem: 'the proof ends in a newline / CR, which is part of the proof', fix: "write the file without it (printf '%s'), or give 0x hex with --proof-format hex", fixedProof: proof.subarray(0, end) });
   }
   return out;
 }
