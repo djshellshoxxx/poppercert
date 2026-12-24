@@ -468,20 +468,60 @@ Create two small rehearsal bonds with `CanaryPreimageFalsifier`:
 `UNBONDING_SOON` is printed only while a bond is still `UNBONDING`, so a watcher started after `settle` never shows it.
 Run it in a second terminal, under `tmux` or a service manager. A new terminal does not have your variables: export
 `RPC_URL`, `RPC_URL_2`, `REGISTRY`, `DEPLOY_BLOCK` and `VERIFIED_F_SECONDS` there again, and `EVIDENCE` with the
-directory Step 3 printed. Run the command from the checkout:
+directory Step 3 printed. Run the loop from the checkout. It starts the watcher again after an error exit or a crash, and
+ends when you press Ctrl-C (`tee -i` ignores Ctrl-C, so that the watcher can still write its `shutdown` record):
 
 ```bash
-node tools/watch-bonds.mjs \
+set -o pipefail
+until node tools/watch-bonds.mjs \
   --rpc "$RPC_URL" \
   --rpc2 "$RPC_URL_2" \
   --registry "$REGISTRY" \
   --from-block "$DEPLOY_BLOCK" \
   --forced-inclusion-s "${VERIFIED_F_SECONDS:?set from Step 4b}" \
   --json | tee -i -a "${EVIDENCE:?set in Step 3}/watcher.ndjson"
+do
+  echo "$(date -u +%FT%TZ) watcher stopped, starting it again in 60 s" | tee -a "$EVIDENCE/watcher-stops.log" >&2
+  sleep 60
+done
 ```
 
-If it stops, restart it with `--from-block "$DEPLOY_BLOCK"`, or with `resumeFromBlock` if the last record has one (a
-killed or crashed watcher leaves none). `tee -i` ignores Ctrl-C, so that the watcher can still write its `shutdown` record.
+**When the two endpoints differ.** The watcher shows nothing until both gave the same answer. Near the head two honest
+endpoints can differ for a moment (one is a block behind, or has not seen a reorg yet). It then writes an
+`ENDPOINTS_DIFFER` record and asks both again: at most 5 times and 60 seconds until a poll is confirmed by both. After that
+it exits 1 with a `DISAGREEMENT` record. A different chain id, registry code or protocol constant, and a chain split more
+than 16 blocks deep, end it at once. "No logs" for a block that an endpoint does not have yet looks like an honest answer,
+so every poll reads the newest 16 blocks again and prints what was left out before.
+
+**How late an alert can be.** With the settings above, at most 132 seconds after both endpoints have the block: 60 for the
+poll that had already read its head, 12 between two polls, 60 for the next one. One endpoint may lag up to 12 blocks (24
+seconds) behind the other; the watcher follows the slower one. One endpoint alone can use up all of this, by differing or by
+answering slowly. It cannot go beyond it unnoticed: a poll that takes longer than 60 seconds writes an `error` record with
+the code `POLL_SLOW` every 60 seconds and gets no heartbeat, a failed poll writes an `error` record or an alert, and a
+difference that lasts ends the watcher.
+
+**Notice a watcher that is down or blind.** A `heartbeat` record means that the whole poll was read within 60 seconds and
+confirmed by both endpoints, except `BondMetadata` of a block reported as `BLOCK_DATA_OMITTED`. An endpoint that only fails
+or answers slowly does not end the watcher, but there is no heartbeat then. So check the age of the last heartbeat, by hand
+or from cron with your own mail or push command after `STALE`:
+
+```bash
+last="$(grep '"type":"heartbeat"' "${EVIDENCE:?set in Step 3}/watcher.ndjson" | tail -n 1 | sed -E 's/.*"blockTimestamp":"([0-9]+)".*/\1/')"
+age=$(( $(date +%s) - ${last:-0} ))
+if [ "$age" -le 300 ]; then echo "ok: last confirmed block is ${age}s old"; else echo "STALE: no confirmed poll for ${age}s"; fi
+```
+
+If it is stale, read the last `error` record and `watcher-stops.log`. If the watcher keeps stopping with `DISAGREEMENT`,
+compare the block it names with a third endpoint (`cast block <n> --field hash --rpc-url <third>`), and replace the endpoint
+that is wrong.
+
+**What a restart brings back.** From `$DEPLOY_BLOCK` it prints every event again, those missed while it was down included
+(the same event has the same `blockHash` and `logIndex`), and it warns again about every bond that is still unbonding inside
+the warning window. The first heartbeat comes after that replay, which can take a few minutes. `resumeFromBlock` in the last
+record, if there is one, is a shorter way: it lies at least 16 blocks below the newest head (but not below `--from-block`),
+in case a reorg replaced some of them. A killed or crashed watcher leaves none. Do not restart with `--from-block latest`:
+the events in between would be lost. One thing cannot come back: the `UNBONDING_SOON` of a bond that was settled while
+nothing was watching. The warning window is F + 1h, so do not leave the watcher down for that long.
 
 ```bash
 export HUNTER_ADDR="$(cast wallet address --account "$HUNTER_ACCOUNT")"
@@ -590,19 +630,28 @@ node tools/watch-bonds.mjs \
 
 # The continuous log must show UNBONDING_SOON for Bond #3
 grep UNBONDING_SOON "${EVIDENCE:?set in Step 3}/watcher.ndjson"
+
+# How often the endpoints differed and were asked again, and how often the watcher stopped
+grep -c '"alert":"ENDPOINTS_DIFFER"' "$EVIDENCE/watcher.ndjson"
+cat "$EVIDENCE/watcher-stops.log" 2>/dev/null || echo "never stopped"
 ```
+
+`--once` does not ask again: it exits 1 at the first difference. Run it once more; a difference that comes back is real.
 
 Then stop the continuous watcher with Ctrl-C. Its log must end with a `shutdown` record.
 
 Confirm startup prints matching constants (`SLASH_FEE_BPS=300`, `YIELD_FEE_BPS=1000`, `MAX_TRANCHE_BPS=1500`,
-`COMMIT_MATURITY=600`, `REVEAL_WINDOW=86400`), two-RPC agreement and no disagreement. `UNBONDING_SOON` is expected when
+`COMMIT_MATURITY=600`, `REVEAL_WINDOW=86400`), two-RPC agreement and no `DISAGREEMENT` exit. `UNBONDING_SOON` is expected when
 Bond #3 enters its final verified F + 1h window. Investigate and record any of these:
 
 | Alert | Meaning |
 |---|---|
 | `VERIFIER_CODE_CHANGED`, `INVALID_PAYOUT_BPS` | a bond's verifier code or payout figures are wrong |
+| `LIVE_VALUE_DISPUTED` | the bond's vault reported a different value to each endpoint; neither is shown. The vault does this on purpose, or one endpoint is wrong |
 | `REORG_DETECTED`, `REORG_DEEPER_THAN_HISTORY`, `HEAD_BEHIND` | the chain view changed; after a deep reorg, rescan from an earlier block |
+| `ENDPOINTS_DIFFER` | the two endpoints gave different answers and were asked again; often: change one of them |
 | `BLOCK_DATA_OMITTED` | one block could not be read in full; its `BondMetadata` was left out |
+| `POLL_SLOW` (an `error` record) | a poll took longer than 60 seconds: an endpoint is slow, alerts are late |
 | `UNBONDING_SEED_CAPPED`, `UNBONDING_SEED_FAILED`, `UNBONDING_TRACKING_CAPPED` | the list of unbonding bonds is incomplete |
 
 ### 6b. Pin Testnet Registry into a Local (Uncommitted) Client Copy & Verify Green Verdict

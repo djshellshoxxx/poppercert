@@ -301,9 +301,9 @@ export async function rehearse({ host = '127.0.0.1', log = () => {} } = {}) {
     const WATCH = join(REPO_ROOT, 'tools', 'watch-bonds.mjs');
     let watchArgs = [];
     /**
-     * Follow mode as the runbook runs it, its NDJSON kept in memory in place of the runbook's `tee` file. The watcher stops
-     * when its two endpoints disagree; on anvil they can while a block is being mined (one node answers before the block's
-     * state is in place), so it is then restarted from the same block, as the runbook says to after any stop.
+     * Follow mode as the runbook runs it, its NDJSON kept in memory in place of the runbook's `tee` file. The watcher asks
+     * again when its two endpoints differ for a moment (on anvil they can while a block is being mined). When a difference outlasts that,
+     * it exits and is restarted from the same block, as the loop in the runbook does.
      */
     const startWatcher = (extra) => {
       const records = [];

@@ -104,6 +104,17 @@ Behaviour worth knowing:
   certificate (also when it is not JSON), `ERROR` that there is no verdict (unreadable file, RPC failure, usage error).
 - In follow mode, `watch-bonds` also watches bonds that were already unbonding at startup (newest 5000; the `seed` record
   gives the count) and alerts when they enter the warning window. It reports `BLOCK_DATA_OMITTED`, reorg and capping alerts.
+  A node can answer "no logs" for a block it does not have yet, so every poll reads the newest 16 blocks again. `--once`
+  does not: end it 16 blocks below the head (`--to-block`) when the newest ones matter.
+  With `--rpc2` it shows nothing until both endpoints gave the same answer. When they differ (two honest ones can, for a
+  moment, near the head) it prints `ENDPOINTS_DIFFER` and asks both again, at most 5 times and 60 seconds until a poll is
+  confirmed by both, then exits 1 with `DISAGREEMENT`. A different chain id, registry code or protocol constant, a chain
+  split more than 16 blocks deep, and any difference with `--once` exit 1 at once.
+  A `heartbeat` means that the whole poll was read within 60 seconds and confirmed, except `BondMetadata` of a block
+  reported as `BLOCK_DATA_OMITTED`. A slower poll goes on, but prints `POLL_SLOW` every 60 seconds and no heartbeat; an
+  endpoint that only fails prints an `error` per poll and no heartbeat. So an event is printed at most 60 s + `--poll-ms`
+  (12 s) + 60 s after both endpoints have its block, or one of these records, a `HEAD_BEHIND` alert or the exit says that
+  something is wrong. The runbook has a restart loop and a staleness check.
 - `popper-keeper` retries transient RPC failures after one good scan; watch for repeated `error` records. It still exits 1
   on endpoint disagreement, a chain id mismatch, other HTTP 4xx and oversized replies.
 - `popper-pools hunt commit` and `hunt reveal` follow the same rules as `popper-cli`: a local proof check with `--rpc`, and a
