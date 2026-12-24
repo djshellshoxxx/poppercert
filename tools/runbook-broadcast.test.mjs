@@ -75,3 +75,33 @@ test('check_run confirms a recorded hash only if the chain says that it created 
     assert.doesNotMatch(out, /CONFIRMED/, why);
   }
 });
+
+test('check_creation accepts only this build with the approved arguments as the creating input', () => {
+  const block = [...RUNBOOK.matchAll(/^```bash\n([\s\S]*?)^```$/gm)].map((m) => m[1]).filter((b) => b.includes('check_creation() ('));
+  assert.equal(block.length, 1);
+  const salt = '0x' + '5a'.repeat(32);
+  const run = (input, env = {}, code = '0x6001') => {
+    const work = mkdtempSync(join(tmpdir(), 'popper-check-creation-'));
+    try {
+      mkdirSync(join(work, 'out/PopperRegistry.sol'), { recursive: true });
+      if (code) writeFileSync(join(work, 'out/PopperRegistry.sol/PopperRegistry.json'), JSON.stringify({ bytecode: { object: code } }));
+      const stub = `cast() { case "$1" in abi-encode) [ "$3 $4 $5" = "sink 1 2" ] && echo 0xa195;; tx) ${input === null ? 'return 1' : `echo ${input}`};; esac; }`;
+      return spawnSync('bash', ['--norc', '--noprofile'], { input: `${stub}\n${block[0]}\necho "exit $?"\n`, cwd: work, encoding: 'utf8', timeout: 20_000,
+        env: { PATH: process.env.PATH, RPC_URL_2: 'x', FEE_SINK: 'sink', MIN_COMMIT_DEPOSIT: '1', MAX_COMMIT_DEPOSIT: '2', ...env } }).stdout;
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  };
+  assert.equal(run('0x6001a195'), 'CREATION CODE OK\nexit 0\n');
+  assert.equal(run(salt + '6001a195', { DEPLOY_SALT: salt }), 'CREATION CODE OK\nexit 0\n');
+  for (const [why, ...args] of [
+    ['another constructor', '0x6002a195'],
+    ['other arguments', '0x6001a196'],
+    ['code in front', '0x5f6001a195'],
+    ['a salt nobody chose', salt + '6001a195'],
+    ['the wrong salt', '0x' + '5b'.repeat(32) + '6001a195', { DEPLOY_SALT: salt }],
+    ['unknown fee sink', '0x6001a195', { FEE_SINK: 'other' }],
+    ['no build', '0x6001a195', {}, null],
+    ['the transaction cannot be read', null],
+  ]) assert.equal(run(...args), 'CREATION CODE DIFFERS, stop\nexit 1\n', why);
+});

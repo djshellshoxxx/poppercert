@@ -147,7 +147,8 @@ Run target-specific checks in an environment that executes with the target chain
   "$RPC_URL_2" --registry "$REG" --chain "$EXPECTED_CHAIN_ID" --fee-sink "$FEE_SINK" --min-deposit
   "$MIN_COMMIT_DEPOSIT" --max-deposit "$MAX_COMMIT_DEPOSIT" --verifiers ... --strict` and cross-check
   `cast codehash $REG --rpc-url $RPC_URL` against the value printed by `Deploy.s.sol`. The script's own self-check
-  only re-reads the values it was given. Supply all four Phase-1 verifiers and archive the strict JSON report
+  only re-reads the values it was given. The report compares runtime code and constants, not how the registry was
+  created: `check_creation` in runbook Step 2 compares the creation input. Supply all four Phase-1 verifiers and archive the strict JSON report
   per [runbook Step 3](base-sepolia-runbook.md#step-3-strict-multi-rpc-deployment--immutability-verification).
   Probe: `registry.code` (presence and codehash only); `registry.verify-deployment` points back to this step.
 - [ ] `DEPLOY_SALT` (optional) selects CREATE2 by **presence** (`vm.envExists("DEPLOY_SALT")`), so an explicit

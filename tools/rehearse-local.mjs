@@ -411,6 +411,9 @@ export async function rehearse({ host = '127.0.0.1', log = () => {} } = {}) {
     const deployTx = need(core.created, 'PopperRegistry').hash;
     watchArgs = ['--rpc', url, '--rpc2', url2, '--registry', registry, '--forced-inclusion-s', String(F_ASSUMED)];
     const receipt = await rpc('eth_getTransactionReceipt', [deployTx]);
+    const creation = JSON.parse(readFileSync(join(REPO_ROOT, 'out', 'PopperRegistry.sol', 'PopperRegistry.json'), 'utf8')).bytecode.object
+      + (await castOut('abi-encode', 'constructor(address,uint256,uint256)', feeSink, MIN_DEP, MAX_DEP)).slice(2);
+    assert((await rpc('eth_getTransactionByHash', [deployTx])).input === creation, 'the registry was not created from this build with the approved arguments');
     const deployBlock = BigInt(receipt.blockNumber);
     const block = await rpc('eth_getBlockByNumber', [receipt.blockNumber, false]);
     const codehash = async (a) => {
@@ -434,7 +437,7 @@ export async function rehearse({ host = '127.0.0.1', log = () => {} } = {}) {
     }
     runbookNotes.push('Signing here uses anvil unlocked accounts (--unlocked --sender/--from) where the runbook uses --account or --ledger.',
       'forge script is run with --slow, as in the runbook: without it, forge 1.5.1 on anvil recorded transaction hashes under the wrong contract in run-latest.json, and sometimes left a transaction queued.');
-    step('Step 2: wrong-chain guard refused, dry run sent nothing, Deploy.s.sol broadcast; verifier codehashes match client/tiers.json');
+    step('Step 2: wrong-chain guard refused, dry run sent nothing, Deploy.s.sol broadcast; the creation input is this build plus the arguments; verifier codehashes match client/tiers.json');
 
     /* Step 3: strict verification */
     const verified = await run(process.execPath, [join(REPO_ROOT, 'tools', 'verify-deployment.mjs'), '--rpc', url, '--rpc2', url2, '--registry', registry,

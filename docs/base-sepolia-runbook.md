@@ -224,6 +224,23 @@ cast codehash "$REGISTRY" --rpc-url "$RPC_URL"
 cast codehash "$REGISTRY" --rpc-url "$RPC_URL_2"
 ```
 
+Runtime code does not show what a constructor wrote into storage: a contract with another constructor can hold the exact
+registry code and still give somebody ETH or share credit. The strict report in Step 3 does not check this. So compare the
+input of the creating transaction with this build and the approved arguments. Continue only on `CREATION CODE OK`:
+
+```bash
+export DEPLOY_TX="0x<hash that check_run confirmed for PopperRegistry>"
+check_creation() (
+  set -uo pipefail
+  code="$(jq -er .bytecode.object out/PopperRegistry.sol/PopperRegistry.json)" &&
+    args="$(cast abi-encode 'constructor(address,uint256,uint256)' "$FEE_SINK" "$MIN_COMMIT_DEPOSIT" "$MAX_COMMIT_DEPOSIT")" &&
+    sent="$(cast tx "$DEPLOY_TX" input --rpc-url "$RPC_URL_2")" &&
+    salt="${DEPLOY_SALT:-0x}" && # CREATE2: the deployer contract gets the salt in front of the creation code
+    [ "$sent" = "$salt${code#0x}${args#0x}" ] && echo 'CREATION CODE OK' || { echo 'CREATION CODE DIFFERS, stop'; exit 1; }
+)
+check_creation
+```
+
 In CREATE2 mode a verifier that already exists at its address is reused. The log says
 `reusing existing <Name> <address>`, and that contract is **not** in `run-latest.json`: use the logged address. A
 registry that already exists at its CREATE2 address stops the run; choose a new salt.

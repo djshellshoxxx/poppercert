@@ -444,7 +444,7 @@ deploying with real value.
       `tools/popper-keeper.mjs` (698 LOC), `tools/deploy-plan.mjs` (258 LOC), `tools/lib/cli-builders.mjs` (283 LOC),
       `tools/popper-claim.mjs` (423 LOC), `tools/popper-cert.mjs` (438 LOC), `tools/popper-tx.mjs` (294 LOC),
       `tools/popper-pools.mjs` (1,642 LOC), `tools/solvency-witness.mjs` (845 LOC), `tools/target-probe.mjs` (839 LOC),
-      `tools/rehearse-local.mjs` (678 LOC), `script/DeployExtensions.s.sol` (87 LOC) and
+      `tools/rehearse-local.mjs` (681 LOC), `script/DeployExtensions.s.sol` (87 LOC) and
       `script/DeployTestVault.s.sol` (230 LOC), and `tools/watch-bonds.mjs` (2,622 LOC).
 13. **Q12 skim constants — DECIDED:** Keep `MAX_SKIM_ELAPSED = 90 days` and `MAX_YIELD_BPS_PER_YEAR = 10_000` (zero
     core bytecode change; matches blue-chip ERC-4626 vaults with ~90-day keeper cadence).
