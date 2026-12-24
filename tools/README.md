@@ -18,6 +18,7 @@ human audit, whatever its row says below.
 | `deploy-evidence.mjs` | deployer, reviewer | keeps and re-checks a hash-chained bundle of evidence files | offline | the bundle directory (`init`, `add`) | none |
 | `deploy-plan-extensions.mjs` | deployer | checks an extension config, prints forge commands | offline | no | none |
 | `deploy-plan.mjs` | deployer | checks a registry deploy config, prints forge commands | offline | no | 2 |
+| `popper.mjs` | developer | lists the tools by who uses them and starts one | offline itself; the tool it starts may need a node | nothing itself | none |
 | `popper-anchor.mjs` | certificate reader | derives an older block hash from a newer one you trust | `collect` needs a node, `verify` is offline | anchor file (`collect`) | none |
 | `popper-backup.mjs` | claimant | does a canary secret backup still match the claim | offline with `--claim-params`, node with `--bond` | no | none |
 | `popper-bond.mjs` | claimant | preflight for create and top-up, bond terms, vault share redeem | node | unsigned batch with `--safe-out` | none |
@@ -54,6 +55,34 @@ node tools/gen-cli-docs.mjs --check
 ```
 
 Run the first after changing any tool's help text. The second is what tells you it went stale.
+
+## One front door
+
+`popper.mjs` lists these tools by who uses them and starts one for you, if you would rather not remember file names.
+
+```sh
+node tools/popper.mjs
+node tools/popper.mjs list --json
+node tools/popper.mjs help cli
+node tools/popper.mjs cli --help
+```
+
+- The groups and one-line descriptions are read from the table above each time, so editing a row changes the list. The
+  `client/tools` commands come from the table in `gen-cli-docs.mjs` and show as developer tools with no wave of their own
+  (the `wave` in `--json` is `null`; check [docs/audit-prep.md](../docs/audit-prep.md) for them).
+- A tool that several kinds of people use has its one line under the first one in its "who uses it" cell, and its name in
+  a "see also" line under the others.
+- `popper-` can be left off. Only names from the list work, never a path.
+- Everything after the tool name goes to the tool as typed. The dispatcher does not read it or print it, and you get the
+  tool's own output and exit code (128 plus the signal number if a signal killed it).
+- `help <tool>` runs the tool with `--help`. For a `client/tools` command it only prints the table row and runs nothing,
+  because some of those write files whatever you give them. Starting one by name runs it, so read its row first.
+
+One difference to know about: SIGTERM is passed on to the tool, so if something signals the whole process group (`timeout`,
+a service manager, `kill -- -<pgid>`) the tool gets it twice. `popper-journal.mjs watch` handles only the first one, so
+it can end with 143 instead of 0 that way. Start it directly if that matters.
+
+Starting a tool this way changes nothing about it, including which audit wave it is in. The dispatcher itself is in none.
 
 ## Audit waves
 

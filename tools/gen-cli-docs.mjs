@@ -33,17 +33,18 @@ export const USAGE = [
 /**
  * The client/tools generators are described by hand and never run here: some of them write files when given an argument
  * they do not know. client/test/docs-cli.test.js fails if a file in client/tools/ has no row.
+ * Columns: file, what, flags, needs, and what it writes (popper.mjs lists that one; the reference table leaves it out).
  */
 export const CLIENT_TOOLS = Object.freeze([
-  ['capture-fixture.mjs', 're-captures client/test/fixtures/getbond-anvil.json from a fresh local anvil', 'no argument check: any run rewrites the fixture', 'forge, cast, anvil, out/'],
-  ['gen-abi.mjs', 'writes client/js/registry-abi.js', 'no flag writes; `--check`; `--help`; anything else is refused', 'out/'],
-  ['gen-extensions-abi.mjs', 'writes client/js/extensions-abi.js', '`--check`; any other argument, or none, writes', 'out-extensions/'],
-  ['gen-interface.mjs', 'writes docs/reference/abi/*.abi.json and docs/reference/interface.md', '`--write`, `--check` or `--help`, exactly one', 'out/'],
-  ['gen-registry-code.mjs', 'writes client/js/registry-code.js', '`--write` or no flag writes; `--check`', 'out/'],
-  ['gen-storage-layout.mjs', 'writes client/js/storage-layout.js', '`--write` or no flag writes; `--check`', 'forge'],
-  ['phase1.mjs', 'library used by verifier-codehashes.mjs', 'not a command', 'out/ when called'],
-  ['pin-registry.mjs', 'prints a tiers.json registry entry read from an endpoint; writes no file', '`--rpc`, `--registry` and optional flags (see its header comment)', 'a node'],
-  ['verifier-codehashes.mjs', 'prints, checks or writes the verifier entries in client/tiers.json and client/js/phase1.js', 'no flag prints; `--check`; `--write`', 'out/, out-extensions/'],
+  ['capture-fixture.mjs', 're-captures client/test/fixtures/getbond-anvil.json from a fresh local anvil', 'no argument check: any run rewrites the fixture', 'forge, cast, anvil, out/', 'the fixture, on any run'],
+  ['gen-abi.mjs', 'writes client/js/registry-abi.js', 'no flag writes; `--check`; `--help`; anything else is refused', 'out/', 'client/js/registry-abi.js when run with no flag'],
+  ['gen-extensions-abi.mjs', 'writes client/js/extensions-abi.js', '`--check`; any other argument, or none, writes', 'out-extensions/', 'client/js/extensions-abi.js unless --check'],
+  ['gen-interface.mjs', 'writes docs/reference/abi/*.abi.json and docs/reference/interface.md', '`--write`, `--check` or `--help`, exactly one', 'out/', 'docs/reference/abi/*.abi.json and docs/reference/interface.md with --write'],
+  ['gen-registry-code.mjs', 'writes client/js/registry-code.js', '`--write` or no flag writes; `--check`', 'out/', 'client/js/registry-code.js with --write or no flag'],
+  ['gen-storage-layout.mjs', 'writes client/js/storage-layout.js', '`--write` or no flag writes; `--check`', 'forge', 'client/js/storage-layout.js with --write or no flag'],
+  ['phase1.mjs', 'library used by verifier-codehashes.mjs', 'not a command', 'out/ when called', 'no file'],
+  ['pin-registry.mjs', 'prints a tiers.json registry entry read from an endpoint; writes no file', '`--rpc`, `--registry` and optional flags (see its header comment)', 'a node', 'no file'],
+  ['verifier-codehashes.mjs', 'prints, checks or writes the verifier entries in client/tiers.json and client/js/phase1.js', 'no flag prints; `--check`; `--write`', 'out/, out-extensions/', 'client/tiers.json and client/js/phase1.js with --write'],
 ]);
 
 /** Every operator CLI: tools/*.mjs that is not a test and not a generator (directories such as tools/lib are not files). */

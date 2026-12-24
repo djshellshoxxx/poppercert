@@ -690,6 +690,30 @@ Exit codes: 0 = ok, 1 = not proven, invalid, contradicted by the evidence, evide
 In no audit wave: needs an owner decision before real use.
 ```
 
+## tools/popper.mjs
+
+```text
+popper: one front door for the command-line tools. Usage:
+
+  node tools/popper.mjs                    the tools, grouped by who uses them
+  node tools/popper.mjs list [--json]      the same; --json prints one JSON line
+  node tools/popper.mjs <tool> [args...]   start a tool; everything after its name goes to it untouched
+  node tools/popper.mjs help <tool>        run that tool with --help
+  node tools/popper.mjs --help             this text (also -h)
+
+<tool> is a name from the list. The "popper-" in front can be left off: cli and popper-cli are the same tool.
+Only names from the list work, never a path. For a client/tools command, help prints its table row and runs nothing,
+because some of those write files whatever they are given.
+
+The dispatcher takes no key or seed, signs and sends nothing, and never reads or prints a tool's arguments.
+What the tool itself does with them is up to the tool. A tool keeps its own audit status, started from here or not.
+SIGTERM and SIGHUP are passed on to the tool. SIGINT is left to the terminal, which gives it to both.
+Exit codes: the tool's own; 128 plus the signal number when a signal killed it; 1 the list could not be read or the tool
+could not be started; 2 usage.
+
+In no audit wave: needs an owner decision before real use.
+```
+
 ## tools/rehearse-local.mjs
 
 From the file's header comment: rehearse-local.mjs - runs the docs/base-sepolia-runbook.md flow on a throwaway local anvil (chain id 84532).
