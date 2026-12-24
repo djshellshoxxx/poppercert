@@ -7,8 +7,10 @@ on:
   push:
     branches: [main]
     paths-ignore: ["docs/**", "**/*.md", "LICENSE", "THIRD-PARTY-NOTICES"]
+  # No path filter here: contracts, static-analysis and client are required checks, and a workflow skipped by a path filter
+  # never reports them, so a docs-only pull request could never merge. The `changes` job skips the heavy jobs instead
+  # (a job skipped by `if` counts as passed).
   pull_request:
-    paths-ignore: ["docs/**", "**/*.md", "LICENSE", "THIRD-PARTY-NOTICES"]
   schedule:
     - cron: "17 4 * * *"
   workflow_dispatch:
@@ -35,7 +37,33 @@ env:
   MAX_RUNTIME_BYTES: "24576"
 
 jobs:
+  # Decides whether a pull request touches anything but prose. Fails safe: every heavy job runs unless this job finished and
+  # said "false", so an error here can never turn a required check green by skipping it.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2 # the pull request merge commit and its first parent (the base branch)
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          code=true
+          if [ "$EVENT" = pull_request ]; then
+            files="$(git diff --name-only HEAD^1 HEAD)"
+            printf '%s\n' "$files"
+            if [ -n "$files" ] && ! grep -qvE '^docs/|\.md$|^LICENSE$|^THIRD-PARTY-NOTICES$' <<<"$files"; then code=false; fi
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
   contracts:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -120,12 +148,11 @@ jobs:
       # Reproducible deployment & immutability verifier (SPEC 9.3) + Hunter Watcher CLI (SPEC 7.3):
       # verifies artifacts, opcode scan, proxy slots, event streaming, and live Anvil + adversarial RPC mutations.
       # popper-cli live E2E executes every printed `cast` command on a seeded registry (catches signature/flag drift).
-      - name: Deployment verifier, Hunter Watcher and operator CLI E2E tests (anvil + artifacts)
-        run: |
-          set -euo pipefail
-          node --test tools/verify-deployment.test.mjs
-          node --test tools/watch-bonds.test.mjs
-          node --test tools/popper-cli.e2e.test.mjs
+      # A glob, not a list: a new tools/*.test.mjs is picked up without editing this file. Files run in parallel.
+      - name: All operator tool tests (anvil + artifacts)
+        env:
+          CI_REQUIRE_BUILD: "1"
+        run: node --test tools/*.test.mjs
 
       - name: Test (parallel; default profile; pull requests only, main runs the deep profile instead)
         if: github.event_name == 'pull_request'
@@ -195,6 +222,8 @@ jobs:
         run: forge test --match-contract "^${SUITE}$"
 
   static-analysis:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -248,6 +277,7 @@ jobs:
             --exclude-dependencies \
             --fail-medium
 
+  # Always runs, also for prose-only changes: client tests assert on the text of client/README.md.
   client:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -261,15 +291,9 @@ jobs:
         working-directory: client
         run: node --test test/*.test.js
 
-      # Operator CLIs (mock-RPC only, no forge or anvil): lifecycle command generator, keeper scanner, deploy planner.
-      - name: Operator CLI tests (popper-cli, popper-keeper, deploy-plan)
-        run: |
-          set -euo pipefail
-          node --test tools/popper-cli.test.mjs
-          node --test tools/popper-keeper.test.mjs
-          node --test tools/deploy-plan.test.mjs
-
   client-e2e:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

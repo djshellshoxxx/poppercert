@@ -2,10 +2,13 @@ name: pages
 
 # Publishes the zero-build static client (client/) to GitHub Pages.
 # Only first-party actions (checkout, configure-pages, upload-pages-artifact, deploy-pages), pinned by full commit SHA.
+# Runs only after the whole ci workflow (contract drift checks and browser E2E included) passed for a push to main: the tests
+# in this file have no build artifacts and cannot see a stale codehash, a stale ABI or a page that fails to load.
 on:
-  push:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
     branches: [main]
-    paths: ["client/index.html", "client/badge.html", "client/tiers.json", "client/css/**", "client/js/**", ".github/workflows/pages.yml"]
   workflow_dispatch:
 
 permissions:
@@ -17,6 +20,11 @@ concurrency:
 
 jobs:
   build:
+    # A fork can name its branch "main": require a successful push run of this repository, never a pull request run.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -25,6 +33,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 1
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }} # exactly the commit ci tested
 
       - name: Client unit tests (Node built-in test runner, zero dependencies)
         working-directory: client
