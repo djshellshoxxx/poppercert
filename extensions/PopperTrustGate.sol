@@ -9,6 +9,10 @@ import {IPopperRegistry} from "../src/interfaces/IPopperRegistry.sol";
 ///      live on-chain properties. Makes only view calls to `IPopperRegistry` plus `extcodehash` on the bond's
 ///      verifier. Note on read-only reentrancy (threat-model T15): integrators must not call {evaluate} or
 ///      {enforce} from inside a vault or asset callback that they themselves triggered during a registry write.
+///      WHAT A PASS DOES NOT SAY: a verifier codehash says how a claim is checked, not what is claimed. A policy that
+///      leaves `expectedClaimHash` at zero accepts ANY claim that uses the approved verifier, including one nobody can
+///      ever falsify. Set it, or compare `keccak256(getBond(bondId).claimParams)` yourself, whenever the bondId is
+///      not one you have read and hard-coded. Never accept a caller-supplied bondId on the other fields alone.
 ///      Author: Popper protocol contributors. Licence: MIT.
 library PopperTrustGateLib {
     /*//////////////////////////////////////////////////////////////
@@ -16,7 +20,11 @@ library PopperTrustGateLib {
     //////////////////////////////////////////////////////////////*/
 
     /// @notice Policy thresholds evaluated against a bond in `IPopperRegistry`.
-    /// @param requiredVault Required ERC-4626 vault address; `address(0)` allows any vault.
+    /// @param requiredVault Required ERC-4626 vault address; `address(0)` allows any vault. WARNING: with
+    ///        `address(0)` the three economic minimums below (`minPrincipalAssets`, `minLiveSlashableAssets`,
+    ///        `minSurvivalCapitalSeconds`) prove NOTHING. They count units of the bond's own vault asset, and a
+    ///        claimant can bond any amount of a worthless token and vault it made itself, for gas only. Pin the vault
+    ///        whenever one of the three is non-zero; the gate does not enforce this.
     /// @param expectedVerifierCodehash Required snapshotted `b.verifierCodehash`; `bytes32(0)` allows any verifier.
     /// @param minPrincipalAssets Minimum nominal principal (`b.principalAssets`) in vault asset units.
     /// @param minLiveSlashableAssets Minimum live slashable value via `registry.slashableAssets(bondId)`;
@@ -27,9 +35,19 @@ library PopperTrustGateLib {
     ///        >= 1500 (e.g. `10_000`) effectively uncap against PopperRegistry's 1500 bps ceiling.
     /// @param requireActive When true, bond state must be `ACTIVE`. When false, allows `ACTIVE` or `UNBONDING`
     ///        (never allows `NONE`, `FALSIFIED`, or `WITHDRAWN`).
-    /// @param requireUnchallenged When true, requires `!registry.isChallenged(bondId)`.
+    /// @param requireUnchallenged When true, requires `!registry.isChallenged(bondId)`. GRIEFING: any single commit,
+    ///        a random hash included, makes this check fail until its reveal window closes (24 h 10 min), so anyone
+    ///        can hold it failed for one `commitDepositWei` per window. Treat it as advisory: leave it false on paths
+    ///        that must stay live, or accept only bonds whose deposit is high enough to price the spam.
     /// @param requireVerifierIntact When true, requires `b.verifierCodehash != bytes32(0)` and
     ///        `address(b.verifier).codehash == b.verifierCodehash` (chain-state-independent on `NONE` bonds).
+    /// @param expectedClaimHash Required `keccak256(b.claimParams)`; `bytes32(0)` allows any claim (see the warning
+    ///        on the library). Set it together with `expectedVerifierCodehash`: the same bytes mean something else to
+    ///        another verifier.
+    /// @param expectedSpecHash Required `b.specHash`; `bytes32(0)` allows any spec.
+    /// @param requiredClaimant Required `b.claimant`; `address(0)` allows any claimant.
+    /// @param maxCommitDepositWei Maximum `b.commitDepositWei` a hunter must post (a high deposit deters hunters);
+    ///        `0` allows any deposit.
     struct Policy {
         address requiredVault;
         bytes32 expectedVerifierCodehash;
@@ -41,6 +59,10 @@ library PopperTrustGateLib {
         bool requireActive;
         bool requireUnchallenged;
         bool requireVerifierIntact;
+        bytes32 expectedClaimHash;
+        bytes32 expectedSpecHash;
+        address requiredClaimant;
+        uint96 maxCommitDepositWei;
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -59,6 +81,10 @@ library PopperTrustGateLib {
     uint256 internal constant FAIL_UNBONDING_LOW = 1 << 9;
     uint256 internal constant FAIL_TRANCHE_HIGH = 1 << 10;
     uint256 internal constant FAIL_CHALLENGED = 1 << 11;
+    uint256 internal constant FAIL_CLAIM_HASH = 1 << 12;
+    uint256 internal constant FAIL_SPEC_HASH = 1 << 13;
+    uint256 internal constant FAIL_CLAIMANT_MISMATCH = 1 << 14;
+    uint256 internal constant FAIL_COMMIT_DEPOSIT_HIGH = 1 << 15;
 
     /*//////////////////////////////////////////////////////////////
                                   ERRORS
@@ -72,6 +98,9 @@ library PopperTrustGateLib {
     //////////////////////////////////////////////////////////////*/
 
     /// @notice Evaluates `bondId` on `registry` against `policy` without reverting on policy failure.
+    /// @dev "Without reverting" holds only with enough gas: with `minLiveSlashableAssets != 0` a caller below the gas
+    ///      floor gets `SafeCalls.InsufficientGas` instead of a mask. The floor grows with the bond's `claimParams`,
+    ///      which its claimant chooses; forward at least 800k gas (measured floors in extensions/README.md).
     /// @return ok True iff every policy check passed (`failMask == 0`).
     /// @return failMask Bitwise OR of `FAIL_*` flags for every check that failed.
     function evaluate(IPopperRegistry registry, uint256 bondId, Policy memory policy)
@@ -137,6 +166,22 @@ library PopperTrustGateLib {
             failMask |= FAIL_CHALLENGED;
         }
 
+        if (policy.expectedClaimHash != bytes32(0) && keccak256(b.claimParams) != policy.expectedClaimHash) {
+            failMask |= FAIL_CLAIM_HASH;
+        }
+
+        if (policy.expectedSpecHash != bytes32(0) && b.specHash != policy.expectedSpecHash) {
+            failMask |= FAIL_SPEC_HASH;
+        }
+
+        if (policy.requiredClaimant != address(0) && b.claimant != policy.requiredClaimant) {
+            failMask |= FAIL_CLAIMANT_MISMATCH;
+        }
+
+        if (policy.maxCommitDepositWei != 0 && b.commitDepositWei > policy.maxCommitDepositWei) {
+            failMask |= FAIL_COMMIT_DEPOSIT_HIGH;
+        }
+
         ok = failMask == 0;
     }
 
@@ -164,6 +209,10 @@ contract PopperTrustGate {
     uint256 public constant FAIL_UNBONDING_LOW = PopperTrustGateLib.FAIL_UNBONDING_LOW;
     uint256 public constant FAIL_TRANCHE_HIGH = PopperTrustGateLib.FAIL_TRANCHE_HIGH;
     uint256 public constant FAIL_CHALLENGED = PopperTrustGateLib.FAIL_CHALLENGED;
+    uint256 public constant FAIL_CLAIM_HASH = PopperTrustGateLib.FAIL_CLAIM_HASH;
+    uint256 public constant FAIL_SPEC_HASH = PopperTrustGateLib.FAIL_SPEC_HASH;
+    uint256 public constant FAIL_CLAIMANT_MISMATCH = PopperTrustGateLib.FAIL_CLAIMANT_MISMATCH;
+    uint256 public constant FAIL_COMMIT_DEPOSIT_HIGH = PopperTrustGateLib.FAIL_COMMIT_DEPOSIT_HIGH;
 
     /// @notice Evaluates `bondId` on `registry` against `policy` and returns `(ok, failMask)`.
     function evaluate(IPopperRegistry registry, uint256 bondId, PopperTrustGateLib.Policy calldata policy)

@@ -48,10 +48,27 @@ interface IPopperRegistryBounds {
 ///        - Seniority is denominated in **vault share count**, NOT asset-per-share value: the sponsor's first-loss
 ///          share fraction absorbs yield-skim fee shares and any share-count shortfall below `initialBondShares`;
 ///          standard ERC-4626 asset-per-share drawdowns (e.g., bad debt lowering `convertToAssets`) are borne
-///          pro-rata by share holders.
+///          pro-rata by share holders. On `PopperRegistry` the skim fee is the ONLY shortfall a withdrawn bond of
+///          this pool can show, so the first-loss tranche covers neither vault losses nor a slash.
+///        - A slash costs underwriters 100% of their principal; they keep only the premium.
 ///        - Insider-provable verifiers (e.g. `CanaryPreimage`, `KeyCompromise`, `SignedRelease`) still allow a
-///          malicious sponsor holding the secret/key to self-slash through a burner address (loss capped by
-///          `1 - SLASH_FEE_BPS - TRANCHE_BPS`).
+///          malicious sponsor holding the secret/key to self-slash through a burner address. The sponsor then
+///          recovers `1 - SLASH_FEE_BPS - TRANCHE_BPS` of the WHOLE bond, underwriters' principal included.
+///        - {launchBond} does not check whether the claim is already falsified, and underwriters cannot leave during
+///          `FUNDING`. If the claim turns false before launch, the sponsor can still launch, falsify the bond through
+///          a burner and take the underwriters' principal, with any verifier whose proof it can produce.
+///        - `premiumAssets` is a lump sum split over `totalUnderwritten`, however small that is: one base unit
+///          deposited just before {launchBond} takes the whole premium of an otherwise sponsor-only pool. {launchBond}
+///          has no minimum-underwriting argument; a sponsor defends by calling {underwrite} itself first (its stake
+///          dilutes a dust deposit, and filling `MAX_UNDERWRITER_ASSETS` shuts others out), or by being a contract
+///          that checks `totalUnderwritten` in the launch transaction.
+///        - `FUNDING_DEADLINE` has no upper bound and no deposit can be withdrawn before it unless the bond launches
+///          and settles. Read it before depositing.
+///        - {launchBond} bonds 100% of deposits. If `VAULT` cannot take that much, launch reverts until capacity
+///          frees up or `FUNDING_DEADLINE` passes; anyone can cause this by depositing here or into `VAULT`.
+///        - Each underwriter's shares are floored separately and the remainder stays in the pool for good. A stake
+///          worth less than one share is paid zero shares. That matters only when one share is worth a lot, as after
+///          a donation to a (nearly) empty `VAULT`; the sponsor alone chooses the `minShares` that would catch it.
 ///        - Direct third-party `REGISTRY.topUp()` shares pushing `returnedShares > initialBondShares` are shared
 ///          pro-rata with underwriters.
 ///        - `finalize()` pulls shares via `REGISTRY.withdrawShares`, so a paused or blocklisting `VAULT`
@@ -176,6 +193,7 @@ contract CoUnderwritingPool is ReentrancyGuard {
     error ZeroAmount();
     error AmountTooLarge();
     error CapExceeded();
+    error DelegatedVerifier();
     error InvalidDeadline();
     error InvalidTerm();
     error TrancheOutOfRange();
@@ -214,6 +232,8 @@ contract CoUnderwritingPool is ReentrancyGuard {
         ) {
             revert NotAContract();
         }
+        // `createBond` refuses such a verifier, so the pool could take deposits but never launch.
+        if (_isDelegated(address(cfg.verifier))) revert DelegatedVerifier();
 
         address asset_ = cfg.vault.asset();
         if (asset_ == address(0)) revert ZeroAddress();
@@ -599,6 +619,18 @@ contract CoUnderwritingPool is ReentrancyGuard {
     /*//////////////////////////////////////////////////////////////
                                 INTERNALS
     //////////////////////////////////////////////////////////////*/
+
+    /// @dev EIP-7702 delegation designator (0xef0100 ++ address, 23 bytes). Same test as `PopperRegistry` (D13).
+    function _isDelegated(address a) private view returns (bool d) {
+        if (a.code.length != 23) return false;
+        bytes32 w;
+        assembly ("memory-safe") {
+            let m := mload(0x40)
+            extcodecopy(a, m, 0, 3)
+            w := and(mload(m), 0xffffff0000000000000000000000000000000000000000000000000000000000)
+        }
+        d = w == 0xef01000000000000000000000000000000000000000000000000000000000000;
+    }
 
     /// @dev Pulls `amount` of `token` from `from` and requires an exact balance increase on this contract.
     function _safeTransferFromExact(IERC20 token, address from, uint256 amount) private {

@@ -40,6 +40,16 @@ interface IPopperRegistryTiming {
 ///        - Token support: fee-on-transfer and rebasing ERC-20 tokens are unsupported as `BOUNTY_TOKEN`. Transfer-time
 ///          fees are rejected via exact balance-diff verification at {pledge} and {_sendBounty}; off-transfer rebasing
 ///          tokens can desynchronise `totalPledged` from real balances and must not be used.
+///      Limits to know before pledging or hunting:
+///        - The winner may be the bond's own claimant. On an insider-provable claim (`CanaryPreimage`,
+///          `KeyCompromise`, `SignedRelease`, or an `OnChainInvariant` whose target the claimant controls) the
+///          claimant can self-slash through a burner and collect the pledges. A self-slash costs it
+///          `SLASH_FEE_BPS + trancheBps` of the bond value (3% plus the tranche), so it turns into a profit as soon
+///          as `totalPledged` is worth more than that. Do not pledge above that amount, or at all, on such a claim.
+///        - `DEADLINE` has no practical upper bound, and pledges cannot be withdrawn before it (and `holdUntil`) while
+///          the bond stays open and its verifier code unchanged.
+///        - {revealAndFalsify} needs about 77,000 more gas than a direct registry reveal. Use a transaction gas limit
+///          of 800,000, not the 500,000 advised for `REGISTRY.revealAndFalsify` (figures in extensions/README.md).
 ///      Author: Popper protocol contributors. Licence: MIT.
 contract HuntPool is ReentrancyGuard {
     using SafeERC20 for IERC20;
@@ -261,7 +271,8 @@ contract HuntPool is ReentrancyGuard {
     /// @notice Step 2 of 2: reveals `proof` and `salt` through `msg.sender`'s {HuntCommitEscrow} for `commitNonce`.
     /// @dev Intentionally allowed after `DEADLINE` as long as the commit was posted at or before `DEADLINE` and is
     ///      still within its `REGISTRY` reveal window (protected by `holdUntil`). Makes zero token, vault, or ETH
-    ///      transfers (preserves Popper core G2).
+    ///      transfers (preserves Popper core G2). Send 800,000 gas: too low a limit reverts, which changes nothing and
+    ///      can be retried inside the reveal window.
     function revealAndFalsify(bytes32 commitNonce, bytes calldata proof, bytes32 salt) external nonReentrant {
         if (winner != address(0)) revert AlreadyWon();
 

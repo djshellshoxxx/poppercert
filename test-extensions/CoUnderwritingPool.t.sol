@@ -363,6 +363,19 @@ contract UsdtVault {
     }
 }
 
+/// @dev TEST ONLY. State-only verifier (ignores the proof): the verdict is whatever a third party last set.
+contract ToggleFalsifier is IFalsifier {
+    bool public falsified;
+
+    function set(bool on) external {
+        falsified = on;
+    }
+
+    function isFalsified(bytes calldata, bytes calldata) external view returns (bool) {
+        return falsified;
+    }
+}
+
 contract CoUnderwritingPoolTest is Test {
     PopperRegistry internal reg;
     MockERC20 internal usd;
@@ -644,6 +657,28 @@ contract CoUnderwritingPoolTest is Test {
         assertEq(pool.MIN_PREMIUM(), type(uint128).max);
     }
 
+    /// @dev POOL-9: `createBond` refuses an EIP-7702 delegated verifier, so a pool pinning one could take deposits but
+    ///      never launch. The constructor must refuse it with the registry's own error, and nothing broader.
+    function test_constructor_rejectsDelegatedVerifier_likeRegistry() public {
+        address delegated = makeAddr("delegated");
+        vm.etch(delegated, abi.encodePacked(hex"ef0100", address(verifier)));
+        assertEq(delegated.code.length, 23);
+
+        CoUnderwritingPool.PoolConfig memory cfg = _baseConfig();
+        cfg.verifier = IFalsifier(delegated);
+        vm.expectRevert(IPopperRegistry.DelegatedVerifier.selector);
+        new CoUnderwritingPool(cfg);
+
+        // Near misses the registry accepts: 23 bytes without the prefix, and the prefix bytes elsewhere in 24 bytes.
+        address[2] memory notDelegated = [makeAddr("notDelegatedA"), makeAddr("notDelegatedB")];
+        vm.etch(notDelegated[0], abi.encodePacked(hex"60", address(verifier), bytes2(0)));
+        vm.etch(notDelegated[1], abi.encodePacked(hex"60", address(verifier), hex"ef0100"));
+        for (uint256 i; i < notDelegated.length; ++i) {
+            cfg.verifier = IFalsifier(notDelegated[i]);
+            assertEq(address(new CoUnderwritingPool(cfg).VERIFIER()), notDelegated[i]);
+        }
+    }
+
     /*//////////////////////////////////////////////////////////////
                            HAPPY PATH + YIELD
     //////////////////////////////////////////////////////////////*/
@@ -817,6 +852,9 @@ contract CoUnderwritingPoolTest is Test {
         assertEq(pool.underwriterSharePool() + pool.sponsorSharePayout(), returnedShares);
     }
 
+    /// @dev Waterfall arithmetic only: `PopperRegistry` never returns 20% fewer shares, the mock does. On the real
+    ///      registry a 20% vault loss leaves the share count alone and is shared pro-rata
+    ///      (test_realVaultPriceDrawdown_preservesShareCountAndWaterfall).
     function test_drawdown20Pct_absorbedFirstBySponsor() public {
         AdjustableRegistry adj = new AdjustableRegistry(vault, usd);
         CoUnderwritingPool pool =
@@ -857,6 +895,7 @@ contract CoUnderwritingPoolTest is Test {
         assertEq(vault.balanceOf(sponsor), returnedShares - expectedSenior);
     }
 
+    /// @dev Waterfall arithmetic only: `PopperRegistry` never returns 60% fewer shares, the mock does (see above).
     function test_catastrophicDrawdown_exceedsFirstLossSponsorGetsZero() public {
         AdjustableRegistry adj = new AdjustableRegistry(vault, usd);
         CoUnderwritingPool pool =
@@ -940,6 +979,74 @@ contract CoUnderwritingPoolTest is Test {
             (initShares * MAX_UW + (MIN_FIRST_LOSS + MAX_UW) - 1) / (MIN_FIRST_LOSS + MAX_UW);
         assertEq(pool.underwriterSharePool(), expectedSenior);
         assertEq(pool.sponsorSharePayout(), initShares - expectedSenior);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                    DOCUMENTED LIMITS (README, NATSPEC)
+    //////////////////////////////////////////////////////////////*/
+
+    function _settleWithdrawn(CoUnderwritingPool pool) internal {
+        _launch(pool);
+        vm.prank(sponsor);
+        pool.initiateUnbond();
+        skip(UNBONDING + 1);
+        pool.finalize();
+    }
+
+    /// @dev POOL-1: one base unit deposited before launch takes the whole premium of a sponsor-only pool. The sponsor
+    ///      can defend without a contract change by underwriting a little itself.
+    function test_limit_dustUnderwriterTakesWholePremium_unlessSponsorUnderwrites() public {
+        CoUnderwritingPool pool = _defaultPool();
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
+        _underwrite(pool, usd, attacker, 1);
+        _settleWithdrawn(pool);
+        vm.prank(attacker);
+        pool.claimUnderwriter(attacker);
+        assertEq(usd.balanceOf(attacker), PREMIUM);
+        assertEq(pool.sponsorPremiumRefund(), 0);
+
+        // Same pool and same attacker; the sponsor adds 1 USD of its own underwriting before launching.
+        pool = _defaultPool();
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
+        _underwrite(pool, usd, uw1, 1);
+        _underwrite(pool, usd, sponsor, ONE);
+        _settleWithdrawn(pool);
+        vm.prank(uw1);
+        pool.claimUnderwriter(uw1);
+        vm.prank(sponsor);
+        pool.claimUnderwriter(sponsor);
+        assertEq(usd.balanceOf(uw1), PREMIUM / (ONE + 1)); // under one cent
+        assertGe(usd.balanceOf(sponsor), PREMIUM - PREMIUM / ONE);
+    }
+
+    /// @dev POOL-3: a claim that turns false during FUNDING can still be launched, underwriters cannot leave, and the
+    ///      sponsor's burner collects the hunter payout. Here a third party moves the value of a state-only claim.
+    function test_limit_alreadyFalseClaimCanStillBeLaunched_underwritersLosePrincipal() public {
+        ToggleFalsifier stateOnly = new ToggleFalsifier();
+        verifier = HashPreimageFalsifier(address(stateOnly));
+        CoUnderwritingPool pool = _defaultPool();
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
+        _underwrite(pool, usd, uw1, MAX_UW);
+
+        stateOnly.set(true);
+        vm.startPrank(uw1);
+        vm.expectRevert(CoUnderwritingPool.WrongState.selector);
+        pool.claimUnderwriter(uw1);
+        vm.expectRevert(CoUnderwritingPool.FundingActive.selector);
+        pool.cancelFunding();
+        vm.stopPrank();
+
+        uint256 id = _launch(pool);
+        _externalFalsify(id, attacker, bytes32(uint256(1))); // the sponsor's burner
+        pool.finalize();
+        vm.prank(uw1);
+        pool.claimUnderwriter(uw1);
+        assertEq(vault.balanceOf(uw1), 0);
+        assertEq(usd.balanceOf(uw1), PREMIUM);
+        // 100% less the 3% fee and the 5% tranche: more than twice what the sponsor put in.
+        uint256 burnerValue = vault.convertToAssets(reg.shareCredits(address(vault), attacker));
+        assertApproxEqAbs(burnerValue, (MIN_FIRST_LOSS + MAX_UW) * 92 / 100, 1);
+        assertGt(burnerValue, 2 * (MIN_FIRST_LOSS + PREMIUM));
     }
 
     /*//////////////////////////////////////////////////////////////
