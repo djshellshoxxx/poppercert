@@ -11,6 +11,7 @@ import { encodeCall } from '../js/abi.js';
 import { RegistryReader } from '../js/registry.js';
 import { Sources } from '../js/sources.js';
 import { RpcError } from '../js/rpc.js';
+import { inputCarry } from '../js/views.js';
 
 const CLAIMANT = '0x' + '01'.repeat(20);
 const OTHER = '0x' + '02'.repeat(20);
@@ -368,5 +369,120 @@ test('labels, button types, the view title and the honest wording', async () => 
     assert.match(t, /not been falsified is not proof/);
     assert.equal(byId(node, 'prep-live').attrs['aria-live'], 'polite');
     assert.ok(VERIFIER); // fake-node bond verifier, read by resolveCommit
+  });
+});
+
+const alerts = (page) => findAll(page, (n) => n.attrs.role === 'alert').map(textOf).join(' ');
+const liveText = (page) => byId(page, 'prep-live').text;
+
+test('a bond that does not exist gets no transaction, not even behind "show anyway"', async () => {
+  await withFakeDom(async () => {
+    for (const action of ['settle', 'topUp']) {
+      const page = open(await context({ opts: { bondOverridesById: { 9: { state: 0n } } } }), action, '9');
+      if (action === 'topUp') type(page, { assets: '1' });
+      await submit(page);
+      assert.match(alerts(page), /Bond #9 does not exist in this registry, which has 3 bond\(s\)\. No transaction is prepared\. Check the id/);
+      assert.equal(panel(page), undefined);
+      assert.equal(byId(page, 'prep-anyway'), undefined);
+      assert.match(liveText(page), /does not exist/);
+    }
+  });
+});
+
+test('no registry at the address: nothing is read or built; an unknown one is warned about', async () => {
+  await withFakeDom(async () => {
+    const ctx = await context({ opts: { bondOverridesById: UNBONDING } });
+    const empty = open({ ...ctx, info: { ...ctx.info, registryCode: { size: 0, hash: '0x' } } }, 'settle', '3');
+    await submit(empty);
+    assert.equal(panel(empty), undefined);
+    assert.equal(ctx.calls.length, 0);
+    assert.match(textOf(byId(empty, 'prep-out')), /There is no PopperRegistry/);
+    const unknown = open({ ...ctx, regAssess: { flags: [{ code: 'UNKNOWN_REGISTRY' }] } }, 'settle', '3');
+    await submit(unknown);
+    assert.ok(panel(unknown));
+    assert.match(alerts(unknown), /not one this client pins/);
+  });
+});
+
+test('unreachable node, disagreement and bad input each say what to do next', async () => {
+  await withFakeDom(async () => {
+    const down = () => { throw new RpcError('network', 'offline'); };
+    const ctx = await context({ single: true, sim: down });
+    ctx.reader.loadBonds = async () => down();
+    const page = open(ctx, 'settle', '3');
+    await submit(page);
+    assert.match(textOf(page), /Check your RPC endpoint and press Prepare again before you sign/);
+    assert.match(liveText(page), /Not everything was checked/);
+
+    byId(page, 'prep-bondId').value = 'x';
+    await submit(page);
+    assert.match(liveText(page), /Correct that field and press Prepare again\./);
+
+    const lying = await context({ opts: { bondOverridesById: UNBONDING }, sim: () => '0x', sim2: revert });
+    const red = open(lying, 'settle', '3');
+    await submit(red);
+    assert.match(liveText(red), /Nothing is prepared\. Fix the RPC endpoints and connect again\./);
+    await submit(red);
+    assert.match(liveText(red), /Fix the RPC endpoints and connect again\./);
+  });
+});
+
+test('the export is to be checked on the signing device', async () => {
+  await withFakeDom(async () => {
+    assert.match(textOf(open(await context(), 'settle')), /check the chain id, address, value and call data on the device that signs/);
+  });
+});
+
+/** The fake DOM has no dispatchEvent; inputCarry uses it to tell a page its fields were filled. */
+function events() {
+  const make = document.createElement;
+  document.createElement = (tag) => {
+    const node = make(tag);
+    node.dispatchEvent = (e) => { fire(node, e.type); return true; };
+    return node;
+  };
+}
+
+function redraw(carry, render) {
+  carry.hold('scope');
+  const builder = carry.open('scope', '#/prepare');
+  const page = render();
+  carry.shown('scope', '#/prepare', page, builder);
+  return page;
+}
+
+test('inputCarry (views.js) puts the action, bond id and signer back after a refresh, with no result or tick', async () => {
+  await withFakeDom(async () => {
+    events();
+    const ctx = await context();
+    const carry = inputCarry();
+    const render = () => renderPrepare(ctx, { query: new URLSearchParams() });
+    const old = redraw(carry, render);
+    byId(old, 'prep-action').value = 'initiateUnbond';
+    fire(byId(old, 'prep-action'), 'change');
+    type(old, { bondId: '2', signer: OTHER });
+    tick(old, 'prep-confirm');
+    await submit(old);
+    const page = redraw(carry, render);
+    assert.notEqual(page, old);
+    assert.equal(byId(page, 'prep-action').value, 'initiateUnbond');
+    assert.equal(byId(page, 'prep-bondId').value, '2');
+    assert.equal(byId(page, 'prep-signer').value, OTHER);
+    assert.equal(byId(page, 'prep-confirm').checked, false);
+    assert.equal(panel(page), undefined);
+  });
+});
+
+test('a field keeps its element across actions, so a value restored into it is the one on screen', async () => {
+  await withFakeDom(async () => {
+    const page = open(await context(), 'settle', '3');
+    const bond = byId(page, 'prep-bondId');
+    for (const action of ['sweepFees', 'topUp']) {
+      byId(page, 'prep-action').value = action;
+      fire(byId(page, 'prep-action'), 'change');
+    }
+    assert.equal(byId(page, 'prep-bondId'), bond);
+    assert.equal(bond.value, '3');
+    assert.equal(bond.listeners.input.length, 1);
   });
 });

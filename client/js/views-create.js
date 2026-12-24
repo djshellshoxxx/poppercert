@@ -1,8 +1,11 @@
 // views-create.js - the #/create page: build the claim, type the bond terms and the sender address, see what the registry
 // would refuse, read the terms of the bond, then get UNSIGNED transactions (views-tx.js txExportPanel) and, when an approve
 // is needed, one Safe batch for both. This page never signs or sends and never asks for a key: you sign in your own wallet.
-// Editing any field removes the transactions on screen. It does not hook into the app's keep-typed-input-across-refresh
-// mechanism (inputCarry), which is not in this tree yet, so a reconnect or navigation clears the form.
+// Editing any field removes the transactions on screen. It takes the claim builder from ctx.claimBuilder when app.js hands
+// one over, so that "Refresh from chain" keeps the same builder (and a secret generated in it); app.js inputCarry puts the
+// typed fields back by id once it draws this page through routes.js. Which kind the last Build was for goes with the builder,
+// so a verifier of another kind stays a blocker. The tick box is never carried. Leaving the page clears everything. No field
+// takes a secret.
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
 import { el, setChildren, downloadJson } from './dom.js';
@@ -13,6 +16,7 @@ import { SourceDisagreement, hostKey } from './sources.js';
 import { describeFailure } from './registry.js';
 import { ADVISORY } from './preflight.js';
 import { prepareCreate, CreateError } from './create-tx.js';
+import { registryNotice } from './views-account.js';
 
 /** [input property, label, hint, numeric] */
 const FIELDS = Object.freeze([
@@ -35,6 +39,8 @@ const EXPLAIN = Object.freeze({
 });
 
 const invalidators = new Set();
+/** Builder element -> {claimParams, kind} of its last Build: app.js may hand the same builder to the next drawing of the page. */
+const lastBuilds = new WeakMap();
 
 /** Drop every transaction on screen and discard answers still on the way. The router calls this on navigation and reconnect. */
 export function stopCreateViews() {
@@ -50,10 +56,10 @@ const isDisagreement = (e) => e instanceof SourceDisagreement || !!(e && e.name 
 /** @param {object} ctx {reader, info, settings, tiers, onDisagreement} as everywhere in views.js */
 export function renderCreate(ctx) {
   const inputs = {};
-  let built = null; // {claimParams, kind} of the last Build, to catch a verifier of another kind
   let generation = 0;
   const live = el('p', { id: 'create-live', role: 'status', 'aria-live': 'polite' });
   const out = el('div', { id: 'create-out' });
+  const notice = registryNotice(ctx);
 
   const invalidate = () => {
     generation++;
@@ -66,8 +72,11 @@ export function renderCreate(ctx) {
     input.addEventListener('change', invalidate);
     return input;
   };
-  const field = (id, label, input, hint) => el('div', { class: 'field' },
-    el('label', { for: id, text: label }), input, hint ? el('span', { class: 'muted', text: hint }) : null);
+  const field = (id, label, input, hint) => {
+    if (hint) input.setAttribute('aria-describedby', id + '-hint');
+    return el('div', { class: 'field' },
+      el('label', { for: id, text: label }), input, hint ? el('span', { id: id + '-hint', class: 'muted', text: hint }) : null);
+  };
 
   const rows = FIELDS.map(([key, label, hint, numeric]) => {
     inputs[key] = textInput('create-' + key, numeric);
@@ -75,10 +84,10 @@ export function renderCreate(ctx) {
   });
   const from = textInput('create-from', false);
 
-  const builder = renderClaimBuilder({
+  const builder = (ctx.claimBuilder || renderClaimBuilder)({
     onBuilt: (claimParams, kind) => {
       invalidate();
-      built = { claimParams, kind };
+      lastBuilds.set(builder, { claimParams, kind });
       inputs.claimParams.value = claimParams;
     },
   });
@@ -139,24 +148,28 @@ export function renderCreate(ctx) {
         el('button', { type: 'button', text: 'Use this minimum', on: { click: () => {
           inputs.minSharesOut.value = String(r.suggestedMinShares);
           invalidate();
+          inputs.minSharesOut.focus(); // the button just pressed is gone
           live.textContent = 'Minimum shares filled in. Check again.';
         } } })));
     }
     notes.push(el('p', { class: 'muted', text: ADVISORY }));
     setChildren(out, notes, r.txs.length ? exportArea(r) : banner('red', 'No transaction is offered while there is a blocker.'));
-    live.textContent = r.txs.length ? 'Checked. Read the terms and tick the box to see the unsigned transactions.' : 'Checked. There are blockers, so no transaction is offered.';
+    const count = r.warnings.length ? ` ${r.warnings.length} warning(s) below.` : '';
+    live.textContent = (r.txs.length ? 'Checked. Read the terms and tick the box to see the unsigned transactions.' : 'Checked. There are blockers, so no transaction is offered. Fix them and check again.') + count;
   };
 
   const submit = async () => {
     invalidate();
     invalidators.add(invalidate);
     const mine = generation;
-    if (ctx.reader.agreement && ctx.reader.agreement.level === 'red') return stopWith('red', sanitizeLine(ctx.reader.agreement.text, 300));
+    if (ctx.reader.agreement && ctx.reader.agreement.level === 'red') return stopWith('red', sanitizeLine(ctx.reader.agreement.text, 300) + ' Nothing is prepared. Fix the RPC endpoints and connect again.');
+    if (notice?.blocked) return stopWith('red', notice.text);
     const wanted = ctx.settings.chainId;
     if (wanted !== null && wanted !== undefined && BigInt(wanted) !== ctx.info.chainId) {
       return stopWith('red', 'The connected chain id is not the one in your settings. Nothing is prepared.');
     }
     const input = Object.fromEntries(FIELDS.map(([key]) => [key, inputs[key].value.trim()]));
+    const built = lastBuilds.get(builder); // to catch a verifier of another kind
     if (built && input.claimParams.toLowerCase() === built.claimParams.toLowerCase()) input.kind = built.kind;
     live.textContent = 'Reading the chain...';
     let r;
@@ -166,9 +179,9 @@ export function renderCreate(ctx) {
       // The connection is red now whether or not this answer is still wanted: always let the page verdict follow.
       if (isDisagreement(e) && ctx.onDisagreement) ctx.onDisagreement();
       if (mine !== generation) return undefined;
-      if (isDisagreement(e)) return stopWith('red', clause(e.message) + '. Nothing is prepared.');
-      if (e instanceof CreateError && e.kind === 'input') return stopWith('amber', sanitizeLine(e.message, 300));
-      return stopWith('red', clause(e instanceof CreateError ? e.message : 'Could not prepare: ' + describeFailure(e)) + '. Nothing is prepared.');
+      if (isDisagreement(e)) return stopWith('red', clause(e.message) + '. Nothing is prepared. Fix the RPC endpoints and connect again.');
+      if (e instanceof CreateError && e.kind === 'input') return stopWith('amber', clause(e.message) + '. Correct it and press "Check and prepare" again.');
+      return stopWith('red', clause(e instanceof CreateError ? e.message : 'Could not prepare: ' + describeFailure(e)) + '. Nothing is prepared. Check your RPC endpoint, press "Refresh from chain" and check again.');
     }
     if (mine !== generation) return undefined;
     show(r);
@@ -177,6 +190,8 @@ export function renderCreate(ctx) {
 
   return el('div', { class: 'create-view' },
     el('p', { class: 'muted', text: 'This page builds unsigned transactions. You sign them in your own wallet or Safe; the page cannot sign or send, and it never asks for a private key or a recovery phrase.' }),
+    el('p', { class: 'muted', text: 'Before you sign, check the chain id, address, value and call data on the device that signs: this page cannot see what your wallet shows.' }),
+    notice?.node,
     el('p', { class: 'muted', text: 'The vault, verifier, claim params, unbonding period, tranche and commit deposit cannot be changed after creation. A bond that has not been falsified is not proof that its claim is true.' }),
     builder,
     el('form', { class: 'tx-form', 'aria-label': 'Bond terms', on: { submit: (e) => { e.preventDefault(); return submit(); } } },

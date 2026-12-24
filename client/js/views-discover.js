@@ -2,7 +2,10 @@
 // read, and always say how much was covered. Read-only; a failed read is shown as unknown, never as zero or as
 // "no bonds". `ctx` = {reader, info, tiers, regAssess, onDisagreement}. Licence: MIT.
 //
-// Not wired into the router: `route` below is what a route registry needs. render() includes its own h2#view-title.
+// `route` below is what routes.js registers. render() includes its own h2#view-title. While a scan runs its buttons are
+// aria-disabled rather than disabled, and a button that has to go away hands the focus to the results heading. Typed
+// filters need nothing here to survive "Refresh from chain": app.js inputCarry takes any field with an id (the scan
+// itself is not kept).
 
 import { el, setChildren } from './dom.js';
 import { renderList, decorate } from './views.js';
@@ -12,6 +15,7 @@ import { claimLoadOpts } from './tiers.js';
 import { describeFailure } from './registry.js';
 import { SourceDisagreement } from './sources.js';
 import { sanitizeLine } from './format.js';
+import { registryNotice } from './views-account.js';
 import {
   scanBonds, mergeScans, filterBonds, isIncomplete, verifierKindOptions, DISCOVER_FLAG_FILTERS, DISCOVER_SORTS,
   DEFAULT_SCAN_CAP,
@@ -99,6 +103,9 @@ export function renderDiscover(ctx, opts = {}) {
   const problem = el('div', {});
   const out = el('div', {});
   const olderSlot = el('div', { class: 'actions' });
+  const heading = el('h3', { id: 'disc-results-title', tabindex: '-1', text: 'Scan results' });
+  const notice = registryNotice(ctx);
+  let olderShown = false;
 
   const query = el('input', { id: 'disc-query', type: 'search', autocomplete: 'off', spellcheck: 'false', placeholder: '#id, address, specHash, tier, symbol' });
   const stateSel = select('disc-state', STATE_FILTERS);
@@ -159,16 +166,29 @@ export function renderDiscover(ctx, opts = {}) {
     }
   };
 
+  /** True if the focus is nowhere, or on a button this page is about to disable or remove. */
+  const focusAtRisk = () => {
+    const a = document.activeElement;
+    return !a || a === document.body || a === scanBtn || a === olderBtn;
+  };
+
+  const hideOlder = () => {
+    olderShown = false;
+    setChildren(olderSlot);
+  };
+
   const drawOlder = () => {
-    if (!result || result.complete || result.total === 0n) return setChildren(olderSlot);
-    const b = button('Scan older bonds', () => run(true));
-    b.disabled = busy;
-    return setChildren(olderSlot, b);
+    if (!result || result.complete || result.total === 0n) return hideOlder();
+    // the same button for as long as it is wanted: a rebuilt one would not have the focus
+    if (!olderShown) setChildren(olderSlot, olderBtn);
+    olderShown = true;
+    return undefined;
   };
 
   const setBusy = (value) => {
     busy = value;
-    scanBtn.disabled = value;
+    // not `disabled`: that drops the focus of the person who just pressed the button. run() ignores a press while busy.
+    for (const b of [scanBtn, olderBtn]) b.setAttribute('aria-disabled', value ? 'true' : 'false');
     drawOlder();
   };
 
@@ -181,14 +201,16 @@ export function renderDiscover(ctx, opts = {}) {
 
   /** A disagreement turns the session red: throw away everything, earlier passes included. */
   const disagree = (e) => {
+    const rescue = focusAtRisk();
     result = null;
     scanBtn.disabled = true;
     setChildren(out);
-    setChildren(olderSlot);
+    hideOlder();
     drawCoverage();
     status.textContent = 'Scan stopped: the RPC sources disagree.';
     setChildren(problem, el('div', { class: 'banner banner-red', role: 'alert' },
       el('strong', { text: 'RPC SOURCES DISAGREE: ' }), sanitizeLine(e.message, 500) + ' Nothing from this scan is shown. Fix the RPC endpoints and reconnect.'));
+    if (rescue) heading.focus();
   };
 
   async function run(older) {
@@ -214,10 +236,12 @@ export function renderDiscover(ctx, opts = {}) {
       if (pass === null || isStale()) return;
       decorate(ctx, pass.views);
       result = older ? mergeScans(result, pass) : pass;
-      status.textContent = 'Scan finished.';
+      status.textContent = `Scan finished: ${result.views.length} bond(s) read.`;
       drawCoverage();
       redraw();
+      const rescue = older && result.complete && focusAtRisk(); // asked before the button goes away
       setBusy(false);
+      if (rescue) heading.focus();
     } catch (e) {
       if (isStale()) {
         // nothing from a dropped scan is drawn, but a red session must still reach the status panel
@@ -232,12 +256,16 @@ export function renderDiscover(ctx, opts = {}) {
       }
       status.textContent = older ? 'Scanning older bonds failed; the range below is unchanged.' : 'Scan failed. Which bonds exist is not known from this page yet.';
       setChildren(problem, el('div', { class: 'banner banner-red', role: 'alert' },
-        el('strong', { text: 'Load failed: ' }), describeFailure(e), ' ',
-        button('Retry', () => run(older))));
+        el('strong', { text: 'Load failed: ' }), describeFailure(e), '. If it keeps failing, check the RPC endpoint in the settings and connect again. ',
+        button('Retry', () => {
+          heading.focus(); // this button is about to be removed
+          return run(older);
+        })));
     }
   }
 
   const scanBtn = button('Scan newest bonds', () => run(false));
+  const olderBtn = button('Scan older bonds', () => run(true));
 
   for (const input of [query, claimant, verifier, vault]) input.addEventListener('input', redraw);
   for (const sel of [stateSel, kindSel, flagSel, sortSel]) sel.addEventListener('change', redraw);
@@ -250,7 +278,8 @@ export function renderDiscover(ctx, opts = {}) {
 
   const node = el('div', { class: 'discover' },
     el('h2', { id: 'view-title', tabindex: -1, text: 'Discover bonds' }),
-    el('p', { class: 'muted', text: `Reads bonds newest first, up to ${cap} per pass, straight from your RPC. A bond that has not been falsified so far is not proof that its claim is true.` }),
+    el('p', { class: 'muted', text: `Reads bonds newest first, up to ${cap} per pass, straight from your RPC. This page only reads and sends no transaction. A bond that has not been falsified so far is not proof that its claim is true.` }),
+    notice?.node,
     el('div', { class: 'actions' }, scanBtn),
     el('div', { class: 'list-controls', role: 'search', 'aria-label': 'Filter and sort scanned bonds' },
       control('Search scanned bonds', query, 'list-ctrl list-ctrl-grow'),
@@ -266,6 +295,7 @@ export function renderDiscover(ctx, opts = {}) {
     status,
     coverage,
     problem,
+    heading,
     out,
     olderSlot,
   );
@@ -278,6 +308,9 @@ export function renderDiscover(ctx, opts = {}) {
     status.textContent = (ctx.info.unreadable || []).includes('bondCount')
       ? 'Cannot scan yet: the bond count could not be read (network or RPC error). Press "Refresh from chain" to retry.'
       : 'Cannot scan: bondCount() is unavailable.';
+  } else if (notice?.blocked) {
+    scanBtn.disabled = true;
+    status.textContent = 'Cannot scan: there is no registry to read at this address.';
   }
   return node;
 }

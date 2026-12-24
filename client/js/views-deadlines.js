@@ -1,13 +1,18 @@
 // views-deadlines.js - the deadlines page: one table of absolute deadlines for the bonds in view and for a looked-up commit,
 // with a JSON download. Logic lives in deadlines.js; everything reaches the DOM through dom.js (text nodes only). Read-only:
-// no key, no wallet, nothing is signed or sent, and no proof or salt is ever an input. Licence: MIT.
+// no key, no wallet, nothing is signed or sent, and no proof or salt is ever an input. Typed fields need nothing here to
+// survive "Refresh from chain": app.js inputCarry takes any field with an id, once it draws this page through routes.js
+// (a restored field does not reload the table by itself: the button does).
+// Licence: MIT.
 
 import { el, setChildren, chip, downloadJson } from './dom.js';
 import { parseBondId, sanitizeLine, formatTimestamp } from './format.js';
 import { describeFailure } from './registry.js';
-import { SourceDisagreement } from './sources.js';
+import { SourceDisagreement, hostKey } from './sources.js';
 import { parseCommitLookupInput } from './commit.js';
 import { newestIds } from './account.js';
+import { registryNotice } from './views-account.js';
+import { STATE } from './metrics.js';
 import { bondDeadlines, commitDeadlines, describeDeadline, buildDeadlinesExport, MAX_DEADLINE_BONDS } from './deadlines.js';
 
 let generation = 0;
@@ -28,7 +33,7 @@ function parseIds(text) {
   return ids.includes(null) ? null : [...new Set(ids)];
 }
 
-function table(rows, now) {
+function table(rows, now, label) {
   const head = el('tr', {}, ['Bond', 'Deadline', 'UTC time', 'Time remaining', 'What it means'].map((t) => el('th', { scope: 'col', text: t })));
   const body = rows.map((r) => {
     const d = describeDeadline(r.at, now);
@@ -39,7 +44,8 @@ function table(rows, now) {
       el('td', { text: d.remaining }),
       el('td', { text: r.note }));
   });
-  return el('div', { class: 'table-wrap' }, el('table', {}, el('thead', {}, head), el('tbody', {}, body)));
+  return el('div', { class: 'table-wrap', tabindex: '0', role: 'region', 'aria-label': label },
+    el('table', {}, el('thead', {}, head), el('tbody', {}, body)));
 }
 
 /**
@@ -56,6 +62,13 @@ export function renderDeadlines(ctx, opts = {}) {
   const bondOut = el('div', { id: 'dl-bond-out' });
   const commitOut = el('div', { id: 'dl-commit-out' });
   const exportOut = el('div', { id: 'dl-export' });
+  const notice = registryNotice(ctx);
+  const refused = (target) => {
+    if (!notice?.blocked) return false;
+    setChildren(target);
+    live.textContent = notice.text;
+    return true;
+  };
 
   // What the download holds: exactly the rows on screen.
   let bondRows = [];
@@ -69,32 +82,38 @@ export function renderDeadlines(ctx, opts = {}) {
     return () => mine !== seq[part] || at !== generation;
   };
 
-  const two = () => ctx.reader.active.length > 1;
+  // Two URLs on one host are one source (sources.js hostKey).
+  const { rpc, rpc2 } = ctx.settings;
+  const sameHost = !!rpc2 && hostKey(rpc) === hostKey(rpc2);
+  const two = () => ctx.reader.active.length > 1 && !sameHost;
   // Another read may have turned the session red after this one had passed the check.
   const assertAgreed = () => {
     const { agreement } = ctx.reader;
     if (agreement.level === 'red') throw new SourceDisagreement(agreement.text, agreement);
   };
-  const refreshExport = () => {
-    const rows = [...bondRows, ...commitRows];
-    if (!rows.length) {
-      setChildren(exportOut);
-      return;
-    }
-    const crossChecked = two() && (!bondRows.length || checked.bonds) && (!commitRows.length || checked.commit);
-    setChildren(exportOut, el('div', { class: 'actions' }, el('button', {
-      type: 'button',
-      text: 'Download JSON',
-      on: {
-        click: () => {
-          try {
-            downloadJson('popper-deadlines.json', buildDeadlinesExport({ chainId: ctx.info.chainId, registry: ctx.settings.registry, block: ctx.info.block, crossChecked, rows }));
-          } catch (e) {
-            live.textContent = 'Download failed: ' + sanitizeLine(e.message, 200);
-          }
-        },
+  // One button for the life of the page: rebuilding it on every answer would drop the focus of someone standing on it.
+  const save = el('button', {
+    type: 'button',
+    text: 'Download JSON',
+    on: {
+      click: () => {
+        try {
+          const rows = [...bondRows, ...commitRows];
+          const crossChecked = two() && (!bondRows.length || checked.bonds) && (!commitRows.length || checked.commit);
+          downloadJson('popper-deadlines.json', buildDeadlinesExport({ chainId: ctx.info.chainId, registry: ctx.settings.registry, block: ctx.info.block, crossChecked, rows }));
+        } catch (e) {
+          live.textContent = 'Download failed: ' + sanitizeLine(e.message, 200);
+        }
       },
-    })));
+    },
+  });
+  const saveBox = el('div', { class: 'actions' }, save);
+  let offered = false;
+  const refreshExport = () => {
+    const wanted = bondRows.length + commitRows.length > 0;
+    if (wanted === offered) return;
+    offered = wanted;
+    setChildren(exportOut, wanted ? saveBox : null);
   };
 
   /** A disagreement wipes everything on the page; any other failure only the part that asked. */
@@ -107,10 +126,12 @@ export function renderDeadlines(ctx, opts = {}) {
       setChildren(bondOut);
       setChildren(commitOut);
       if (typeof ctx.onDisagreement === 'function') ctx.onDisagreement();
-      setChildren(target, el('div', { class: 'banner banner-red', role: 'alert' }, chip('RPC DISAGREE', 'red'), ' ' + describeFailure(e)));
+      setChildren(target, el('div', { class: 'banner banner-red', role: 'alert' }, chip('RPC DISAGREE', 'red'), ' ' + describeFailure(e),
+        ' Nothing is shown. Fix the RPC endpoints in the settings and connect again.'));
       live.textContent = 'Nothing is shown: the two RPC endpoints disagree.';
     } else {
-      setChildren(target, banner('amber', 'Not checked: ' + sanitizeLine(describeFailure(e), 200)));
+      const button = target === bondOut ? 'Show bond deadlines' : 'Show commit deadlines';
+      setChildren(target, banner('amber', 'Not checked: ' + sanitizeLine(describeFailure(e), 200) + `. Check your RPC endpoint and press "${button}" again, or "Refresh from chain".`));
       live.textContent = 'Could not read.';
     }
     refreshExport();
@@ -121,6 +142,7 @@ export function renderDeadlines(ctx, opts = {}) {
     bondRows = [];
     setChildren(bondOut);
     refreshExport();
+    if (refused(bondOut)) return;
     let ids = parseIds(idsIn.value);
     if (ids === null) {
       live.textContent = `Bond ids must be positive whole numbers, at most ${MAX_DEADLINE_BONDS} of them.`;
@@ -131,11 +153,13 @@ export function renderDeadlines(ctx, opts = {}) {
     if (!ids.length) {
       if (count === null || count === undefined) {
         setChildren(bondOut, banner('amber', 'Not checked: bondCount could not be read. Type a bond id instead.'));
+        live.textContent = 'Could not read.';
         return;
       }
       ids = newestIds(count, MAX_DEADLINE_BONDS);
       if (!ids.length) {
         setChildren(bondOut, el('p', { text: 'This registry has no bonds yet.' }));
+        live.textContent = 'This registry has no bonds yet.';
         return;
       }
       coverage = `Showing bonds ${ids[0]} to ${ids[ids.length - 1]} of ${count}.`;
@@ -145,6 +169,15 @@ export function renderDeadlines(ctx, opts = {}) {
       const views = await ctx.reader.loadBonds(ids);
       if (stale()) return;
       assertAgreed();
+      if (views.length && views.every((v) => v.bond && v.bond.state === STATE.NONE)) {
+        const which = views.map((v) => '#' + v.id).join(', ');
+        const text = `No such bond: ${which} ${views.length > 1 ? 'do' : 'does'} not exist in this registry`
+          + (count === null || count === undefined ? '' : `, which has ${count} bond(s)`)
+          + '. Check the id and the registry address, or empty the field to see the newest bonds.';
+        setChildren(bondOut, banner('amber', text));
+        live.textContent = text;
+        return;
+      }
       const notes = [];
       let allChecked = true;
       for (const v of views) {
@@ -165,13 +198,13 @@ export function renderDeadlines(ctx, opts = {}) {
       setChildren(bondOut,
         coverage ? el('p', { class: 'muted', text: coverage }) : null,
         bondRows.length
-          ? table(bondRows, ctx.info.block.timestamp)
+          ? table(bondRows, ctx.info.block.timestamp, 'Bond deadlines')
           : views.some((v) => !v.bond)
             ? banner('amber', 'Not checked: some of these bonds could not be read, so there may be open deadlines that are not shown.')
             : el('p', { text: 'No open deadlines for these bonds.' }),
         notes.length ? el('ul', {}, notes.map((n) => el('li', { text: n }))) : null,
       );
-      live.textContent = 'Done.';
+      live.textContent = views.some((v) => !v.bond) ? 'Done, but some bonds could not be read: they are not checked.' : 'Done.';
       refreshExport();
     } catch (e) {
       if (!stale()) fail(e, bondOut);
@@ -183,23 +216,29 @@ export function renderDeadlines(ctx, opts = {}) {
     commitRows = [];
     setChildren(commitOut);
     refreshExport();
+    if (refused(commitOut)) return;
     const parsed = parseCommitLookupInput({ hunter: hunterIn.value, commitHash: hashIn.value });
     if (!parsed.ok) {
       setChildren(commitOut, el('p', { class: 'banner banner-amber', role: 'alert', text: parsed.error }));
+      live.textContent = 'Nothing was looked up.'; // an earlier lookup that this one replaced will not report any more
       return;
     }
     const { commitMaturity, revealWindow } = ctx.info;
     if (commitMaturity === null || commitMaturity === undefined || revealWindow === null || revealWindow === undefined) {
       setChildren(commitOut, banner('amber', 'Not checked: COMMIT_MATURITY or REVEAL_WINDOW could not be read from the registry. Reconnect and retry.'));
+      live.textContent = 'Could not read.';
       return;
     }
+    live.textContent = 'Reading the commit...';
     try {
       const commit = await ctx.reader.getCommit(parsed.value.hunter, parsed.value.commitHash);
       if (stale()) return;
       assertAgreed();
       const now = ctx.info.block.timestamp;
       if (!commit || commit.committedAt === 0n) {
-        setChildren(commitOut, el('p', { text: commitDeadlines({ commit: null, commitMaturity, revealWindow, now }).summary }));
+        const { summary } = commitDeadlines({ commit: null, commitMaturity, revealWindow, now });
+        setChildren(commitOut, el('p', { text: summary + ' Check the hunter address and the commit hash.' }));
+        live.textContent = summary;
         return;
       }
       // Without the bond and its verifier code the phase is unknown; the two times come from the record alone and still hold.
@@ -224,7 +263,7 @@ export function renderDeadlines(ctx, opts = {}) {
         usable
           ? el('p', {}, el('strong', { text: 'Commit status: ' }), chip(d.status), ' ' + d.summary)
           : banner('amber', 'Status not checked: the bond or its verifier code could not be read. The times below come from the commit record only.'),
-        table(commitRows, now),
+        table(commitRows, now, 'Commit deadlines'),
       );
       live.textContent = 'Done.';
       refreshExport();
@@ -236,8 +275,11 @@ export function renderDeadlines(ctx, opts = {}) {
   const form = (name, run, ...children) => el('form', { class: name, on: { submit: (e) => { e.preventDefault(); return run(); } } }, children);
   const node = el('div', { class: 'deadlines-view' },
     el('h2', { id: 'view-title', tabindex: '-1', text: 'Deadlines' }),
-    el('p', { class: 'muted', text: `Times are UTC and compared with the time of block ${ctx.info.block.number} (${formatTimestamp(ctx.info.block.timestamp)}), not your clock. The page does not update by itself and sends no reminders.` }),
-    ctx.reader.active.length > 1 ? null : banner('amber', 'Single source: only one RPC endpoint answered, so nothing here is cross-checked.'),
+    el('p', { class: 'muted', text: `Times are UTC and compared with the time of block ${ctx.info.block.number} (${formatTimestamp(ctx.info.block.timestamp)}), not your clock. The page does not update by itself and sends no reminders. It only reads and sends no transaction. A bond with deadlines still open is only not falsified so far.` }),
+    notice?.node,
+    two() ? null : banner('amber', ctx.reader.active.length > 1
+      ? 'Both RPC URLs are on the same host: that is one source, so nothing here is cross-checked.'
+      : 'Single source: only one RPC endpoint answered, so nothing here is cross-checked.'),
     el('h3', { text: 'Bonds' }),
     form('deadlines-bonds', loadBonds,
       field('Bond ids (comma separated)', idsIn),

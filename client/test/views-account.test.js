@@ -1,7 +1,7 @@
 // views-account.test.js - the account page: labelled controls, the ledger, unsigned export, UNKNOWN and disagreement states.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { renderAccount, stopAccountViews } from '../js/views-account.js';
+import { renderAccount, stopAccountViews, registryNotice } from '../js/views-account.js';
 import { txExportPanel } from '../js/views-tx.js';
 import { BURN_ADDRESS } from '../js/actions.js';
 import { CREDIT_ABI } from '../js/account.js';
@@ -218,5 +218,68 @@ test('stopAccountViews during the credit reads drops the answer', async () => {
     stopAccountViews();
     await pending;
     assert.doesNotMatch(textOf(page), /ETH credit/);
+  });
+});
+
+const alerts = (page) => findAll(page, (n) => n.attrs.role === 'alert').map(textOf).join(' ');
+const liveText = (page) => byId(page, 'acct-live').text;
+
+test('registryNotice: blocked without a registry, a warning for an unknown or unreadable one, silent otherwise', async () => {
+  await withFakeDom(async () => {
+    const info = { bondCount: 1n, registryCode: { size: 5, hash: '0x00' }, unreadable: [] };
+    const ask = (over, codes = []) => registryNotice({ info: { ...info, ...over }, regAssess: { flags: codes.map((code) => ({ code })) } });
+    assert.equal(ask({}), null);
+    assert.equal(registryNotice({}), null);
+    assert.equal(registryNotice(undefined), null);
+    for (const n of [ask({ registryCode: { size: 0 } }), ask({}, ['NO_REGISTRY_CODE']), ask({ bondCount: null })]) {
+      assert.equal(n.blocked, true);
+      assert.equal(n.node.attrs.role, 'alert');
+      assert.match(n.text, /Check the registry address/);
+    }
+    const unknown = ask({}, ['UNKNOWN_REGISTRY']);
+    assert.deepEqual([unknown.blocked, unknown.node.attrs.role], [false, 'alert']);
+    assert.match(unknown.text, /Compare the address and chain/);
+    // a count that could not be read says nothing about the address
+    assert.equal(ask({ bondCount: null, unreadable: ['bondCount'] }), null);
+    assert.equal(ask({}, ['CODE_UNAVAILABLE']).blocked, false);
+  });
+});
+
+test('no registry at the address: nothing is read and the page says what to do', async () => {
+  await withFakeDom(async () => {
+    const { ctx, asked } = await setup([{}]);
+    ctx.info.registryCode = { size: 0, hash: '0x' };
+    const page = renderAccount(ctx);
+    await lookup(page);
+    assert.equal(asked.length, 0);
+    assert.match(alerts(page), /There is no PopperRegistry/);
+    assert.match(liveText(page), /connect again/);
+    assert.equal(byId(page, 'acct-out').children.length, 0);
+  });
+});
+
+test('unreadable credits, a failed lookup and bad input each say what to do next', async () => {
+  await withFakeDom(async () => {
+    const down = new Error('down');
+    const { ctx } = await setup([{ eth: down, [VAULT]: down }]);
+    const page = renderAccount(ctx);
+    await lookup(page);
+    assert.match(liveText(page), /could not be read\. They are shown as UNKNOWN/);
+    assert.match(textOf(page), /Check your RPC endpoint and press "Show credits" again/);
+    ctx.reader.active = null; // any unexpected failure
+    await lookup(page);
+    assert.match(liveText(page), /^Could not read: .*Nothing is shown\. Check your RPC endpoint/);
+    assert.equal(byId(page, 'acct-out').children.length, 0);
+    await lookup(page, 'junk');
+    assert.match(liveText(page), /press "Show credits" again/);
+  });
+});
+
+test('the page says the export is unsigned and must be checked on the signing device', async () => {
+  await withFakeDom(async () => {
+    const { ctx } = await setup([{}]);
+    const text = textOf(renderAccount(ctx));
+    assert.match(text, /nothing is signed or sent/);
+    assert.match(text, /on the device that signs it/);
   });
 });

@@ -235,3 +235,112 @@ test('only the newest commit lookup writes its answer; a half-checked bond table
     assert.equal((await captureDownload(download(page))).crossChecked, false);
   });
 });
+
+const live = (page) => byId(page, 'dl-live').text;
+
+test('a bond that does not exist is said so, with no table and no download', async () => {
+  await withFakeDom(async () => {
+    const node = { ...GOOD, bondOverridesById: { 9: { state: 0n } } };
+    const { ctx } = await setup(node, node);
+    const page = render(ctx, { bondId: '9' });
+    await fire(forms(page)[0], 'submit');
+    assert.match(textOf(page), /No such bond: #9 does not exist in this registry, which has 1 bond\(s\)\. Check the id/);
+    assert.match(live(page), /No such bond/);
+    assert.equal(findAll(page, (n) => n.tag === 'table').length, 0);
+    assert.equal(download(page), undefined);
+    assert.doesNotMatch(textOf(page), /No open deadlines/);
+  });
+});
+
+test('an unreachable node: both forms say what happened and what to press, and announce it', async () => {
+  await withFakeDom(async () => {
+    const { ctx } = await setup();
+    const boom = async () => { throw new Error('endpoint down'); };
+    Object.assign(ctx.reader, { loadBonds: boom, getCommit: boom });
+    const page = render(ctx);
+    await fire(forms(page)[0], 'submit');
+    assert.match(textOf(page), /Not checked: endpoint down\. Check your RPC endpoint and press "Show bond deadlines" again/);
+    await commitLookup(page);
+    assert.match(textOf(page), /press "Show commit deadlines" again/);
+    assert.equal(live(page), 'Could not read.');
+    assert.equal(findAll(page, (n) => n.tag === 'table').length, 0);
+  });
+});
+
+test('every outcome reaches the live region, a missing commit included', async () => {
+  await withFakeDom(async () => {
+    const { ctx } = await setup();
+    const page = render(ctx);
+    await commitLookup(page, HUNTER, '0x' + '00'.repeat(32));
+    assert.match(live(page), /No active on-chain commit/);
+    assert.match(textOf(page), /Check the hunter address and the commit hash/);
+    ctx.info.bondCount = 0n;
+    byId(page, 'dl-bonds').value = '';
+    await fire(forms(page)[0], 'submit');
+    assert.match(live(page), /no bonds yet/);
+  });
+});
+
+test('no registry at the address: neither form reads anything', async () => {
+  await withFakeDom(async () => {
+    const { ctx } = await setup();
+    let reads = 0;
+    const count = async () => { reads++; return []; };
+    Object.assign(ctx.reader, { loadBonds: count, getCommit: count });
+    ctx.info.registryCode = { size: 0, hash: '0x' };
+    const page = renderDeadlines(ctx);
+    await fire(forms(page)[0], 'submit');
+    await commitLookup(page);
+    assert.equal(reads, 0);
+    assert.match(textOf(page), /There is no PopperRegistry/);
+    assert.match(live(page), /connect again/);
+  });
+});
+
+test('the download button is one element, so an answer arriving does not take the focus off it; tables are labelled', async () => {
+  await withFakeDom(async () => {
+    const { ctx } = await setup();
+    const page = render(ctx);
+    await fire(forms(page)[0], 'submit');
+    const first = download(page);
+    await commitLookup(page);
+    assert.equal(download(page), first);
+    const regions = findAll(page, (n) => n.attrs.class === 'table-wrap');
+    assert.deepEqual(regions.map((n) => [n.attrs.tabindex, n.attrs.role, n.attrs['aria-label']]),
+      [['0', 'region', 'Bond deadlines'], ['0', 'region', 'Commit deadlines']]);
+    assert.ok(regions.every((r) => findAll(r, (n) => n.tag === 'th' && n.attrs.scope === 'col').length === 5));
+    assert.match(textOf(page), /sends no transaction.*only not falsified so far/);
+  });
+});
+
+test('bad commit input while a lookup is running does not leave "Reading the commit..." announced for good', async () => {
+  await withFakeDom(async () => {
+    const { ctx } = await setup();
+    let release;
+    ctx.reader.getCommit = () => new Promise((r) => { release = r; });
+    const page = render(ctx);
+    const first = commitLookup(page);
+    assert.match(live(page), /Reading the commit/);
+    await commitLookup(page, 'junk');
+    release(null);
+    await first;
+    assert.doesNotMatch(live(page), /Reading/);
+    assert.match(live(page), /Nothing was looked up/);
+  });
+});
+
+test('two URLs on one host are one source: the page says so and the download does not claim a cross-check', async () => {
+  await withFakeDom(async () => {
+    const { ctx } = await setup();
+    Object.assign(ctx.settings, { rpc: 'https://rpc.example/a', rpc2: 'https://rpc.example/b' });
+    const page = render(ctx);
+    assert.match(textOf(page), /same host: that is one source, so nothing here is cross-checked/);
+    await fire(forms(page)[0], 'submit');
+    assert.equal((await captureDownload(download(page))).crossChecked, false);
+    ctx.settings.rpc2 = 'https://other.example/b';
+    const good = render(ctx);
+    assert.doesNotMatch(textOf(good), /same host/);
+    await fire(forms(good)[0], 'submit');
+    assert.equal((await captureDownload(download(good))).crossChecked, true);
+  });
+});

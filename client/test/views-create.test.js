@@ -10,6 +10,8 @@ import { Sources } from '../js/sources.js';
 import { RegistryReader, hashCode } from '../js/registry.js';
 import { RpcError } from '../js/rpc.js';
 import { EMPTY_TIERS } from '../js/tiers.js';
+import { inputCarry } from '../js/views.js';
+import { renderClaimBuilder } from '../js/views-claim-builder.js';
 import { bytesToHex, utf8ToBytes } from '../js/bytes.js';
 import { keccak256 } from '../js/keccak.js';
 
@@ -257,4 +259,121 @@ test('every input is labelled, buttons have a type, and the page asks for no key
   assert.ok(!findAll(page, (n) => n.attrs.type === 'password').length);
   assert.match(textOf(page), /never asks for a private key/);
   assert.match(textOf(page), /You sign them in your own wallet/);
+}));
+
+const liveText = (page) => byId(page, 'create-live').text;
+
+test('no registry at the address: nothing is read or prepared', () => withPage({}, async (_page, ctx) => {
+  const page = renderCreate({ ...ctx, info: { ...ctx.info, registryCode: { size: 0, hash: '0x' } } });
+  fill(page);
+  await submit(page);
+  assert.equal(ctx.requests.length, 0);
+  assert.match(textOf(byId(page, 'create-out')), /There is no PopperRegistry/);
+  assert.equal(panels(page).length, 0);
+}));
+
+test('bad input, an unreadable node and a disagreement each say what to do next', async () => {
+  await withPage({}, async (page) => {
+    fill(page, { assets: 'lots' });
+    await submit(page);
+    assert.match(liveText(page), /Correct it and press "Check and prepare" again\./);
+  });
+  await withPage({ chain: { fail: ['balance'] } }, async (page) => {
+    fill(page);
+    await submit(page);
+    assert.match(liveText(page), /Nothing is prepared\. Check your RPC endpoint/);
+  });
+  await withPage({ chain2: { balance: 7n } }, async (page) => {
+    fill(page);
+    await submit(page);
+    assert.match(liveText(page), /Fix the RPC endpoints and connect again\./);
+    await submit(page);
+    assert.match(liveText(page), /Fix the RPC endpoints and connect again\./);
+  });
+});
+
+test('warnings are counted in the announcement; hints and the signing-device check are on the page', () => withPage({}, async (page) => {
+  fill(page, { minSharesOut: '' });
+  await submit(page);
+  assert.match(liveText(page), /Checked\. .* \d+ warning\(s\) below\./);
+  assert.equal(byId(page, 'create-assets').attrs['aria-describedby'], 'create-assets-hint');
+  assert.ok(byId(page, 'create-assets-hint'));
+  assert.match(textOf(page), /check the chain id, address, value and call data on the device that signs/);
+}));
+
+test('the builder comes from ctx.claimBuilder when there is one', () => withPage({}, async (_page, ctx) => {
+  let made = null;
+  const page = renderCreate({ ...ctx, claimBuilder: (p) => (made = renderClaimBuilder(p)) });
+  assert.ok(made);
+  assert.equal(findAll(page, (n) => n === made).length, 1);
+}));
+
+test('inputCarry (views.js) keeps the typed terms and the same builder, with its generated secret, across a refresh', () => withFakeDom(async () => {
+  const make = document.createElement;
+  document.createElement = (tag) => {
+    const node = make(tag);
+    node.dispatchEvent = (e) => { fire(node, e.type); return true; };
+    return node;
+  };
+  const ctx = await context();
+  const carry = inputCarry();
+  const redraw = () => {
+    carry.hold('scope');
+    const claimBuilder = carry.open('scope', '#/create');
+    const page = route.render({ ...ctx, claimBuilder });
+    carry.shown('scope', '#/create', page, claimBuilder);
+    return page;
+  };
+  const old = redraw();
+  fire(button(old, 'Generate a secret locally'), 'click');
+  const hash = byId(old, 'cb-canaryHash').value;
+  fill(old);
+  await submit(old);
+  tick(old);
+  const page = redraw();
+  assert.notEqual(page, old);
+  for (const [k, v] of Object.entries(INPUT)) assert.equal(byId(page, 'create-' + k).value, v, k);
+  assert.equal(byId(page, 'create-from').value, FROM);
+  assert.equal(byId(page, 'cb-canaryHash').value, hash);
+  assert.ok(button(page, 'Download secret backup (JSON)'), 'the secret is still there to be saved');
+  assert.equal(byId(page, 'create-conditions'), undefined, 'no result is carried');
+  stopCreateViews();
+}));
+
+test('after a refresh the page still knows which kind the last Build was for, so a verifier of another kind stays a blocker', () => withFakeDom(async () => {
+  const ctx = await context();
+  ctx.tiers = { ...EMPTY_TIERS, verifiers: [{ codehash: CODE_HASH, claimKind: 'keyCompromise' }] };
+  const carry = inputCarry();
+  const redraw = () => {
+    carry.hold('scope');
+    const builder = carry.open('scope', '#/create');
+    const page = route.render({ ...ctx, claimBuilder: builder });
+    carry.shown('scope', '#/create', page, builder);
+    return page;
+  };
+  const buildCanary = async (page) => {
+    const kind = byId(page, 'cb-kind');
+    kind.value = 'canary';
+    fire(kind, 'change');
+    byId(page, 'cb-canaryHash').value = '0x' + 'cd'.repeat(32);
+    await fire(findAll(page, (n) => n.tag === 'form' && n !== form(page))[0], 'submit');
+  };
+  let page = redraw();
+  fill(page);
+  await buildCanary(page);
+  assert.match(byId(page, 'create-claimParams').value, /^0x(cd)+$/);
+  const mismatch = /Blocker: you stated kind canary, but the verifier code is a keyCompromise verifier/;
+  await submit(page);
+  assert.match(textOf(byId(page, 'create-out')), mismatch);
+  page = redraw();
+  await submit(page);
+  assert.match(textOf(byId(page, 'create-out')), mismatch);
+  assert.equal(panels(page).length, 0);
+  // a new builder (navigation, another registry) knows nothing of the old one
+  carry.clear();
+  page = redraw();
+  fill(page, { claimParams: '0x' + 'cd'.repeat(32) });
+  await submit(page);
+  assert.doesNotMatch(textOf(byId(page, 'create-out')), mismatch);
+  stopCreateViews();
 }));

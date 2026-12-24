@@ -1,8 +1,10 @@
 // views-prepare.js - the #/prepare page: pick a lifecycle action, type its inputs, see whether the registry would accept
 // it now, optionally simulate it with eth_call, and get the UNSIGNED transaction (views-tx.js txExportPanel). This page
 // never signs or sends and never asks for a key: every transaction is signed by the user in their own wallet. Editing any
-// field removes the transaction on screen. It does not hook into the app's keep-typed-input-across-refresh mechanism
-// (inputCarry), which is not in this tree yet, so a reconnect or navigation clears the form.
+// field removes the transaction on screen. A field keeps its element for the life of the page, so that app.js inputCarry
+// (once it draws this page through routes.js) puts the action, the bond id and the signing address back after "Refresh
+// from chain". It only fills fields that are on the page when it is drawn, so the other fields of an action picked from
+// the list start empty again (an action that came from ?action= keeps all of its fields). Tick boxes are never carried.
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
 import { el, setChildren } from './dom.js';
@@ -16,6 +18,8 @@ import { SourceDisagreement } from './sources.js';
 import { yieldLoadOpts } from './yield-reads.js';
 import { RpcError } from './rpc.js';
 import { PREPARE_ACTIONS, legality } from './prepare.js';
+import { registryNotice } from './views-account.js';
+import { STATE } from './metrics.js';
 
 const DEFAULT_ACTION = 'settle';
 const MAX_INPUT = 200;
@@ -118,8 +122,9 @@ export function renderPrepare(ctx, opts = {}) {
   const select = el('select', { id: 'prep-action' }, Object.entries(PREPARE_ACTIONS).map(([k, a]) => el('option', { value: k, text: a.title })));
   select.value = Object.hasOwn(PREPARE_ACTIONS, wanted) ? wanted : DEFAULT_ACTION;
 
-  // Survives a change of action, except amounts: the same field is token units, vault shares or wei depending on the action.
-  const typed = { bondId: query('bond') };
+  // One element per field key. What was typed survives a change of action, except amounts: the same field is token units,
+  // vault shares or wei depending on the action.
+  const made = new Map();
   let inputs = new Map();
   let confirmBox = null;
   let generation = 0;
@@ -128,6 +133,7 @@ export function renderPrepare(ctx, opts = {}) {
   const fields = el('div', { id: 'prep-fields' });
   const live = el('p', { id: 'prep-live', role: 'status', 'aria-live': 'polite' });
   const out = el('div', { id: 'prep-out' });
+  const notice = registryNotice(ctx);
 
   const invalidate = () => {
     generation++;
@@ -146,18 +152,22 @@ export function renderPrepare(ctx, opts = {}) {
 
   const showFields = () => {
     const spec = PREPARE_ACTIONS[select.value];
-    for (const [key, input] of inputs) typed[key] = key === 'amount' ? '' : input.value;
+    if (inputs.has('amount')) inputs.get('amount').value = '';
     inputs = new Map();
     const rows = spec.fields.map((f) => {
-      const input = watch(el('input', {
-        id: 'prep-' + f.key,
-        type: 'text',
-        autocomplete: 'off',
-        spellcheck: 'false',
-        inputmode: f.type === 'uint' || f.type === 'bondId' ? 'numeric' : undefined,
-        required: !f.optional,
-      }));
-      input.value = typed[f.key] || '';
+      let input = made.get(f.key);
+      if (!input) {
+        input = watch(el('input', {
+          id: 'prep-' + f.key,
+          type: 'text',
+          autocomplete: 'off',
+          spellcheck: 'false',
+          inputmode: f.type === 'uint' || f.type === 'bondId' ? 'numeric' : undefined,
+          required: !f.optional,
+        }));
+        input.value = f.key === 'bondId' ? query('bond') : '';
+        made.set(f.key, input);
+      }
       inputs.set(f.key, input);
       return el('div', { class: 'field' }, el('label', { for: 'prep-' + f.key, text: f.label }), input);
     });
@@ -191,7 +201,8 @@ export function renderPrepare(ctx, opts = {}) {
     const mine = generation;
     const name = select.value;
     const spec = PREPARE_ACTIONS[name];
-    if (ctx.reader.agreement && ctx.reader.agreement.level === 'red') return stopWith('red', sanitizeLine(ctx.reader.agreement.text, 300));
+    if (ctx.reader.agreement && ctx.reader.agreement.level === 'red') return stopWith('red', sanitizeLine(ctx.reader.agreement.text, 300) + ' Nothing is prepared. Fix the RPC endpoints and connect again.');
+    if (notice?.blocked) return stopWith('red', notice.text);
     const chainId = ctx.info.chainId;
     if (ctx.settings.chainId !== null && ctx.settings.chainId !== undefined && BigInt(ctx.settings.chainId) !== chainId) {
       return stopWith('red', 'The connected chain id is not the one in your settings. Nothing is prepared.');
@@ -210,11 +221,11 @@ export function renderPrepare(ctx, opts = {}) {
       const typedSigner = signer.value.trim();
       if (typedSigner) {
         const a = parseAddress(typedSigner);
-        if (!a.ok) return stopWith('amber', 'Signing account: ' + a.error);
+        if (!a.ok) return stopWith('amber', 'Signing account: ' + a.error + '. Correct it or leave it empty, then press Prepare again.');
         from = a.checksum;
       }
     } catch (e) {
-      return stopWith('amber', sanitizeLine(e.message, 200));
+      return stopWith('amber', sanitizeLine(e.message, 200).replace(/\.$/, '') + '. Correct that field and press Prepare again.');
     }
     if (confirmBox && !confirmBox.checked) return stopWith('amber', 'Tick the box first: this action cannot be undone.');
 
@@ -240,11 +251,18 @@ export function renderPrepare(ctx, opts = {}) {
       if (mine !== generation) return undefined;
       if (isDisagreement(e)) {
         if (ctx.onDisagreement) ctx.onDisagreement();
-        return stopWith('red', sanitizeLine(e.message, 300));
+        return stopWith('red', sanitizeLine(e.message, 300) + ' Nothing is prepared. Fix the RPC endpoints and connect again.');
       }
-      return stopWith('red', 'Could not prepare: ' + errorText(e));
+      return stopWith('red', 'Could not prepare: ' + errorText(e) + '. Check your RPC endpoint and press Prepare again.');
     }
     if (mine !== generation) return undefined;
+    // Nothing to offer for a bond that was never created, not even behind "show anyway".
+    if (read.bond && read.bond.state === STATE.NONE) {
+      const count = ctx.info.bondCount;
+      return stopWith('red', `Bond #${read.extra.bondId} does not exist in this registry`
+        + (count === null || count === undefined ? '' : `, which has ${count} bond(s)`)
+        + '. No transaction is prepared. Check the id on the bond list and the registry address, then press Prepare again.');
+    }
     show(tx, read, line, sim);
     return undefined;
   };
@@ -253,7 +271,7 @@ export function renderPrepare(ctx, opts = {}) {
     const endpoints = ctx.reader.active ? ctx.reader.active.length : 1;
     const notes = [];
     notes.push(el('p', { text: `Chain id ${tx.chainId}, from your connection. Checked against block ${ctx.info.block.number}; your transaction lands later and the state can change in between.` }));
-    if (read.problem) notes.push(banner('amber', 'Not checked: ' + read.problem));
+    if (read.problem) notes.push(banner('amber', 'Not checked: ' + read.problem + '. Check your RPC endpoint and press Prepare again before you sign.'));
     if (read.partial) notes.push(banner('amber', 'Part of this bond could not be cross-checked with the second endpoint.'));
     notes.push(banner(line.status === 'revert' ? 'red' : line.status === 'unknown' ? 'amber' : 'info', line.text + (line.source ? ` [${line.source}]` : '')));
     if (!sim) {
@@ -274,7 +292,8 @@ export function renderPrepare(ctx, opts = {}) {
     if (!blocked) {
       setChildren(panel, txExportPanel(tx));
       setChildren(out, notes, panel);
-      live.textContent = 'Unsigned transaction ready below. Sign it in your own wallet.';
+      const unchecked = read.problem || read.partial || !sim || sim.outcome === 'none';
+      live.textContent = 'Unsigned transaction ready below. ' + (unchecked ? 'Not everything was checked, see the notes. ' : '') + 'Sign it in your own wallet.';
       return;
     }
     const anyway = el('input', { id: 'prep-anyway', type: 'checkbox' });
@@ -289,6 +308,8 @@ export function renderPrepare(ctx, opts = {}) {
 
   return el('div', { class: 'prepare-view' },
     el('p', { class: 'muted', text: 'This page builds an unsigned transaction. You sign it in your own wallet or Safe; the page cannot sign or send, and it never asks for a private key or a recovery phrase.' }),
+    el('p', { class: 'muted', text: 'Before you sign, check the chain id, address, value and call data on the device that signs: this page cannot see what your wallet shows.' }),
+    notice?.node,
     el('p', { class: 'muted', text: 'Creating a bond is not on this page. Commit and reveal stay with the command line: tools/popper-cli.mjs hunter commit and tools/popper-cli.mjs hunter reveal. A bond that has not been falsified is not proof that its claim is true.' }),
     el('form', { class: 'tx-form', on: { submit: (e) => { e.preventDefault(); return submit(); } } },
       el('div', { class: 'field' }, el('label', { for: 'prep-action', text: 'Action' }), select),

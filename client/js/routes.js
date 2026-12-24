@@ -10,16 +10,18 @@
 //        stopExtraRoutes();
 //   4. startConnect(), next to stopTxViews():
 //        stopExtraRoutes();
-//   5. renderRoute(), right after `const nav = ...`:
-//        addExtraNav(nav, location.hash);
+//   5. sectionNav(), wrap the <nav> it returns (not in renderRoute: the certificate page draws its own nav from it too):
+//        return addExtraNav(el('nav', ...), location.hash);
 //   6. renderRoute(), one more branch before the final list `else`:
 //        } else if (route.name === 'extra') { page.append(renderRouted(route, ctx));
+// Nothing else is needed for typed input: app.js inputCarry already runs for every route but the transaction page.
 
 import { el, append } from './dom.js';
 import { renderAccount, stopAccountViews } from './views-account.js';
 import { renderDeadlines, stopDeadlinesViews } from './views-deadlines.js';
 import { route as discoverRoute } from './views-discover.js';
 import { route as prepareRoute } from './views-prepare.js';
+import { route as createRoute } from './views-create.js';
 
 /** First path segments app.js owns itself. */
 export const RESERVED = Object.freeze(['', 'bond', 'hunt', 'claimant', 'tx', 'certificate']);
@@ -144,4 +146,4 @@ registerRoute({ path: '/account', name: 'account', title: 'Account ledger', stop
 registerRoute({ path: '/deadlines', name: 'deadlines', title: 'Deadlines', stop: stopDeadlinesViews, render: (ctx, m) => renderDeadlines(ctx, { bondId: m.query?.get('bond') }) });
 registerRoute(discoverRoute);
 registerRoute(prepareRoute);
-// '/create' (client/js/views-create.js) gets its one line here once that view is in the tree.
+registerRoute(createRoute);

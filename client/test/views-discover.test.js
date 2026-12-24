@@ -256,7 +256,7 @@ test('stop() drops a scan in flight: a late answer changes nothing', async () =>
     const page = renderDiscover(ctx);
     const done = fire(button(page, 'Scan newest bonds'), 'click');
     fire(button(page, 'Scan newest bonds'), 'click'); // a second press while busy does nothing
-    assert.equal(button(page, 'Scan newest bonds').disabled, true);
+    assert.equal(button(page, 'Scan newest bonds').attrs['aria-disabled'], 'true');
     stopDiscover();
     const after = textOf(page);
     release();
@@ -323,5 +323,27 @@ test('a disagreement that arrives after stop() still reaches the status panel, a
     await done;
     assert.equal(seen.disagreements, 1);
     assert.equal(textOf(page), after);
+  });
+});
+
+test('no registry at the address: the scan is off and the page says what to do', async () => {
+  await withFakeDom(async () => {
+    const { ctx } = await setup({ count: 3 });
+    const page = renderDiscover({ ...ctx, info: { ...ctx.info, registryCode: { size: 0, hash: '0x' } } });
+    assert.equal(button(page, 'Scan newest bonds').disabled, true);
+    assert.match(textOf(page), /There is no PopperRegistry .*connect again/);
+    assert.match(textOf(page), /Cannot scan: there is no registry/);
+  });
+});
+
+test('a failed load says what to do next, and the page says it sends nothing', async () => {
+  await withFakeDom(async () => {
+    const { ctx } = await setup({ count: 3 });
+    ctx.reader.loadBonds = () => Promise.reject(new Error('upstream timeout'));
+    const page = renderDiscover(ctx);
+    assert.match(textOf(page), /sends no transaction/);
+    await click(page, 'Scan newest bonds');
+    assert.match(textOf(page), /check the RPC endpoint in the settings and connect again/);
+    assert.equal(findAll(page, (n) => n.tag === 'table').length, 0);
   });
 });

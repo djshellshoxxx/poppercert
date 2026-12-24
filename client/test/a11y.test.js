@@ -10,6 +10,9 @@ import { fakeNode, word, strWord, REG, VAULT } from './helpers/fake-node.js';
 import { renderAccount } from '../js/views-account.js';
 import { renderDeadlines } from '../js/views-deadlines.js';
 import { renderDiscover } from '../js/views-discover.js';
+import { route as createRoute, stopCreateViews } from '../js/views-create.js';
+import { keccak256 } from '../js/keccak.js';
+import { bytesToHex, utf8ToBytes } from '../js/bytes.js';
 import { route as prepareRoute, stopPrepareViews } from '../js/views-prepare.js';
 import { renderTx, renderStatusResult, txExportPanel, stopTxViews } from '../js/views-tx.js';
 import { renderClaimBuilder, CLAIM_FORMS } from '../js/views-claim-builder.js';
@@ -281,27 +284,139 @@ test('discover: empty, results, filtered, no match and disagreement states', asy
   });
 });
 
-/** Scan, then use the button the page is about to take away. */
-async function discoverOlder() {
-  const page = renderDiscover(await context({ count: 15 }), { cap: 10 });
-  await fire(button(page, 'Scan newest bonds'), 'click');
-  return { page, control: button(page, 'Scan older bonds') };
+const heading = (page) => byId(page, 'disc-results-title');
+const statusText = (page) => findAll(page, (n) => n.attrs.role === 'status' && /Scan/.test(n.text)).map((n) => n.text).join(' ');
+
+test('discover: "Scan older bonds" keeps focus, and hands it to the results heading when it goes away', async () => {
+  await withDom(async () => {
+    const page = renderDiscover(await context({ count: 25 }), { cap: 10 });
+    await fire(button(page, 'Scan newest bonds'), 'click');
+    const older = button(page, 'Scan older bonds');
+    assert.ok(await keepsFocus(page, older));
+    assert.equal(button(page, 'Scan older bonds'), older, 'the same button, not a rebuilt one');
+    assert.equal(older.disabled, undefined, 'never disabled: that drops focus');
+    assert.match(statusText(page), /Scan finished: 20 bond\(s\) read\./);
+    focused = [];
+    await fire(older, 'click');
+    assert.equal(button(page, 'Scan older bonds'), undefined);
+    assert.deepEqual(focused, [heading(page)]);
+    assert.deepEqual([heading(page).tag, heading(page).attrs.tabindex], ['h3', '-1']);
+    assert.match(statusText(page), /Scan finished: 25 bond\(s\) read\./);
+    check(page, 'discover, all scanned');
+  });
+});
+
+test('discover: "Retry" hands the focus to the results heading, after a failure and after a second one', async () => {
+  await withDom(async () => {
+    const ctx = await context();
+    const real = ctx.reader.loadBonds.bind(ctx.reader);
+    let failures = 2;
+    ctx.reader.loadBonds = async (...args) => {
+      if (failures-- > 0) throw new Error('down');
+      return real(...args);
+    };
+    const page = renderDiscover(ctx);
+    await fire(button(page, 'Scan newest bonds'), 'click');
+    check(page, 'discover, load failed');
+    for (const round of ['fails again', 'works']) {
+      const retry = button(page, 'Retry');
+      focused = [];
+      await fire(retry, 'click');
+      assert.deepEqual(focused, [heading(page)], round);
+      check(page, 'discover, retry ' + round);
+    }
+    assert.match(statusText(page), /Scan finished/);
+  });
+});
+
+test('discover: a disagreement that switches the scan button off moves focus to the heading', async () => {
+  await withDom(async () => {
+    const ctx = await context();
+    failWith(ctx, disagreement());
+    const page = renderDiscover(ctx);
+    focused = [];
+    await fire(button(page, 'Scan newest bonds'), 'click');
+    assert.deepEqual(focused, [heading(page)]);
+    check(page, 'discover, disagreement during a scan');
+  });
+});
+
+test('discover: a scan that ends while the person is in another field leaves the focus there', async () => {
+  await withDom(async () => {
+    const page = renderDiscover(await context({ count: 15 }), { cap: 10 });
+    await fire(button(page, 'Scan newest bonds'), 'click');
+    const older = button(page, 'Scan older bonds');
+    document.activeElement = byId(page, 'disc-query');
+    focused = [];
+    await fire(older, 'click');
+    assert.equal(button(page, 'Scan older bonds'), undefined, 'all scanned');
+    assert.deepEqual(focused, []);
+  });
+});
+
+const CREATE_INPUT = Object.freeze({
+  vault: VAULT, verifier: VAULT, claimParams: '0x' + 'ab'.repeat(32), specHash: '0x' + '22'.repeat(32), assets: '1000000',
+  unbondingDays: '30', commitDepositWei: String(10n ** 16n), from: '0x' + '01'.repeat(20),
+});
+
+/** The two-source context plus the token and vault reads of createBond. */
+async function createContext() {
+  const ctx = await context();
+  for (const r of ctx.reader.active) {
+    const ethCall = r.rpc.ethCall.bind(r.rpc);
+    const answers = { 'balanceOf(address)': 2_000_000n, 'allowance(address,address)': 0n, 'previewDeposit(uint256)': 1_000_000n, 'convertToAssets(uint256)': 1_000_000n };
+    const bySelector = Object.fromEntries(Object.entries(answers).map(([sig, v]) => [bytesToHex(keccak256(utf8ToBytes(sig))).slice(0, 10), v]));
+    r.rpc.ethCall = async (to, data, tag) => (data.slice(0, 10) in bySelector ? word(bySelector[data.slice(0, 10)]) : ethCall(to, data, tag));
+  }
+  return ctx;
 }
 
-async function discoverRetry() {
-  const ctx = await context();
-  const real = ctx.reader.loadBonds.bind(ctx.reader);
-  let failed = false;
-  ctx.reader.loadBonds = async (...args) => {
-    if (failed) return real(...args);
-    failed = true;
-    throw new Error('down');
-  };
-  const page = renderDiscover(ctx);
-  await fire(button(page, 'Scan newest bonds'), 'click');
-  check(page, 'discover, load failed');
-  return { page, control: button(page, 'Retry') };
-}
+test('create: empty, bad input, checked, ticked, filled minimum, unreadable and disagreement states', async () => {
+  await withDom(async () => {
+    const ctx = await createContext();
+    const page = createRoute.render(ctx);
+    checkTitle(page, 'create');
+    const terms = () => forms(page).findIndex((f) => f.attrs.class === 'tx-form');
+    // the claim builder brings the sibling's caveat gap; check() leaves exactly that one out
+    check(page, 'create, empty');
+    await submit(page, terms(), 'create, nothing typed');
+    for (const [k, v] of Object.entries(CREATE_INPUT)) byId(page, 'create-' + k).value = v;
+    await submit(page, terms(), 'create, checked');
+    const tick = byId(page, 'create-read');
+    assert.ok(tick, textOf(byId(page, 'create-out')));
+    tick.checked = true;
+    assert.ok(await keepsFocus(page, tick, tick, 'change'), 'create: the tick keeps focus');
+    check(page, 'create, unsigned transactions');
+    const use = button(page, 'Use this minimum');
+    focused = [];
+    await fire(use, 'click');
+    assert.deepEqual(focused, [byId(page, 'create-minSharesOut')], 'the button is gone, so focus goes to the field it filled');
+    check(page, 'create, minimum filled');
+    failWith(ctx, new Error('down'));
+    await submit(page, terms(), 'create, unreadable');
+    assert.match(textOf(page), /Nothing is prepared/);
+    failWith(ctx, disagreement());
+    await submit(page, terms(), 'create, disagreement');
+    assert.match(textOf(page), /disagree/);
+    stopCreateViews();
+  });
+});
+
+test('a registry that is not the pinned one is announced on all five pages', async () => {
+  await withDom(async () => {
+    const ctx = await context();
+    ctx.regAssess = { flags: [{ code: 'UNKNOWN_REGISTRY', level: 'red', text: 'x' }] };
+    const pages = {
+      account: renderAccount(ctx), deadlines: renderDeadlines(ctx, { autoLoad: false }), discover: renderDiscover(ctx),
+      prepare: prepareRoute.render(ctx, { query: new URLSearchParams() }), create: createRoute.render(ctx),
+    };
+    for (const [name, page] of Object.entries(pages)) {
+      const alerts = findAll(page, (n) => n.attrs.role === 'alert' && /not one this client pins/.test(n.text));
+      assert.equal(alerts.length, 1, name);
+      check(page, name + ', unknown registry');
+    }
+  });
+});
 
 test('prepare: every action, a result, a blocked result with its override, and bad input', async () => {
   await withDom(async () => {
@@ -423,22 +538,6 @@ test('known gap: revert reason is announced', { todo: KNOWN.revert.why }, async 
   });
 });
 
-const OLDER_GAP = 'views-discover.js: "Scan older bonds" is rebuilt when used (and removed after the last pass), with no focus() call';
-test('known gap: "Scan older bonds" keeps focus', { todo: OLDER_GAP }, async () => {
-  await withDom(async () => {
-    const { page, control } = await discoverOlder();
-    assert.ok(await keepsFocus(page, control), OLDER_GAP);
-  });
-});
-
-const RETRY_GAP = 'views-discover.js: "Retry" removes itself, with no focus() call';
-test('known gap: discover "Retry" keeps focus', { todo: RETRY_GAP }, async () => {
-  await withDom(async () => {
-    const { page, control } = await discoverRetry();
-    assert.ok(await keepsFocus(page, control), RETRY_GAP);
-  });
-});
-
 const SECRET_GAP = 'views-tx.js txExportPanel: "Show secret reveal data" replaces itself, with no focus() call';
 test('known gap: showing secret data keeps focus', { todo: SECRET_GAP }, async () => {
   await withDom(async () => {
@@ -447,13 +546,8 @@ test('known gap: showing secret data keeps focus', { todo: SECRET_GAP }, async (
   });
 });
 
-test('the states behind the known gaps still meet the rest of the contract', async () => {
+test('the states behind the known gap still meet the rest of the contract', async () => {
   await withDom(async () => {
-    for (const make of [discoverOlder, discoverRetry]) {
-      const { page, control } = await make();
-      await keepsFocus(page, control);
-      check(page, 'discover, after ' + control.text);
-    }
     const panel = secretPanel();
     check(panel, 'secret panel, hidden');
     await fire(button(panel, 'Show secret reveal data'), 'click');

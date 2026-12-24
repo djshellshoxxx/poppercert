@@ -1,11 +1,16 @@
 // views-account.js - the account ledger page: ETH credits and vault share credits the registry holds for a typed address,
 // each with an unsigned withdrawal export. Logic lives in account.js; everything reaches the DOM through dom.js (text nodes
-// only). Read-only: no key, no wallet, nothing is signed or sent. The typed address is kept in memory only. Licence: MIT.
+// only). Read-only: no key, no wallet, nothing is signed or sent. The typed address is kept in memory only. It also owns
+// registryNotice(), what these extra pages say when the registry behind the connection is not one this client can vouch for.
+// Typed fields need nothing here to survive "Refresh from chain": app.js inputCarry takes any field with an id, once it
+// draws this page through routes.js (the withdrawal forms are built after a lookup, so what was typed there is lost).
+// Licence: MIT.
 
 import { el, setChildren, chip } from './dom.js';
 import { formatNative, rawUnits, sanitizeLine } from './format.js';
 import { describeFailure } from './registry.js';
 import { SourceDisagreement } from './sources.js';
+import { registryReadFlags } from './status.js';
 import { toChecksumAddress } from './address.js';
 import { BURN_ADDRESS } from './actions.js';
 import { txExportPanel } from './views-tx.js';
@@ -21,6 +26,30 @@ export function stopAccountViews() {
 const banner = (level, text) => el('p', { class: 'banner banner-' + level, role: level === 'red' ? 'alert' : 'note', text });
 const row = (k, v) => el('div', { class: 'kv' }, el('dt', { text: k }), el('dd', { class: 'mono wrap', text: String(v) }));
 const field = (label, input) => el('div', { class: 'field' }, el('label', { for: input.getAttribute('id'), text: label }), input);
+
+/**
+ * What a page says about the registry in the settings, judged by the connection (assess.js flags in ctx.regAssess, the
+ * code size, and status.js registryReadFlags). `blocked` means there is no registry to talk to: the page must read and
+ * prepare nothing. An unknown registry is warned about, not blocked, the same as the rest of the client treats it.
+ * @returns {{blocked: boolean, text: string, node: Element} | null} null when there is nothing to say
+ */
+export function registryNotice(ctx) {
+  const info = ctx?.info;
+  if (!info) return null;
+  const flags = ctx.regAssess?.flags ?? [];
+  const has = (code) => flags.some((f) => f.code === code);
+  const say = (blocked, level, text) => ({ blocked, text, node: banner(level, text) });
+  if (info.registryCode?.size === 0 || has('NO_REGISTRY_CODE') || registryReadFlags(info, ctx.regAssess).some((f) => f.code === 'NOT_A_REGISTRY')) {
+    return say(true, 'red', 'There is no PopperRegistry at the address in your settings (no code there, or bondCount() does not answer like one). Nothing is read or prepared. Check the registry address and the chain in the settings and connect again.');
+  }
+  if (has('UNKNOWN_REGISTRY')) {
+    return say(false, 'red', 'The registry in your settings is not one this client pins (unknown address or code), so it may not behave as this page describes. Compare the address and chain with the ones you meant to use before you rely on anything here or sign anything.');
+  }
+  if (has('CODE_UNAVAILABLE')) {
+    return say(false, 'amber', 'The registry code could not be read, so it is not checked against the pinned one. Press "Refresh from chain" to try again.');
+  }
+  return null;
+}
 
 /** One withdrawal form. Editing a field throws away the panel built from the old values. */
 function withdrawForm(ctx, { kind, n, credit, vault, account }) {
@@ -110,13 +139,18 @@ export function renderAccount(ctx, opts = {}) {
   const vaultsIn = el('textarea', { id: 'acct-vaults', rows: '3', autocomplete: 'off', spellcheck: 'false', placeholder: 'optional: more vault addresses' });
   const live = el('p', { id: 'acct-live', role: 'status', 'aria-live': 'polite' });
   const out = el('div', { id: 'acct-out' });
+  const notice = registryNotice(ctx);
 
   const run = async () => {
     const mine = ++generation;
     setChildren(out);
+    if (notice?.blocked) {
+      live.textContent = notice.text;
+      return;
+    }
     const parsed = parseAccountInput({ account: accountIn.value, vaults: vaultsIn.value });
     if (!parsed.ok) {
-      live.textContent = parsed.error;
+      live.textContent = parsed.error + '. Correct it and press "Show credits" again.';
       return;
     }
     const v = parsed.value;
@@ -148,23 +182,26 @@ export function renderAccount(ctx, opts = {}) {
       const { agreement } = ctx.reader;
       if (agreement.level === 'red') throw new SourceDisagreement(agreement.text, agreement);
       const two = ctx.reader.active.length > 1;
+      const unknown = credits.eth.amount === null || credits.shares.some((s) => s.amount === null);
       setChildren(out,
         el('p', { class: 'muted', text: coverage + (dropped ? ` ${dropped} vaults were left out (limit ${MAX_QUERIED_VAULTS}).` : '') }),
         el('p', { class: 'muted', text: `Read at ${ctx.info.pinned === false ? 'the latest block (an endpoint could not serve a pinned one)' : 'block ' + ctx.info.block.number}; it does not update by itself.` }),
         two ? null : banner('amber', 'Single source: only one RPC endpoint answered, so nothing here is cross-checked.'),
         el('p', { text: 'A credit is a ledger entry inside the registry until it is withdrawn. Only the credited account can withdraw it.' }),
+        unknown ? banner('amber', 'Some credits could not be read from the node. Check your RPC endpoint and press "Show credits" again, or "Refresh from chain".') : null,
         ledger(ctx, v, credits),
       );
-      live.textContent = 'Done.';
+      live.textContent = unknown ? 'Done, but some credits could not be read. They are shown as UNKNOWN.' : 'Done.';
     } catch (e) {
       if (mine !== generation) return;
       setChildren(out);
       if (e instanceof SourceDisagreement) {
         if (typeof ctx.onDisagreement === 'function') ctx.onDisagreement();
-        setChildren(out, el('div', { class: 'banner banner-red', role: 'alert' }, chip('RPC DISAGREE', 'red'), ' ' + describeFailure(e)));
+        setChildren(out, el('div', { class: 'banner banner-red', role: 'alert' }, chip('RPC DISAGREE', 'red'), ' ' + describeFailure(e),
+          ' Fix the RPC endpoints in the settings and connect again.'));
         live.textContent = 'Nothing is shown: the two RPC endpoints disagree.';
       } else {
-        live.textContent = 'Could not read: ' + sanitizeLine(describeFailure(e), 200);
+        live.textContent = 'Could not read: ' + sanitizeLine(describeFailure(e), 200) + '. Nothing is shown. Check your RPC endpoint and press "Show credits" again.';
       }
     }
   };
@@ -172,6 +209,8 @@ export function renderAccount(ctx, opts = {}) {
   return el('div', { class: 'account-view' },
     el('h2', { id: 'view-title', tabindex: '-1', text: 'Account ledger' }),
     el('p', { class: 'muted', text: 'Shows what the registry has credited to one address. It only reads: nothing is signed or sent. The address is sent to your RPC endpoints as part of the reads.' }),
+    el('p', { class: 'muted', text: 'A withdrawal is offered as an unsigned export. Check the chain id, address, value and call data on the device that signs it: this page cannot see what your wallet shows.' }),
+    notice?.node,
     el('form', { class: 'account-form', on: { submit: (e) => { e.preventDefault(); return run(); } } },
       field('Account address', accountIn),
       field('Extra vault addresses (optional, one per line)', vaultsIn),
