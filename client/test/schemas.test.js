@@ -81,7 +81,7 @@ test('every schema in docs/schemas has a test, uses only the supported subset an
   const readme = readFileSync(new URL('README.md', DIR), 'utf8');
   for (const name of all) {
     const s = SCHEMAS[name] ?? JSON.parse(readFileSync(new URL(`${name}.schema.json`, DIR), 'utf8'));
-    if (!NAMES.includes(name)) assert.ok(elsewhere.some((t) => t.includes(`'${name}'`)), `${name}: no test exercises this schema`);
+    if (!NAMES.includes(name)) assert.ok(elsewhere.some((t) => t.includes(`'${name}'`) || t.includes(`/${name}.schema.json'`)), `${name}: no test exercises this schema`);
     validate(s, {}); // throws on anything unsupported, anywhere in the document
     assert.equal(s.$id, `urn:popper:schema:${name}`);
     assert.ok(s.title);

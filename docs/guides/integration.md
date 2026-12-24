@@ -165,7 +165,7 @@ you, run your own.
 ## Validating files
 
 [docs/schemas](../schemas/README.md) has JSON Schemas for most of the files and records the tools write (its list says which;
-the `popper-verify` report, for one, has none), and
+a format that is not in the list has none), and
 [json-schema.js](../../client/js/json-schema.js) validates them with no dependencies. Passing a schema means the file is well
 formed, not that anything in it is true. The validator cannot see duplicate JSON keys, so also run the real reader (for a
 certificate, `parseCertificate`). Backups that hold a proof, salt or secret must never be uploaded, pasted or logged.

@@ -19,7 +19,7 @@ There are four separate questions. Keep them apart and ask them in this order:
 
 The tools print this sentence with their verdicts:
 
-> This is about what a contract stored at one block, not about the claim: a bond that was not falsified is unchallenged so far, not proven true.
+> This is about what a contract stored at one block, not about the claim: a bond that was not falsified is only "not falsified so far", not proven true.
 
 ## What you bring yourself
 

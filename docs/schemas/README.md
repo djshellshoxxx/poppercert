@@ -34,6 +34,7 @@ Shapes for the files PopperCert tools write and read, so you can check a file wi
 | `track-record.schema.json` | `popper-track/v1`, one NDJSON line | `popper-track wait --json` | your scripts |
 | `deadlines-export.schema.json` | `popper-deadlines/v1` download | `buildDeadlinesExport` (`client/js/deadlines.js`) | you |
 | `verify-current-report.schema.json` | certificate against the bond as it is now | `popper-verify-current --json` | you, your scripts |
+| `verification-report.schema.json` | `popper-verification-report/v1` | `popper-verify report --json` | you, your scripts |
 
 The three backup files marked **secret** must stay private: never commit them, upload them, paste them or send them to an RPC.
 
@@ -81,4 +82,4 @@ These schemas and the validator are in no audit wave: they need an owner decisio
 
 **Open owner question:** should these schemas become a versioned compatibility promise (for example additive changes only)? Until that is decided they describe the current code and may change with it. The watcher, keeper, verify-deployment and target-probe outputs carry no version field today, and neither do the journal, hunt, preflight, extension and verify-current outputs.
 
-The tests `client/test/schemas.test.js` and `client/test/schemas-new.test.js` check the schemas against output from the producers, so a shape change shows up as a failing test. The build manifest check uses the committed `deploy/build-manifest.json`, and the extension report check uses a stand-in build of `PopperTrustGate`, so neither needs forge.
+The tests `client/test/schemas.test.js`, `client/test/schemas-new.test.js` and `client/test/schema-verification-report.test.js` check the schemas against output from the producers, so a shape change shows up as a failing test. The build manifest check uses the committed `deploy/build-manifest.json`, and the extension report check uses a stand-in build of `PopperTrustGate`, so neither needs forge.
