@@ -1,9 +1,11 @@
 #!/usr/bin/env node
-// popper-pool-keeper.mjs - READ-ONLY operator scan for HuntPool instances, and a recovery aid for a hunter who lost a commit
-// nonce. `scan` reads each pool through client/js/ext-read.js (one pinned block, two-source agreement) and prints what is due as
-// placeholder `cast` commands. `commits` reads the pool's own ChallengeCommitted logs. Never holds a key, signs or sends, and
-// never builds, prints or simulates a reveal: tools/popper-pools.mjs `hunt reveal` is the one place for that.
-// It does NOT check that the code at a pool address is a HuntPool: that is tools/verify-extension.mjs.
+// popper-pool-keeper.mjs - READ-ONLY operator scan for HuntPool and CoUnderwritingPool instances, and a recovery aid for a hunter
+// who lost a commit nonce. `scan` reads each hunt pool through client/js/ext-read.js and `co-scan` each co-underwriting pool
+// through client/js/copool-read.js (one pinned block, two-source agreement); both print what is due as placeholder `cast`
+// commands. `commits` reads a hunt pool's own ChallengeCommitted logs. Never holds a key, signs or sends, and never builds, prints
+// or simulates a reveal: tools/popper-pools.mjs `hunt reveal` is the one place for that. A launch is not printed either: it needs
+// the claim, so co-scan points at tools/popper-pools.mjs `underwrite launch`.
+// It does NOT check the code at a pool address: that is tools/verify-extension.mjs.
 // Exit codes: 0 = everything asked for was read, 1 = runtime / RPC / disagreement / something not checked, 2 = usage.
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
@@ -12,13 +14,15 @@ import { RpcClient, validateRpcUrl } from '../client/js/rpc.js';
 import { RegistryReader } from '../client/js/registry.js';
 import { Sources } from '../client/js/sources.js';
 import { readHuntPool } from '../client/js/ext-read.js';
+import { readCoPool, COPOOL_LAUNCH_TOOL } from '../client/js/copool-read.js';
 import { buildExtensionTx, extFunction } from '../client/js/ext-tx-export.js';
-import { HUNT_POOL_ABI } from '../client/js/extensions-abi.js';
+import { CO_POOL_ABI, HUNT_POOL_ABI } from '../client/js/extensions-abi.js';
 import { decode, signature, topic0 } from '../client/js/abi.js';
 import { parseAddress, toChecksumAddress, ZERO_ADDRESS } from '../client/js/address.js';
 import { isHexN } from '../client/js/bytes.js';
 import { PLACEHOLDER_RPC } from '../client/js/claimant.js';
 import { formatTimestamp, sanitizeLine } from '../client/js/format.js';
+import { GAS } from './popper-pools.mjs';
 import { fetchRangeLogs, normalizedHostKey } from './watch-bonds.mjs';
 import { isMain } from './lib/is-main.mjs';
 
@@ -48,17 +52,28 @@ const PRINTABLE = Object.freeze({
   'hunt.withdrawEth': { fn: 'withdrawEth', args: (p) => [p.commitNonce, p.to, p.amount] },
 });
 
+/** copool-read.js action name -> contract function, its arguments and the gas limit popper-pools prints. No launch: it needs the claim. */
+const CO_PRINTABLE = Object.freeze({
+  'co.cancelFunding': { fn: 'cancelFunding', args: () => [], gas: GAS.CANCEL },
+  'co.initiateUnbond': { fn: 'initiateUnbond', args: () => [], gas: GAS.UNBOND },
+  'co.finalize': { fn: 'finalize', args: () => [], gas: GAS.FINALIZE },
+  'co.claimUnderwriter': { fn: 'claimUnderwriter', args: (p) => [p.to], gas: GAS.CLAIM_POOL },
+  'co.claimSponsor': { fn: 'claimSponsor', args: (p) => [p.to], gas: GAS.CLAIM_POOL },
+});
+
 export const USAGE = [
-  'popper-pool-keeper: what is due on your hunt pools, and where did your commit go. Read-only: no keys, no signing, no sending.',
+  'popper-pool-keeper: what is due on your hunt and co-underwriting pools, and where did your commit go. Read-only: no keys, no signing,',
+  'no sending.',
   '',
   '  node tools/popper-pool-keeper.mjs scan --pools <0x..,0x..> --registry <0x..> --rpc <url> [options]',
+  '  node tools/popper-pool-keeper.mjs co-scan --pools <0x..,0x..> --registry <0x..> --rpc <url> [--accounts <0x..,0x..>]',
   '  node tools/popper-pool-keeper.mjs commits --pool <0x..> --committer <0x..> --from-block <n> --rpc <url> [--to-block <n>]',
   '',
   'Common options:',
   '  --rpc <url>          https JSON-RPC endpoint (plain http only for localhost / 127.0.0.1)',
   '  --rpc2 <url>         a second endpoint on another host; any disagreement is an error',
   '  --chain <id>         the chain id you expect',
-  `  --max-range <n>      block span of one log request (default ${LIMITS.maxRange})`,
+  `  --max-range <n>      block span of one log request (scan and commits, default ${LIMITS.maxRange})`,
   '  --json               one JSON line on stdout',
   '  --help, -h           this text',
   '',
@@ -71,6 +86,11 @@ export const USAGE = [
   'scan prints resolveCommit, refundPledge, claimBounty, claimRegistryShares and withdrawEth when the pool state allows them. The',
   'recipient in a printed command is the signing account itself; change it if you want the funds elsewhere. An OPTIONAL',
   'resolveCommit burns a forfeited deposit. A reveal is never printed: the scan only says when a window is open.',
+  'co-scan reads CoUnderwritingPool addresses. It prints cancelFunding, finalize, claimSponsor and an unbond as soon as the pool state',
+  `allows them, and claimUnderwriter for the sponsor and the addresses in --accounts (at most ${LIMITS.accounts}). An OPTIONAL`,
+  'initiateUnbond is the sponsor\'s choice and can not be undone. A pool that is ready for a launch gets a pointer, not a command:',
+  `${COPOOL_LAUNCH_TOOL}. Taking a stake back before the launch is`,
+  '`underwrite withdraw` in the same tool. co-scan has no --unsigned.',
   'commits finds the nonce and escrow of your commits. It cannot recover the proof or the salt: without the backup you cannot',
   'reveal. The ETH deposit then comes back only if the bond closes before the reveal window ends or its verifier code changes.',
   'Otherwise it is burned once somebody resolves the commit after the window.',
@@ -93,6 +113,7 @@ class LimitError extends KeeperError {}
 const COMMON = ['rpc', 'rpc2', 'chain', 'max-range', 'json'];
 const COMMANDS = {
   scan: { allowed: [...COMMON, 'pools', 'registry', 'accounts', 'from-block', 'unsigned'], required: ['pools', 'registry', 'rpc'] },
+  'co-scan': { allowed: ['rpc', 'rpc2', 'chain', 'json', 'pools', 'registry', 'accounts'], required: ['pools', 'registry', 'rpc'] },
   commits: { allowed: [...COMMON, 'pool', 'committer', 'from-block', 'to-block'], required: ['pool', 'committer', 'from-block', 'rpc'] },
 };
 
@@ -144,7 +165,7 @@ function configure(argv) {
   if (new Set(seen).size !== seen.length) throw new UsageError('an option was given twice');
   if (v.help) return { help: true };
   const [command, ...rest] = positionals;
-  if (rest.length || !Object.hasOwn(COMMANDS, command ?? '')) throw new UsageError('expected `scan` or `commits` (see --help)');
+  if (rest.length || !Object.hasOwn(COMMANDS, command ?? '')) throw new UsageError('expected `scan`, `co-scan` or `commits` (see --help)');
   const spec = COMMANDS[command];
   if (seen.some((n) => !spec.allowed.includes(n))) throw new UsageError(`an option does not apply to \`${command}\` (see --help)`);
   for (const n of spec.required) if (v[n] === undefined) throw new UsageError(`${command} needs --${n}`);
@@ -156,7 +177,7 @@ function configure(argv) {
     fromBlock: v['from-block'] === undefined ? null : uint(v['from-block'], '--from-block'),
     unsigned: !!v.unsigned,
   };
-  if (command === 'scan') {
+  if (command !== 'commits') {
     cfg.pools = addressList(v.pools, '--pools', LIMITS.pools);
     cfg.registry = address(v.registry, '--registry');
     cfg.accounts = v.accounts === undefined ? [] : addressList(v.accounts, '--accounts', LIMITS.accounts);
@@ -214,22 +235,23 @@ async function connect(cfg, env) {
 
 const actionOf = (model, name) => {
   const hit = model.actions.find((a) => a.action === name);
-  // A renamed action in ext-read.js must not turn into "nothing is due".
-  if (!hit) throw new KeeperError(`client/js/ext-read.js no longer lists ${name}: this tool needs an update`);
+  // A renamed action in ext-read.js or copool-read.js must not turn into "nothing is due".
+  if (!hit) throw new KeeperError(`the read model no longer lists ${name}: this tool needs an update`);
   return hit;
 };
 
 function castLine(pool, action, params, chainId) {
-  const spec = PRINTABLE[action];
-  const args = spec.args(params).map((a) => (/^0x[0-9a-f]{40}$/.test(a) ? toChecksumAddress(a) : String(a)));
-  const gas = buildExtensionTx({ action, chainId, contract: pool, params }).gas;
-  return `cast send ${toChecksumAddress(pool)} "${signature(extFunction(HUNT_POOL_ABI, spec.fn))}" ${args.join(' ')} --gas-limit ${gas} --rpc-url ${PLACEHOLDER_RPC} --account <keystore> --chain ${chainId}`;
+  const co = CO_PRINTABLE[action];
+  const spec = co ?? PRINTABLE[action];
+  const args = spec.args(params).map((a) => ' ' + (/^0x[0-9a-f]{40}$/.test(a) ? toChecksumAddress(a) : String(a)));
+  const gas = co ? co.gas : buildExtensionTx({ action, chainId, contract: pool, params }).gas;
+  return `cast send ${toChecksumAddress(pool)} "${signature(extFunction(co ? CO_POOL_ABI : HUNT_POOL_ABI, spec.fn))}"${args.join('')} --gas-limit ${gas} --rpc-url ${PLACEHOLDER_RPC} --account <keystore> --chain ${chainId}`;
 }
 
 /** Put one action of a model on the report: a command when allowed, a "not checked" line when unknown, nothing when not. */
 function consider(out, ctx, model, name, { params = {}, signer, why, kind = 'due' }) {
   const a = actionOf(model, name);
-  const label = PRINTABLE[name].fn;
+  const label = (CO_PRINTABLE[name] ?? PRINTABLE[name]).fn;
   if (a.allowed === null) out.notChecked.push(`${label}: ${a.reason}`);
   if (a.allowed !== true) return;
   const all = { ...a.params, ...params };
@@ -324,31 +346,87 @@ async function scanCommits(cfg, ctx, out) {
   }
 }
 
-async function scan(cfg, env) {
-  const ctx = { ...(await connect(cfg, env)), unsigned: cfg.unsigned };
-  if (cfg.fromBlock !== null && cfg.fromBlock > ctx.block.number) throw new KeeperError('--from-block is above the block this scan reads: no commit log would be looked at');
+/** One CoUnderwritingPool: what anyone can do, what its sponsor can do, and what the sponsor and each named account can claim. */
+async function scanCoPool(cfg, ctx, out) {
+  const read = async (account = null) => {
+    const m = await readCoPool(ctx.sources, out.pool, { account });
+    if (m.phase.phase === 'INCONSISTENT') throw new KeeperError(`inconsistent answers, nothing is offered: ${m.phase.reason}`);
+    return m;
+  };
+  const m = await read();
+  Object.assign(out, {
+    state: m.state, phase: m.phase.phase, reason: m.phase.reason, nextAt: m.phase.nextAt, bondId: m.state === 'FUNDING' || m.state === 'CANCELED' ? null : m.bondId,
+    sponsor: toChecksumAddress(m.SPONSOR), sponsorFirstLoss: m.sponsorFirstLoss, premiumAssets: m.premiumAssets, totalUnderwritten: m.totalUnderwritten,
+    deadlines: Object.fromEntries(m.deadlines.map((d) => [d.name, d.value])), warnings: m.warnings,
+  });
+  consider(out, ctx, m, 'co.cancelFunding', { signer: null, why: `${m.phase.reason}; afterwards everybody can take the deposits back` });
+  consider(out, ctx, m, 'co.finalize', { signer: null, why: `${m.phase.reason}; claims open once the pool is finalized` });
+
+  const s = await read(m.SPONSOR);
+  // Once the term is over anyone can end the bond. Before that it is the sponsor's choice.
+  const termOver = m.phase.phase === 'TERM_OVER';
+  consider(out, ctx, s, 'co.initiateUnbond', {
+    signer: termOver ? null : m.SPONSOR, kind: termOver ? 'due' : 'optional',
+    why: termOver ? 'the term is over, so anyone can start the unbonding period; this can not be undone' : 'the sponsor may start the unbonding period at any time; this can not be undone',
+  });
+  const claim = (model, name, who, pay) => {
+    const { allowed } = actionOf(model, name);
+    if (allowed === true && pay.sharesOut === 0n && pay.assetOut === 0n) out.later.push(`${CO_PRINTABLE[name].fn} of ${toChecksumAddress(who)} is open but pays nothing`);
+    else consider(out, ctx, model, name, { params: { to: who }, signer: who, why: `the pool is ${model.state}; this pays ${pay.sharesOut} raw vault shares and ${pay.assetOut} raw asset units` });
+  };
+  claim(s, 'co.claimSponsor', m.SPONSOR, s.previewSponsorClaim);
+  // `null` here means "not decided by what was read": every check of the pool itself passes.
+  if (actionOf(s, 'co.launchBond').allowed === null) {
+    out.later.push(`the pool's own launch conditions are met; the room in the vault, the verifier and the claim were not checked. The sponsor launches with: ${COPOOL_LAUNCH_TOOL} --pool ${out.pool} --claim-params <0x..> --min-underwritten <n> --from ${out.sponsor} --rpc <url>`);
+  }
+  // The sponsor can underwrite too; that claim is separate and must not be missed because --accounts does not name it.
+  for (const account of new Set([m.SPONSOR, ...cfg.accounts])) {
+    const a = account === m.SPONSOR ? s : await read(account);
+    if (a.underwrites > 0n) claim(a, 'co.claimUnderwriter', account, a.previewUnderwriterClaim);
+  }
+}
+
+/** Run `one` for every pool. A bad pool only ends its own section; a lying or unreachable endpoint ends the whole run. */
+async function eachPool(cfg, ctx, one) {
   const pools = [];
   for (const pool of cfg.pools) {
     const out = { pool: toChecksumAddress(pool), ok: false, actions: [], reveals: [], later: [], warnings: [], notChecked: [] };
     try {
-      await scanPool(cfg, ctx, out);
+      await one(cfg, ctx, out);
     } catch (e) {
-      // A bad pool only ends its own section. A lying or unreachable endpoint ends the whole run.
       if (e?.name !== 'ExtReadError' && !(e instanceof KeeperError)) throw e;
       out.actions = [];
       out.reveals = [];
+      out.later = [];
       out.notChecked.push(sanitizeLine(e.message, 400));
     }
     out.ok = out.notChecked.length === 0;
     pools.push(out);
   }
+  return pools;
+}
+
+const reportHead = (cfg, ctx, pools) => ({
+  ok: pools.every((p) => p.ok),
+  command: cfg.command,
+  chainId: ctx.chainId,
+  block: { number: ctx.block.number, timestamp: ctx.block.timestamp },
+  sources: ctx.clients.length,
+  registry: toChecksumAddress(cfg.registry),
+});
+
+async function coScan(cfg, env) {
+  const ctx = { ...(await connect(cfg, env)), unsigned: false };
+  const pools = (await eachPool(cfg, ctx, scanCoPool)).map(({ reveals, ...p }) => p);
+  return { ...reportHead(cfg, ctx, pools), pools };
+}
+
+async function scan(cfg, env) {
+  const ctx = { ...(await connect(cfg, env)), unsigned: cfg.unsigned };
+  if (cfg.fromBlock !== null && cfg.fromBlock > ctx.block.number) throw new KeeperError('--from-block is above the block this scan reads: no commit log would be looked at');
+  const pools = await eachPool(cfg, ctx, scanPool);
   return {
-    ok: pools.every((p) => p.ok),
-    command: 'scan',
-    chainId: ctx.chainId,
-    block: { number: ctx.block.number, timestamp: ctx.block.timestamp },
-    sources: ctx.clients.length,
-    registry: toChecksumAddress(cfg.registry),
+    ...reportHead(cfg, ctx, pools),
     commitsChecked: cfg.fromBlock !== null,
     commitsFromBlock: cfg.fromBlock,
     pools,
@@ -357,6 +435,33 @@ async function scan(cfg, env) {
 
 const CODE_NOTE = 'The code at these pool addresses was NOT checked: run node tools/verify-extension.mjs --kind hunt-pool first.';
 const single = (n) => (n === 1 ? ' Single RPC source: not cross-checked (add --rpc2).' : '');
+
+const actionLines = (a) => [
+  `${a.kind === 'due' ? 'DUE     ' : 'OPTIONAL'} ${a.action} [${a.signer === null ? 'anyone' : 'signer ' + a.signer}]`, `  why: ${a.why}`, `  $ ${a.command}`,
+];
+
+function coScanText(r) {
+  const at = (t) => (t === null ? 'not set' : formatTimestamp(t));
+  const lines = [
+    `co-scan chain=${r.chainId} block=${r.block.number} time=${formatTimestamp(r.block.timestamp)} registry=${r.registry}.${single(r.sources)}`,
+    'The code at these pool addresses was NOT checked: run node tools/verify-extension.mjs --kind co-underwriting first.',
+  ];
+  for (const p of r.pools) {
+    lines.push('', `pool ${p.pool}`);
+    if (p.phase) {
+      lines.push(`  ${p.state}${p.phase === p.state ? '' : ' / ' + p.phase}: ${p.reason}.${p.bondId === null ? '' : ` Bond #${p.bondId}.`} Sponsor ${p.sponsor}.`,
+        `  first loss ${p.sponsorFirstLoss}, premium ${p.premiumAssets}, underwritten ${p.totalUnderwritten} (raw asset units)`,
+        `  funding deadline ${at(p.deadlines.fundingDeadline)}; end of term ${at(p.deadlines.termEnd)}; settles after ${at(p.deadlines.settleAfter)} (block time)`);
+      if (p.nextAt !== null) lines.push(`  next change of phase: ${formatTimestamp(p.nextAt)}`);
+    }
+    for (const a of p.actions) lines.push(...actionLines(a));
+    for (const l of p.later) lines.push(`NOTE     ${l}`);
+    for (const w of p.warnings) lines.push(`WARNING  ${w}`);
+    for (const n of p.notChecked) lines.push(`NOT CHECKED  ${n}`);
+    if (!p.actions.length && !p.notChecked.length) lines.push('  nothing is due');
+  }
+  return lines;
+}
 
 function scanText(r) {
   const lines = [
@@ -373,7 +478,7 @@ function scanText(r) {
     }
     for (const x of p.reveals) lines.push(x.line);
     for (const a of p.actions) {
-      lines.push(`${a.kind === 'due' ? 'DUE     ' : 'OPTIONAL'} ${a.action} [${a.signer === null ? 'anyone' : 'signer ' + a.signer}]`, `  why: ${a.why}`, `  $ ${a.command}`);
+      lines.push(...actionLines(a));
       if (a.tx) lines.push(`  unsigned tx: ${JSON.stringify(a.tx)}`);
     }
     for (const l of p.later) lines.push(`LATER    ${l}`);
@@ -469,9 +574,10 @@ export async function main(argv, io = {}) {
       env.out(USAGE);
       return 0;
     }
-    const report = cfg.command === 'scan' ? await scan(cfg, env) : await commitsOf(cfg, env);
+    const [make, text] = { scan: [scan, scanText], 'co-scan': [coScan, coScanText], commits: [commitsOf, commitsText] }[cfg.command];
+    const report = await make(cfg, env);
     if (json) env.out(jsonLine(report));
-    else for (const l of cfg.command === 'scan' ? scanText(report) : commitsText(report)) env.out(l);
+    else for (const l of text(report)) env.out(l);
     if (!report.ok) env.err('Error: not everything could be checked (see NOT CHECKED / notChecked)');
     return report.ok ? 0 : 1;
   } catch (e) {

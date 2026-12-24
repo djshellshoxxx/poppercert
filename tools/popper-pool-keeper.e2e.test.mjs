@@ -1,4 +1,5 @@
-// popper-pool-keeper.e2e.test.mjs - live Anvil walk of a real HuntPool: pledge, commit, maturity, deadline, resolve and refund,
+// popper-pool-keeper.e2e.test.mjs - two live Anvil walks. A CoUnderwritingPool from funding to both claims (and one that is canceled),
+// where the read model and co-scan must agree with `popper-pools underwrite status` at every step; and a real HuntPool: pledge, commit, maturity, deadline, resolve and refund,
 // checking what the scan says is due at each step and that the commit lookup finds the nonce. The scan's printed commands are
 // executed (only the placeholder RPC and `--account <keystore>` are swapped). No reveal is made anywhere. Needs anvil, forge,
 // cast on PATH (builds the extensions profile itself). Licence: MIT.
@@ -13,6 +14,11 @@ import { createServer } from 'node:net';
 
 import { decodeOutputs } from '../client/js/abi.js';
 import { REGISTRY_ABI } from '../client/js/registry-abi.js';
+import { readCoPool } from '../client/js/copool-read.js';
+import { keccak256Hex } from '../client/js/keccak.js';
+import { hexToBytes, utf8ToBytes } from '../client/js/bytes.js';
+import { RegistryReader } from '../client/js/registry.js';
+import { RpcClient } from '../client/js/rpc.js';
 import { foundryTestEnv } from './lib/test-env.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -23,6 +29,8 @@ const ENV = foundryTestEnv();
 // Anvil's public default accounts (worthless outside a local node).
 const PK_PLEDGER = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
 const PK_HUNTER = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';
+const PK_UW = '0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a'; // account 4
+const UW = '0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65';
 const NONCE = '0x' + '07'.repeat(32);
 const DEPOSIT = '10000000000000000';
 
@@ -148,6 +156,141 @@ test('live: due actions through pledge, commit, deadline and refund, and the com
     suggested('withdraw-eth');
     execute(s.actions[0], PK_HUNTER);
     assert.deepEqual(scan(second).actions, []);
+  } finally {
+    anvil.kill('SIGTERM');
+  }
+});
+
+test('live: a CoUnderwritingPool from funding to both claims; model, co-scan and popper-pools agree at every step', async () => {
+  execFileSync('forge', ['build'], { cwd: ROOT, stdio: 'ignore', env: { ...ENV, FOUNDRY_PROFILE: 'extensions' } });
+  const port = await freePort();
+  const url = `http://127.0.0.1:${port}`;
+  const anvil = spawn('anvil', ['--port', String(port), '--silent'], { stdio: 'ignore', env: ENV });
+  try {
+    const cast = (...a) => execFileSync('cast', [...a, '--rpc-url', url], { encoding: 'utf8', env: ENV, stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    for (const until = Date.now() + 20_000; ;) {
+      try {
+        cast('chain-id');
+        break;
+      } catch (e) {
+        if (Date.now() > until) throw e;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    }
+    const seedOut = execFileSync('forge', ['script', 'script/SeedLocal.s.sol', '--rpc-url', url, '--broadcast'], { cwd: ROOT, encoding: 'utf8', env: ENV, maxBuffer: 1 << 26 });
+    const { registry: REG, vaultA: VAULT, claimant: SPONSOR, honestVerifier } = JSON.parse(/SEED_JSON=(\{.*\})/.exec(seedOut)[1]);
+    const PK_SPONSOR = PK_PLEDGER;
+    const DAY = 86_400;
+    const big = (...a) => BigInt(cast('call', ...a).split(/\s+/)[0]);
+    const warp = (seconds) => {
+      cast('rpc', 'evm_increaseTime', String(seconds));
+      cast('rpc', 'evm_mine');
+    };
+    const now = () => Number(cast('block', 'latest', '--field', 'timestamp'));
+    const USD = cast('call', VAULT, 'asset()(address)');
+    const usd = (who) => big(USD, 'balanceOf(address)(uint256)', who);
+    const shares = (who) => big(VAULT, 'balanceOf(address)(uint256)', who);
+    cast('send', USD, 'mint(address,uint256)', UW, '100000', '--private-key', PK_SPONSOR);
+
+    const claimParams = keccak256Hex(utf8ToBytes('keeper proof'));
+    const deploy = () => {
+      const code = JSON.parse(readFileSync(join(ROOT, 'out-extensions', 'CoUnderwritingPool.sol', 'CoUnderwritingPool.json'), 'utf8')).bytecode.object;
+      const args = execFileSync('cast', ['abi-encode', 'f((address,address,address,address,bytes32,bytes32,uint256,uint256,uint256,uint40,uint40,uint16,uint40,uint96))',
+        `(${REG},${VAULT},${SPONSOR},${honestVerifier},${keccak256Hex(hexToBytes(claimParams))},${'0x' + '22'.repeat(32)},1000,10000,100,${now() + DAY},${30 * DAY},500,${14 * DAY},${DEPOSIT})`], { encoding: 'utf8', env: ENV }).trim();
+      const receipt = JSON.parse(execFileSync('cast', ['send', '--rpc-url', url, '--private-key', PK_SPONSOR, '--json', '--create', code + args.slice(2)], { encoding: 'utf8', env: ENV }));
+      assert.equal(receipt.status, '0x1');
+      return receipt.contractAddress;
+    };
+
+    const tool = (file, args) => {
+      const r = spawnSync(process.execPath, [resolve(here, file), ...args, '--rpc', url, '--chain', '31337', '--json'], { encoding: 'utf8', env: ENV });
+      assert.equal(r.status, 0, `${file} ${args.join(' ')} -> ${r.status}: ${r.stderr}${r.stdout}`);
+      return JSON.parse(r.stdout.trim().split('\n').pop());
+    };
+    const execute = (command, pk) => {
+      const script = command.replaceAll('https://rpc.example.org', url).replaceAll('--account <keystore>', `--private-key ${pk}`);
+      assert.ok(!script.includes('<'), script);
+      const out = execFileSync('bash', ['-c', `set -euo pipefail\n${script}`], { encoding: 'utf8', env: ENV });
+      assert.equal((out.match(/^status\s+1 \(success\)/gm) ?? []).length, script.match(/\bcast send\b/g).length, script);
+    };
+    const pools = (args, pk) => {
+      for (const c of tool('popper-pools.mjs', ['underwrite', ...args]).commands) execute(c.command, pk);
+    };
+    const modelOf = async (pool, account) => {
+      const reader = new RegistryReader(new RpcClient(url), REG);
+      await reader.connect();
+      return readCoPool(reader, pool, { account });
+    };
+
+    const COMPARED = [
+      'CLAIM_PARAMS_HASH', 'SPEC_HASH', 'MIN_FIRST_LOSS', 'MAX_UNDERWRITER_ASSETS', 'MIN_PREMIUM', 'FUNDING_DEADLINE', 'TERM_SECONDS', 'TRANCHE_BPS', 'UNBONDING_PERIOD', 'COMMIT_DEPOSIT_WEI',
+      'REGISTRY', 'VAULT', 'ASSET', 'SPONSOR', 'VERIFIER', 'bondId', 'launchedAt', 'initialBondShares', 'sponsorFirstLoss', 'premiumAssets', 'totalUnderwritten', 'underwriterSharePool',
+      'sponsorSharePayout', 'sponsorClaimed', 'canCancel', 'canFinalize',
+    ];
+    /** One step: the model against popper-pools for both people, then the due actions of co-scan and what the model allows. */
+    const step = async (pool, phase, due, allowed) => {
+      for (const who of [SPONSOR, UW]) {
+        const m = await modelOf(pool, who);
+        const { status } = tool('popper-pools.mjs', ['underwrite', 'status', '--pool', pool, '--from', who]);
+        const text = (v) => String(v).toLowerCase();
+        for (const k of COMPARED) assert.equal(text(m[k]), text(status[k]), `${phase}: ${k}`);
+        assert.deepEqual([m.state, m.phase.phase, m.contradictions], [status.stateName, phase, []]);
+        assert.deepEqual([m.underwrites, m.previewUnderwriterClaim.sharesOut, m.previewUnderwriterClaim.assetOut].map(String), [status.you.stake, status.you.claimShares, status.you.claimAssets].map(String));
+        assert.equal(m.actions.filter((a) => a.allowed === true).map((a) => a.action.slice(3)).join(' '), who === SPONSOR ? allowed[0] : allowed[1], `${phase} as ${who === SPONSOR ? 'sponsor' : 'underwriter'}`);
+      }
+      const report = tool('popper-pool-keeper.mjs', ['co-scan', '--pools', pool, '--registry', REG, '--accounts', UW]);
+      const [p] = report.pools;
+      assert.deepEqual([p.phase, p.actions.map((a) => `${a.kind} ${a.action}`).join(', ')], [phase, due]);
+      return p;
+    };
+    const doIt = (p, action, pk) => execute(p.actions.find((a) => a.action === action).command, pk);
+
+    const pool = deploy();
+    const second = deploy();
+    const open = ['fundSponsor underwrite', 'underwrite'];
+    let p = await step(pool, 'FUNDING', '', open);
+    assert.deepEqual(p.later, []);
+    pools(['fund', '--pool', pool, '--first-loss', '1000', '--premium', '100', '--from', SPONSOR], PK_SPONSOR);
+    p = await step(pool, 'FUNDING', '', open);
+    assert.match(p.later.join(), /underwrite launch/);
+    pools(['deposit', '--pool', pool, '--amount', '5000', '--from', UW], PK_UW);
+    await step(pool, 'FUNDING', '', [open[0], 'underwrite withdrawUnderwriting']);
+    pools(['fund', '--pool', second, '--first-loss', '1000', '--premium', '100', '--from', SPONSOR], PK_SPONSOR);
+    pools(['deposit', '--pool', second, '--amount', '70', '--from', UW], PK_UW);
+    pools(['launch', '--pool', pool, '--claim-params', claimParams, '--spec-hash', '0x' + '22'.repeat(32), '--min-underwritten', '5000', '--from', SPONSOR], PK_SPONSOR);
+    p = await step(pool, 'BONDED', 'optional initiateUnbond', ['initiateUnbond', '']);
+    assert.equal(p.actions[0].signer, SPONSOR);
+
+    // the unlaunched pool: cancel, then both take everything back
+    warp(DAY + 5);
+    p = await step(second, 'EXPIRED', 'due cancelFunding', ['cancelFunding', 'withdrawUnderwriting cancelFunding']);
+    doIt(p, 'cancelFunding', PK_HUNTER);
+    const before = [usd(SPONSOR), usd(UW)];
+    p = await step(second, 'CANCELED', 'due claimSponsor, due claimUnderwriter', ['claimSponsor', 'claimUnderwriter']);
+    doIt(p, 'claimSponsor', PK_SPONSOR);
+    doIt(p, 'claimUnderwriter', PK_UW);
+    assert.deepEqual([usd(SPONSOR), usd(UW)], [before[0] + 1100n, before[1] + 70n]);
+    await step(second, 'CANCELED', '', ['', '']);
+
+    // the launched one: the term ends, anybody starts unbonding, anybody finalizes, both claim
+    warp(30 * DAY);
+    p = await step(pool, 'TERM_OVER', 'due initiateUnbond', ['initiateUnbond', 'initiateUnbond']);
+    doIt(p, 'initiateUnbond', PK_HUNTER);
+    p = await step(pool, 'UNBONDING', '', ['', '']);
+    const ready = Number(p.deadlines.settleAfter);
+    assert.equal(ready, now() + 14 * DAY);
+    warp(14 * DAY + 5);
+    p = await step(pool, 'FINALIZABLE', 'due finalize', ['finalize', 'finalize']);
+    doIt(p, 'finalize', PK_HUNTER);
+    p = await step(pool, 'SETTLED_WITHDRAWN', 'due claimSponsor, due claimUnderwriter', ['claimSponsor', 'claimUnderwriter']);
+    const [sp, uw] = [await modelOf(pool, SPONSOR), await modelOf(pool, UW)];
+    const had = [shares(SPONSOR), shares(UW), usd(UW)];
+    doIt(p, 'claimUnderwriter', PK_UW);
+    await step(pool, 'SETTLED_WITHDRAWN', 'due claimSponsor', ['claimSponsor', '']);
+    doIt(p, 'claimSponsor', PK_SPONSOR);
+    assert.deepEqual([shares(SPONSOR), shares(UW), usd(UW)], [had[0] + sp.previewSponsorClaim.sharesOut, had[1] + uw.previewUnderwriterClaim.sharesOut, had[2] + 100n]);
+    assert.ok(uw.previewUnderwriterClaim.sharesOut > 0n);
+    await step(pool, 'SETTLED_WITHDRAWN', '', ['', '']);
   } finally {
     anvil.kill('SIGTERM');
   }

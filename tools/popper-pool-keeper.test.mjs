@@ -13,10 +13,12 @@ import { hashCode } from '../client/js/registry.js';
 import { decode, encode, selector, signature, topic0 } from '../client/js/abi.js';
 import { bytesToHex } from '../client/js/bytes.js';
 import { toChecksumAddress, ZERO_ADDRESS } from '../client/js/address.js';
-import { HUNT_POOL_ABI, ERC20_ABI } from '../client/js/extensions-abi.js';
+import { CO_POOL_ABI, HUNT_POOL_ABI, ERC20_ABI } from '../client/js/extensions-abi.js';
 import { REGISTRY_ABI } from '../client/js/registry-abi.js';
+import { keccak256Hex } from '../client/js/keccak.js';
 import { predictHuntEscrow, ETH_CREDITS_FN } from '../client/js/ext-read.js';
 import { DisagreementError, splitBlockRanges, fetchRangeLogs, normalizedHostKey, EVENT_TOPICS } from './watch-bonds.mjs';
+import { GAS } from './popper-pools.mjs';
 import { HUNT_COMMIT_EVENT, HUNT_COMMIT_TOPIC, LIMITS, USAGE, main } from './popper-pool-keeper.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -391,5 +393,141 @@ test('usage: a bad checksum and the zero address are refused', async () => {
   for (const x of [bad, ZERO_ADDRESS, POOL.slice(0, -1)]) {
     assert.equal((await run(['scan', '--pools', x, '--registry', REG, '--rpc', RPC], [node()])).code, 2);
     assert.equal((await run([...SCAN, '--accounts', x], [node()])).code, 2);
+  }
+});
+
+/* ------------------------------------------------------------------ co-scan */
+
+const SPONSOR = a('51');
+const CLAIM = '0x' + 'ab'.repeat(32);
+const CO_BASE = {
+  REGISTRY: REG, VAULT, ASSET: TOKEN, SPONSOR, VERIFIER, CLAIM_PARAMS_HASH: keccak256Hex(new Uint8Array(32).fill(0xab)), SPEC_HASH: HASH, MIN_FIRST_LOSS: 1000n,
+  MAX_UNDERWRITER_ASSETS: 10_000n, MIN_PREMIUM: 100n, FUNDING_DEADLINE: NOW + 5000n, TERM_SECONDS: 10_000n, TRANCHE_BPS: 0n, UNBONDING_PERIOD: 1_209_600n,
+  COMMIT_DEPOSIT_WEI: DEPOSIT, state: 0n, bondId: 0n, launchedAt: 0n, initialBondShares: 0n, sponsorFirstLoss: 1000n, premiumAssets: 100n, totalUnderwritten: 5000n,
+  underwriterSharePool: 0n, sponsorSharePayout: 0n, sponsorClaimed: false, canCancel: false, canFinalize: false, previewSponsorClaim: [0n, 0n],
+};
+const live = (over = {}) => ({ state: 1n, bondId: 3n, launchedAt: NOW - 100n, initialBondShares: 6000n, ...over });
+
+/** The hunt node of this file with a CoUnderwritingPool answering at POOL. PLEDGER holds a stake of 3000 of 5000. */
+function coNode({ co = {}, pay = [0n, 0n], claimed = false, bond: b = {}, failCo = [], log = [], ...rest } = {}) {
+  const client = node({ ...rest, pool: { bond: { claimant: POOL, claimParams: CLAIM, ...b } } });
+  const inner = client.fetch;
+  const state = { ...CO_BASE, ...co };
+  client.fetch = async (u, init) => {
+    log.push(init.body);
+    const q = JSON.parse(init.body);
+    const list = [].concat(q);
+    const answers = [].concat(await (await inner(u, init)).json()).map((res, i) => {
+      const { method, params, id } = list[i];
+      if (method !== 'eth_call' || params[0].to !== POOL) return res;
+      const fn = CO_POOL_ABI.find((f) => f.type === 'function' && selector(f) === params[0].data.slice(0, 10));
+      if (failCo.includes(fn.name)) return { jsonrpc: '2.0', id, error: { code: -32000, message: 'upstream timeout' } };
+      const mine = params[0].data.endsWith(PLEDGER.slice(2));
+      const v = { underwrites: mine ? 3000n : 0n, claimed: mine && claimed, previewUnderwriterClaim: mine ? pay : [0n, 0n] }[fn.name] ?? state[fn.name];
+      return { jsonrpc: '2.0', id, result: bytesToHex(encode(fn.outputs, fn.outputs.length === 1 ? [v] : v)) };
+    });
+    return new Response(JSON.stringify(Array.isArray(q) ? answers : answers[0]));
+  };
+  return client;
+}
+const CO = ['co-scan', '--pools', POOL, '--registry', REG, '--rpc', RPC, '--accounts', PLEDGER];
+const kinds = (body) => body.pools[0].actions.map((x) => `${x.kind} ${x.action} ${x.signer === null ? 'anyone' : x.signer.toLowerCase()}`);
+
+test('co-scan: what is due in every state of the pool, as placeholder commands of the contract ABI', async () => {
+  const over = { FUNDING_DEADLINE: NOW - 1n };
+  const closed = { state: 4n, closedAt: NOW, shares: 0n };
+  const cases = [
+    ['FUNDING', { co: {} }, []],
+    ['EXPIRED', { co: { ...over, canCancel: true } }, ['due cancelFunding anyone']],
+    ['BONDED', { co: live() }, [`optional initiateUnbond ${SPONSOR}`]],
+    ['TERM_OVER', { co: live({ launchedAt: NOW - 10_000n }) }, ['due initiateUnbond anyone']],
+    ['UNBONDING', { co: live({ state: 2n }), bond: { state: 2n, unbondReadyAt: NOW } }, []],
+    ['FINALIZABLE', { co: live({ state: 2n, canFinalize: true }), bond: { state: 2n, unbondReadyAt: NOW - 1n } }, ['due finalize anyone']],
+    ['SETTLED_WITHDRAWN', { co: live({ state: 3n, underwriterSharePool: 5000n, sponsorSharePayout: 1000n, previewSponsorClaim: [1000n, 0n] }), bond: closed, pay: [3000n, 60n] }, [`due claimSponsor ${SPONSOR}`, `due claimUnderwriter ${PLEDGER}`]],
+    ['SETTLED_FALSIFIED', { co: live({ state: 4n }), bond: { ...closed, state: 3n }, pay: [0n, 60n] }, [`due claimUnderwriter ${PLEDGER}`]],
+    ['CANCELED', { co: { ...over, state: 5n, previewSponsorClaim: [0n, 1100n] }, pay: [0n, 3000n] }, [`due claimSponsor ${SPONSOR}`, `due claimUnderwriter ${PLEDGER}`]],
+    ['CANCELED', { co: { ...over, state: 5n, sponsorClaimed: true }, claimed: true }, []],
+  ];
+  for (const [phase, opts, want] of cases) {
+    const r = await json(CO, [coNode(opts)]);
+    assert.equal(r.code, 0, `${phase}: ${r.err} ${r.out}`);
+    assert.deepEqual([r.body.command, r.body.pools[0].phase, kinds(r.body)], ['co-scan', phase, want], phase);
+    for (const x of r.body.pools[0].actions) {
+      const fn = CO_POOL_ABI.find((f) => f.name === x.action);
+      const arg = fn.inputs.length ? ' ' + x.signer : '';
+      const gas = { cancelFunding: GAS.CANCEL, initiateUnbond: GAS.UNBOND, finalize: GAS.FINALIZE, claimSponsor: GAS.CLAIM_POOL, claimUnderwriter: GAS.CLAIM_POOL }[x.action];
+      assert.ok(Number.isInteger(gas), 'popper-pools GAS changed');
+      assert.equal(x.command, `cast send ${toChecksumAddress(POOL)} "${signature(fn)}"${arg} --gas-limit ${gas} --rpc-url https://rpc.example.org --account <keystore> --chain 31337`);
+    }
+  }
+});
+
+test('co-scan: a launch is a pointer to popper-pools, never a command', async () => {
+  const r = await run(CO, [coNode()]);
+  assert.equal(r.code, 0, r.err);
+  const [line, ...more] = r.out.split('\n').filter((l) => /launch/i.test(l));
+  assert.equal(more.length, 0, r.out);
+  assert.match(line, /^NOTE .*were not checked.*node tools\/popper-pools\.mjs underwrite launch --pool 0x/);
+  assert.ok(!/cast send|launchBond/.test(r.out), r.out);
+  assert.match(r.out, /NOT checked: run node tools\/verify-extension\.mjs --kind co-underwriting/);
+  assert.match(r.out, /Single RPC source/);
+  assert.match(r.out, /nothing is due/);
+  assert.ok(!/launch/i.test((await run(CO, [coNode({ co: { premiumAssets: 0n } })])).out), 'not before the minimums are met');
+});
+
+test('co-scan: a claim that pays nothing is a note, and a stranger is not offered one', async () => {
+  const opts = { co: live({ state: 4n }), bond: { state: 3n }, pay: [0n, 60n] };
+  const r = await run([...CO.slice(0, -1), HUNTER], [coNode(opts)]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /^NOTE +claimSponsor of .* pays nothing$/m);
+  assert.ok(!/cast send/.test(r.out), r.out);
+});
+
+test('co-scan: a sponsor that also underwrote is told about both claims without --accounts, once', async () => {
+  // PLEDGER holds the stake of this node; here it is the sponsor too.
+  const opts = { co: live({ SPONSOR: PLEDGER, state: 3n, underwriterSharePool: 5000n, sponsorSharePayout: 1000n, previewSponsorClaim: [1000n, 0n] }), bond: { state: 4n, closedAt: NOW, shares: 0n }, pay: [3000n, 60n] };
+  for (const argv of [CO.slice(0, -2), CO]) {
+    const r = await json(argv, [coNode(opts)]);
+    assert.equal(r.code, 0, r.err);
+    assert.deepEqual(kinds(r.body), [`due claimSponsor ${PLEDGER}`, `due claimUnderwriter ${PLEDGER}`]);
+  }
+});
+
+test('co-scan: failed reads, contradictions and wrong contracts are NOT CHECKED with exit 1, never "nothing is due"', async () => {
+  const cases = [
+    [{ failCo: ['canCancel'] }, /Could not read canCancel/], [{ co: { canCancel: true } }, /inconsistent answers/], [{ co: { state: 9n } }, /state that CoUnderwritingPool does not have/],
+    [{ noCode: [POOL] }, /No contract code/], [{ co: { REGISTRY: a('99') } }, /another registry/], [{ co: live(), failCo: ['previewSponsorClaim'] }, /previewSponsorClaim/],
+    [{ co: live({ state: 4n }), bond: { state: 3n }, pay: [0n, 61n] }, /inconsistent answers/],
+  ];
+  for (const [opts, why] of cases) {
+    const r = await run(CO, [coNode(opts)]);
+    assert.equal(r.code, 1, String(why));
+    assert.match(r.out, why);
+    assert.match(r.out, /^NOT CHECKED/m);
+    assert.ok(!/nothing is due|cast send/.test(r.out), r.out);
+  }
+});
+
+test('co-scan: two endpoints that disagree are an error with nothing printed', async () => {
+  const two = [...CO, '--rpc2', RPC2];
+  const ok = await json(two, [coNode(), coNode({ url: RPC2 })]);
+  assert.equal(ok.code, 0, ok.err);
+  assert.deepEqual([ok.body.sources, ok.body.pools[0].warnings], [2, []]);
+  const lie = await json(two, [coNode(), coNode({ url: RPC2, co: { totalUnderwritten: 4999n } })]);
+  assert.equal(lie.code, 1);
+  assert.deepEqual(Object.keys(lie.body), ['ok', 'error']);
+  assert.match(lie.body.error, /different data/);
+});
+
+test('co-scan: read-only methods, no log request, and options of the other commands are refused', async () => {
+  const log = [];
+  await run(CO, [coNode({ log })]);
+  const methods = new Set(log.flatMap((b) => [].concat(JSON.parse(b))).map((q) => q.method));
+  assert.deepEqual([...methods].sort(), ['eth_call', 'eth_chainId', 'eth_getBlockByNumber', 'eth_getCode']);
+  const secret = '0x' + '5e'.repeat(32);
+  for (const extra of [['--unsigned'], ['--from-block', '1'], ['--max-range', '5'], ['--committer', HUNTER], ['--private-key', secret], ['--accounts', PLEDGER], [secret]]) {
+    const r = await run([...CO, ...extra], [coNode()]);
+    assert.equal(r.code, 2, extra.join(' '));
+    assert.ok(!(r.out + r.err).includes(secret.slice(2)));
   }
 });
