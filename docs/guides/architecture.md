@@ -143,12 +143,13 @@ text badge for one bond. [pages.yml](../../.github/workflows/pages.yml) publishe
 
 The pages you can reach today, from [app.js](../../client/js/app.js): the bond list, a bond's detail, the claimant command
 builder, the hunt page, the certificate check ([views-cert.js](../../client/js/views-cert.js)) and transaction status.
-Some more views exist as modules but no page links to them:
+Six more pages are registered in [routes.js](../../client/js/routes.js) and linked from the section menu:
 [views-account.js](../../client/js/views-account.js), [views-deadlines.js](../../client/js/views-deadlines.js),
-[views-discover.js](../../client/js/views-discover.js), [views-prepare.js](../../client/js/views-prepare.js) and
-[views-create.js](../../client/js/views-create.js).
-[routes.js](../../client/js/routes.js) is the registry meant for extra pages: it registers those of them that have been wired
-in, and `app.js` does not import it yet, so none of them has a link.
+[views-discover.js](../../client/js/views-discover.js), [views-prepare.js](../../client/js/views-prepare.js),
+[views-create.js](../../client/js/views-create.js) and [views-extensions.js](../../client/js/views-extensions.js).
+`routes.js` is the registry for such pages: a new one is a single `registerRoute()` call there, and `app.js` asks the
+registry for the page, its menu link and its stop function. An address that matches no page shows "No such page". These
+six were added after the audit scope was drawn up: whether an audit wave covers them is an open owner decision.
 
 **The two-source read rule** ([sources.js](../../client/js/sources.js)). With two endpoints the client pins both to one block
 and compares what it decoded. Different answers are shown as an error and no data. A read that failed on either side is "could

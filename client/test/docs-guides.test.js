@@ -215,16 +215,21 @@ test('statements about reveals, routes, schemas and deployment match the code th
   for (const doc of DOCS) assert.match(doc.text, /`--offline`/, `${doc.path}: --offline and --force skip the timing check`);
 
   const routes = read('client/js/routes.js');
-  const unlinked = /Some more views exist[\s\S]*?\n\n/.exec(ARCHITECTURE)[0];
-  // every view routes.js registers is one the guide names as built but not linked; the count is left to routes.js
+  const linked = /(\w+) more pages are registered in[\s\S]*?\n\n/.exec(ARCHITECTURE);
+  assert.ok(linked, 'the paragraph about the registered pages is gone');
+  // the guide names exactly the views routes.js registers, and its count is theirs
   const registered = [...routes.matchAll(/from '\.\/(views-[a-z]+\.js)'/g)].map((m) => m[1]);
-  assert.ok(registered.length >= 4, registered.join(' '));
-  const named = [...unlinked.matchAll(/\[(views-[a-z]+\.js)\]/g)].map((m) => m[1]);
-  for (const view of registered) assert.ok(named.includes(view), `${view} is registered but not named in the guide`);
+  const named = [...linked[0].matchAll(/\[(views-[a-z]+\.js)\]/g)].map((m) => m[1]);
+  assert.deepEqual([...named].sort(), [...registered].sort());
+  assert.equal(['Zero', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine'].indexOf(linked[1]), registered.length, 'the count in the guide');
   for (const view of named) assert.ok(existsSync(resolve(ROOT, 'client/js', view)), view);
-  assert.match(unlinked, /does not import it yet/);
-  assert.ok(!read('client/js/app.js').includes("'./routes.js'"), 'app.js uses the route registry now: update the guide');
-  assert.ok(read('client/js/app.js').includes("'./views-cert.js'"), 'the guide names views-cert.js as a reachable page');
+  // "linked from the section menu" holds only while app.js uses the registry for the route, the link and the stop
+  const app = read('client/js/app.js');
+  for (const name of ['resolveRoute', 'renderRouted', 'addExtraNav', 'stopExtraRoutes']) {
+    assert.ok(new RegExp(`import \\{[^}]*\\b${name}\\b[^}]*\\} from './routes\\.js';`).test(app), `app.js no longer imports ${name}`);
+    assert.ok(app.split(`${name}(`).length >= 2, `app.js no longer calls ${name}`);
+  }
+  assert.ok(app.includes("'./views-cert.js'"), 'the guide names views-cert.js as a reachable page');
 
   // not every format has a schema (the pool keeper's report is one without), so "each file" would be false
   const schemas = read('docs/schemas/README.md');

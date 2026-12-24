@@ -159,7 +159,9 @@ Decisions already taken are numbered 1 to 19 in
 - [ ] Where the canonical registry address is published once one exists (client/tiers.json "registries" is empty).
 - [ ] Every tool, module and page added by this work stream is "in no audit wave": which of them, if any, join a wave. Wave 2
       tools gained features since the wave was drawn up (for example popper-keeper --unsigned): re-confirm the scope.
-- [ ] Publishing the unlinked pages (#/account, #/deadlines, #/discover, #/prepare, #/create) and any extension page on Pages.
+- [ ] Publishing the six newer pages (#/account, #/deadlines, #/discover, #/prepare, #/create, #/extensions) on Pages. They
+      are linked from the section menu in this tree, so a merge to main publishes them. To hold them back, revert the one
+      commit that makes `client/js/app.js` use `client/js/routes.js`; the modules and their tests stay.
 
 ### Claimant and hunter
 
@@ -215,9 +217,13 @@ Decisions already taken are numbered 1 to 19 in
 
 Each was checked against the files named.
 
-- **Pages nobody can reach.** [routes.js](../../client/js/routes.js) registers `#/account`, `#/deadlines`, `#/discover`,
-  `#/prepare` and `#/create`, but [app.js](../../client/js/app.js) does not import it, so none of them has a link or a
-  route. `client/js/views-extensions.js` (`#/extensions`) is not registered.
+- **Six pages are new and untested in a real browser.** [routes.js](../../client/js/routes.js) registers `#/account`,
+  `#/deadlines`, `#/discover`, `#/prepare`, `#/create` and `#/extensions`, and [app.js](../../client/js/app.js) links them.
+  Their tests run against a small stand-in for the page, not Chrome: `client/e2e/e2e.mjs` does not open them yet.
+- **The extensions page reads and prints commands, nothing more.** `#/extensions` shows a `HuntPool`, a
+  `HuntCommitEscrow`, a `CoUnderwritingPool` or a `PopperTrustGate` verdict, and the `cast` commands for the calls that
+  are open. It does not check the code at the address (run `tools/verify-extension.mjs`), and it exports no unsigned
+  transaction file: that is `tools/popper-ext-tx.mjs`.
 - **`popper-cli.mjs` and `popper-pools.mjs` print `cast` commands only.** For unsigned registry transactions use
   `tools/popper-tx.mjs export`, and for `HuntPool`, its escrow and `CoUnderwritingPool` use `tools/popper-ext-tx.mjs`.
   `PopperTrustGate` needs none, it has only read functions.

@@ -22,6 +22,7 @@ import { renderDeadlines, stopDeadlinesViews } from './views-deadlines.js';
 import { route as discoverRoute } from './views-discover.js';
 import { route as prepareRoute } from './views-prepare.js';
 import { route as createRoute } from './views-create.js';
+import { route as extensionsRoute } from './views-extensions.js';
 
 /** First path segments app.js owns itself. */
 export const RESERVED = Object.freeze(['', 'bond', 'hunt', 'claimant', 'tx', 'certificate']);
@@ -147,3 +148,4 @@ registerRoute({ path: '/deadlines', name: 'deadlines', title: 'Deadlines', stop:
 registerRoute(discoverRoute);
 registerRoute(prepareRoute);
 registerRoute(createRoute);
+registerRoute(extensionsRoute);
