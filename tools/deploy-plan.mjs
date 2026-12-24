@@ -122,6 +122,10 @@ export function buildPlan(config) {
   if (config.allowContractSink) env.ALLOW_CONTRACT_SINK = '1';
   if (salt !== null) env.DEPLOY_SALT = salt.toLowerCase();
 
+  // A value left in the operator's shell must not override the config. Any DEPLOY_SALT, even an empty one, selects CREATE2.
+  const unsetEnv = salt === null ? ['DEPLOY_SALT'] : [];
+  const neutralEnv = config.allowContractSink ? {} : { ALLOW_CONTRACT_SINK: '0' };
+
   const rpc = `"$${config.rpcEnvVar}"`;
   const base = `forge script script/Deploy.s.sol:Deploy --rpc-url ${rpc} --account "$DEPLOYER_ACCOUNT" -vvv`;
   const dryRun = base;
@@ -151,6 +155,8 @@ export function buildPlan(config) {
     chainId: chainId.toString(),
     deployMode: salt !== null ? 'CREATE2' : 'CREATE',
     env,
+    unsetEnv,
+    neutralEnv,
     requiredManual: ['DEPLOYER_ACCOUNT (keystore name, or use --ledger)', `${config.rpcEnvVar} (RPC URL, not committed)`],
     dryRun: { command: dryRun, note: 'simulation only: no --broadcast' },
     broadcast,
@@ -165,7 +171,8 @@ export function formatPlan(plan) {
   out.push(`Deployment plan: ${plan.name} (chainId ${plan.chainId}, ${plan.deployMode})`);
   out.push('');
   out.push('Required environment (export before running; values below are validated):');
-  for (const [k, v] of Object.entries(plan.env)) out.push(`  export ${k}=${v}`);
+  for (const [k, v] of Object.entries({ ...plan.env, ...plan.neutralEnv })) out.push(`  export ${k}=${v}`);
+  for (const k of plan.unsetEnv) out.push(`  unset ${k}`);
   for (const m of plan.requiredManual) out.push(`  # set manually: ${m}`);
   out.push('');
   out.push('Dry run (simulation, no broadcast):');

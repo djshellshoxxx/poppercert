@@ -103,6 +103,25 @@ test('allowContractSink true prints ALLOW_CONTRACT_SINK=1', () => {
   assert.equal(res.plan.env.ALLOW_CONTRACT_SINK, '1');
 });
 
+test('absent DEPLOY_SALT / ALLOW_CONTRACT_SINK are cleared, so stale shell values cannot override the config', () => {
+  const clean = buildPlan(base()).plan;
+  assert.deepEqual(clean.unsetEnv, ['DEPLOY_SALT']);
+  assert.deepEqual(clean.neutralEnv, { ALLOW_CONTRACT_SINK: '0' });
+  const full = buildPlan(base({ deploySalt: SALT, allowContractSink: true })).plan;
+  assert.deepEqual(full.unsetEnv, []);
+  assert.deepEqual(full.neutralEnv, {});
+
+  // Run the printed environment lines in a shell that still carries an earlier run's values.
+  for (const [plan, expected] of [[clean, 'salt=unset sink=0'], [full, `salt=${SALT} sink=1`]]) {
+    const lines = formatPlan(plan).split('\n').filter((l) => /^ {2}(export|unset) /.test(l));
+    const r = spawnSync('bash', ['-c', [...lines, 'echo "salt=${DEPLOY_SALT-unset} sink=${ALLOW_CONTRACT_SINK-unset}"'].join('\n')], {
+      env: { PATH: process.env.PATH, DEPLOY_SALT: '0x' + '11'.repeat(32), ALLOW_CONTRACT_SINK: '1' },
+      encoding: 'utf8',
+    });
+    assert.equal(r.stdout.trim(), expected, r.stderr);
+  }
+});
+
 test('mainnet and other chains get no broadcast command and a BLOCKED line', () => {
   for (const chainId of [8453, 1]) {
     const cfg = chainId === 8453

@@ -476,6 +476,104 @@ test('polling mode prints each action once and prints again only for new work', 
   assert.equal(recs.filter((r) => r.type === 'scan').length, 2); // first pass + the pass that found something new
 });
 
+/* ------------------------------------------------------------------ polling error tolerance */
+
+/** Clients whose transport misbehaves on chosen scan passes; `faults(pass, method)` returns 'network', an HTTP status or nothing. */
+function faulty(st, faults) {
+  let pass = 0;
+  return (url) => {
+    const c = client(url, st);
+    const inner = c.fetch;
+    c.fetch = async (u, init) => {
+      const parsed = JSON.parse(init.body);
+      const method = (Array.isArray(parsed) ? parsed[0] : parsed).method;
+      if (method === 'eth_chainId') pass++;
+      const f = faults(pass, method);
+      if (f === 'network') throw new TypeError('fetch failed');
+      if (f) return new Response('', { status: f });
+      return inner(u, init);
+    };
+    return c;
+  };
+}
+
+const pollCfg = () => {
+  const cfg = cfgOf({ once: false });
+  cfg.pollMs = 1;
+  return cfg;
+};
+
+for (const fault of ['network', 429, 503]) {
+  test(`polling mode reports a transient ${fault} fault, keeps polling and does not repeat actions`, async () => {
+    const recs = [];
+    const report = await runKeeper(pollCfg(), {
+      mkClient: faulty(world(), (pass, method) => (pass === 2 && method === 'eth_call' ? fault : null)),
+      onRecord: (r) => recs.push(r),
+      maxPolls: 3,
+    });
+    const errors = recs.filter((r) => r.type === 'error');
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].code, 'RPC_ERROR');
+    assert.equal(errors[0].transient, true);
+    assert.ok(errors[0].retryInMs >= 1);
+    assert.equal(recs.filter((r) => r.type === 'scan').length, 1);
+    assert.ok(report.actions.length > 0);
+  });
+}
+
+test('polling backoff doubles up to five minutes and resets after a good pass', async () => {
+  const cfg = cfgOf({ once: false });
+  cfg.pollMs = 100_000;
+  const delays = [];
+  const recs = [];
+  await runKeeper(cfg, {
+    mkClient: faulty(world(), (pass) => (pass >= 2 && pass !== 6 ? 'network' : null)),
+    onRecord: (r) => recs.push(r),
+    sleep: async (ms) => { delays.push(ms); },
+    maxPolls: 7,
+  });
+  assert.deepEqual(delays, [100_000, 100_000, 200_000, 300_000, 300_000, 100_000]);
+  assert.deepEqual(recs.filter((r) => r.type === 'error').map((r) => r.retryInMs), [100_000, 200_000, 300_000, 300_000, 100_000]);
+});
+
+test('a first scan, --once, an HTTP 401 and a disagreement are not retried', async () => {
+  const run = (cfg, faults) => runKeeper(cfg, { mkClient: faulty(world(), faults), maxPolls: 5 });
+  await assert.rejects(run(pollCfg(), () => 'network'), { kind: 'network' });
+  await assert.rejects(run(cfgOf(), () => 'network'), { kind: 'network' });
+  await assert.rejects(run(pollCfg(), (pass) => (pass === 2 ? 401 : null)), { kind: 'http' });
+  const st = world();
+  const other = world();
+  const cfg = cfgOf({ once: false, rpc2: 'https://rpc-b.example.com' });
+  cfg.pollMs = 1;
+  let polls = 0;
+  await assert.rejects(runKeeper(cfg, {
+    mkClient: (url) => client(url, url.includes('rpc-b') ? other : st),
+    sleep: async () => {
+      polls++;
+      other.feeSink = OTHER;
+    },
+    maxPolls: 5,
+  }), { name: 'DisagreementError' });
+  assert.equal(polls, 1);
+});
+
+test('a shutdown signal during the backoff wait ends the run with exit 0', async () => {
+  const ctl = new AbortController();
+  const out = [];
+  const code = await main(['--rpc', 'https://rpc-a.example.com', '--registry', REG, '--poll-ms', '250', '--json'], {
+    writeOut: (l) => {
+      out.push(JSON.parse(l));
+      if (out.at(-1).type === 'error') setTimeout(() => ctl.abort(), 5);
+    },
+    writeErr: () => {},
+    mkClient: faulty(world(), (pass) => (pass >= 2 ? 'network' : null)),
+    signal: ctl.signal,
+    maxPolls: 50,
+  });
+  assert.equal(code, 0);
+  assert.equal(out.filter((r) => r.type === 'error').length, 1);
+});
+
 /* ------------------------------------------------------------------ output helpers */
 
 test('serializeNdjson stringifies BigInts; formatHumanRecord never lets control characters through', () => {

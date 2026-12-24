@@ -10,6 +10,7 @@
 // eth_getBlockByNumber, eth_getCode, eth_call, eth_getLogs only. Your RPC URL is never echoed into a command.
 //
 // Exit codes: 0 = scan completed (actions, if any, printed), 1 = runtime / RPC / disagreement error, 2 = usage error.
+// Polling mode: after a first good scan, a transient RPC fault is reported and retried with backoff instead of exiting.
 // Licence: MIT.
 
 import { resolve } from 'node:path';
@@ -53,6 +54,8 @@ export const DEFAULTS = Object.freeze({
   minSkimFeeAssets: DEFAULT_MIN_SKIM_FEE_ASSETS,
 });
 
+/** Longest wait between polls while the RPC keeps failing (a longer --poll-ms wins). */
+export const MAX_BACKOFF_MS = 300_000;
 const MAX_UINT64 = (1n << 64n) - 1n;
 const MAX_UINT256 = (1n << 256n) - 1n;
 
@@ -519,7 +522,7 @@ export function formatHumanRecord(rec) {
     case 'summary':
       return `summary: ${rec.due} due, ${rec.optional} optional, ${rec.upcoming} upcoming, ${rec.blocked} blocked`;
     case 'error':
-      return `error: ${s(rec.message, 300)}`;
+      return `error: ${s(rec.message, 300)}${rec.transient ? ` (retrying in ${rec.retryInMs} ms)` : ''}`;
     case 'shutdown':
       return `shutdown (${s(rec.reason, 40)})`;
     default:
@@ -544,31 +547,53 @@ function sleepAbortable(ms, signal) {
   });
 }
 
+/** RPC faults a later poll can outlive. An oversized reply, a revert or an HTTP 4xx other than a throttle would only repeat. */
+function isTransient(e) {
+  if (!(e instanceof RpcError)) return false;
+  if (e.kind === 'http') return /HTTP (?:408|425|429|5[0-9]{2})$/.test(e.message);
+  return e.kind === 'network' || e.kind === 'timeout' || e.kind === 'rpc' || e.kind === 'shape';
+}
+
 /**
  * Run one pass (`cfg.once`) or poll until aborted. In polling mode an action is printed once, and again only if it disappears
- * and later reappears; scan / summary lines are printed when something new was found.
+ * and later reappears; scan / summary lines are printed when something new was found. Once a scan has succeeded, a transient
+ * RPC fault yields an `error` record and a retry after pollMs, doubling up to MAX_BACKOFF_MS. Everything else is thrown.
  * @param {object} rawCfg validated or raw config (validateConfig is applied)
- * @param {{mkClient?: Function, onRecord?: Function, signal?: AbortSignal, maxPolls?: number}} [hooks]
+ * @param {{mkClient?: Function, onRecord?: Function, signal?: AbortSignal, maxPolls?: number, sleep?: Function}} [hooks]
+ * @returns the last successful report
  */
 export async function runKeeper(rawCfg, hooks = {}) {
   const cfg = rawCfg && Array.isArray(rawCfg.rpcs) ? rawCfg : validateConfig(rawCfg);
-  const { mkClient = (u) => new RpcClient(u), onRecord = () => {}, signal = null, maxPolls = Infinity } = hooks;
+  const { mkClient = (u) => new RpcClient(u), onRecord = () => {}, signal = null, maxPolls = Infinity, sleep = sleepAbortable } = hooks;
   const clients = cfg.rpcs.map((u) => mkClient(u));
   let emitted = new Set();
   let polls = 0;
+  let last = null;
+  let failures = 0;
   for (;;) {
-    const report = await scanKeeper(clients, cfg);
-    const visible = report.actions.filter((a) => cfg.includeOptional || a.kind === 'due');
-    const current = new Set(visible.map(actionKey));
-    const fresh = new Set([...current].filter((k) => !emitted.has(k)));
-    emitted = current;
     polls++;
-    if (cfg.once || polls === 1 || fresh.size > 0) {
-      for (const rec of reportRecords(report, { includeOptional: cfg.includeOptional, only: cfg.once ? null : fresh })) onRecord(rec);
+    let waitMs = cfg.pollMs;
+    try {
+      const report = await scanKeeper(clients, cfg);
+      const visible = report.actions.filter((a) => cfg.includeOptional || a.kind === 'due');
+      const current = new Set(visible.map(actionKey));
+      const fresh = new Set([...current].filter((k) => !emitted.has(k)));
+      emitted = current;
+      if (cfg.once || polls === 1 || fresh.size > 0) {
+        for (const rec of reportRecords(report, { includeOptional: cfg.includeOptional, only: cfg.once ? null : fresh })) onRecord(rec);
+      }
+      last = report;
+      failures = 0;
+    } catch (e) {
+      // no good scan yet (or --once) points at the setup, so it stays fatal
+      if (cfg.once || last === null || !isTransient(e)) throw e;
+      if (signal && signal.aborted) return last;
+      waitMs = Math.min(cfg.pollMs * 2 ** failures++, Math.max(cfg.pollMs, MAX_BACKOFF_MS));
+      onRecord({ type: 'error', code: 'RPC_ERROR', transient: true, retryInMs: waitMs, message: sanitizeUntrustedString(describeFailure(e), 240).value });
     }
-    if (cfg.once || polls >= maxPolls || (signal && signal.aborted)) return report;
-    await sleepAbortable(cfg.pollMs, signal);
-    if (signal && signal.aborted) return report;
+    if (cfg.once || polls >= maxPolls || (signal && signal.aborted)) return last;
+    await sleep(waitMs, signal);
+    if (signal && signal.aborted) return last;
   }
 }
 
@@ -597,7 +622,8 @@ export const USAGE = [
   '                               MAX_SKIM_ELAPSED warning window always overrides it',
   '  --min-skim-fee <assets>      policy: smallest fee (raw asset units) worth a skim transaction (default 1)',
   '  --once                       one scan then exit (default: poll every --poll-ms)',
-  '  --poll-ms <ms>               poll interval (default 12000, min 250)',
+  '  --poll-ms <ms>               poll interval (default 12000, min 250). After one good scan, network errors, timeouts, RPC error',
+  '                               replies, malformed replies and HTTP 408/425/429/5xx are reported and retried (backoff to 5 min)',
   '  --json                       NDJSON, one record per line',
   '  --help, -h                   this text',
   '',
@@ -623,7 +649,10 @@ export async function main(argv, io = {}) {
     return 2;
   }
 
-  const emit = (rec) => writeOut(cfg.json ? serializeNdjson(rec) : formatHumanRecord(rec));
+  const emit = (rec) => {
+    if (cfg.json) writeOut(serializeNdjson(rec));
+    else (rec.type === 'error' ? writeErr : writeOut)(formatHumanRecord(rec));
+  };
   const ctl = new AbortController();
   let shutdownSignal = null;
   const onSig = (sig) => {
