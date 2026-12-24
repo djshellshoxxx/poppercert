@@ -9,7 +9,9 @@ import { spawn, execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
-import { dirname, resolve } from 'node:path';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const execFileAsync = promisify(execFile);
@@ -31,8 +33,10 @@ import {
   checkProxyStorage,
   verifyDeployment,
   formatReport,
+  main,
+  UsageError,
 } from './verify-deployment.mjs';
-import { PHASE1_VERIFIERS } from '../client/tools/phase1.mjs';
+import { PHASE1_VERIFIERS, artifactPath } from '../client/tools/phase1.mjs';
 import { RpcClient } from '../client/js/rpc.js';
 import { selector } from '../client/js/abi.js';
 import { hexToBytes, bytesToHex, bigintToBytes } from '../client/js/bytes.js';
@@ -517,6 +521,42 @@ test('parseArgs & parseVerifiersArg: validates flags, verifiers, and rejects mal
   assert.throws(() => parseVerifiersArg(`CanaryPreimageFalsifier=${addr1},CanaryPreimageFalsifier=${addr2}`), /duplicate verifier/);
 });
 
+test('CLI errors: usage exits 2, a runtime error exits 1, both print one JSON object under --json', async (t) => {
+  const out = [];
+  const err = [];
+  t.mock.method(console, 'log', (l) => out.push(l));
+  t.mock.method(console, 'error', (l) => err.push(l));
+  const run = async (argv, deps) => {
+    out.length = 0;
+    err.length = 0;
+    return main(argv, deps);
+  };
+  const base = ['--rpc', 'http://127.0.0.1:1', '--registry', '0x' + '11'.repeat(20)];
+  const crash = { verify: async () => { throw new Error('boom'); } };
+
+  assert.equal(await run([...base, '--json'], crash), 1);
+  assert.deepEqual(JSON.parse(out.join('\n')), { ok: false, strictOk: false, exitCode: 1, error: 'boom' });
+  assert.equal(await run(base, crash), 1);
+  assert.deepEqual(out, [], 'nothing on stdout without --json');
+  assert.match(err.join(), /error: boom/);
+
+  for (const extra of [['--nope'], ['--chain', 'abc'], ['--deploy-tx', '0x12'], ['--fee-sink-kind', 'wallet'], ['--fee-sink', '0x12'], ['--deploy-tx']]) {
+    assert.equal(await run([...base, '--json', ...extra]), 2, extra.join(' '));
+    assert.equal(JSON.parse(out.join('\n')).exitCode, 2);
+  }
+  assert.equal(await run(['--json']), 2);
+  assert.equal(await run([...base, '--verifiers', 'hunter2secret'], crash), 2);
+  assert.doesNotMatch(err.join(), /hunter2secret/);
+  const key = 'ac'.repeat(32);
+  for (const argv of [['0x' + key], [key], ['--private-key', '0x' + key], ['--verifiers', `0x${key}=0x12`], ['--verifiers', `${key}=0x12`]]) {
+    assert.equal(await run([...base, '--json', ...argv], crash), 2);
+    assert.ok(!(out.join() + err.join()).includes(key), `a pasted key is never printed (${argv.length} argument(s))`);
+  }
+  await assert.rejects(verifyDeployment({ rpc: 'ftp://x', registry: base[3] }), UsageError);
+  assert.equal(await run([...base, '--allow-unpinned-artifacts'], crash), 1);
+  assert.match(err.join(), /WARNING: --allow-unpinned-artifacts/);
+});
+
 /* ------------------------------------------------------------------ 5. Live Anvil integration tests */
 
 test('live Anvil: SeedLocal deployment passes with 2 proxies + all 4 Phase-1 verifiers, and every adversarial proxy mutation fails cleanly', async () => {
@@ -524,6 +564,7 @@ test('live Anvil: SeedLocal deployment passes with 2 proxies + all 4 Phase-1 ver
   const anvilUrl = `http://127.0.0.1:${anvilPort}`;
   const anvil = spawn('anvil', ['--port', String(anvilPort), '--silent'], { stdio: 'ignore', env: ENV });
   const proxies = [];
+  const artifactRoot = mkdtempSync(join(tmpdir(), 'popper-artifact-root-'));
 
   try {
     await waitFor(() => rawRpc(anvilUrl, 'eth_chainId'), 'anvil');
@@ -569,7 +610,12 @@ test('live Anvil: SeedLocal deployment passes with 2 proxies + all 4 Phase-1 ver
     assert.deepEqual(good.warnings, []);
     assert.equal(good.summary.chainId, 31337n);
     assert.equal(good.summary.bondCount, 11n);
-    assert.equal(good.checks.length, 6);
+    assert.deepEqual(good.checks.map((c) => c.id), [
+      'rpc_agreement', 'artifact_pin', 'registry_bytecode', 'verifier_bytecodes', 'proxy_and_delegation', 'forbidden_opcodes', 'constants_and_immutables', 'fee_sink_code',
+    ]);
+    const manifestSha256 = createHash('sha256').update(readFileSync(resolve(REPO_ROOT, 'deploy', 'build-manifest.json'))).digest('hex');
+    assert.deepEqual(good.summary.artifacts, { pinned: true, manifest: 'deploy/build-manifest.json', manifestSha256 });
+    assert.equal(good.summary.feeSink.kind, 'eoa');
 
     // (b) CLI subprocess check (--json --strict) exits 0 and outputs valid JSON
     const { stdout: cliStdout } = await execFileAsync(
@@ -927,7 +973,62 @@ test('live Anvil: SeedLocal deployment passes with 2 proxies + all 4 Phase-1 ver
     assert.equal(cCombined.ok, false);
     assert.match(cCombined.detail, /EIP-7702/);
     assert.match(cCombined.detail, /EIP1967_IMPLEMENTATION.*non-zero/);
+
+    // (n) The reference itself is tampered with: out/ holds another build and exactly that build is on chain. Every bytecode
+    // check passes, so only the manifest pin can catch it.
+    const errSel = selector(loadArtifact('PopperRegistry', REPO_ROOT).abi.find((x) => x.type === 'error' && x.name === 'NotClaimant')).slice(2);
+    const otherBuild = (hex) => {
+      const at = hex.indexOf(errSel);
+      assert.ok(at > 0 && at % 2 === 0, 'the error selector is in the runtime code');
+      return flipByte(hex, at / 2 - 1);
+    };
+    for (const n of ['PopperRegistry', ...PHASE1_VERIFIERS.map((v) => v.name)]) {
+      mkdirSync(dirname(artifactPath(n, artifactRoot)), { recursive: true });
+      cpSync(artifactPath(n, REPO_ROOT), artifactPath(n, artifactRoot));
+    }
+    const strictRun = (over = {}) => verifyDeployment({
+      rpc: honestA.url, rpc2: honestB.url, registry: seed.registry, ...fullExpected, artifactRoot, strict: true, ...over,
+    });
+    assert.equal((await strictRun()).strictOk, true, 'an untouched copy of the artifacts is still the pinned build');
+    const hatchOnGood = await strictRun({ allowUnpinnedArtifacts: true });
+    assert.equal(hatchOnGood.ok, true);
+    assert.equal(hatchOnGood.strictOk, false, 'the escape hatch never yields strictOk, not even for pinned artifacts');
+    assert.equal(hatchOnGood.exitCode, 1);
+
+    const art = JSON.parse(readFileSync(artifactPath('PopperRegistry', artifactRoot), 'utf8'));
+    art.deployedBytecode.object = otherBuild(art.deployedBytecode.object);
+    writeFileSync(artifactPath('PopperRegistry', artifactRoot), JSON.stringify(art));
+    await rawRpc(anvilUrl, 'anvil_setCode', [seed.registry, otherBuild(await rawRpc(anvilUrl, 'eth_getCode', [seed.registry, 'latest']))]);
+    await rawRpc(anvilUrl, 'evm_mine');
+
+    const unpinned = await strictRun();
+    assert.equal(unpinned.checks.find((c) => c.id === 'registry_bytecode').ok, true, 'the tampered pair agrees with itself');
+    assert.deepEqual(unpinned.checks.filter((c) => !c.ok).map((c) => c.id), ['artifact_pin']);
+    assert.match(unpinned.checks.find((c) => c.id === 'artifact_pin').detail, /artifact not pinned: PopperRegistry: runtimeSha256/);
+    assert.equal(unpinned.strictOk, false);
+    assert.equal(unpinned.exitCode, 1);
+    assert.equal(unpinned.summary.artifacts.pinned, false);
+    assert.match(formatReport(unpinned), /Artifacts: NOT PINNED/);
+
+    const diagnostic = await strictRun({ strict: false });
+    assert.equal(diagnostic.ok, true);
+    assert.equal(diagnostic.strictOk, false);
+    assert.match(diagnostic.warnings.join(), /not the pinned build/);
+
+    const hatch = await strictRun({ allowUnpinnedArtifacts: true });
+    assert.equal(hatch.ok, true, formatReport(hatch));
+    assert.equal(hatch.strictOk, false);
+    assert.equal(hatch.exitCode, 1);
+    const cli = await execFileAsync(process.execPath, [
+      resolve(here, 'verify-deployment.mjs'), '--rpc', honestA.url, '--rpc2', honestB.url, '--registry', seed.registry, '--chain', '31337',
+      '--fee-sink', seed.feeSink, '--min-deposit', '1000000000000000', '--max-deposit', '1000000000000000000',
+      '--verifiers', verifiers.map((v) => `${v.name}=${v.address}`).join(','), '--artifact-root', artifactRoot, '--allow-unpinned-artifacts', '--json',
+    ], { encoding: 'utf8', env: ENV });
+    assert.match(cli.stderr, /WARNING: --allow-unpinned-artifacts/);
+    assert.equal(JSON.parse(cli.stdout).strictOk, false);
+    assert.equal(JSON.parse(cli.stdout).summary.artifacts.pinned, false);
   } finally {
+    rmSync(artifactRoot, { recursive: true, force: true });
     await Promise.all(proxies.map((p) => p.close().catch(() => {})));
     if (anvil.exitCode === null) {
       try {

@@ -6,6 +6,11 @@
 //   node tools/verify-deployment.mjs --rpc <url> --registry <0x..> [--rpc2 <url>] [--chain <id>]
 //                                    [--fee-sink <0x..>] [--min-deposit <wei>] [--max-deposit <wei>]
 //                                    [--verifiers name=0x...,...] [--artifact-root <dir>] [--json] [--strict]
+//                                    [--deploy-tx <hash>] [--fee-sink-kind eoa|contract] [--allow-unpinned-artifacts]
+//
+// The local artifacts are the reference for checks 2, 3 and 5, so they are first compared with deploy/build-manifest.json
+// (found next to this tool, not under --artifact-root). A mismatch fails under --strict and warns otherwise.
+// --allow-unpinned-artifacts turns the failure into a warning; a run that uses it is never strictOk.
 //
 // Checks performed (all reads pinned to one common block):
 //   1. Multi-RPC pin & agreement: chainId, MAX_BLOCK_SKEW, common block lo, block number/hash/timestamp agreement.
@@ -20,8 +25,12 @@
 //      asserts zero CREATE (0xf0), CALLCODE (0xf2), DELEGATECALL (0xf4), CREATE2 (0xf5), SELFDESTRUCT (0xff)
 //      in PopperRegistry + all 4 Phase-1 verifier artifacts AND live deployed bytecode.
 //   6. On-chain protocol constants & immutables verification across all RPC endpoints.
+//   7. Fee sink account kind (no code, contract, or EIP-7702 delegated), compared with --fee-sink-kind when given.
+//   8. With --deploy-tx: the creation transaction used the pinned creation code and the expected constructor arguments,
+//      through one of the two paths script/Deploy.s.sol has, and created this registry (tools/lib/deploy-tx-check.mjs).
 //
-// Exit codes: 0 = all checks passed (and no warnings under --strict), 1 = verification failed, 2 = CLI usage error.
+// Exit codes: 0 = all checks passed (and no warnings under --strict), 1 = verification failed or a runtime error,
+// 2 = CLI usage error. Under --json an error is printed as {ok:false, strictOk:false, exitCode, error}.
 // Licence: MIT.
 
 import { readFileSync } from 'node:fs';
@@ -36,6 +45,11 @@ import { parseChainId } from '../client/js/config.js';
 import { MAX_BLOCK_SKEW, hostKey } from '../client/js/sources.js';
 import { sanitizeText, sanitizeLine } from '../client/js/format.js';
 import { PHASE1_VERIFIERS, artifactPath, REPO_ROOT } from '../client/tools/phase1.mjs';
+import { MANIFEST_NAME, PINNED_CONTRACTS, artifactFingerprint, comparePins, loadManifest } from './build-manifest.mjs';
+import { FEE_SINK_KINDS, checkDeployTx, checkFeeSink, parseTxHash } from './lib/deploy-tx-check.mjs';
+
+/** Bad input, found before any network access. The CLI exits 2 for these and 1 for everything that fails later. */
+export class UsageError extends Error {}
 
 export const ZERO_WORD = '0x' + '0'.repeat(64);
 export const MAX_UINT96 = (1n << 96n) - 1n;
@@ -171,11 +185,12 @@ export function parseVerifiersArg(raw) {
     if (!trimmed) throw new Error('empty entry in --verifiers');
     const eq = trimmed.indexOf('=');
     if (eq <= 0 || eq === trimmed.length - 1 || trimmed.indexOf('=', eq + 1) >= 0) {
-      throw new Error(`invalid --verifiers entry "${trimmed}" (expected ContractName=0xAddress)`);
+      throw new Error(`invalid --verifiers entry ${out.length + 1} (expected ContractName=0xAddress)`);
     }
     const name = trimmed.slice(0, eq).trim();
     const addrRaw = trimmed.slice(eq + 1).trim();
-    if (!/^[A-Za-z0-9_]+$/.test(name)) throw new Error(`invalid verifier contract name "${name}"`);
+    // later messages quote the name, so anything that looks like a hex key or address is refused here, unquoted
+    if (!/^(?!0x|[0-9a-fA-F]{40})[A-Za-z0-9_]+$/.test(name)) throw new Error(`invalid verifier contract name in --verifiers entry ${out.length + 1}`);
     if (seenNames.has(name)) throw new Error(`duplicate verifier "${name}" in --verifiers`);
     const pa = parseAddress(addrRaw);
     if (!pa.ok) throw new Error(`verifier ${name}: ${pa.error}`);
@@ -200,9 +215,11 @@ export function parseArgs(argv) {
     'max-deposit',
     'verifiers',
     'artifact-root',
+    'deploy-tx',
+    'fee-sink-kind',
   ]);
-  const boolFlags = new Set(['json', 'strict', 'help']);
-  const out = { verifiers: [], json: false, strict: false, help: false };
+  const boolFlags = new Set(['json', 'strict', 'help', 'allow-unpinned-artifacts']);
+  const out = { verifiers: [], json: false, strict: false, help: false, 'allow-unpinned-artifacts': false };
   const seenNames = new Set();
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -210,7 +227,8 @@ export function parseArgs(argv) {
       out.help = true;
       continue;
     }
-    if (!a.startsWith('--')) throw new Error('unknown argument: ' + redactUnknownToken(a));
+    // a stray value can be a pasted key or a keyed URL: name its position, never its text
+    if (!a.startsWith('--')) throw new Error(`unknown argument at position ${i + 1} (not an option)`);
     const key = a.slice(2);
     if (boolFlags.has(key)) {
       out[key] = true;
@@ -242,8 +260,9 @@ export function loadArtifact(name, artifactRoot = REPO_ROOT) {
   let art;
   try {
     art = JSON.parse(readFileSync(path, 'utf8'));
-  } catch (e) {
-    throw new Error(`cannot read Foundry artifact for ${name} at ${path} (run "forge build" first): ${e.message}`);
+  } catch (_) {
+    // the message of a JSON error quotes the file, and the path can name the operator's home directory: print neither
+    throw new Error(`cannot read Foundry artifact for ${name} at out/${name}.sol/${name}.json (run "forge build" first)`);
   }
   const obj = art && art.deployedBytecode && art.deployedBytecode.object;
   if (typeof obj !== 'string' || !/^0x([0-9a-fA-F]{2})+$/.test(obj)) {
@@ -873,24 +892,8 @@ function serializeBigInt(value) {
   return JSON.stringify(value, (_, v) => (typeof v === 'bigint' ? v.toString() : v), 2);
 }
 
-/**
- * Run all 6 deployment & immutability verification checks against 1 or 2 RPC endpoints.
- *
- * @param {{
- *   rpc: string,
- *   rpc2?: string|null,
- *   registry: string,
- *   chain?: bigint|string|number|null,
- *   feeSink?: string|null,
- *   minDeposit?: bigint|string|null,
- *   maxDeposit?: bigint|string|null,
- *   verifiers?: Array<{name: string, address: string}>,
- *   artifactRoot?: string,
- *   strict?: boolean,
- *   mkClient?: (url: string) => RpcClient,
- * }} options
- */
-export async function verifyDeployment(options) {
+/** Validates and normalises every option. Throws on the first bad one; collects the "not supplied" warnings. */
+function validateOptions(options, warnings) {
   const {
     rpc,
     rpc2 = null,
@@ -900,15 +903,11 @@ export async function verifyDeployment(options) {
     minDeposit: expectedMinDepositRaw = null,
     maxDeposit: expectedMaxDepositRaw = null,
     verifiers = [],
-    artifactRoot = REPO_ROOT,
     strict = false,
-    mkClient = (u) => new RpcClient(u),
+    deployTx: deployTxRaw = null,
+    feeSinkKind = null,
   } = options || {};
 
-  const checks = [];
-  const warnings = [];
-
-  // Validate inputs cleanly before touching the network.
   const urls = [validateRpcUrl(rpc).toString()];
   if (rpc2 !== null && rpc2 !== undefined && String(rpc2).trim() !== '') {
     const u2 = validateRpcUrl(rpc2).toString();
@@ -941,6 +940,10 @@ export async function verifyDeployment(options) {
     expectedMaxDepositRaw !== null && expectedMaxDepositRaw !== undefined && String(expectedMaxDepositRaw).trim() !== ''
       ? parseUint(expectedMaxDepositRaw, '--max-deposit')
       : null;
+
+  const deployTx = deployTxRaw === null || deployTxRaw === undefined ? null : parseTxHash(deployTxRaw);
+  if (deployTx === null && deployTxRaw !== null && deployTxRaw !== undefined) throw new Error('--deploy-tx must be a 32-byte transaction hash');
+  if (feeSinkKind !== null && !FEE_SINK_KINDS.includes(feeSinkKind)) throw new Error(`--fee-sink-kind must be ${FEE_SINK_KINDS.join(' or ')}`);
 
   const normVerifiers = verifiers.map((v) => {
     if (typeof v.name !== 'string' || !/^[A-Za-z0-9_]+$/.test(v.name)) throw new Error('invalid verifier contract name');
@@ -977,6 +980,78 @@ export async function verifyDeployment(options) {
     warnings.push('--max-deposit not supplied; MAX_COMMIT_DEPOSIT was verified self-consistent between bytecode and RPC(s) only');
   }
 
+  return { urls, registry, registryChecksum, expectedChain, expectedFeeSink, expectedMinDeposit, expectedMaxDeposit, normVerifiers, deployTx, feeSinkKind };
+}
+
+/**
+ * Run the deployment & immutability verification checks against 1 or 2 RPC endpoints.
+ * Throws UsageError for bad options, before any network access.
+ *
+ * @param {{
+ *   rpc: string,
+ *   rpc2?: string|null,
+ *   registry: string,
+ *   chain?: bigint|string|number|null,
+ *   feeSink?: string|null,
+ *   minDeposit?: bigint|string|null,
+ *   maxDeposit?: bigint|string|null,
+ *   verifiers?: Array<{name: string, address: string}>,
+ *   artifactRoot?: string,
+ *   strict?: boolean,
+ *   deployTx?: string|null,
+ *   feeSinkKind?: 'eoa'|'contract'|null,
+ *   allowUnpinnedArtifacts?: boolean,
+ *   mkClient?: (url: string) => RpcClient,
+ * }} options
+ */
+export async function verifyDeployment(options) {
+  const {
+    artifactRoot = REPO_ROOT,
+    strict = false,
+    allowUnpinnedArtifacts = false,
+    mkClient = (u) => new RpcClient(u),
+  } = options || {};
+
+  const checks = [];
+  const warnings = [];
+  let valid;
+  try {
+    valid = validateOptions(options, warnings);
+  } catch (e) {
+    throw new UsageError(e.message);
+  }
+  const { urls, registry, registryChecksum, expectedChain, expectedFeeSink, expectedMinDeposit, expectedMaxDeposit, normVerifiers, deployTx, feeSinkKind } = valid;
+
+  // Each artifact is read once, so the bytes that are compared with the manifest are the bytes every later check uses.
+  const artifacts = {};
+  const artifactErrors = {};
+  for (const name of new Set([...PINNED_CONTRACTS, ...normVerifiers.map((v) => v.name)])) {
+    try {
+      artifacts[name] = loadArtifact(name, artifactRoot);
+    } catch (e) {
+      artifactErrors[name] = e.message;
+    }
+  }
+  const getArtifact = (name) => {
+    if (!artifacts[name]) throw new Error(artifactErrors[name]);
+    return artifacts[name];
+  };
+  let manifest = null;
+  let manifestSha256 = null;
+  let pinProblems;
+  try {
+    ({ manifest, sha256: manifestSha256 } = loadManifest());
+    pinProblems = comparePins(manifest, artifacts);
+  } catch (e) {
+    pinProblems = [e.message];
+  }
+  const pinned = pinProblems.length === 0;
+  if (allowUnpinnedArtifacts) {
+    warnings.push(`--allow-unpinned-artifacts: LOCAL ARTIFACTS ARE NOT REQUIRED TO BE THE PINNED BUILD, this report is not deployment evidence${pinned ? '' : ` (${pinProblems.join('; ')})`}`);
+  } else if (!pinned && !strict) {
+    warnings.push(`local artifacts are not the pinned build, so a match with them proves little: ${pinProblems.join('; ')}`);
+  }
+
   const clients = urls.map((u) => mkClient(u));
   const summary = {
     registry: registryChecksum,
@@ -989,6 +1064,9 @@ export async function verifyDeployment(options) {
     registryCodehash: null,
     immutables: null,
     bondCount: null,
+    artifacts: { pinned, manifest: MANIFEST_NAME, manifestSha256 },
+    feeSink: null,
+    deployment: null,
   };
 
   const finish = () => {
@@ -1075,6 +1153,14 @@ export async function verifyDeployment(options) {
   } catch (e) {
     addCheck(checks, 'rpc_agreement', 'Multi-RPC pin & agreement', false, `RPC probe/pin failed: ${describeFailure(e)}`);
     return finish();
+  }
+
+  // The reference itself: local artifacts against the committed manifest. An unpinned reference makes checks 2, 3 and 5 pass
+  // for whatever happened to be compiled, so --strict refuses it. Outside --strict it is the warning recorded above.
+  if (pinned) {
+    addCheck(checks, 'artifact_pin', 'Local artifacts match the build manifest', true, `${PINNED_CONTRACTS.length} artifact(s) match ${MANIFEST_NAME} (sha256 ${manifestSha256})`, { manifestSha256 });
+  } else if (strict && !allowUnpinnedArtifacts) {
+    addCheck(checks, 'artifact_pin', 'Local artifacts match the build manifest', false, `artifact not pinned: ${pinProblems.join('; ')}`, { manifestSha256 });
   }
 
   // =========================================================================
@@ -1167,7 +1253,7 @@ export async function verifyDeployment(options) {
   let registryArtifact = null;
   let registryArtifactError = null;
   try {
-    registryArtifact = loadArtifact('PopperRegistry', artifactRoot);
+    registryArtifact = getArtifact('PopperRegistry');
   } catch (e) {
     registryArtifactError = e.message;
   }
@@ -1215,7 +1301,7 @@ export async function verifyDeployment(options) {
     for (const v of normVerifiers) {
       let art;
       try {
-        art = loadArtifact(v.name, artifactRoot);
+        art = getArtifact(v.name);
       } catch (e) {
         verifierFailures.push(`${v.name} (${v.checksum}): ${e.message}`);
         continue;
@@ -1370,7 +1456,7 @@ export async function verifyDeployment(options) {
 
     for (const v of PHASE1_VERIFIERS) {
       try {
-        const art = loadArtifact(v.name, artifactRoot);
+        const art = getArtifact(v.name);
         scanOne(`artifact:${v.name}`, art.deployedBytecode.object);
       } catch (e) {
         opcodeFailures.push(`artifact:${v.name}: ${e.message}`);
@@ -1446,6 +1532,68 @@ export async function verifyDeployment(options) {
     );
   }
 
+  // =========================================================================
+  // Check 7: what kind of account the immutable fee sink is
+  // =========================================================================
+  {
+    const name = 'Fee sink account kind';
+    if (!onchainImmutables) {
+      addCheck(checks, 'fee_sink_code', name, false, 'not checked: FEE_SINK could not be read consistently');
+    } else {
+      const res = await checkFeeSink({ clients, address: onchainImmutables.FEE_SINK, tag, expectedKind: feeSinkKind });
+      if (res.sink) summary.feeSink = { address: summary.immutables.FEE_SINK, ...res.sink };
+      const seen = res.sink && {
+        eoa: `no code at block ${commonBlock}: an EOA, or an address where nothing is deployed yet`,
+        contract: `a contract (${res.sink.codeSize} bytes, codehash ${res.sink.codehash})`,
+        'eip7702-delegated': `an EIP-7702 delegated account (delegate ${res.sink.delegate ?? 'unreadable'})`,
+      }[res.sink.kind];
+      if (res.ok && res.sink.kind === 'eip7702-delegated') {
+        warnings.push(`FEE_SINK is ${seen}: its key holder can change what its code does at any time`);
+      }
+      addCheck(checks, 'fee_sink_code', name, res.ok, res.ok ? seen : res.reasons.join('; '));
+    }
+  }
+
+  // =========================================================================
+  // Check 8 (only with --deploy-tx): the transaction that created the registry
+  // =========================================================================
+  if (deployTx !== null) {
+    const name = 'Deployment transaction';
+    let creation = null;
+    if (allowUnpinnedArtifacts && registryArtifact) {
+      try {
+        const f = artifactFingerprint(registryArtifact, 'PopperRegistry');
+        creation = { keccak256: f.creationKeccak256, size: f.creationSize };
+      } catch (_) {
+        /* reported below */
+      }
+    } else if (manifest) {
+      creation = { keccak256: manifest.contracts[0].creationKeccak256, size: manifest.contracts[0].creationSize };
+    }
+    if (!creation || !onchainImmutables) {
+      addCheck(checks, 'deploy_tx', name, false, `not checked: ${creation ? 'the immutables could not be read consistently' : 'no creation code to compare with'}`);
+    } else {
+      const res = await checkDeployTx({
+        clients,
+        hash: deployTx,
+        registry,
+        chainId,
+        creation,
+        expected: {
+          feeSink: expectedFeeSink ?? onchainImmutables.FEE_SINK,
+          minDeposit: expectedMinDeposit ?? onchainImmutables.MIN_COMMIT_DEPOSIT,
+          maxDeposit: expectedMaxDeposit ?? onchainImmutables.MAX_COMMIT_DEPOSIT,
+        },
+        pinnedBlock: commonBlock,
+      });
+      // recorded only once it is confirmed: a failed check must not leave a deployer and block that look like evidence
+      if (res.ok) summary.deployment = res.deployment;
+      addCheck(checks, 'deploy_tx', name, res.ok, res.ok
+        ? `${res.deployment.mode} by ${res.deployment.deployer} in block ${res.deployment.block}; input is the ${allowUnpinnedArtifacts ? 'LOCAL, UNPINNED' : 'pinned'} creation code plus the expected constructor arguments`
+        : res.reasons.join('; '));
+    }
+  }
+
   return finish();
 }
 
@@ -1460,6 +1608,8 @@ export function formatReport(report) {
   if (s.block !== null) lines.push(`  Block    : ${s.block}${s.blockHash ? ` (${s.blockHash})` : ''}`);
   if (s.registryCodehash) lines.push(`  Codehash : ${s.registryCodehash}`);
   lines.push(`  Sources  : ${s.sources} (${s.rpcHosts.join(', ')})`);
+  lines.push(`  Artifacts: ${s.artifacts.pinned ? `pinned (manifest sha256 ${s.artifacts.manifestSha256})` : 'NOT PINNED'}`);
+  if (s.deployment) lines.push(`  Deployed : ${s.deployment.mode} by ${s.deployment.deployer} in block ${s.deployment.block}`);
   lines.push('');
   for (const c of report.checks) {
     lines.push(`[${c.ok ? 'PASS' : 'FAIL'}] ${c.name}: ${c.detail}`);
@@ -1480,28 +1630,42 @@ const USAGE = [
   'usage: node tools/verify-deployment.mjs --rpc <url> --registry <0x..> [--rpc2 <url>] [--chain <id>]',
   '                                        [--fee-sink <0x..>] [--min-deposit <wei>] [--max-deposit <wei>]',
   '                                        [--verifiers name=0x...,...] [--artifact-root <dir>] [--json] [--strict]',
+  '                                        [--deploy-tx <hash>] [--fee-sink-kind eoa|contract] [--allow-unpinned-artifacts]',
   '                                        --strict requires all four Phase-1 verifiers; extension verifiers are separate.',
+  '                                        --strict also requires artifacts that match deploy/build-manifest.json;',
+  '                                        --allow-unpinned-artifacts lifts that, and such a run is never strictOk.',
+  '                                        --deploy-tx is the transaction whose receipt created the registry. forge without',
+  '                                        --slow can file it under another contract in its broadcast file: check the receipt.',
 ].join('\n');
 
-async function main(argv) {
+/** Prints an error: one JSON object on stdout under --json, and always a line on stderr. */
+function reportError(e, json, exitCode) {
+  const message = sanitizeStderr(e && e.message ? e.message : String(e), 300);
+  if (json) console.log(JSON.stringify({ ok: false, strictOk: false, exitCode, error: message }));
+  console.error('error: ' + message + (exitCode === 2 ? '\n' + USAGE : ''));
+  return exitCode;
+}
+
+/** `deps.verify` replaces verifyDeployment in the tests. */
+export async function main(argv, deps = {}) {
+  const verify = deps.verify || verifyDeployment;
   let args;
   try {
     args = parseArgs(argv);
   } catch (e) {
-    console.error('error: ' + sanitizeStderr(e && e.message ? e.message : String(e)) + '\n' + USAGE);
-    return 2;
+    return reportError(e, argv.includes('--json'), 2);
   }
   if (args.help) {
     console.log(USAGE);
     return 0;
   }
-  if (!args.rpc || !args.registry) {
-    console.error('error: --rpc and --registry are required\n' + USAGE);
-    return 2;
+  if (!args.rpc || !args.registry) return reportError(new UsageError('--rpc and --registry are required'), args.json, 2);
+  if (args['allow-unpinned-artifacts']) {
+    console.error('WARNING: --allow-unpinned-artifacts is set. The local artifacts may be any build. This run can never be strictOk.');
   }
   let report;
   try {
-    report = await verifyDeployment({
+    report = await verify({
       rpc: args.rpc,
       rpc2: args.rpc2 ?? null,
       registry: args.registry,
@@ -1512,10 +1676,12 @@ async function main(argv) {
       verifiers: args.verifiers,
       artifactRoot: args['artifact-root'] ? resolve(args['artifact-root']) : REPO_ROOT,
       strict: args.strict,
+      deployTx: args['deploy-tx'] ?? null,
+      feeSinkKind: args['fee-sink-kind'] ?? null,
+      allowUnpinnedArtifacts: args['allow-unpinned-artifacts'],
     });
   } catch (e) {
-    console.error('error: ' + sanitizeStderr(e && e.message ? e.message : String(e), 300));
-    return 2;
+    return reportError(e, args.json, e instanceof UsageError ? 2 : 1);
   }
   if (args.json) {
     console.log(serializeBigInt(report));
@@ -1528,9 +1694,6 @@ async function main(argv) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main(process.argv.slice(2)).then(
     (code) => void (process.exitCode = code),
-    (e) => {
-      console.error('error: ' + sanitizeStderr(e && e.message ? e.message : String(e), 300));
-      process.exitCode = 1;
-    },
+    (e) => void (process.exitCode = reportError(e, process.argv.includes('--json'), 1)),
   );
 }
