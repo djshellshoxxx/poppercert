@@ -21,6 +21,19 @@ Shapes for the files PopperCert tools write and read, so you can check a file wi
 | `deployment-report.schema.json` | deployment check report | `verify-deployment --json` | you, your CI |
 | `target-probe-report.schema.json` | chain evidence record | `target-probe --json` | you |
 | `deploy-config.schema.json` | deployment config | you (see `deploy/README.md`) | `deploy-plan --config` |
+| `claim-doc.schema.json` | `popper-claim-doc/v1`, which claim text a `specHash` stands for | `popper-claim-doc`, `serializeClaimDoc` | `parseClaimDoc` |
+| `certificate-manifest.schema.json` | `popper-certificate-manifest/v1` | `popper-cert-manifest`, `buildManifest` | `parseManifest` / `verifyManifest` (`client/js/cert-manifest.js`) |
+| `manifest-verdict.schema.json` | `popper-certificate-manifest-verdict/v1` | `verifyManifest` | you |
+| `block-anchor.schema.json` | `popper-block-anchor/v1`, a run of block headers | `popper-anchor collect` | `popper-anchor verify` |
+| `deploy-evidence.schema.json` | `popper-deploy-evidence/v1`, the `manifest.json` of an evidence bundle | `deploy-evidence` | `deploy-evidence` |
+| `build-manifest.schema.json` | `popper-build-manifest/v1`, `deploy/build-manifest.json` | `build-manifest --write` | `build-manifest --check`, `verify-deployment --strict` |
+| `journal-record.schema.json` | one JSON line | `popper-journal --json` | your scripts |
+| `hunt-list.schema.json` | the hunt list (not `inspect`) | `popper-hunt list --json` | your scripts |
+| `preflight-report.schema.json` | preflight report | `popper-bond preflight --json` | you, your scripts |
+| `extension-report.schema.json` | extension check report | `verify-extension --json` | you, your CI |
+| `track-record.schema.json` | `popper-track/v1`, one NDJSON line | `popper-track wait --json` | your scripts |
+| `deadlines-export.schema.json` | `popper-deadlines/v1` download | `buildDeadlinesExport` (`client/js/deadlines.js`) | you |
+| `verify-current-report.schema.json` | certificate against the bond as it is now | `popper-verify-current --json` | you, your scripts |
 
 The three backup files marked **secret** must stay private: never commit them, upload them, paste them or send them to an RPC.
 
@@ -38,8 +51,8 @@ if (!ok) for (const e of errors) console.log(`${e.path || '/'} ${e.keyword}: ${e
 ```
 
 - Error messages and paths never include anything from your file, so they are safe to log even for a backup.
-- The validator sees parsed values, so it cannot spot duplicate JSON keys. The real readers (`parseCertificate`, `parseManifest`) refuse them; run the matching reader too.
-- For `watcher-record` and `keeper-record`, validate one line at a time.
+- The validator sees parsed values, so it cannot spot duplicate JSON keys. The real readers (`parseCertificate`, `parseClaimDoc`, the `parseManifest` of each manifest format, `parseAnchor`) refuse them; run the matching reader too.
+- For `watcher-record`, `keeper-record`, `journal-record` and `track-record`, validate one line at a time.
 
 Other JSON Schema validators that understand draft 2020-12 should work as well. These schemas only use the keywords below.
 
@@ -56,6 +69,9 @@ Most objects refuse unknown members. Exceptions, on purpose:
 - `deployment-report`: top level, `summary` and each check may carry more members, because the report is still growing.
 - `target-probe-report`: each item carries its own evidence members.
 - `watcher-record` and `keeper-record`: `args`, `enrichment`, `verifierInfo`, `constants` and `details` are only loosely checked.
+- `track-record`: the `args` of a call are a free map of strings. `preflight-report`: the decoded `claim` under `facts` is only loosely checked. `extension-report`: `immutables` is a free map of strings.
+
+`journal-record` closes every object on purpose, so a proof, salt or digest member cannot slip into the journal output unnoticed. It does not look inside strings.
 
 For the backups, the schema describes what the producer writes. The loaders currently ignore extra members that a schema rejects.
 
@@ -63,6 +79,6 @@ For the backups, the schema describes what the producer writes. The loaders curr
 
 These schemas and the validator are in no audit wave: they need an owner decision before real use.
 
-**Open owner question:** should these schemas become a versioned compatibility promise (for example additive changes only)? Until that is decided they describe the current code and may change with it. The watcher, keeper, verify-deployment and target-probe outputs carry no version field today.
+**Open owner question:** should these schemas become a versioned compatibility promise (for example additive changes only)? Until that is decided they describe the current code and may change with it. The watcher, keeper, verify-deployment and target-probe outputs carry no version field today, and neither do the journal, hunt, preflight, extension and verify-current outputs.
 
-The test `client/test/schemas.test.js` checks the schemas against real output from the producers, so a shape change shows up as a failing test.
+The tests `client/test/schemas.test.js` and `client/test/schemas-new.test.js` check the schemas against output from the producers, so a shape change shows up as a failing test. The build manifest check uses the committed `deploy/build-manifest.json`, and the extension report check uses a stand-in build of `PopperTrustGate`, so neither needs forge.

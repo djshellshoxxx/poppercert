@@ -1,0 +1,226 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:extension-report",
+  "title": "Popper extension verification report",
+  "description": "The one JSON object of tools/verify-extension.mjs --json (verifyExtension, tools/verify-extension.mjs:388), or its error line. Passing this schema means the file is well formed, it is NOT verification of the instance: nothing is read from the chain again. Even a passing report only says the code matches the local build of this repository, which is unaudited, and it says nothing about the tokens, vault or bond behind it.",
+  "$defs": {
+    "summary": {
+      "type": "object",
+      "required": [
+        "kind",
+        "contract",
+        "address",
+        "registry",
+        "rpcHosts",
+        "chainId",
+        "block",
+        "blockHash",
+        "codehash",
+        "immutables"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "hunt-pool",
+            "hunt-escrow",
+            "co-underwriting",
+            "trust-gate",
+            "solvency-falsifier"
+          ]
+        },
+        "contract": {
+          "type": "string"
+        },
+        "address": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "registry": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "rpcHosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "maxItems": 2
+        },
+        "chainId": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^[1-9][0-9]{0,77}$",
+              "maxLength": 78
+            }
+          ]
+        },
+        "block": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+              "maxLength": 78
+            }
+          ]
+        },
+        "blockHash": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^0x[0-9a-f]{64}$"
+            }
+          ]
+        },
+        "codehash": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^0x[0-9a-f]{64}$"
+            }
+          ]
+        },
+        "immutables": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "report": {
+      "type": "object",
+      "required": [
+        "ok",
+        "exitCode",
+        "checksPassed",
+        "strict",
+        "strictOk",
+        "summary",
+        "checks",
+        "facts",
+        "warnings",
+        "notes",
+        "limits"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "exitCode": {
+          "enum": [
+            0,
+            1
+          ]
+        },
+        "checksPassed": {
+          "type": "boolean"
+        },
+        "strict": {
+          "type": "boolean"
+        },
+        "strictOk": {
+          "type": "boolean"
+        },
+        "summary": {
+          "$ref": "#/$defs/summary"
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "name",
+              "ok",
+              "detail"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "ok": {
+                "type": "boolean"
+              },
+              "detail": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "facts": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "limits": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "error": {
+      "type": "object",
+      "required": [
+        "ok",
+        "error"
+      ],
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/report"
+    },
+    {
+      "$ref": "#/$defs/error"
+    }
+  ]
+}

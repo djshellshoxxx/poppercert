@@ -1,0 +1,190 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:manifest-verdict",
+  "title": "Popper certificate manifest verdict",
+  "description": "popper-certificate-manifest-verdict/v1: the value verifyManifest returns (client/js/cert-manifest.js:174). Passing this schema means the file is well formed, it is NOT verification of anything: this is the shape of a verdict, and a copied verdict proves nothing, so run verifyManifest again with your own trusted values. An authentic manifest says which certificates were listed together, never that a claim is true.",
+  "type": "object",
+  "required": [
+    "format",
+    "status",
+    "ok",
+    "manifestId",
+    "failures",
+    "entries",
+    "extra",
+    "note",
+    "statement"
+  ],
+  "properties": {
+    "format": {
+      "const": "popper-certificate-manifest-verdict/v1"
+    },
+    "status": {
+      "enum": [
+        "AUTHENTIC",
+        "UNTRUSTED",
+        "MISMATCH",
+        "INVALID"
+      ]
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "manifestId": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "pattern": "^0x[0-9a-f]{64}$"
+        }
+      ]
+    },
+    "failures": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Z_]+$"
+      }
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "bondId",
+          "blockNumber",
+          "certificateId",
+          "code",
+          "file",
+          "verdict"
+        ],
+        "properties": {
+          "bondId": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]{0,77}$",
+            "maxLength": 78
+          },
+          "blockNumber": {
+            "type": "string",
+            "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+            "maxLength": 78
+          },
+          "certificateId": {
+            "type": "string",
+            "pattern": "^0x[0-9a-f]{64}$"
+          },
+          "code": {
+            "enum": [
+              "OK",
+              "MISSING_FILE",
+              "SWAPPED_FILE",
+              "NOT_PROVEN",
+              "ENTRY_MISMATCH"
+            ]
+          },
+          "file": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "integer"
+              }
+            ]
+          },
+          "verdict": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "status",
+                  "failure"
+                ],
+                "properties": {
+                  "status": {
+                    "enum": [
+                      "PROVEN",
+                      "UNKNOWN_REGISTRY",
+                      "UNANCHORED",
+                      "INVALID"
+                    ]
+                  },
+                  "failure": {
+                    "anyOf": [
+                      {
+                        "type": "null"
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "code",
+                          "message"
+                        ],
+                        "properties": {
+                          "code": {
+                            "type": "string"
+                          },
+                          "message": {
+                            "type": "string"
+                          }
+                        },
+                        "additionalProperties": false
+                      }
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "maxItems": 4096
+    },
+    "extra": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "file",
+          "certificateId",
+          "code"
+        ],
+        "properties": {
+          "file": {
+            "type": "integer"
+          },
+          "certificateId": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "string",
+                "pattern": "^0x[0-9a-f]{64}$"
+              }
+            ]
+          },
+          "code": {
+            "const": "EXTRA_FILE"
+          }
+        },
+        "additionalProperties": false
+      },
+      "maxItems": 8192
+    },
+    "note": {
+      "type": "string"
+    },
+    "statement": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false
+}

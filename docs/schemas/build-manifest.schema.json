@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:build-manifest",
+  "title": "Popper build manifest",
+  "description": "popper-build-manifest/v1: build-manifest.json in the deploy directory, the bytecode this checkout is supposed to build, written by tools/build-manifest.mjs --write (computeManifest, tools/build-manifest.mjs:301) and read by parseManifest (tools/build-manifest.mjs:153). Passing this schema means the file is well formed, it is NOT verification: nothing is compared with a build, and canonical form, the order of the contracts and the frozen registry hash are left to parseManifest. A match of the bytes says nothing about whether the contracts are correct.",
+  "type": "object",
+  "required": [
+    "format",
+    "note",
+    "srcTree",
+    "compiler",
+    "contracts"
+  ],
+  "properties": {
+    "format": {
+      "const": "popper-build-manifest/v1"
+    },
+    "note": {
+      "const": "PopperRegistry and the four Phase-1 verifiers only. Extension contracts are not pinned here: their pins follow later."
+    },
+    "srcTree": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "compiler": {
+      "type": "object",
+      "required": [
+        "solc",
+        "evmVersion",
+        "optimizer",
+        "optimizerRuns",
+        "bytecodeHash",
+        "cborMetadata",
+        "viaIr"
+      ],
+      "properties": {
+        "solc": {
+          "type": "string"
+        },
+        "evmVersion": {
+          "type": "string"
+        },
+        "optimizer": {
+          "type": "boolean"
+        },
+        "optimizerRuns": {
+          "type": "integer"
+        },
+        "bytecodeHash": {
+          "type": "string"
+        },
+        "cborMetadata": {
+          "type": "boolean"
+        },
+        "viaIr": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "contracts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "sourcePath",
+          "runtimeSha256",
+          "runtimeKeccak256",
+          "runtimeSize",
+          "creationKeccak256",
+          "creationSize",
+          "immutableOffsets"
+        ],
+        "properties": {
+          "name": {
+            "enum": [
+              "PopperRegistry",
+              "CanaryPreimageFalsifier",
+              "KeyCompromiseFalsifier",
+              "SignedReleaseFalsifier",
+              "OnChainInvariantFalsifier"
+            ]
+          },
+          "sourcePath": {
+            "type": "string"
+          },
+          "runtimeSha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "runtimeKeccak256": {
+            "type": "string",
+            "pattern": "^0x[0-9a-f]{64}$"
+          },
+          "runtimeSize": {
+            "type": "integer"
+          },
+          "creationKeccak256": {
+            "type": "string",
+            "pattern": "^0x[0-9a-f]{64}$"
+          },
+          "creationSize": {
+            "type": "integer"
+          },
+          "immutableOffsets": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "minItems": 1
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "minItems": 5,
+      "maxItems": 5
+    }
+  },
+  "additionalProperties": false
+}

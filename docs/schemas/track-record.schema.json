@@ -1,0 +1,414 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:track-record",
+  "title": "Popper track NDJSON line",
+  "description": "popper-track/v1: one line of popper-track wait --json, a state line or the result line (tools/popper-track.mjs:157), or the error line (which has no schema member). status is the answer of checkTransaction (client/js/tx-status.js:399). Passing this schema means the file is well formed, it is NOT verification: the transaction is not looked up again, args is a free map of strings that this schema does not search for secrets, and a transaction that succeeded says nothing about whether any claim is true.",
+  "$defs": {
+    "status": {
+      "type": "object",
+      "required": [
+        "hash",
+        "state",
+        "confirmations",
+        "target",
+        "final",
+        "crossChecked",
+        "endpoints",
+        "blockNumber",
+        "blockHash",
+        "from",
+        "to",
+        "via",
+        "safe",
+        "calls",
+        "bondId",
+        "revertReason",
+        "summary",
+        "meaning",
+        "notes",
+        "next",
+        "unconfirmed",
+        "lastMined"
+      ],
+      "properties": {
+        "hash": {
+          "type": "string",
+          "pattern": "^0x[0-9a-f]{64}$"
+        },
+        "state": {
+          "enum": [
+            "not-found",
+            "pending",
+            "succeeded",
+            "reverted",
+            "disagree",
+            "reorged",
+            "wrong-chain"
+          ]
+        },
+        "confirmations": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+              "maxLength": 78
+            }
+          ]
+        },
+        "target": {
+          "type": "integer"
+        },
+        "final": {
+          "type": "boolean"
+        },
+        "crossChecked": {
+          "type": "boolean"
+        },
+        "endpoints": {
+          "type": "integer"
+        },
+        "blockNumber": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+              "maxLength": 78
+            }
+          ]
+        },
+        "blockHash": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^0x[0-9a-f]{64}$"
+            }
+          ]
+        },
+        "from": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^0x[0-9a-fA-F]{40}$"
+            }
+          ]
+        },
+        "to": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^0x[0-9a-fA-F]{40}$"
+            }
+          ]
+        },
+        "via": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "enum": [
+                "direct",
+                "safe",
+                "safe-multisend",
+                "create"
+              ]
+            }
+          ]
+        },
+        "safe": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^0x[0-9a-fA-F]{40}$"
+            }
+          ]
+        },
+        "calls": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "to",
+              "value",
+              "toRegistry",
+              "kind",
+              "args"
+            ],
+            "properties": {
+              "name": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              },
+              "to": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "type": "string",
+                    "pattern": "^0x[0-9a-fA-F]{40}$"
+                  }
+                ]
+              },
+              "value": {
+                "type": "string",
+                "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+                "maxLength": 78
+              },
+              "toRegistry": {
+                "type": "boolean"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "args": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "bondId": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+              "maxLength": 78
+            }
+          ]
+        },
+        "revertReason": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "summary": {
+          "type": "string"
+        },
+        "meaning": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "next": {
+          "type": "string"
+        },
+        "unconfirmed": {
+          "type": "boolean"
+        },
+        "lastMined": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "required": [
+                "blockNumber",
+                "blockHash",
+                "reveal"
+              ],
+              "properties": {
+                "blockNumber": {
+                  "type": "string",
+                  "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+                  "maxLength": 78
+                },
+                "blockHash": {
+                  "type": "string",
+                  "pattern": "^0x[0-9a-f]{64}$"
+                },
+                "reveal": {
+                  "type": "boolean"
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "stateLine": {
+      "type": "object",
+      "required": [
+        "schema",
+        "event",
+        "state",
+        "status"
+      ],
+      "properties": {
+        "schema": {
+          "const": "popper-track/v1"
+        },
+        "event": {
+          "const": "state"
+        },
+        "state": {
+          "enum": [
+            "not-found",
+            "pending",
+            "mined",
+            "final",
+            "reverted",
+            "reorged",
+            "disagree",
+            "wrong-chain",
+            "not-checked"
+          ]
+        },
+        "status": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/status"
+            }
+          ]
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "resultLine": {
+      "type": "object",
+      "required": [
+        "ok",
+        "schema",
+        "event",
+        "state",
+        "exit",
+        "reason",
+        "timedOut",
+        "chainFrom",
+        "status"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "schema": {
+          "const": "popper-track/v1"
+        },
+        "event": {
+          "const": "result"
+        },
+        "state": {
+          "enum": [
+            "not-found",
+            "pending",
+            "mined",
+            "final",
+            "reverted",
+            "reorged",
+            "disagree",
+            "wrong-chain",
+            "not-checked"
+          ]
+        },
+        "exit": {
+          "enum": [
+            0,
+            1
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "timedOut": {
+          "type": "boolean"
+        },
+        "chainFrom": {
+          "enum": [
+            "flag",
+            "rpc"
+          ]
+        },
+        "status": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/status"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "error": {
+      "type": "object",
+      "required": [
+        "ok",
+        "error"
+      ],
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/stateLine"
+    },
+    {
+      "$ref": "#/$defs/resultLine"
+    },
+    {
+      "$ref": "#/$defs/error"
+    }
+  ]
+}
