@@ -9,13 +9,13 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import * as extRead from '../js/ext-read.js';
 import { readHuntPool, readHuntEscrow, huntPhase, predictHuntEscrow, HUNT_LIMITS, HUNT_PHASES, ExtReadError, ETH_CREDITS_FN } from '../js/ext-read.js';
-import { buildExtensionTx, extFunction, HUNT_ESCROW_ABI, HUNT_MAX_AMOUNT } from '../js/ext-tx-export.js';
+import { buildExtensionTx, extFunction, HUNT_ESCROW_ABI, HUNT_MAX_AMOUNT, EXTENSION_ACTIONS, RevealNotExportedError } from '../js/ext-tx-export.js';
 import { HUNT_POOL_ABI, ERC20_ABI } from '../js/extensions-abi.js';
 import { REGISTRY_ABI } from '../js/registry-abi.js';
 import { RegistryReader, hashCode } from '../js/registry.js';
 import { Sources, SourceDisagreement } from '../js/sources.js';
 import { RpcClient, RpcError } from '../js/rpc.js';
-import { encode, selector, signature } from '../js/abi.js';
+import { encode, encodeCall, selector, signature } from '../js/abi.js';
 import { bytesToHex } from '../js/bytes.js';
 import { proofDigestOf, commitHashLocal } from '../js/commit.js';
 import { predictEscrow } from '../../tools/popper-pools.mjs';
@@ -125,6 +125,19 @@ test('without an account nothing personal is claimed: allowed is null, not false
   for (const x of ['hunt.reveal', 'hunt.resolve', 'hunt.withdrawEth', 'hunt.claimBounty', 'hunt.refund']) assert.equal(can(m, x).allowed === true, false, x);
   assert.equal(can(m, 'hunt.reveal').allowed, null);
   assert.equal(can(m, 'hunt.pledge').allowed, true);
+});
+
+test('the reveal is a hint only: not exportable, it points at the pools tool, and the builder refuses it', async () => {
+  for (const m of [await read(), await read(committed(), mine)]) {
+    const reveal = can(m, 'hunt.reveal');
+    assert.deepEqual([reveal.exportable, reveal.params, reveal.command], [false, {}, extRead.HUNT_REVEAL_COMMAND]);
+    assert.match(reveal.command, /^node tools\/popper-pools\.mjs hunt reveal --backup /);
+    for (const a of m.actions) {
+      if (a !== reveal) assert.deepEqual([a.exportable, a.command, EXTENSION_ACTIONS.includes(a.action)], [undefined, undefined, true], a.action);
+    }
+    assert.equal(EXTENSION_ACTIONS.includes(reveal.action), false);
+    assert.throws(() => buildExtensionTx({ action: reveal.action, chainId: 31337n, contract: POOL, params: reveal.params, known: m.known }), RevealNotExportedError);
+  }
 });
 
 test('huntPhase follows the strict and inclusive bounds of the contract', () => {
@@ -387,7 +400,9 @@ test('live: the exported transactions work and the model follows the pool from p
     await rpc.request('evm_mine', []);
     m = await at(hunter, nonce);
     assert.deepEqual([m.commit.status.status, allowed(m, 'reveal')], ['REVEALABLE', true]);
-    send(make(m, 'hunt.reveal', { commitNonce: nonce, proof, salt }), PK_HUNTER);
+    // Product code never builds a reveal (pools tool only); a test may encode one for a local anvil.
+    const reveal = encodeCall(extFunction(HUNT_POOL_ABI, 'revealAndFalsify'), [nonce, bytesToHex(proof), salt]);
+    send({ action: 'test reveal', to: pool, data: reveal, value: '0', gas: String(1_000_000 + 50 * proof.length) }, PK_HUNTER);
 
     m = await at(hunter, nonce);
     assert.deepEqual([m.phase.phase, m.contradictions, m.winner, allowed(m, 'claimBounty'), allowed(m, 'claimShares'), allowed(m, 'withdrawEth'), allowed(m, 'refund')], ['WON', [], hunter, true, true, true, false]);

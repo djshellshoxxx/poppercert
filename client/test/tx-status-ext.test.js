@@ -21,7 +21,8 @@ const SALT = '0x' + 'ef'.repeat(32);
 const q = (n) => '0x' + BigInt(n).toString(16);
 const word = (n) => '0x' + BigInt(n).toString(16).padStart(64, '0');
 const ext = (action, params) => buildExtensionTx({ action, chainId: 31337n, contract: POOL, params }).data;
-const reveal = ext('hunt.reveal', { commitNonce: NONCE, proof: PROOF, salt: SALT });
+// Product code never builds a reveal (pools tool only); this test encodes one itself to check that it is recognised.
+const reveal = encodeCall(extFunction(HUNT_POOL_ABI, 'revealAndFalsify'), [NONCE, PROOF, SALT]);
 const pledge = ext('hunt.pledge', { amount: '5' });
 const falsified = (id, from = REG) => ({ address: from, topics: [topic0(EFFECT_EVENTS.BondFalsified), word(id), word(POOL)] });
 

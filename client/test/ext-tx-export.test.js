@@ -1,15 +1,16 @@
 // ext-tx-export.test.js - unsigned extension transactions: calldata against the compiled contracts, the buildUnsignedTx shape,
-// input validation, secrets, and the gas numbers tools/popper-pools.mjs prints.
+// input validation, that no reveal can be produced, and the gas numbers tools/popper-pools.mjs prints.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { buildExtensionTx, EXTENSION_ACTIONS, EXTENSION_GAS, HUNT_ESCROW_ABI, HUNT_ESCROW_ERRORS, HUNT_MAX_AMOUNT, extFunction, huntRevealGas } from '../js/ext-tx-export.js';
+import { buildExtensionTx, EXTENSION_ACTIONS, EXTENSION_GAS, HUNT_ESCROW_ABI, HUNT_ESCROW_ERRORS, HUNT_MAX_AMOUNT, extFunction, EXTENSION_FIELDS, RevealNotExportedError, REVEAL_NOT_EXPORTED, isRevealAction } from '../js/ext-tx-export.js';
+import * as extTx from '../js/ext-tx-export.js';
 import { HUNT_POOL_ABI, ERC20_ABI, EXTENSION_ERRORS } from '../js/extensions-abi.js';
-import { buildUnsignedTx, buildSafeBatch, REVEAL_WARNING, TxError, MAX_PROOF_BYTES } from '../js/tx-export.js';
+import { buildUnsignedTx, buildSafeBatch, TxError } from '../js/tx-export.js';
 import { decode, selector, signature } from '../js/abi.js';
-import { GAS as POOLS_GAS, revealGas as poolsRevealGas } from '../../tools/popper-pools.mjs';
+import { GAS as POOLS_GAS } from '../../tools/popper-pools.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const artifact = (name) => join(root, 'out-extensions', `${name}.sol`, `${name}.json`);
@@ -26,7 +27,6 @@ const CASES = {
   'hunt.approve': [{ token: A, amount: '5' }, 'approve(address,uint256)', [POOL.toLowerCase(), 5n]],
   'hunt.pledge': [{ amount: 5n }, 'pledge(uint256)', [5n]],
   'hunt.commit': [{ commitNonce: N, commitHash: H, depositWei: '10000' }, 'commitChallenge(bytes32,bytes32)', [N, H]],
-  'hunt.reveal': [{ commitNonce: N, proof: '0x1234', salt: H }, 'revealAndFalsify(bytes32,bytes,bytes32)', [N, '0x1234', H]],
   'hunt.resolve': [{ committer: A, commitNonce: N }, 'resolveCommit(address,bytes32)', [A.toLowerCase(), N]],
   'hunt.claimBounty': [{ to: B }, 'claimBounty(address)', [B.toLowerCase()]],
   'hunt.claimShares': [{ to: B, amount: '3' }, 'claimRegistryShares(address,uint256)', [B.toLowerCase(), 3n]],
@@ -50,8 +50,9 @@ test('every action: exact target, value, selector, argument order and gas', () =
     assert.deepEqual(decode(item.inputs, '0x' + t.data.slice(10)), args, action);
     assert.equal(t.to, action === 'hunt.approve' ? A : POOL, action);
     assert.equal(t.value, action === 'hunt.commit' ? '10000' : '0', action);
-    assert.equal(t.gas, String(action === 'hunt.reveal' ? huntRevealGas(2) : EXTENSION_GAS[action]), action);
-    assert.equal(t.secret, action === 'hunt.reveal', action);
+    assert.equal(t.gas, String(EXTENSION_GAS[action]), action);
+    assert.equal(t.secret, false, action);
+    assert.deepEqual([...EXTENSION_FIELDS[action]].sort(), Object.keys(params).sort(), action);
     assert.equal(t.chainId, '31337', action);
     assert.ok(t.warnings.some((w) => /no audit wave/.test(w) && /does not verify/.test(w)), action);
   }
@@ -66,7 +67,7 @@ test('the result has exactly the shape and types of buildUnsignedTx', () => {
   }
 });
 
-test('signatures match the compiled contracts, and every pool write has an action', { skip }, () => {
+test('signatures match the compiled contracts, and every pool write except the reveal has an action', { skip }, () => {
   const load = (n) => JSON.parse(readFileSync(artifact(n), 'utf8')).abi.filter((i) => i.type === 'function');
   const shape = (f) => [signature(f), f.stateMutability, f.outputs.map((o) => o.type).join()].join(' ');
   assert.deepEqual(HUNT_ESCROW_ABI.map(shape).sort(), load('HuntCommitEscrow').map(shape).sort());
@@ -74,25 +75,39 @@ test('signatures match the compiled contracts, and every pool write has an actio
   const named = new Set([...EXTENSION_ERRORS, ...HUNT_ESCROW_ERRORS].map(signature));
   assert.deepEqual(errors.filter((e) => !named.has(e)), []);
   assert.deepEqual(HUNT_ESCROW_ERRORS.map(signature).filter((e) => !errors.includes(e)), []);
-  const writes = load('HuntPool').filter((f) => !['view', 'pure'].includes(f.stateMutability)).map(signature).sort();
+  const writes = load('HuntPool').filter((f) => !['view', 'pure'].includes(f.stateMutability)).map(signature).filter((s) => !s.startsWith('revealAndFalsify(')).sort();
   assert.deepEqual(EXTENSION_ACTIONS.filter((a) => a.startsWith('hunt.') && a !== 'hunt.approve').map((a) => CASES[a][1]).sort(), writes);
 });
 
 test('gas limits are the ones popper-pools prints', () => {
-  const same = { approve: 'APPROVE', pledge: 'PLEDGE', commit: 'COMMIT', reveal: 'REVEAL', resolve: 'RESOLVE', claimBounty: 'CLAIM_TOKEN', claimShares: 'CLAIM_SHARES', withdrawEth: 'WITHDRAW_ETH', refund: 'REFUND' };
+  const same = { approve: 'APPROVE', pledge: 'PLEDGE', commit: 'COMMIT', resolve: 'RESOLVE', claimBounty: 'CLAIM_TOKEN', claimShares: 'CLAIM_SHARES', withdrawEth: 'WITHDRAW_ETH', refund: 'REFUND' };
   for (const [ours, theirs] of Object.entries(same)) assert.equal(EXTENSION_GAS['hunt.' + ours], POOLS_GAS[theirs], ours);
-  for (const n of [0, 32, 65_536]) assert.equal(huntRevealGas(n), poolsRevealGas(n));
-  const big = make('hunt.reveal', { commitNonce: N, proof: '0x' + 'aa'.repeat(MAX_PROOF_BYTES), salt: H });
-  assert.ok(Number(big.gas) >= 21_000 + 40 * MAX_PROOF_BYTES, 'covers the calldata floor');
 });
 
-test('a reveal is secret, carries REVEAL_WARNING, says what was not checked, and never enters a Safe batch', () => {
-  const t = make('hunt.reveal', { commitNonce: N, proof: new Uint8Array([1, 2]), salt: H });
-  assert.equal(t.secret, true);
-  assert.ok(t.warnings.includes(REVEAL_WARNING));
-  assert.ok(t.warnings.some((w) => /checked the timing/.test(w)));
-  assert.ok(!(t.description + t.warnings.join()).includes('abab'));
-  assert.throws(() => buildSafeBatch([make('hunt.pledge', { amount: '1' }), t]), TxError);
+const REVEAL_SELECTORS = [HUNT_POOL_ABI, HUNT_ESCROW_ABI].map((abi) => selector(extFunction(abi, 'revealAndFalsify')));
+
+test('a reveal can not be produced: every spelling throws the typed error that names the pools tool', () => {
+  const params = { commitNonce: N, proof: '0x1234', salt: H };
+  for (const action of ['hunt.reveal', 'reveal', 'hunt.revealAndFalsify', 'revealAndFalsify', 'escrow.revealAndFalsify', 'escrow.reveal', 'HUNT.REVEAL', 'co.reveal', ' hunt.reveal ']) {
+    assert.equal(isRevealAction(action), true, action);
+    for (const p of [params, {}, undefined]) {
+      assert.throws(() => make(action, p), (e) => e instanceof RevealNotExportedError && e instanceof TxError && e.code === 'REVEAL_NOT_EXPORTED' && e.message === REVEAL_NOT_EXPORTED, action);
+    }
+  }
+  assert.match(REVEAL_NOT_EXPORTED, /tools\/popper-pools\.mjs hunt reveal/);
+  assert.ok(EXTENSION_ACTIONS.every((a) => !isRevealAction(a)));
+  assert.equal(extTx.huntRevealGas, undefined);
+  assert.equal(EXTENSION_GAS['hunt.reveal'], undefined);
+});
+
+test('no action produces reveal calldata, also when the input tries to smuggle it in', () => {
+  const smuggle = REVEAL_SELECTORS[0] + N.slice(2);
+  for (const [action, [params]] of Object.entries(CASES)) {
+    assert.ok(!REVEAL_SELECTORS.includes(make(action, params).data.slice(0, 10)), action);
+    for (const extra of [{ data: smuggle }, { action: 'hunt.reveal' }, { proof: '0x12' }, { salt: H }]) assert.throws(() => make(action, { ...params, ...extra }), TxError, action);
+    const t = buildExtensionTx({ action, chainId: 1n, contract: POOL, params, data: smuggle, name: 'revealAndFalsify' });
+    assert.ok(!REVEAL_SELECTORS.includes(t.data.slice(0, 10)), action);
+  }
   const batch = buildSafeBatch([make('hunt.approve', { token: A, amount: '5' }), make('hunt.pledge', { amount: '5' })], { createdAt: 1 });
   assert.deepEqual(batch.transactions.map((x) => x.to), [A, POOL]);
 });
@@ -106,8 +121,6 @@ test('invalid input fails closed', () => {
     ['hunt.approve', { token: zero, amount: '1' }], ['hunt.approve', { token: POOL, amount: '1' }], ['hunt.approve', { token: A, amount: 1n << 256n }],
     ['hunt.commit', { commitNonce: '0x12', commitHash: H, depositWei: '1' }], ['hunt.commit', { commitNonce: N, commitHash: H, depositWei: '0' }],
     ['hunt.commit', { commitNonce: N, commitHash: H, depositWei: 1n << 96n }], ['hunt.commit', { commitNonce: N, commitHash: H }],
-    ['hunt.reveal', { commitNonce: N, proof: '0x1', salt: H }], ['hunt.reveal', { commitNonce: N, proof: '0x' + '00'.repeat(MAX_PROOF_BYTES + 1), salt: H }],
-    ['hunt.reveal', { commitNonce: N, proof: new Uint8Array(MAX_PROOF_BYTES + 1), salt: H }], ['hunt.reveal', { commitNonce: N, proof: '0x12' }],
     ['hunt.resolve', { committer: zero, commitNonce: N }], ['hunt.claimBounty', { to: zero }], ['hunt.claimBounty', { to: POOL }], ['hunt.refund', { to: POOL.toLowerCase() }],
     ['hunt.claimBounty', { to: A.slice(0, -1) + '9' }], ['hunt.claimShares', { to: B, amount: '0' }], ['hunt.withdrawEth', { commitNonce: N, to: B, amount: 1n << 96n }],
     ['escrow.withdrawEth', { to: POOL, amount: '1' }],
@@ -135,8 +148,9 @@ test('known addresses only make the checks stricter', () => {
 test('errors never repeat a value', () => {
   const secret = 'f00dfacef00dface';
   const tries = [
-    ['hunt.reveal', { commitNonce: N, proof: '0x' + secret + '1', salt: H }], ['hunt.reveal', { commitNonce: N, proof: '0x12', salt: '0x' + secret }],
-    ['hunt.reveal', { commitNonce: N, proof: '0x12', salt: H, [secret]: 1 }], ['hunt.pledge', { amount: secret }], [secret, {}], ['hunt.refund', { to: secret }],
+    ['hunt.reveal', { commitNonce: N, proof: '0x' + secret, salt: H }], [`reveal ${secret}`, {}],
+    ['hunt.commit', { commitNonce: N, commitHash: '0x' + secret, depositWei: '1' }], ['hunt.pledge', { amount: '1', [secret]: 1 }],
+    ['hunt.pledge', { amount: secret }], [secret, {}], ['hunt.refund', { to: secret }],
   ];
   for (const [action, params] of tries) assert.throws(() => make(action, params), (e) => e instanceof TxError && !e.message.includes(secret));
 });

@@ -4,7 +4,8 @@
 // that could not be read, or did not decode, is `null` and listed in `unknown`, never zero, and no action that depends on it
 // is offered. Two endpoints that ANSWER differently turn the session red and nothing is returned (same rule as sources.js).
 // What this can not do: prove that the code at an address is a genuine HuntPool. A look-alike can answer every getter.
-// The proof, the salt and the proof digest are never an argument here (that is why commitHashFor is not read). The
+// The proof, the salt and the proof digest are never an argument here (that is why commitHashFor is not read). A reveal is
+// listed as a hint only, marked not exportable: it is prepared by tools/popper-pools.mjs. The
 // extensions are in no audit wave: they need an owner decision before real use. Licence: MIT.
 //
 // Another extension contract gets its own collect/derive pair next to these two; readAgreed and the cell format are shared.
@@ -12,6 +13,7 @@
 import { encode } from './abi.js';
 import { parseAddress, toChecksumAddress, ZERO_ADDRESS } from './address.js';
 import { bytesToHex, concatBytes, hexToBytes, isHexN } from './bytes.js';
+import { PLACEHOLDER_RPC } from './claimant.js';
 import { classifyCommitStatus } from './commit.js';
 import { HUNT_POOL_ABI, ERC20_ABI, HUNT_COMMIT_ESCROW_CREATION_CODE } from './extensions-abi.js';
 import { extFunction, HUNT_ESCROW_ABI, HUNT_MAX_AMOUNT } from './ext-tx-export.js';
@@ -35,6 +37,9 @@ export class ExtReadError extends Error {
 export const ETH_CREDITS_FN = Object.freeze({
   type: 'function', name: 'ethCredits', stateMutability: 'view', inputs: [{ name: 'account', type: 'address' }], outputs: [{ name: '', type: 'uint256' }],
 });
+
+/** The one way to get a reveal. The file is the hunt backup that `popper-pools hunt commit` wrote. */
+export const HUNT_REVEAL_COMMAND = `node tools/popper-pools.mjs hunt reveal --backup <hunt backup file> --rpc ${PLACEHOLDER_RPC}`;
 
 /** Limits every view of a hunt pool should show. */
 export const HUNT_LIMITS = Object.freeze([
@@ -250,7 +255,8 @@ function huntContradictions(m, phase, { pinned }) {
 /**
  * Pure: what can be done next with a pool model (or a hand-made one of the same shape). `allowed` is true, false, or null when
  * something it depends on is unknown. `params` are the fields buildExtensionTx needs that are known here; a recipient, a
- * proof or a salt is always left to the caller. `account` is who would sign.
+ * proof or a salt is always left to the caller. `account` is who would sign. An entry with `exportable: false` is a hint only:
+ * never hand it to buildExtensionTx (it refuses), show its `command` instead.
  */
 export function huntActions(m) {
   const { phase: p, commit: c, account } = m;
@@ -282,8 +288,9 @@ export function huntActions(m) {
   const exists = !c || c.escrow === null ? null : c.escrow !== ZERO_ADDRESS;
   const exists_ = [exists, 'this account has no commit under this nonce, or that could not be read'];
   // The timing word is commit.js's; the proof itself is not checked and is never an input here.
-  add('hunt.reveal', 'committer', { commitNonce: m.nonce }, [commit_, exists_, [won === null ? null : !won, 'the pool already has a winner'], [st === null ? null : st === 'REVEALABLE', 'the commit is not inside its reveal window, or that could not be read'],
+  add('hunt.reveal', 'committer', {}, [commit_, exists_, [won === null ? null : !won, 'the pool already has a winner'], [st === null ? null : st === 'REVEALABLE', 'the commit is not inside its reveal window, or that could not be read'],
     [m.bond ? m.bond.state === STATE.ACTIVE || m.bond.state === STATE.UNBONDING : null, 'the bond is closed or unknown']]);
+  Object.assign(list.at(-1), { exportable: false, command: HUNT_REVEAL_COMMAND });
   add('hunt.resolve', 'anyone', { committer: account, commitNonce: m.nonce }, [commit_, exists_, [c && c.status ? c.status.canResolve : null, 'the commit is still live, already closed, or could not be read']]);
   add('hunt.withdrawEth', 'committer', { commitNonce: m.nonce, amount: c ? c.ethCredit : null }, [commit_, exists_, [above(c && c.ethCredit, 0n), 'there is no ETH credit for this commit, or it could not be read']]);
   add('hunt.claimBounty', 'winner', {}, [account_, [mine, 'only the winner can claim, and only once there is one'], [m.bountyClaimed === null ? null : !m.bountyClaimed, 'the bounty was already claimed, or that could not be read'], [above(m.totalPledged, 0n), 'there is no bounty, or it could not be read']]);
