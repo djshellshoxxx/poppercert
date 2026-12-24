@@ -1,0 +1,325 @@
+// popper-pools.e2e.test.mjs - live Anvil end-to-end test for tools/popper-pools.mjs.
+// Run: node --test tools/popper-pools.e2e.test.mjs (needs anvil, forge, cast, jq on PATH; builds the extensions profile itself).
+//
+// popper-pools only PRINTS `cast` commands. This seeds a real registry (script/SeedLocal.s.sol), deploys HuntPool,
+// CoUnderwritingPool and PopperTrustGate from out-extensions/, executes every printed command verbatim (only the placeholder RPC URL
+// and `--account <keystore>` are swapped for the local node and a well-known Anvil key), and checks that every action the CLI
+// refuses really reverts on chain when forced. Licence: MIT.
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
+import { createServer as createNetServer } from 'node:net';
+
+import { keccak256Hex } from '../client/js/keccak.js';
+import { utf8ToBytes } from '../client/js/bytes.js';
+import { PLACEHOLDER_RPC } from '../client/js/claimant.js';
+import { FAIL_BITS } from './popper-pools.mjs';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(here, '..');
+const CLI = resolve(here, 'popper-pools.mjs');
+const ENV = { ...process.env, PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}` };
+
+// Anvil's public default accounts (worthless outside a local node).
+const PK_SPONSOR = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80'; // account 0: claimant, sponsor, pledger
+const PK_HUNTER = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d'; // account 1
+const PK_UW = '0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a'; // account 4
+const UW = '0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65';
+const BURN = '0x000000000000000000000000000000000000dEaD';
+const DEPOSIT = '10000000000000000';
+const ONE = 1_000_000n;
+const DAY = 86_400;
+
+const freePort = () =>
+  new Promise((res, rej) => {
+    const s = createNetServer();
+    s.listen(0, '127.0.0.1', () => {
+      const { port } = s.address();
+      s.close(() => res(port));
+    });
+    s.on('error', rej);
+  });
+
+async function rpc(url, method, params = []) {
+  const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+  const j = await r.json();
+  if (j.error) throw new Error(`${method}: ${JSON.stringify(j.error)}`);
+  return j.result;
+}
+
+test('popper-pools live E2E: printed hunt, underwrite and gate commands work, and every refusal is a real revert', async (t) => {
+  execFileSync('forge', ['build'], { cwd: REPO_ROOT, stdio: 'ignore', env: { ...ENV, FOUNDRY_PROFILE: 'extensions' } });
+  const port = await freePort();
+  const url = `http://127.0.0.1:${port}`;
+  const workDir = mkdtempSync(join(tmpdir(), 'popper-pools-e2e-'));
+  const anvil = spawn('anvil', ['--port', String(port), '--silent'], { stdio: 'ignore', env: ENV });
+
+  try {
+    for (let i = 0; ; i++) {
+      try {
+        await rpc(url, 'eth_chainId');
+        break;
+      } catch (e) {
+        if (i > 200) throw e;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    }
+    const seedOut = execFileSync('forge', ['script', 'script/SeedLocal.s.sol', '--rpc-url', url, '--broadcast'], { cwd: REPO_ROOT, encoding: 'utf8', env: ENV, maxBuffer: 1 << 26 });
+    const seed = JSON.parse(/SEED_JSON=(\{.*\})/.exec(seedOut)[1]);
+    const REG = seed.registry;
+    const VAULT = seed.vaultA;
+    const SPONSOR = seed.claimant;
+    const HUNTER = seed.hunter;
+
+    const cast = (...args) => execFileSync('cast', args, { encoding: 'utf8', env: ENV, cwd: workDir }).trim();
+    const call = (...args) => cast('call', ...args, '--rpc-url', url);
+    const big = (...args) => BigInt(call(...args).split(/\s+/)[0]);
+    const tx = (pk, ...args) => cast('send', ...args, '--rpc-url', url, '--private-key', pk);
+    const now = async () => Number((await rpc(url, 'eth_getBlockByNumber', ['latest', false])).timestamp);
+    const warp = async (seconds) => {
+      await rpc(url, 'anvil_increaseTime', [seconds]);
+      await rpc(url, 'evm_mine', []);
+    };
+    const USD = call(VAULT, 'asset()(address)');
+    const usd = (who) => big(USD, 'balanceOf(address)(uint256)', who);
+    const shares = (who) => big(VAULT, 'balanceOf(address)(uint256)', who);
+    tx(PK_SPONSOR, USD, 'mint(address,uint256)', UW, String(100_000n * ONE));
+    tx(PK_SPONSOR, USD, 'mint(address,uint256)', HUNTER, String(10n * ONE));
+
+    const deploy = (name, ctorSig, args) => {
+      const code = JSON.parse(readFileSync(join(REPO_ROOT, 'out-extensions', `${name}.sol`, `${name}.json`), 'utf8')).bytecode.object;
+      const encoded = ctorSig ? cast('abi-encode', ctorSig, ...args).slice(2) : '';
+      const receipt = JSON.parse(cast('send', '--rpc-url', url, '--private-key', PK_SPONSOR, '--json', '--create', code + encoded));
+      assert.equal(receipt.status, '0x1', `deploy ${name}`);
+      return cast('to-check-sum-address', receipt.contractAddress);
+    };
+    const huntPool = async (bondId, lifetime) => deploy('HuntPool', 'f(address,uint256,address,uint40)', [REG, String(bondId), USD, String((await now()) + lifetime)]);
+    const claimParams = keccak256Hex(utf8ToBytes('underwritten proof'));
+    const specHash = keccak256Hex(utf8ToBytes('underwritten spec'));
+    const coPool = async (deadlineIn) =>
+      deploy('CoUnderwritingPool', 'f((address,address,address,address,bytes32,bytes32,uint256,uint256,uint256,uint40,uint40,uint16,uint40,uint96))', [
+        `(${REG},${VAULT},${SPONSOR},${seed.honestVerifier},${keccak256Hex(Buffer.from(claimParams.slice(2), 'hex'))},${specHash},${1_000n * ONE},${10_000n * ONE},${100n * ONE},${(await now()) + deadlineIn},${30 * DAY},500,${14 * DAY},${DEPOSIT})`,
+      ]);
+
+    const hunt1 = await huntPool(3, 30 * DAY); // bond 3: proof "the black swan"
+    const hunt2 = await huntPool(1, DAY);
+    const uw1 = await coPool(7 * DAY);
+    const uw2 = await coPool(DAY);
+    const gateAddr = deploy('PopperTrustGate', null, []);
+
+    /* ------------------------------------------------------------ CLI helpers */
+
+    const cli = (args) => {
+      const r = spawnSync(process.execPath, [CLI, ...args, '--json'], { encoding: 'utf8', env: ENV, cwd: workDir });
+      let body = null;
+      try {
+        body = JSON.parse(r.stdout.trim().split('\n').pop());
+      } catch (_) {
+        /* leave null */
+      }
+      return { code: r.status, body, stderr: r.stderr, stdout: r.stdout };
+    };
+    const withRpc = (args) => [...args, '--rpc', url, '--chain', '31337'];
+    const ok = (args) => {
+      const r = cli(withRpc(args));
+      assert.equal(r.code, 0, `popper-pools ${args.join(' ')} -> exit ${r.code}: ${r.stderr || r.stdout}`);
+      return r.body;
+    };
+    const runPrinted = (body, pk) =>
+      body.commands.map((c) => {
+        assert.ok(c.command.includes(PLACEHOLDER_RPC), 'printed command must use the placeholder RPC');
+        const script = c.command.replaceAll(PLACEHOLDER_RPC, url).replaceAll('--account <keystore>', `--private-key ${pk}`);
+        const sends = (script.match(/\bcast send\b/g) || []).length;
+        const r = spawnSync('bash', ['-c', `set -euo pipefail\n${script}`], { encoding: 'utf8', env: ENV, cwd: workDir });
+        return { r, sends, script };
+      });
+    const run = (args, pk) => {
+      for (const { r, sends, script } of runPrinted(ok(args), pk)) {
+        assert.equal(r.status, 0, `printed command failed:\n${script}\n${r.stderr}`);
+        assert.equal((r.stdout.match(/^status\s+1 \(success\)/gm) || []).length, sends, `every cast send must succeed:\n${script}\n${r.stdout}`);
+      }
+    };
+    /** The CLI must refuse, and the same command forced must fail on chain. */
+    const refused = (args, pk, why) => {
+      const r = cli(withRpc(args));
+      assert.equal(r.code, 1, `expected a refusal for ${args.join(' ')}: ${r.stdout}`);
+      assert.equal(r.body.error.code, 'NOT_LEGAL', r.body.error.message);
+      assert.match(r.body.error.message, why);
+      const runs = runPrinted(ok([...args, '--force']), pk);
+      const last = runs[runs.length - 1].r;
+      const reverted = /^status\s+0\b/m.test(last.stdout) || (last.status !== 0 && /revert/i.test(last.stderr));
+      assert.ok(reverted, `forced command should revert on chain:\n${runs[runs.length - 1].script}\n${last.stdout}\n${last.stderr}`);
+    };
+    const gateArgs = (bond, ...extra) => ['gate', 'check', '--gate', gateAddr, '--registry', REG, '--bond', String(bond), ...extra];
+
+    /* ------------------------------------------------------------ gate */
+
+    await t.test('gate check: the real gate passes a healthy bond, names each failed rule, and its bit constants match', () => {
+      FAIL_BITS.forEach(([name], i) => assert.equal(big(gateAddr, `${name}()(uint256)`), 1n << BigInt(i), name));
+      const pass = ok(gateArgs(1, '--required-vault', VAULT));
+      assert.equal(pass.pass, true);
+      const fail = cli(withRpc(gateArgs(3, '--required-vault', USD, '--min-principal', String(10n ** 18n), '--require-unchallenged', 'false')));
+      assert.equal(fail.code, 1, 'a failed policy is a non-zero exit');
+      assert.equal(fail.body.ok, false);
+      assert.deepEqual(fail.body.failures.map((f) => f.name), ['FAIL_VAULT_MISMATCH', 'FAIL_PRINCIPAL_LOW']);
+    });
+
+    /* ------------------------------------------------------------ hunt: win path */
+
+    const proof = join(workDir, 'proof.bin');
+    writeFileSync(proof, 'the black swan'); // SeedLocal's claim for bond 3
+    const backup = join(workDir, "win backup's.json"); // a space and a quote: the printed jq path must be quoted
+    let nonce;
+    // A 30 kB proof (its calldata floor alone is above 1M gas). The shipped verifiers cap proofs, so this bond uses a custom
+    // verifier that accepts anything.
+    const bigBackup = join(workDir, 'big.json');
+    let bigPool;
+
+    await t.test('hunt pledge and commit: printed commands work, the escrow matches the pool, the backup is 0600', () => {
+      run(['hunt', 'pledge', '--pool', hunt1, '--amount', String(1_000n * ONE), '--from', SPONSOR], PK_SPONSOR);
+      run(['hunt', 'pledge', '--pool', hunt2, '--amount', String(500n * ONE), '--from', SPONSOR], PK_SPONSOR);
+      const body = ok(['hunt', 'commit', '--pool', hunt1, '--from', HUNTER, '--proof-file', proof, '--out', backup]);
+      nonce = body.commitNonce;
+      assert.equal(statSync(backup).mode & 0o777, 0o600);
+      const hex = Buffer.from('the black swan').toString('hex');
+      assert.ok(!JSON.stringify(body).includes(hex), 'the proof must not be in the commit output');
+      for (const { r } of runPrinted(body, PK_HUNTER)) assert.match(r.stdout, /^status\s+1 \(success\)/m, r.stderr);
+      assert.equal(call(hunt1, 'escrowOf(address,bytes32)(address)', HUNTER, nonce), body.escrow);
+    });
+
+    await t.test('a large proof: commit a 30 kB proof against a custom verifier', async () => {
+      const yes = JSON.parse(cast('send', '--rpc-url', url, '--private-key', PK_SPONSOR, '--json', '--create', '0x600a600c600039600a6000f3600160005260206000f3'));
+      tx(PK_SPONSOR, USD, 'approve(address,uint256)', REG, String(1_000n * ONE));
+      tx(PK_SPONSOR, REG, 'createBond((address,address,bytes,bytes32,string,uint40,uint16,uint96,uint256,uint256))',
+        `(${VAULT},${yes.contractAddress},0x,${specHash},"",${14 * DAY},0,${DEPOSIT},${1_000n * ONE},0)`, '--gas-limit', '3000000');
+      bigPool = await huntPool(Number(big(REG, 'bondCount()(uint256)')), 30 * DAY);
+      const bigProof = join(workDir, 'big.bin');
+      writeFileSync(bigProof, Buffer.alloc(30_000, 7));
+      run(['hunt', 'commit', '--pool', bigPool, '--from', HUNTER, '--proof-file', bigProof, '--out', bigBackup], PK_HUNTER);
+    });
+
+    await t.test('before maturity and before a win: reveal, bounty claim and refund are refused and revert', () => {
+      refused(['hunt', 'reveal', '--backup', backup], PK_HUNTER, /MATURING/);
+      refused(['hunt', 'claim-bounty', '--pool', hunt1, '--to', HUNTER, '--from', HUNTER], PK_HUNTER, /no winner/);
+      refused(['hunt', 'refund', '--pool', hunt1, '--to', SPONSOR, '--from', SPONSOR], PK_SPONSOR, /canRefund\(\) is false/);
+    });
+
+    await t.test('reveal through the pool wins: bounty, shares and deposit are all pulled by the hunter', async () => {
+      await warp(601);
+      const body = ok(['hunt', 'reveal', '--backup', backup]);
+      assert.ok(!JSON.stringify(body).includes(Buffer.from('the black swan').toString('hex')), 'the reveal reads the proof from the backup');
+      for (const { r, script } of runPrinted(body, PK_HUNTER)) assert.match(r.stdout, /^status\s+1 \(success\)/m, script + r.stderr);
+      assert.equal(call(hunt1, 'winner()(address)'), HUNTER);
+      run(['hunt', 'reveal', '--backup', bigBackup], PK_HUNTER); // the printed gas limit must cover the proof
+      assert.equal(call(bigPool, 'winner()(address)'), HUNTER);
+      const won = big(hunt1, 'poolRegistryShares()(uint256)');
+      assert.ok(won > 0n);
+
+      refused(['hunt', 'claim-bounty', '--pool', hunt1, '--to', SPONSOR, '--from', SPONSOR], PK_SPONSOR, /not the pool winner/);
+      const [usdBefore, sharesBefore] = [usd(HUNTER), shares(HUNTER)];
+      run(['hunt', 'claim-bounty', '--pool', hunt1, '--to', HUNTER, '--from', HUNTER], PK_HUNTER);
+      run(['hunt', 'claim-shares', '--pool', hunt1, '--to', HUNTER, '--amount', 'all', '--from', HUNTER], PK_HUNTER);
+      const ethBefore = BigInt(await rpc(url, 'eth_getBalance', [UW, 'latest']));
+      run(['hunt', 'withdraw-eth', '--pool', hunt1, '--nonce', nonce, '--to', UW, '--amount', 'all', '--from', HUNTER], PK_HUNTER);
+      assert.equal(usd(HUNTER), usdBefore + 1_000n * ONE);
+      assert.equal(shares(HUNTER), sharesBefore + won);
+      assert.equal(BigInt(await rpc(url, 'eth_getBalance', [UW, 'latest'])), ethBefore + BigInt(DEPOSIT));
+      assert.equal(big(hunt1, 'ethCreditOf(address,bytes32)(uint256)', HUNTER, nonce), 0n);
+
+      refused(['hunt', 'claim-bounty', '--pool', hunt1, '--to', HUNTER, '--from', HUNTER], PK_HUNTER, /already claimed/);
+      refused(['hunt', 'refund', '--pool', hunt1, '--to', SPONSOR, '--from', SPONSOR], PK_SPONSOR, /has a winner/);
+      refused(['hunt', 'pledge', '--pool', hunt1, '--amount', '1', '--from', SPONSOR], PK_SPONSOR, /already won/);
+      const gone = cli(withRpc(gateArgs(3)));
+      assert.equal(gone.code, 1);
+      assert.ok(gone.body.failures.some((f) => f.name === 'FAIL_NOT_OPEN'), 'a falsified bond fails the gate');
+    });
+
+    /* ------------------------------------------------------------ hunt: no winner */
+
+    await t.test('no winner: the commit forfeits, pledges refund only once canRefund(), and the pool closes to new pledges and commits', async () => {
+      const junk = join(workDir, 'junk.bin');
+      writeFileSync(junk, 'does not falsify anything');
+      const junkBackup = join(workDir, 'junk.json');
+      run(['hunt', 'commit', '--pool', hunt2, '--from', HUNTER, '--proof-file', junk, '--out', junkBackup], PK_HUNTER);
+      refused(['hunt', 'resolve', '--backup', junkBackup], PK_UW, /MATURING|REVEALABLE/);
+      refused(['hunt', 'refund', '--pool', hunt2, '--to', SPONSOR, '--from', SPONSOR], PK_SPONSOR, /canRefund\(\) is false/);
+
+      await warp(DAY + 601 + 5); // past the pool deadline and the commit window (holdUntil)
+      const burn = big(REG, 'ethCredits(address)(uint256)', BURN);
+      run(['hunt', 'resolve', '--backup', junkBackup], PK_UW);
+      assert.equal(big(REG, 'ethCredits(address)(uint256)', BURN), burn + BigInt(DEPOSIT));
+      refused(['hunt', 'commit', '--pool', hunt2, '--from', HUNTER, '--proof-file', junk, '--out', join(workDir, 'late.json')], PK_HUNTER, /deadline .* has passed/);
+      refused(['hunt', 'pledge', '--pool', hunt2, '--amount', '1', '--from', SPONSOR], PK_SPONSOR, /deadline .* has passed/);
+      const before = usd(SPONSOR);
+      run(['hunt', 'refund', '--pool', hunt2, '--to', SPONSOR, '--from', SPONSOR], PK_SPONSOR);
+      assert.equal(usd(SPONSOR), before + 500n * ONE);
+      refused(['hunt', 'refund', '--pool', hunt2, '--to', SPONSOR, '--from', SPONSOR], PK_SPONSOR, /no pledge/);
+    });
+
+    /* ------------------------------------------------------------ underwrite: cancel */
+
+    const fundBoth = (pool) => {
+      run(['underwrite', 'fund', '--pool', pool, '--first-loss', String(1_000n * ONE), '--premium', String(100n * ONE), '--from', SPONSOR], PK_SPONSOR);
+      run(['underwrite', 'deposit', '--pool', pool, '--amount', String(5_000n * ONE), '--from', UW], PK_UW);
+    };
+
+    await t.test('underwrite cancel path: an unlaunched pool refunds everyone after the deadline, not before', async () => {
+      // uw2's deadline has already passed (the warp above), so fund a fresh one for the before-the-deadline refusal.
+      const pool = await coPool(DAY);
+      const [sp, uw] = [usd(SPONSOR), usd(UW)];
+      fundBoth(pool);
+      refused(['underwrite', 'refund', '--pool', pool, '--to', UW, '--from', UW], PK_UW, /funding is open/);
+      refused(['underwrite', 'deposit', '--pool', uw2, '--amount', '1', '--from', UW], PK_UW, /deadline .* has passed/);
+      await warp(DAY + 5);
+      run(['underwrite', 'refund', '--pool', pool, '--to', UW, '--from', UW], PK_UW); // cancelFunding + claimUnderwriter
+      run(['underwrite', 'refund', '--pool', pool, '--to', SPONSOR, '--from', SPONSOR], PK_SPONSOR); // already canceled: claimSponsor only
+      assert.equal(usd(UW), uw);
+      assert.equal(usd(SPONSOR), sp);
+      refused(['underwrite', 'claim', '--pool', pool, '--to', UW, '--from', UW], PK_UW, /already claimed/);
+    });
+
+    /* ------------------------------------------------------------ underwrite: full life */
+
+    await t.test('underwrite life: fund, deposit, launch, unbond, finalize, claim, with exact senior-first payouts', async () => {
+      const launch = ['underwrite', 'launch', '--pool', uw1, '--claim-params', claimParams, '--uri', "ipfs://pool's spec, v1", '--from', SPONSOR];
+      refused(launch, PK_SPONSOR, /first loss 0 is below|premium 0 is below/);
+      const [sp, uw] = [usd(SPONSOR), usd(UW)];
+      fundBoth(uw1);
+      refused(['underwrite', 'deposit', '--pool', uw1, '--amount', String(6_000n * ONE), '--from', UW], PK_UW, /room are left/);
+      refused(['underwrite', 'unbond', '--pool', uw1, '--from', SPONSOR], PK_SPONSOR, /needs BONDED/);
+      refused(['underwrite', 'finalize', '--pool', uw1], PK_UW, /needs BONDED or UNBONDING/);
+      run(launch, PK_SPONSOR);
+      const bondShares = big(uw1, 'initialBondShares()(uint256)');
+      assert.ok(bondShares > 0n);
+
+      refused(['underwrite', 'unbond', '--pool', uw1, '--from', UW], PK_UW, /only the sponsor/);
+      refused(['underwrite', 'finalize', '--pool', uw1], PK_UW, /unbond it first/);
+      refused(['underwrite', 'claim', '--pool', uw1, '--to', UW, '--from', UW], PK_UW, /before it is finalized/);
+      run(['underwrite', 'unbond', '--pool', uw1, '--from', SPONSOR], PK_SPONSOR);
+      refused(['underwrite', 'finalize', '--pool', uw1], PK_UW, /settles strictly after/);
+      await warp(14 * DAY + 5);
+      run(['underwrite', 'finalize', '--pool', uw1], PK_UW);
+
+      const status = ok(['underwrite', 'status', '--pool', uw1, '--from', UW]).status;
+      assert.equal(status.stateName, 'SETTLED_WITHDRAWN');
+      const senior = (bondShares * 5_000n + 5_999n) / 6_000n; // ceil(initShares * underwritten / bonded)
+      assert.equal(status.you.claimShares, String(senior));
+      const [spShares, uwShares] = [shares(SPONSOR), shares(UW)];
+      run(['underwrite', 'claim', '--pool', uw1, '--to', UW, '--from', UW], PK_UW);
+      run(['underwrite', 'claim', '--pool', uw1, '--to', SPONSOR, '--from', SPONSOR], PK_SPONSOR);
+      assert.equal(shares(UW), uwShares + senior);
+      assert.equal(shares(SPONSOR), spShares + bondShares - senior);
+      assert.equal(usd(UW), uw - 5_000n * ONE + 100n * ONE, 'the premium goes to the underwriter');
+      assert.equal(usd(SPONSOR), sp - 1_100n * ONE);
+      refused(['underwrite', 'claim', '--pool', uw1, '--to', UW, '--from', UW], PK_UW, /already claimed/);
+    });
+  } finally {
+    anvil.kill('SIGTERM');
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
