@@ -5,6 +5,7 @@
 // holder-signed registry calls are legal and worth making right now (settle, skimYield, sweepFees, resolveCommit,
 // withdrawShares / withdrawEth, plus the claimant-only harvestYield / initiateUnbond for accounts you name), and prints each as a
 // ready-to-review `cast send` line with a PLACEHOLDER RPC and `--account <keystore>`. Output is human text or NDJSON (--json).
+// With --unsigned each action also carries an UNSIGNED transaction (client/js/tx-export.js) to sign somewhere else.
 //
 // Non-custodial: no private key, no signing, no transaction send, no wallet API. RPC methods used: eth_chainId,
 // eth_getBlockByNumber, eth_getCode, eth_call, eth_getLogs only. Your RPC URL is never echoed into a command.
@@ -31,6 +32,7 @@ import {
   DEFAULT_SKIM_MIN_INTERVAL_SECONDS,
   DEFAULT_MIN_SKIM_FEE_ASSETS,
 } from '../client/js/actions.js';
+import { txFromDueAction } from '../client/js/tx-export.js';
 import {
   DisagreementError,
   WATCHED_EVENTS,
@@ -96,17 +98,11 @@ const VALUE_FLAGS = new Set([
   'rpc', 'rpc2', 'registry', 'chain', 'from-id', 'to-id', 'poll-ms', 'accounts', 'commits-from-block',
   'skim-min-interval-s', 'min-skim-fee', 'max-range',
 ]);
-const BOOL_FLAGS = new Set(['once', 'json', 'include-optional', 'help']);
+const BOOL_FLAGS = new Set(['once', 'json', 'include-optional', 'unsigned', 'help']);
 
-function redactToken(token) {
-  const s = String(token ?? '');
-  const head = s.includes('=') ? s.slice(0, s.indexOf('=')) : s;
-  return head.includes('://') ? '<redacted-url>' : sanitizeUntrustedString(head, 80).value;
-}
-
-/** Strict parser: unknown / duplicate / empty / positional arguments are errors, and `--flag=value` secrets never reach an error message. */
+/** Strict parser: unknown / duplicate / empty / positional arguments are errors. An unrecognised token is named by position only: it may be a key or a URL. */
 export function parseArgs(argv) {
-  const out = { once: false, json: false, 'include-optional': false, help: false };
+  const out = { once: false, json: false, 'include-optional': false, unsigned: false, help: false };
   const seen = new Set();
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
@@ -116,7 +112,7 @@ export function parseArgs(argv) {
       out.help = true;
       continue;
     }
-    if (typeof token !== 'string' || !token.startsWith('--')) throw new Error('unknown argument: ' + redactToken(token));
+    if (typeof token !== 'string' || !token.startsWith('--')) throw new Error(`unknown argument at position ${i + 1}`);
     const key = token.slice(2);
     if (BOOL_FLAGS.has(key)) {
       if (seen.has(key)) throw new Error('duplicate flag: --' + key);
@@ -124,7 +120,7 @@ export function parseArgs(argv) {
       out[key] = true;
       continue;
     }
-    if (!VALUE_FLAGS.has(key)) throw new Error('unknown argument: ' + redactToken(token));
+    if (!VALUE_FLAGS.has(key)) throw new Error(`unknown argument at position ${i + 1}`);
     if (seen.has(key)) throw new Error('duplicate flag: --' + key);
     if (i + 1 >= argv.length) throw new Error('missing value for ' + token);
     const v = String(argv[++i]).trim();
@@ -147,19 +143,26 @@ function parseUint(raw, label, { min = 0n, max = MAX_UINT64, allowHex = false } 
 export function validateConfig(raw) {
   if (!raw || typeof raw !== 'object') throw new Error('configuration object is required');
   // RPC / registry / --once / --json / --poll-ms validation is shared with the watcher (https-only, no credentials, two RPCs must be different hosts).
-  const base = validateWatchConfig({
-    rpc: raw.rpc, rpc2: raw.rpc2, registry: raw.registry, once: raw.once, json: raw.json, 'poll-ms': raw['poll-ms'] ?? raw.pollMs,
-  });
+  let base;
+  try {
+    base = validateWatchConfig({
+      rpc: raw.rpc, rpc2: raw.rpc2, registry: raw.registry, once: raw.once, json: raw.json, 'poll-ms': raw['poll-ms'] ?? raw.pollMs,
+    });
+  } catch (e) {
+    // the watcher's same-host message quotes the host name, which is part of an argument value
+    if (/same host/.test(e.message)) throw new Error('--rpc2 shares the same host as --rpc: two URLs on the same host are one source, not two independent endpoints');
+    throw e;
+  }
 
   const chainRaw = raw.chain ?? raw.chainId;
-  const chainId = chainRaw === undefined || chainRaw === null ? null : parseUint(chainRaw, '--chain', { min: 1n });
+  const chainId = chainRaw === undefined || chainRaw === null ? null : parseUint(chainRaw, '--chain', { min: 1n, allowHex: true });
 
   const fromRaw = raw['from-id'] ?? raw.fromId;
   const toRaw = raw['to-id'] ?? raw.toId;
   const fromId = fromRaw === undefined || fromRaw === null ? null : parseUint(fromRaw, '--from-id', { min: 1n, max: MAX_UINT256 });
   const toId = toRaw === undefined || toRaw === null ? null : parseUint(toRaw, '--to-id', { min: 1n, max: MAX_UINT256 });
   if (fromId !== null && toId !== null) {
-    if (toId < fromId) throw new Error(`--to-id (${toId}) must be >= --from-id (${fromId})`);
+    if (toId < fromId) throw new Error('--to-id must be >= --from-id');
     if (toId - fromId + 1n > BigInt(DEFAULTS.maxBonds)) throw new Error(`at most ${DEFAULTS.maxBonds} bonds per scan (--from-id .. --to-id)`);
   }
 
@@ -199,6 +202,7 @@ export function validateConfig(raw) {
     minSkimFeeAssets,
     maxRange,
     includeOptional: Boolean(raw['include-optional'] ?? raw.includeOptional),
+    unsigned: Boolean(raw.unsigned),
     once: base.once,
     json: base.json,
     pollMs: base.pollMs,
@@ -263,7 +267,7 @@ export async function scanKeeper(clients, cfg) {
   const registry = cfg.registry;
   const startup = await verifyStartup(clients, registry);
   if (cfg.chainId !== null && startup.chainId !== cfg.chainId) {
-    throw new Error(`chain id mismatch: --chain ${cfg.chainId} but the RPC reports ${startup.chainId}`);
+    throw new Error(`chain id mismatch: the RPC reports chain id ${startup.chainId}, not the --chain value`);
   }
   const tag = startup.block.numberHex;
   const now = startup.block.timestamp;
@@ -305,7 +309,7 @@ export async function scanKeeper(clients, cfg) {
   const to = cfg.toId !== null && cfg.toId < count ? cfg.toId : count;
   const bonds = new Map(); // id -> decoded bond (state != NONE)
   if (count > 0n && from <= to) {
-    if (to - from + 1n > BigInt(DEFAULTS.maxBonds)) throw new Error(`range ${from}..${to} exceeds the ${DEFAULTS.maxBonds}-bond scan limit; narrow --from-id / --to-id`);
+    if (to - from + 1n > BigInt(DEFAULTS.maxBonds)) throw new Error(`the bond range exceeds the ${DEFAULTS.maxBonds}-bond scan limit; narrow --from-id / --to-id`);
     report.range.from = from;
     report.range.to = to;
     const ids = [];
@@ -317,7 +321,7 @@ export async function scanKeeper(clients, cfg) {
       if (b.state !== STATE.NONE) bonds.set(id, b);
     });
   } else {
-    report.notes.push(count === 0n ? 'registry has no bonds yet' : `--from-id ${from} is above bondCount ${count}: nothing to scan`);
+    report.notes.push(count === 0n ? 'registry has no bonds yet' : `--from-id is above bondCount ${count}: nothing to scan`);
   }
   report.counts.scanned = bonds.size;
 
@@ -397,7 +401,7 @@ export async function scanKeeper(clients, cfg) {
       reason: 'commits are stored under keccak(hunter, commitHash) and cannot be enumerated from state; pass --commits-from-block <n> to read ChallengeCommitted logs (eth_getLogs)',
     });
   } else if (cfg.commitsFromBlock > startup.block.number) {
-    report.notes.push(`--commits-from-block ${cfg.commitsFromBlock} is above the pinned block ${startup.block.number}: no commits scanned`);
+    report.notes.push(`--commits-from-block is above the pinned block ${startup.block.number}: no commits scanned`);
   } else {
     await scanCommits({ clients, cfg, constants, tag, now, block: startup.block, bonds, report });
   }
@@ -476,14 +480,20 @@ export function serializeNdjson(record) {
   return JSON.stringify(record, bigIntReplacer);
 }
 
+/** The unsigned transaction of one action. Throws (nothing is printed for the pass) without a chain id or for an action tx-export rejects. */
+function unsignedTx(a, { registry, chainId }) {
+  const { to, value, data, gas, description, warnings, chainId: chain } = txFromDueAction(a, { registry, chainId });
+  return { chainId: chain, to, value, data, gas, description, warnings };
+}
+
 /** The records a pass emits, in order: scan, (action | upcoming | blocked | note | unsupported)*, summary. */
-export function reportRecords(report, { includeOptional = false, only = null } = {}) {
+export function reportRecords(report, { includeOptional = false, only = null, unsigned = false } = {}) {
   const keep = (a) => (includeOptional || a.kind === 'due') && (only === null || only.has(actionKey(a)));
   const actions = report.actions.filter(keep);
   const recs = [{
     type: 'scan', chainId: report.chainId, block: report.block, registry: report.registry, range: report.range, counts: report.counts,
   }];
-  for (const a of actions) recs.push({ type: 'action', ...a });
+  for (const a of actions) recs.push({ type: 'action', ...a, ...(unsigned ? { tx: unsignedTx(a, report) } : {}) });
   for (const u of report.upcoming) recs.push({ type: 'upcoming', ...u });
   for (const b of report.blocked) recs.push({ type: 'blocked', ...b });
   for (const n of report.notes) recs.push({ type: 'note', message: n });
@@ -509,7 +519,8 @@ export function formatHumanRecord(rec) {
     case 'action': {
       const who = rec.role === 'anyone' ? 'anyone' : `${rec.role}${rec.signer ? ' ' + rec.signer : ''}`;
       const head = `${rec.kind === 'due' ? 'DUE     ' : 'OPTIONAL'} ${rec.action}${rec.bondId !== null ? ' bond=' + rec.bondId : ''} [${who}]${rec.exact ? '' : ' (estimate)'}`;
-      return `${head}\n  why: ${s(rec.reason, 700)}\n  $ ${rec.cast}`;
+      const tx = rec.tx ? `\n  unsigned tx: ${serializeNdjson(rec.tx)}` : '';
+      return `${head}\n  why: ${s(rec.reason, 700)}\n  $ ${rec.cast}${tx}`;
     }
     case 'upcoming':
       return `LATER    ${rec.action} bond=${rec.bondId} from t=${rec.atSec}: ${s(rec.reason)}`;
@@ -580,7 +591,7 @@ export async function runKeeper(rawCfg, hooks = {}) {
       const fresh = new Set([...current].filter((k) => !emitted.has(k)));
       emitted = current;
       if (cfg.once || polls === 1 || fresh.size > 0) {
-        for (const rec of reportRecords(report, { includeOptional: cfg.includeOptional, only: cfg.once ? null : fresh })) onRecord(rec);
+        for (const rec of reportRecords(report, { includeOptional: cfg.includeOptional, only: cfg.once ? null : fresh, unsigned: cfg.unsigned })) onRecord(rec);
       }
       last = report;
       failures = 0;
@@ -611,7 +622,7 @@ export const USAGE = [
   '',
   'Options:',
   '  --rpc2 <url>                 second independent RPC (different host); every read must agree byte for byte',
-  '  --chain <id>                 expected chain id (exit 1 on mismatch); also added to the printed cast commands',
+  '  --chain <id>                 expected chain id, decimal or 0x hex (exit 1 on mismatch); the cast commands carry the chain id',
   '  --from-id <n>, --to-id <n>   bond id range to scan (default 1..bondCount; at most 5000 bonds)',
   '  --accounts <a,b,..>          addresses YOU sign for: lists their withdrawShares / withdrawEth credits and, for bonds they',
   '                               are claimant of, the claimant-only harvestYield / initiateUnbond (optional, see --include-optional)',
@@ -624,7 +635,9 @@ export const USAGE = [
   '  --once                       one scan then exit (default: poll every --poll-ms)',
   '  --poll-ms <ms>               poll interval (default 12000, min 250). After one good scan, network errors, timeouts, RPC error',
   '                               replies, malformed replies and HTTP 408/425/429/5xx are reported and retried (backoff to 5 min)',
-  '  --json                       NDJSON, one record per line',
+  '  --unsigned                   every action also carries tx: an UNSIGNED transaction {chainId, to, value, data, gas} for the',
+  '                               chain id the endpoint reports, to review and sign somewhere else',
+  '  --json                       NDJSON, one record per line (a usage error is one {"ok":false,"error":..} line)',
   '  --help, -h                   this text',
   '',
   'Printed commands use a placeholder RPC (https://rpc.example.org) and `--account <keystore>`; substitute your own and review each',
@@ -645,7 +658,9 @@ export async function main(argv, io = {}) {
     }
     cfg = validateConfig(args);
   } catch (e) {
-    writeErr(`error: ${sanitizeLine(e && e.message ? e.message : String(e), 240)}\n\n${USAGE}`);
+    const message = sanitizeLine(e && e.message ? e.message : String(e), 240);
+    if (argv.includes('--json')) writeOut(serializeNdjson({ ok: false, error: message }));
+    writeErr(`error: ${message}\n\n${USAGE}`);
     return 2;
   }
 
@@ -676,7 +691,7 @@ export async function main(argv, io = {}) {
     const rec = e instanceof DisagreementError
       ? { type: 'error', code: 'DISAGREEMENT', kind: e.kind, message: sanitizeUntrustedString(e.message, 240).value }
       : { type: 'error', code: e instanceof RpcError ? 'RPC_ERROR' : 'ERROR', message: sanitizeUntrustedString(e instanceof RpcError ? describeFailure(e) : e && e.message ? e.message : String(e), 240).value };
-    if (cfg.json) writeOut(serializeNdjson(rec));
+    if (cfg.json) writeOut(serializeNdjson({ ok: false, ...rec, error: rec.message }));
     writeErr(formatHumanRecord(rec));
     return 1;
   } finally {

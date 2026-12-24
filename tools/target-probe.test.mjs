@@ -10,7 +10,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   runProbe, formatReport, parseCli, staticcallProbe, headroomLimit, PRECOMPILE_CASES, OPERATOR_ITEMS,
-  CONTROL_PROBE, PUSH0_PROBE, BASELINE_PROBE, L1_BLOCK_PREDEPLOY,
+  CONTROL_PROBE, PUSH0_PROBE, BASELINE_PROBE, L1_BLOCK_PREDEPLOY, main, InputError,
 } from './target-probe.mjs';
 import { RpcClient } from '../client/js/rpc.js';
 import { encode } from '../client/js/abi.js';
@@ -234,6 +234,30 @@ test('input validation and CLI usage errors never echo the offending value', asy
     assert.equal(r.status, 2);
     assert.ok(!(r.stdout + r.stderr).includes('SECRETKEY'));
   }
+});
+
+test('CLI exit codes: a thrown runtime error is 1, a rejected value is 2, both one JSON line under --json without URL secrets', async () => {
+  const call = async (argv, io = {}) => {
+    const out = [];
+    const err = [];
+    const code = await main(argv, { out: (l) => out.push(l), err: (l) => err.push(l), ...io });
+    return { code, out, err };
+  };
+  const boom = { run: async () => { throw new Error(`socket closed for ${A}; key SECRETKEYAAAAAAAA`); } };
+  const r = await call(['--rpc', A, '--json'], boom);
+  assert.equal(r.code, 1);
+  assert.equal(r.out.length, 1);
+  assert.equal(JSON.parse(r.out[0]).ok, false);
+  assert.doesNotMatch(r.out.join('') + r.err.join(''), /SECRETKEY|usage:/);
+  const human = await call(['--rpc', A], boom);
+  assert.deepEqual([human.code, human.out.length], [1, 0]);
+
+  await assert.rejects(runProbe({ rpc: A, window: 'x' }), InputError);
+  const bad = await call(['--rpc', A, '--chain', 'nope', '--json']);
+  assert.equal(bad.code, 2);
+  assert.equal(bad.out.length, 1);
+  assert.equal(JSON.parse(bad.out[0]).ok, false);
+  assert.doesNotMatch(bad.out.join('') + bad.err.join(''), /SECRETKEY|nope/);
 });
 
 test('a different answer from one endpoint is a disagreement, not a silent single source', async () => {

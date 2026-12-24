@@ -210,3 +210,56 @@ test('plan drift: printed env names and contract exist in Deploy.s.sol, and the 
     assert.equal(r.status, 1, `${which}: expected a runtime failure (exit 1) from the dead RPC, got ${r.status}: ${r.stderr || r.stdout}`);
   }
 });
+
+test('errors never echo an argument, a path or file content, and --json errors are one line', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'deploy-plan-leak-'));
+  const file = join(dir, 'c0ffee5ec2e7.json');
+  writeFileSync(file, 'PRIVATE_KEY=0xc0ffee5ec2e7');
+  const odd = join(dir, 'odd.json');
+  writeFileSync(odd, JSON.stringify(base({ ['0x' + 'c0ffee5ec2e7'.repeat(5)]: 1 })));
+  const cases = [
+    [['--private-key=0xc0ffee5ec2e7'], 2], [['c0ffee5ec2e7'], 2], [['--config', file], 1], [['--config', odd], 1],
+    [['--config', join(dir, 'c0ffee5ec2e7-missing.json')], 2], [['--config', file, '--config', file], 2], [[], 2],
+  ];
+  for (const [argv, code] of cases) {
+    for (const json of [[], ['--json']]) {
+      const out = [];
+      const err = [];
+      assert.equal(main([...argv, ...json], { out: (s) => out.push(s), err: (s) => err.push(s) }), code);
+      assert.doesNotMatch(out.join('') + err.join(''), /c0ffee5ec2e7|PRIVATE/);
+      if (!json.length) continue;
+      assert.equal(out.join('').trimEnd().split('\n').length, 1);
+      assert.equal(JSON.parse(out.join('')).ok, false);
+    }
+  }
+});
+
+test('a config with a repeated key is refused: the value a person reads must be the value used', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'deploy-plan-dup-'));
+  const good = JSON.stringify(base());
+  // the second spelling is escaped, so it is the same key to JSON.parse but not to a text search
+  for (const [i, extra] of ['"chainId":8453', '"chain\\u0049d":8453', '"feeSink":"0x000000000000000000000000000000000000dEaD"'].entries()) {
+    const file = join(dir, `dup${i}.json`);
+    writeFileSync(file, `{${extra},${good.slice(1)}`);
+    const out = [];
+    const code = main(['--config', file, '--json'], { out: (s) => out.push(s), err: () => {} });
+    assert.equal(code, 1, extra);
+    assert.equal(JSON.parse(out.join('')).error, 'config has a repeated key');
+    assert.doesNotMatch(out.join(''), /broadcast|forge/);
+  }
+  // a colon or a key name inside a string value is not a key
+  const file = join(dir, 'ok.json');
+  writeFileSync(file, JSON.stringify(base({ name: 'chainId' })));
+  assert.equal(main(['--config', file], { out: () => {}, err: () => {} }), 0);
+});
+
+test('an oversize or non-regular config is refused without reading it all', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'deploy-plan-size-'));
+  const big = join(dir, 'big.json');
+  writeFileSync(big, JSON.stringify(base()) + ' '.repeat(70_000));
+  for (const [file, code, error] of [[big, 1, 'config is too large'], ['/dev/null', 2, 'cannot read config']]) {
+    const out = [];
+    assert.equal(main(['--config', file, '--json'], { out: (s) => out.push(s), err: () => {} }), code, error);
+    assert.equal(JSON.parse(out.join('')).error, error);
+  }
+});

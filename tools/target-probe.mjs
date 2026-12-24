@@ -656,15 +656,8 @@ function scrubber(urls) {
   };
 }
 
-/**
- * Run the probe. `mkClient(url)` is injectable for tests. Returns the JSON-safe evidence record.
- * Input errors throw before any network access.
- */
-export async function runProbe(options) {
-  const o = {
-    rpc2: null, chain: null, registry: null, vaults: [], accounts: [], forcedInclusionS: null, forcedInclusionSource: null,
-    marginS: DEFAULT_MARGIN_S, window: DEFAULT_WINDOW, timeoutMs: 12_000, mkClient: null, ...options,
-  };
+/** Check every option before any network access; normalises the numeric ones in place. */
+function checkInput(o) {
   const urls = [validateRpcUrl(o.rpc).toString()];
   if (o.rpc2 !== null) {
     const u2 = validateRpcUrl(o.rpc2).toString();
@@ -701,6 +694,28 @@ export async function runProbe(options) {
   o.marginS = integer(o.marginS, '--margin-s', 0, REVEAL_WINDOW);
   o.window = integer(o.window, '--window', 2, MAX_WINDOW);
   o.timeoutMs = integer(o.timeoutMs, '--timeout-ms', 100, 120_000);
+  return { urls, registry, vaults, accounts, expectedChain };
+}
+
+/** A rejected option value (CLI exit 2). Anything else runProbe throws is a runtime failure (exit 1). */
+export class InputError extends Error {}
+
+/**
+ * Run the probe. `mkClient(url)` is injectable for tests. Returns the JSON-safe evidence record.
+ * Input errors throw before any network access.
+ */
+export async function runProbe(options) {
+  const o = {
+    rpc2: null, chain: null, registry: null, vaults: [], accounts: [], forcedInclusionS: null, forcedInclusionSource: null,
+    marginS: DEFAULT_MARGIN_S, window: DEFAULT_WINDOW, timeoutMs: 12_000, mkClient: null, ...options,
+  };
+  let input;
+  try {
+    input = checkInput(o);
+  } catch (e) {
+    throw new InputError(e.message);
+  }
+  const { urls, registry, vaults, accounts, expectedChain } = input;
 
   const mk = o.mkClient || ((u) => new RpcClient(u, { timeoutMs: o.timeoutMs }));
   const independent = urls.length === 2 && hostKey(urls[0]) !== hostKey(urls[1]);
@@ -809,22 +824,42 @@ export function parseCli(argv) {
   return { options: out, json, help };
 }
 
-async function main(argv) {
-  let cli;
-  let report;
+/** `io` = {out, err, run} is for tests. Exit: 0 no failed item, 1 a failed item or runtime error, 2 usage error. */
+export async function main(argv, io = {}) {
+  const out = io.out || ((l) => console.log(l));
+  const err = io.err || ((l) => console.error(l));
+  const run = io.run || runProbe;
+  let cli = null;
+  const fail = (e, usage) => {
+    let message = String(e?.message ?? e);
+    // a runtime error can quote an endpoint URL, and a URL can carry a key
+    try {
+      message = scrubber([cli?.options.rpc, cli?.options.rpc2].filter(Boolean))(message);
+    } catch (_) {
+      if (!usage) message = 'the probe failed';
+    }
+    message = sanitizeLine(message.replace(/\b(?:https?|wss?):\/\/\S+/gi, '<redacted-url>'), 200);
+    if (cli ? cli.json : argv.includes('--json')) out(JSON.stringify({ ok: false, error: message }));
+    err('error: ' + message + (usage ? '\n' + USAGE : ''));
+    return usage ? 2 : 1;
+  };
   try {
     cli = parseCli(argv);
     if (cli.help) {
-      console.log(USAGE);
+      out(USAGE);
       return 0;
     }
     if (!cli.options.rpc) throw new Error('--rpc is required');
-    report = await runProbe(cli.options);
   } catch (e) {
-    console.error('error: ' + sanitizeLine(String(e?.message ?? e), 200) + '\n' + USAGE);
-    return 2;
+    return fail(e, true);
   }
-  console.log(cli.json ? JSON.stringify(report, null, 2) : formatReport(report));
+  let report;
+  try {
+    report = await run(cli.options);
+  } catch (e) {
+    return fail(e, e instanceof InputError);
+  }
+  out(cli.json ? JSON.stringify(report, null, 2) : formatReport(report));
   return report.exitCode;
 }
 

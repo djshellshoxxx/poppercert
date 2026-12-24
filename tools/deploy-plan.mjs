@@ -12,7 +12,7 @@
 // Exit codes: 0 = config valid (plan printed), 1 = config invalid, 2 = CLI usage error.
 // Licence: MIT.
 
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseAddress, ZERO_ADDRESS } from '../client/js/address.js';
@@ -33,6 +33,24 @@ const KNOWN_KEYS = Object.freeze([
 const SAFE_NAME = /^[A-Za-z0-9 ._()-]{1,64}$/;
 const ENV_NAME = /^[A-Z_][A-Z0-9_]{0,63}$/;
 const BYTES32 = /^0x[0-9a-fA-F]{64}$/;
+/** A real config is a few hundred bytes. */
+const MAX_CONFIG_BYTES = 64 * 1024;
+
+/**
+ * True when valid JSON text names a key twice (JSON.parse silently keeps the last one). A config is flat, so one set of
+ * keys is enough: a nested object is refused by buildPlan anyway.
+ */
+function hasRepeatedKey(text) {
+  const seen = new Set();
+  // every string in turn, so a quote or colon inside one is never taken for a key
+  for (const [, str, colon] of text.matchAll(/("[^"\\]*(?:\\.[^"\\]*)*")(\s*:)?/g)) {
+    if (colon === undefined) continue;
+    const key = JSON.parse(str);
+    if (seen.has(key)) return true;
+    seen.add(key);
+  }
+  return false;
+}
 
 /** Parse a deposit given as a decimal string (preferred, exact) or a safe-integer JSON number. */
 function parseDeposit(v) {
@@ -52,7 +70,8 @@ export function buildPlan(config) {
     return { ok: false, errors: ['config must be a JSON object'], warnings, plan: null };
   }
   for (const k of Object.keys(config)) {
-    if (!KNOWN_KEYS.includes(k)) errors.push(`unknown key "${k}"`);
+    // only a short identifier is echoed: anything else in the file may be a secret pasted into the wrong place
+    if (!KNOWN_KEYS.includes(k)) errors.push(/^[A-Za-z_][A-Za-z0-9_]{0,39}$/.test(k) ? `unknown key "${k}"` : 'unknown key (name not shown)');
   }
 
   // name
@@ -199,7 +218,7 @@ const USAGE = `Usage: node tools/deploy-plan.mjs --config <file.json> [--json]
 Exit: 0 config valid, 1 config invalid, 2 usage error.
 `;
 
-/** Parse argv (without node and script). Throws on unknown or incomplete flags. */
+/** Parse argv (without node and script). Throws on unknown, repeated or incomplete flags; never echoes a token. */
 export function parseArgs(argv) {
   const opts = { config: null, json: false, help: false };
   for (let i = 0; i < argv.length; i++) {
@@ -207,42 +226,58 @@ export function parseArgs(argv) {
     if (a === '--help' || a === '-h') opts.help = true;
     else if (a === '--json') opts.json = true;
     else if (a === '--config') {
+      if (opts.config !== null) throw new Error('--config given twice');
       const v = argv[++i];
       if (v === undefined || v.startsWith('--')) throw new Error('--config requires a file path');
       opts.config = v;
-    } else throw new Error(`unknown argument: ${a}`);
+    } else throw new Error(`unknown argument at position ${i + 1}`);
   }
   return opts;
 }
 
 export function main(argv, io = { out: (s) => process.stdout.write(s), err: (s) => process.stderr.write(s) }) {
+  /** Under --json every failure is exactly one line on stdout; `errors` repeats `error` for existing readers. */
+  const jsonFail = (error, extra = {}) => io.out(JSON.stringify({ ok: false, error, errors: [error], warnings: [], plan: null, ...extra }) + '\n');
+  const usage = (message, json) => {
+    if (json) jsonFail(message);
+    io.err(`${message}\n${USAGE}`);
+    return 2;
+  };
   let opts;
   try {
     opts = parseArgs(argv);
   } catch (e) {
-    io.err(`${e.message}\n${USAGE}`);
-    return 2;
+    return usage(e.message, argv.includes('--json'));
   }
   if (opts.help) {
     io.out(USAGE);
     return 0;
   }
-  if (!opts.config) {
-    io.err(`--config is required\n${USAGE}`);
-    return 2;
-  }
+  if (!opts.config) return usage('--config is required', opts.json);
+  const fail = (msg, code) => {
+    if (opts.json) jsonFail(msg);
+    else io.err(`${msg}\n`);
+    return code;
+  };
   let config;
   try {
-    config = JSON.parse(readFileSync(resolve(opts.config), 'utf8'));
+    const path = resolve(opts.config);
+    // a device or pipe has no size to check and may never end
+    const stat = statSync(path);
+    if (!stat.isFile()) return fail('cannot read config', 2);
+    if (stat.size > MAX_CONFIG_BYTES) return fail('config is too large', 1);
+    const text = readFileSync(path, 'utf8');
+    config = JSON.parse(text);
+    if (hasRepeatedKey(text)) return fail('config has a repeated key', 1);
   } catch (e) {
-    const msg = e.code === 'ENOENT' || e.code === 'EISDIR' ? `cannot read config: ${opts.config}` : `config is not valid JSON: ${e.message}`;
-    if (opts.json) io.out(JSON.stringify({ ok: false, errors: [msg], warnings: [], plan: null }, null, 2) + '\n');
-    else io.err(`${msg}\n`);
-    return e.code === 'ENOENT' || e.code === 'EISDIR' ? 2 : 1;
+    // neither the path nor the parser's message is shown: both can carry a secret
+    const msg = e instanceof SyntaxError ? 'config is not valid JSON' : 'cannot read config';
+    return fail(msg, e.code === 'ENOENT' || e.code === 'EISDIR' ? 2 : 1);
   }
   const res = buildPlan(config);
   if (opts.json) {
-    io.out(JSON.stringify(res, (_k, v) => (typeof v === 'bigint' ? v.toString() : v), 2) + '\n');
+    if (res.ok) io.out(JSON.stringify(res, null, 2) + '\n');
+    else jsonFail('config invalid', { errors: res.errors, warnings: res.warnings });
   } else if (!res.ok) {
     io.err(`config invalid:\n${res.errors.map((e) => `  - ${e}`).join('\n')}\n`);
     if (res.warnings.length) io.err(`warnings:\n${res.warnings.map((w) => `  - ${w}`).join('\n')}\n`);

@@ -18,7 +18,8 @@ import {
 } from './popper-keeper.mjs';
 import { RpcClient } from '../client/js/rpc.js';
 import { REGISTRY_ABI } from '../client/js/registry-abi.js';
-import { decode, encode, selector, topic0 } from '../client/js/abi.js';
+import { decode, encode, encodeCall, selector, topic0 } from '../client/js/abi.js';
+import { WRITE_ABI } from '../client/js/tx-export.js';
 import { hashCode } from '../client/js/registry.js';
 import { WATCHED_EVENTS } from './watch-bonds.mjs';
 import { STATE } from '../client/js/metrics.js';
@@ -591,4 +592,82 @@ test('scanKeeper returns the structured report (library use)', async () => {
   assert.equal(report.counts.closed, 1);
   assert.deepEqual(report.actions.map((a) => a.action), ['skimYield', 'settle', 'sweepFees']);
   assert.equal(report.registry, REG);
+});
+
+/* ------------------------------------------------------------------ --unsigned, hex --chain, usage errors */
+
+/** world() plus a fee credit, a named holder's credits and a refundable commit: every keeper action but none left out by accident. */
+function busyWorld() {
+  const st = world();
+  st.shareCredits.set(`${VAULT}:${SINK}`, 500n);
+  st.shareCredits.set(`${VAULT}:${OTHER}`, 7n);
+  st.ethCredits.set(OTHER, 9n);
+  putBond(st, 5, bond({ claimant: OTHER, baselineAssets: 1_050_000_000n, lastSkimAt: NOW }), 1_050_000_000n);
+  st.vaultMath = { previewWithdraw: (x) => x - 60_000_000n, convertToShares: (x) => x };
+  const h = '0x' + 'a1'.repeat(32);
+  st.commits.set(`${HUNTER}:${h}`, { bondId: 1n, deposit: 10n ** 16n, committedAt: NOW - 2n * DAY });
+  st.logs.push(logOf(1n, HUNTER, h));
+  return st;
+}
+const BUSY = ['--rpc', 'https://rpc-a.example.com', '--registry', REG, '--once', '--json', '--include-optional', '--accounts', OTHER, '--commits-from-block', '0'];
+
+test('--unsigned: every action carries the unsigned tx that matches its cast line; nothing changes without it', async () => {
+  const plain = ndjson((await runMain(BUSY, busyWorld())).out);
+  assert.ok(plain.every((r) => r.tx === undefined));
+  const res = await runMain([...BUSY, '--unsigned', '--chain', '0x1'], busyWorld());
+  assert.equal(res.code, 0, res.err.join('\n'));
+  const actions = ndjson(res.out).filter((r) => r.type === 'action');
+  assert.equal(actions.length, plain.filter((r) => r.type === 'action').length);
+  const seen = new Set(actions.map((a) => a.action));
+  for (const name of ['settle', 'skimYield', 'sweepFees', 'withdrawShares', 'withdrawEth', 'resolveCommit', 'harvestYield', 'initiateUnbond']) {
+    assert.ok(seen.has(name), `fixture no longer produces ${name}`);
+  }
+  for (const a of actions) {
+    assert.ok(Object.hasOwn(WRITE_ABI, a.action), a.action);
+    assert.equal(a.tx.data, encodeCall(WRITE_ABI[a.action], a.args), a.action);
+    assert.equal(a.tx.gas, String(a.gasLimit), a.action);
+    assert.ok(a.cast.includes(`--gas-limit ${a.tx.gas} --chain ${a.tx.chainId} `), a.action);
+    assert.equal(a.tx.to, REG);
+    assert.equal(a.tx.value, '0');
+    assert.equal(a.tx.chainId, '1');
+    for (const k of ['chainId', 'to', 'value', 'data', 'gas', 'description']) assert.equal(typeof a.tx[k], 'string', k);
+    assert.ok(a.tx.warnings.every((w) => typeof w === 'string'));
+    assert.doesNotMatch(JSON.stringify(a.tx), /private.?key|mnemonic|keystore/i);
+  }
+});
+
+test('--unsigned in human output prints the tx under the cast line; a wrong --chain or a missing chain id gives no tx', async () => {
+  const argv = ['--rpc', 'https://rpc-a.example.com', '--registry', REG, '--once', '--unsigned'];
+  const ok = await runMain(argv, world());
+  assert.equal(ok.code, 0);
+  assert.match(ok.out.join('\n'), /\$ cast send [^\n]+\n {2}unsigned tx: \{"chainId":"1","to":"0x/);
+  const wrong = await runMain([...argv, '--chain', '0x14a34', '--json'], world());
+  assert.equal(wrong.code, 1);
+  assert.doesNotMatch(wrong.out.join('\n'), /"tx"/);
+  assert.doesNotMatch(wrong.out.join('\n') + wrong.err.join('\n'), /84532|0x14a34/);
+  const report = await scanKeeper([client('https://rpc-a.example.com', world())], cfgOf());
+  assert.throws(() => reportRecords({ ...report, chainId: null }, { unsigned: true }), /Chain id/);
+});
+
+test('--chain accepts decimal or 0x hex', () => {
+  const chainOf = (chain) => cfgOf({ chain }).chainId;
+  assert.equal(chainOf('0x14a34'), 84532n);
+  assert.equal(chainOf('84532'), 84532n);
+  for (const bad of ['0x0', '0x', '-1', '1.5', '0x1' + '0'.repeat(16)]) assert.throws(() => chainOf(bad), /--chain/, bad);
+});
+
+test('usage errors are one JSON line under --json and no error echoes an argument value', async () => {
+  const bad = [
+    ['--0xfeedfacefeedface'], ['feedfacefeedface'], ['--rpc', 'https://feedface.example.com', '--rpc2', 'https://feedface.example.com/x', '--registry', REG],
+    ['--rpc', 'https://a.example.com', '--registry', REG, '--from-id', '4242', '--to-id', '1717'],
+  ];
+  for (const argv of bad) {
+    const r = await runMain([...argv, '--json'], chain());
+    assert.equal(r.code, 2);
+    assert.equal(r.out.length, 1);
+    assert.equal(JSON.parse(r.out[0]).ok, false);
+    assert.doesNotMatch(r.out.join('') + r.err.join('').split('\n')[0], /feedface|4242|1717/);
+  }
+  const above = await runMain(['--rpc', 'https://rpc-a.example.com', '--registry', REG, '--once', '--json', '--from-id', '4242', '--commits-from-block', '777777'], world());
+  assert.doesNotMatch(above.out.join(''), /4242|777777/);
 });
