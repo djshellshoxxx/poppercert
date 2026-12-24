@@ -52,8 +52,25 @@ import {SafeCalls} from "../src/libraries/SafeCalls.sol";
 ///          or posting `commitChallenge{value: shortfall + 1}` from a fresh burner on a self-owned dummy bond (ETH
 ///          mode; refundable via `resolveCommit`/`withdrawEth`). This raises `registry`'s balance above the frozen
 ///          witness's `totalLiabilities` so reveal reverts `NotFalsified()` at only temporary capital-lockup + gas
-///          cost. Consequently, this verifier guarantees detection of large/catastrophic shortfalls exceeding the
-///          omitted tail plus defending liquidity, not arbitrary small deficits on crowded vaults.
+///          cost. Consequently, this verifier detects shortfalls exceeding the omitted tail plus defending liquidity,
+///          not arbitrary small deficits on crowded vaults, and only for a witness built by the rule below.
+///        - Liability migration (WITNESS-BUILDING RULE): permissionless calls that cost only gas move liabilities out
+///          of a frozen witness while the registry is still short. `skimYield` moves bond shares to
+///          `shareCredits[FEE_SINK]`; `settle` moves a whole UNBONDING bond past its timelock to its claimant's
+///          credit; `revealAndFalsify` moves a listed bond to the revealing hunter, `FEE_SINK` and `BURN_ADDRESS`;
+///          `resolveCommit` moves a commit deposit to its hunter's or `BURN_ADDRESS`'s ETH credit. A witness that
+///          lists only today's non-zero items can therefore fail even on a large shortfall. ALWAYS add as
+///          `creditHolders`, even at zero credit (accepted, ~4k gas each): `FEE_SINK`, `BURN_ADDRESS`, the claimant of
+///          every listed bond (UNBONDING ones first) and hunters with a live commit on one; in ETH mode
+///          `BURN_ADDRESS` and the hunter of every listed commit.
+///        - Public witness: the proof is built from public state, so the blinded commitment (design D23) hides
+///          nothing. Anyone, the claimant's own burner included, can keep a mature commit standing on a predictable
+///          witness while the registry is solvent (one deposit per 24 h 10 min) and reveal first when a shortfall
+///          appears. The bond is still slashed, but the hunter who found the shortfall gets nothing. A hunter who
+///          wants the reward must keep such a commit standing itself.
+///        - Correlated collateral: if the dogfood bond is itself collateralised in the `vault` of its `claimParams`,
+///          the hunter's prize is a credit on the insolvent ledger, paid first come, first served and worth nothing
+///          after a total loss. Collateralise it in a different, uncorrelated vault.
 ///        - ETH-mode commit-deposit floor: on a dogfood bond hosted by the *same* `PopperRegistry`, a commit's
 ///          `commitHash` depends on `proof`, so `proof` cannot reference the revealing commit itself; the hunter's own
 ///          `commitDepositWei` sits in `registry.balance` during `isFalsified`, so an ETH shortfall must exceed the
@@ -116,6 +133,9 @@ contract RegistrySolvencyFalsifier is IFalsifier {
     /// @notice Client lint: true iff `claimParams` is the exact canonical 64-byte `abi.encode(registry, vault)` with
     ///         clean address words, `registry` deployed (`code.length > 0`), and `vault` either `address(0)` or
     ///         deployed (`code.length > 0`). Uses the exact same gate as {isFalsified}; never reverts.
+    /// @dev LINT GAP: `true` does not mean `registry` is a `PopperRegistry`. Any contract passes (a token, the vault,
+    ///      this verifier), and a claim that names one can never be falsified. Compare the decoded `registry` with the
+    ///      registry that holds the bond.
     function validateClaim(bytes calldata claimParams) external view returns (bool ok) {
         (ok,,) = _parseClaimParams(claimParams);
     }

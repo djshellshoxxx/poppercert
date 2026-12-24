@@ -1,11 +1,11 @@
 // rpc.js - minimal, defensive JSON-RPC 2.0 client over fetch. The RPC endpoint is untrusted: every response is
-// size-limited, shape-checked and hex-validated before anything else sees it. Read-only: only eth_chainId,
-// eth_call, eth_getBlockByNumber and eth_getCode are ever issued. Licence: MIT.
+// size-limited, shape-checked and hex-validated before anything else sees it. Read-only: the client issues only eth_chainId,
+// eth_call, eth_getBlockByNumber, eth_getCode and the two transaction reads confined to tx-status.js. Licence: MIT.
 
 import { isHex, isHexN } from './bytes.js';
 import { sanitizeText } from './format.js';
 
-/** kind: url | network | timeout | http | size | shape | rpc | revert */
+/** kind: url | network | timeout | aborted | http | size | shape | rpc | revert */
 export class RpcError extends Error {
   constructor(kind, message, extra = {}) {
     super(message);
@@ -69,10 +69,16 @@ export class RpcClient {
     this.nextId = 1;
   }
 
-  /** POST a JSON body and return the parsed JSON, enforcing timeout and size limits. */
-  async _post(payload) {
+  /** POST a JSON body and return the parsed JSON, enforcing timeout and size limits (`maxBytes` overrides the client default). */
+  async _post(payload, maxBytes = this.maxBytes, signal = null) {
+    if (signal && signal.aborted) throw new RpcError('aborted', 'RPC request cancelled');
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), this.timeoutMs);
+    const cancel = () => ctl.abort();
+    if (signal) signal.addEventListener('abort', cancel, { once: true });
+    const stopped = () => (signal && signal.aborted
+      ? new RpcError('aborted', 'RPC request cancelled')
+      : new RpcError('timeout', `RPC did not answer within ${this.timeoutMs} ms`));
     try {
       let res;
       try {
@@ -87,13 +93,13 @@ export class RpcClient {
           referrerPolicy: 'no-referrer',
         });
       } catch (e) {
-        if (ctl.signal.aborted) throw new RpcError('timeout', `RPC did not answer within ${this.timeoutMs} ms`);
+        if (ctl.signal.aborted) throw stopped();
         throw new RpcError('network', 'could not reach the RPC (network error, CORS, or CSP block)');
       }
       if (!res.ok) throw new RpcError('http', 'RPC returned HTTP ' + Number(res.status));
       const declared = Number(res.headers && res.headers.get ? res.headers.get('content-length') : NaN);
-      if (Number.isFinite(declared) && declared > this.maxBytes) throw new RpcError('size', 'RPC response too large');
-      const text = await this._readBounded(res, ctl);
+      if (Number.isFinite(declared) && declared > maxBytes) throw new RpcError('size', 'RPC response too large');
+      const text = await this._readBounded(res, ctl, maxBytes);
       try {
         return JSON.parse(text);
       } catch (_) {
@@ -101,23 +107,24 @@ export class RpcClient {
       }
     } catch (e) {
       if (e instanceof RpcError) throw e;
-      if (ctl.signal.aborted) throw new RpcError('timeout', `RPC did not answer within ${this.timeoutMs} ms`);
+      if (ctl.signal.aborted) throw stopped();
       throw new RpcError('network', 'RPC request failed');
     } finally {
       clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', cancel);
     }
   }
 
-  async _readBounded(res, ctl) {
+  async _readBounded(res, ctl, maxBytes) {
     if (res.body && typeof res.body.getReader === 'function') {
       const reader = res.body.getReader();
       const parts = [];
       let total = 0;
       for (;;) {
-        const { done, value } = await reader.read();
+        const { done, value } = await this._readChunk(reader, ctl.signal);
         if (done) break;
         total += value.length;
-        if (total > this.maxBytes) {
+        if (total > maxBytes) {
           ctl.abort();
           try {
             await reader.cancel();
@@ -137,8 +144,26 @@ export class RpcClient {
       return new TextDecoder('utf-8').decode(buf);
     }
     const text = await res.text();
-    if (new TextEncoder().encode(text).length > this.maxBytes) throw new RpcError('size', 'RPC response too large');
+    if (new TextEncoder().encode(text).length > maxBytes) throw new RpcError('size', 'RPC response too large');
     return text;
+  }
+
+  /** reader.read() that also rejects on abort: after a garbage collection, aborting fetch() may leave a pending read unsettled. */
+  async _readChunk(reader, signal) {
+    let onAbort;
+    const aborted = new Promise((_, reject) => {
+      onAbort = () => {
+        reject(new Error('aborted')); // first: cancel() would settle the pending read as a clean end of stream
+        reader.cancel().catch(() => {});
+      };
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      return await Promise.race([aborted, reader.read()]);
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
   }
 
   /** Validate one JSON-RPC response object against the id we sent; returns result or throws RpcError. */
@@ -160,10 +185,10 @@ export class RpcClient {
     return obj.result;
   }
 
-  /** Single request. */
-  async request(method, params) {
+  /** Single request. `maxResponseBytes` raises or lowers the size limit for this call only; `signal` cancels it. */
+  async request(method, params, { maxResponseBytes, signal } = {}) {
     const id = this.nextId++;
-    const obj = await this._post({ jsonrpc: '2.0', id, method, params });
+    const obj = await this._post({ jsonrpc: '2.0', id, method, params }, maxResponseBytes ?? this.maxBytes, signal);
     return this._unwrap(obj, id);
   }
 

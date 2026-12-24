@@ -2,15 +2,18 @@
 // legality and fee decision comes from analyzeBond / skimOutcome / harvestOutcome (never re-derived here), and the view's
 // own already-loaded reads (bond struct, chain time, slashableAssets, and the pinned-block vault reads of yield-reads.js) are the
 // only inputs. A vault read (convertToShares, previewWithdraw) that could not be made and cross-checked stays UNKNOWN, never
-// guessed. The command text itself lives in the existing CLI drawer; this panel only names the matching drawer entry.
+// guessed. The command text itself lives in the existing CLI drawer; this panel only names the matching drawer entry. An action that is
+// legal now is also offered as an unsigned transaction (tx-export.js), folded, for wallets and Safes.
 // Text only via dom.js (textContent); static hosting and CSP safe. Licence: MIT.
 
 import { el, chip } from './dom.js';
 import { STATE, stateName } from './metrics.js';
 import { formatDuration, formatTimestamp, rawUnits } from './format.js';
-import { shortAddress } from './address.js';
+import { shortAddress, toChecksumAddress } from './address.js';
 import { amountText } from './display.js';
 import { buildBondActionCommands } from './claimant.js';
+import { txFromDueAction } from './tx-export.js';
+import { exportDetails } from './views-commit.js';
 import {
   ACTION, SIGNATURE, analyzeBond, skimOutcome, harvestOutcome, neededVaultReads, resolveConstants,
 } from './actions.js';
@@ -98,7 +101,7 @@ export function shapeActions(view, ctx = {}) {
   // Title of the matching entry in the existing CLI drawer (matched by the function signature); never the command itself.
   let cmds = [];
   try {
-    cmds = buildBondActionCommands({ registry: settings.registry, bondId: view.id, bond, settleReady: !!view.metrics.settleReady });
+    cmds = buildBondActionCommands({ registry: settings.registry, bondId: view.id, bond, settleReady: !!view.metrics.settleReady, chainId: info.chainId ?? settings.chainId ?? null });
   } catch (_) {
     cmds = [];
   }
@@ -109,9 +112,11 @@ export function shapeActions(view, ctx = {}) {
   const claimant = analysis.actions.find((a) => a.signer);
   const claimantNote = claimant ? ' (' + shortAddress(claimant.signer) + ')' : '';
 
+  const txArgs = (a) => (a ? { action: a.action, args: a.args } : null); // what txFromDueAction needs, without the command text
   const row = (key, status, reason, when = null) => out.rows.push({
     key, label: LABEL[key], status, chip: CHIP[status][0], level: CHIP[status][1],
     who: CLAIMANT_KEYS.has(key) ? 'claimant only' + claimantNote : 'anyone', reason, when, cli: cliTitle(key),
+    due: status === ACTION_STATUS.READY || status === ACTION_STATUS.CLAIMANT_ONLY ? txArgs(act(key)) : null,
   });
   const countdown = (at) => 'in ' + formatDuration(at - now) + ' (at ' + formatTimestamp(at) + ')';
 
@@ -194,7 +199,13 @@ function cliLine(r) {
   return r.cli ? el('div', { class: 'act-cli muted', text: 'CLI command: "' + r.cli + '" in the commands drawer below.' }) : null;
 }
 
-function renderRow(r) {
+/** The unsigned transaction of a row whose action is legal now, or null. */
+function rowExport(r, { registry, chainId }) {
+  if (!r.due || !registry || chainId === null) return null;
+  return exportDetails('Unsigned transaction', () => txFromDueAction(r.due, { registry: toChecksumAddress(registry), chainId }));
+}
+
+function renderRow(r, target) {
   return el(
     'li',
     { class: 'act-row act-row-' + r.status, 'data-action': r.key },
@@ -202,6 +213,7 @@ function renderRow(r) {
     r.when ? el('div', { class: 'act-when mono wrap', text: r.when }) : null,
     el('div', { class: 'act-reason', text: r.reason }),
     cliLine(r),
+    rowExport(r, target),
   );
 }
 
@@ -224,16 +236,20 @@ export function renderActions(view, ctx = {}) {
   if (!p) return null;
   const head = [
     el('h3', { id: 'next-actions-title', text: 'What can happen now' }),
-    el('p', { class: 'muted', text: 'Chain time ' + formatTimestamp(p.now) + ' (latest block, not your clock). Read-only: this page never signs or sends; run the matching CLI command yourself.' }),
+    el('p', { class: 'muted', text: 'Chain time ' + formatTimestamp(p.now) + ' (latest block, not your clock). Read-only: this page never signs or sends; run the matching CLI command, or sign the unsigned transaction, yourself.' }),
   ];
   if (p.error) return el('section', { class: 'next-actions', 'aria-labelledby': 'next-actions-title' }, head, el('p', { class: 'muted', text: p.error }));
   if (!p.open) return el('section', { class: 'next-actions', 'aria-labelledby': 'next-actions-title' }, head, el('p', { text: p.note }));
+  const target = {
+    registry: ctx.settings ? ctx.settings.registry : null,
+    chainId: (ctx.info ? ctx.info.chainId : null) ?? (ctx.settings ? ctx.settings.chainId : null) ?? null,
+  };
   const btn = el('button', { type: 'button', text: 'Show CLI commands', on: { click: () => openDrawer(btn) } });
   return el(
     'section',
     { class: 'next-actions', 'aria-labelledby': 'next-actions-title' },
     head,
-    el('ul', { class: 'act-list', 'aria-label': 'Actions for this bond' }, p.rows.map(renderRow)),
+    el('ul', { class: 'act-list', 'aria-label': 'Actions for this bond' }, p.rows.map((r) => renderRow(r, target))),
     p.missingReads.length
       ? el('p', { class: 'muted', text: 'Could not be read and cross-checked: vault ' + p.missingReads.join(', ') + '. Fee-share rounding and harvestable shares stay estimates or unknown until they are read.' })
       : null,

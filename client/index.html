@@ -15,6 +15,7 @@
   <header>
     <h1>Popper registry client</h1>
     <p class="muted">Read-only. Static page, no backend, no accounts, no transactions. It talks only to the JSON-RPC URL you enter.</p>
+    <p class="section-nav"><a href="#/certificate">Check a bond certificate file</a> <span class="muted">(works without a connection)</span></p>
   </header>
   <div id="boot-msg" class="banner banner-amber" role="status">Loading... If this message stays, your browser did not start the page script. Modules do not run from file:// URLs; serve this folder over HTTP (see README.md).</div>
   <details id="onboarding">
@@ -25,6 +26,7 @@
       <li><strong>Hunter:</strong> submits a two-step blinded commit-reveal proof via <a href="#/hunt">How to hunt</a> to slash a false claim for the bond payout (less protocol fee and optional burned tranche).</li>
       <li><strong>Verifier:</strong> stateless smart contract checked locally by Keccak-256 runtime codehash against <code>tiers.json</code> and hardcoded Phase-1 hashes.</li>
       <li><strong>Two-RPC trust model:</strong> enter two independent JSON-RPC endpoints on different hosts for a green verdict. This page is strictly read-only: no wallet connection, no signing, no backend.</li>
+      <li><strong>After signing:</strong> paste the hash into <a href="#/tx">Transaction status</a> to see whether it confirmed and what it did.</li>
     </ul>
   </details>
   <details id="settings-panel" open>

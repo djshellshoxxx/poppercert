@@ -6,12 +6,13 @@
 // commands for a person to review and run with their own keystore. It never holds a key, never signs, never sends a transaction.
 // Printed commands always use the placeholder RPC https://rpc.example.org and `--account <keystore>`: the RPC URL you pass here
 // (which may embed an API key) is never echoed. The only file it ever writes is the hunter commit backup (--out, mode 0600,
-// refuses to overwrite); a hunter proof is never put in an RPC call.
+// refuses to overwrite); a hunter proof is never put in an RPC call: it is checked locally (client/js/proof-check.js) against the
+// bond claim before a commit or a reveal is printed.
 //
 // Exit codes: 0 = ok, 1 = runtime / RPC / disagreement / action-not-legal error, 2 = CLI usage error.
 // Licence: MIT.
 
-import { readFileSync, writeFileSync, chmodSync } from 'node:fs';
+import { readFileSync, writeFileSync, chmodSync, statSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,28 +23,32 @@ import { encodeCall, decodeOutputs } from '../client/js/abi.js';
 import { parseAddress, toChecksumAddress, ZERO_ADDRESS } from '../client/js/address.js';
 import { isHex, isHexN, hexToBytes, bytesToHex } from '../client/js/bytes.js';
 import { parseChainId } from '../client/js/config.js';
+import { keccak256Hex } from '../client/js/keccak.js';
 import { parseBondId, sanitizeLine, sanitizeText, formatTimestamp, formatDuration, formatDays, formatNative, formatRatio, shortHex } from '../client/js/format.js';
 import {
   commitHashLocal,
   proofDigestOf,
   buildCommitBackup,
-  classifyCommitStatus,
   crossCheckVector,
   COMMIT_BACKUP_WARNING,
 } from '../client/js/commit.js';
+import { checkProofLocally, rawProofMistakes } from '../client/js/proof-check.js';
+import { MAX_SHELL_PROOF_BYTES, MAX_AMOUNT, MAX_UINT96, shellQuote } from '../client/js/claimant.js';
+import { MAX_PROOF_BYTES as MAX_EXPORT_PROOF_BYTES } from '../client/js/tx-export.js';
+import { yieldLoadOpts } from '../client/js/yield-reads.js';
+import { settleStatus } from '../client/js/actions.js';
+import { VERIFIER_ABI } from '../client/js/registry-abi.js';
 import {
   STATE,
   stateName,
   computeHunterPayout,
   DEFAULT_SLASH_FEE_BPS,
 } from '../client/js/metrics.js';
-import { EMPTY_TIERS, parseTiers, claimLoadOpts } from '../client/js/tiers.js';
+import { EMPTY_TIERS, parseTiers, claimLoadOpts, claimKindForCodehash } from '../client/js/tiers.js';
 import { assessBond, assessRegistry } from '../client/js/assess.js';
 import { amountText } from '../client/js/display.js';
 import {
   PLACEHOLDER_RPC,
-  MAX_UNBONDING_SECONDS,
-  MAX_AMOUNT,
   buildCreateBondCommands,
   validateCreateBondInput,
   buildTopUp,
@@ -58,7 +63,9 @@ import {
   buildReveal,
   buildResolve,
   legalActions,
+  holdbackWarning,
 } from './lib/cli-builders.mjs';
+import { judgeReveal, revealModeProblem, revealRiskHelp, REVEAL_NOT_CHECKED } from './lib/reveal-rule.mjs';
 
 /* ------------------------------------------------------------------ errors */
 
@@ -83,6 +90,8 @@ export class CliError extends Error {
 
 const MAX_UINT256 = (1n << 256n) - 1n;
 const MAX_PROOF_BYTES = 1 << 20;
+/** Longest printed error or warning: room for a command with a claim and a file path in it. */
+const MAX_MESSAGE = 1000;
 const UINT_RE = /^(?:0|[1-9][0-9]{0,77})$/;
 const BACKUP_SCHEMA = 'popper-commit-backup/v1';
 const DEFAULT_TIERS_URL = new URL('../client/tiers.json', import.meta.url);
@@ -103,7 +112,9 @@ const FN_ETH_CREDITS = Object.freeze({
 });
 
 const NET = ['rpc', 'rpc2', 'chain'];
-const BOOL_FLAGS = new Set(['json', 'help', 'force']);
+const BOOL_FLAGS = new Set(['json', 'help', 'force', 'offline']);
+
+const FN_VALIDATE_CLAIM = VERIFIER_ABI.find((f) => f.type === 'function' && f.name === 'validateClaim');
 
 /**
  * One entry per `<group> <action>`: the value flags it accepts (anything else is a usage error, so a stray --private-key can
@@ -144,7 +155,7 @@ export const USAGE = [
   '  --rpc <url>              Optional (required for status): read-only JSON-RPC; checks bond state and refuses illegal actions',
   '  --rpc2 <url>             Optional second independent RPC (different host); answers are cross-checked, a disagreement is an error',
   '  --chain <id>             Expected chain id (decimal or 0x hex); verified against --rpc when given; needed by `hunter commit` offline',
-  '  --force                  Print the command even when --rpc says the registry would revert it (warning added)',
+  '  --force                  Print the command even when a check says it would revert or lose the deposit (warning added)',
   '  --json                   One compact JSON object on stdout instead of commented shell text',
   '  --help, -h               This help',
   '',
@@ -157,11 +168,16 @@ export const USAGE = [
   'hunter commit:    --bond --hunter --proof-file <path> --out <backup.json> [--proof-format raw|hex] [--salt 0x..32 bytes] [--deposit-wei n]',
   '                  The proof stays local: only the salt-blinded commit hash is printed. The 0600 backup (proof + salt) is written to --out',
   '                  (never overwritten). Keep it secret until reveal. --salt on the command line lands in shell history: prefer the random default.',
+  '                  With --rpc the proof is first checked LOCALLY against the bond claim; a proof that cannot falsify is refused.',
   'hunter reveal:    --backup <backup.json> | (--bond --hunter --proof-file <path> --salt 0x..)     [--registry --chain]',
+  '                  Needs --rpc (checks the commit is revealable) or an explicit --offline (nothing is checked): a reveal publishes the proof.',
+  '                  With --backup (a file, not a pipe) the printed command reads the proof and the salt from it (jq); neither is printed.',
+  ...revealRiskHelp('                  '),
   'hunter resolve:   --backup <backup.json> | (--bond --hunter --commit-hash 0x..)                [--registry]',
   'status:           <bondId> [--who <0x..>] [--tiers <tiers.json>]',
   '',
   `Every printed command uses ${PLACEHOLDER_RPC} and --account <keystore>; the RPC URL you pass is never printed.`,
+  'Sends carry --chain <id> whenever the chain id is known (--rpc, --chain or --backup).',
   'Exit codes: 0 = ok, 1 = runtime/RPC/disagreement/action-not-legal error, 2 = CLI usage or input error.',
 ].join('\n');
 
@@ -178,7 +194,7 @@ function redactToken(token) {
  * `action`). Rejects unknown flags, duplicate flags, missing and empty values, and never echoes a flag VALUE in an error.
  */
 export function parseArgs(argv) {
-  const out = { group: null, action: null, flags: {}, json: false, help: false, force: false };
+  const out = { group: null, action: null, flags: {}, json: false, help: false, force: false, offline: false };
   let i = 0;
   if (argv.length > 0 && !String(argv[0]).startsWith('-')) {
     out.group = String(argv[0]);
@@ -329,6 +345,7 @@ function makeEnv(io) {
         chmodSync(p, 0o600);
       }),
     random: io.randomBytes || ((n) => new Uint8Array(randomBytes(n))),
+    now: io.now || Date.now,
   };
 }
 
@@ -345,7 +362,8 @@ const jsonReplacer = (_k, v) => (typeof v === 'bigint' ? v.toString() : v);
 
 /* ------------------------------------------------------------------ RPC session (read-only) */
 
-async function openRegistry(cfg, env) {
+/** Connect to one or two endpoints at a common block and require an agreeing registry. `cfg`: {rpc, rpc2, registry, chain}; `env`: {mkClient}. */
+export async function openRegistry(cfg, env) {
   const readers = [cfg.rpc, cfg.rpc2].filter(Boolean).map((u) => new RegistryReader(env.mkClient(u), cfg.registry));
   const sources = new Sources(readers);
   const info = await sources.connect();
@@ -375,21 +393,72 @@ async function loadBondView(ctx, bondId, opts = {}) {
 }
 
 /** One read on every active endpoint; the answers must be identical. */
-async function agreedCall(ctx, fn, args) {
+async function agreedCall(ctx, fn, args, to = ctx.sources.registry) {
   const data = encodeCall(fn, args);
-  const answers = await Promise.all(ctx.sources.active.map((r) => r.rpc.ethCall(ctx.sources.registry, data, r.tag)));
+  const answers = await Promise.all(ctx.sources.active.map((r) => r.rpc.ethCall(to, data, r.tag)));
   if (answers.some((a) => a !== answers[0])) throw new CliError('the RPC endpoints returned different answers to the same read: one of them is wrong or lying', 'DISAGREEMENT');
   return decodeOutputs(fn, answers[0])[0];
 }
 
 /** Print-anyway valve: a failed legality check is an error unless --force, then it becomes a loud warning. */
 function gate(cfg, warnings, ok, message) {
-  if (ok) return;
-  if (cfg.force) {
-    warnings.push(`${message} (printed anyway because of --force; the registry would revert this today)`);
+  if (!ok) enforce(cfg, warnings, [{ code: 'NOT_LEGAL', message }]);
+}
+
+/** Like gate(), for a command the registry would ACCEPT but that loses money: no "would revert" wording. */
+function refuse(cfg, warnings, message, code) {
+  enforce(cfg, warnings, [{ code, message }]);
+}
+
+/** --force, for every tool: without it the first problem is an error; with it each one becomes a warning. `cfg.toFile`: the output is a file. */
+export function enforce(cfg, warnings, problems) {
+  const [act, done] = cfg.toFile ? ['write the file', 'written'] : ['print the command', 'printed'];
+  for (const { code, message } of problems) {
+    if (!cfg.force) throw new CliError(`${message} (use --force to ${act} anyway)`, code);
+    warnings.push(`${message} (${done} anyway because of --force${code === 'NOT_LEGAL' ? '; the registry would revert this today' : ''})`);
+  }
+}
+
+/** 'ok' | 'changed' | 'unknown': the verifier code now against the hash pinned in the bond. */
+function verifierState(view) {
+  const c = view.verifierCode;
+  if (!c) return 'unknown';
+  return c.size > 0 && c.hash === view.bond.verifierCodehash.toLowerCase() ? 'ok' : 'changed';
+}
+
+/** verifier.validateClaim(claimParams), public data only. Only a clean `false` refuses: custom verifiers may not implement it. */
+async function checkClaim(cfg, ctx, warnings, verifier, claimParams) {
+  let valid;
+  try {
+    valid = await agreedCall(ctx, FN_VALIDATE_CLAIM, [claimParams], verifier);
+  } catch (e) {
+    if (e instanceof CliError && e.code === 'DISAGREEMENT') throw e;
+    warnings.push(`the verifier's validateClaim(claimParams) could not be read (${describeFailure(e)}): make sure some proof can falsify these claimParams`);
     return;
   }
-  throw new CliError(`${message} (use --force to print the command anyway)`, 'NOT_LEGAL');
+  if (valid === false) refuse(cfg, warnings, "the verifier's validateClaim(claimParams) returned false: no proof can ever falsify this bond, though the registry accepts it", 'UNFALSIFIABLE');
+}
+
+const badProof = (why) => ({ code: 'BAD_PROOF', message: `the proof fails the local check, its reveal would revert and publish it (${why})` });
+
+/** Local check of a proof about to be committed (never an RPC call with it). `mistakes`: rawProofMistakes of a raw proof file, else []. */
+function checkProof(cfg, env, warnings, bond, proof, mistakes) {
+  const { tiers } = loadTiersFile(env, null);
+  const args = { kind: claimKindForCodehash(tiers, bond.verifierCodehash), claimParams: bond.claimParams };
+  const check = checkProofLocally({ ...args, proof });
+  if (check.status === 'ok') return check;
+  const hints = mistakes.map((m) => `${m.problem}: ${m.fix}${m.fixedProof && checkProofLocally({ ...args, proof: m.fixedProof }).status === 'ok' ? ' (the corrected bytes pass)' : ''}`);
+  if (check.status === 'bad') {
+    enforce(cfg, warnings, [badProof([check.reason, ...hints].join('; '))]);
+  } else if (keccak256Hex(proof) !== bond.claimParams.toLowerCase()) { // a verifier this tool does not know can still be bonded to the hash of these exact bytes
+    noteMistakes(cfg, warnings, mistakes, hints);
+  }
+  return check;
+}
+
+/** Mistakes in a proof that could not be judged: a backup file in place of the secret is refused, the others may be meant and only warn. */
+function noteMistakes(cfg, warnings, mistakes, hints = mistakes.map((m) => `${m.problem}: ${m.fix}`)) {
+  mistakes.forEach((m, i) => (m.code === 'CANARY_BACKUP' ? refuse(cfg, warnings, hints[i], 'BAD_PROOF') : warnings.push(hints[i])));
 }
 
 function offlineNote(cfg, warnings, what) {
@@ -400,7 +469,8 @@ function result(command, cfg, ctx, extra = {}) {
   return {
     command,
     registry: cfg.registry,
-    chainId: ctx ? ctx.info.chainId : cfg.chain,
+    chainId: ctx ? ctx.info.chainId : (cfg.chain ?? cfg.backupChain ?? null),
+    next: [],
     check: ctx ? ctx.check : null,
     warnings: [],
     lines: [],
@@ -442,8 +512,6 @@ async function runCreate(cfg, env) {
   const v = validateCreateBondInput(cfg.input, bounds);
   if (!v.ok) throw new UsageError(v.error);
   warnings.push(...v.warnings);
-  if (v.value.unbondingPeriod > MAX_UNBONDING_SECONDS) throw new UsageError('Unbonding period must be at most 365 days (MAX_UNBONDING)');
-  if (v.value.assets > MAX_AMOUNT) throw new UsageError('Collateral assets exceed MAX_AMOUNT (uint128 max)');
   if (/[(),"']/.test(v.value.metadataRef)) {
     warnings.push('metadata reference contains , ( ) or quotes: cast parses the createBond tuple argument and may split or reject it; prefer a plain URI such as ipfs://<cid>');
   }
@@ -454,9 +522,12 @@ async function runCreate(cfg, env) {
       if (c === null || c === undefined) warnings.push(`the ${label} code could not be fetched from the RPC; its existence was not checked`);
       else gate(cfg, warnings, c.size > 0, `no contract code at the ${label} address on this chain (createBond would revert NotAContract)`);
     }
+    if (codes.get(v.value.verifier.toLowerCase())?.size > 0) await checkClaim(cfg, ctx, warnings, v.value.verifier, v.value.claimParams);
+  } else {
+    warnings.push(`offline: claimParams${v.value.claimParams === '0x' ? ' are EMPTY and' : ''} were not checked with the verifier's validateClaim; a bond it rejects can never be falsified (pass --rpc to check)`);
   }
-  const built = buildCreateBondCommands({ registry: cfg.registry, validated: v.value });
   const res = result('claimant create', cfg, ctx);
+  const built = buildCreateBondCommands({ registry: cfg.registry, validated: v.value, chainId: res.chainId });
   res.warnings = warnings;
   res.commands = [{ title: 'Create a bond (approve the collateral, then createBond)', note: built.note, command: `${built.approveCmd}\n${built.createCmd}` }];
   res.params = {
@@ -483,8 +554,8 @@ function bondActionRunner(command, build, check) {
     const ctx = cfg.rpc ? await openRegistry(cfg, env) : null;
     let ready = null;
     if (ctx) {
-      const view = await loadBondView(ctx, cfg.bondId);
-      const verdict = check(view, ctx);
+      const view = await loadBondView(ctx, cfg.bondId, yieldLoadOpts(ctx.info));
+      const verdict = check(view, ctx, warnings);
       gate(cfg, warnings, verdict.ok, verdict.message);
       ready = verdict.ready ?? null;
       if (verdict.claimantOnly) warnings.push(`this action must be signed by the bond claimant ${toChecksumAddress(view.bond.claimant)}`);
@@ -493,7 +564,7 @@ function bondActionRunner(command, build, check) {
     }
     const res = result(command, cfg, ctx, { bondId: cfg.bondId });
     res.warnings = warnings;
-    res.commands = build({ registry: cfg.registry, bondId: cfg.bondId, ready });
+    res.commands = build({ registry: cfg.registry, bondId: cfg.bondId, ready, chainId: res.chainId });
     return res;
   };
 }
@@ -503,18 +574,43 @@ const stateOk = (view, allowed, need, claimantOnly = false) => {
   return { ok, message: `bond #${view.id} is ${stateName(view.bond.state)}, but this action needs ${need}`, claimantOnly };
 };
 
-const runHarvest = bondActionRunner('claimant harvest', buildHarvest, (v) => stateOk(v, [STATE.ACTIVE], 'ACTIVE', true));
-const runSkim = bondActionRunner('claimant skim', buildSkim, (v) => stateOk(v, [STATE.ACTIVE, STATE.UNBONDING], 'ACTIVE or UNBONDING'));
+/** The keeper's legality engine (client/js/actions.js via legalActions) for one bond view. */
+function bondActions(ctx, view, extra = {}) {
+  const sl = view.slashable;
+  return legalActions({
+    bond: view.bond,
+    metrics: view.metrics,
+    challenged: view.challenged,
+    yieldInfo: sl && typeof sl.ok === 'boolean' ? { liveOk: sl.ok, live: sl.assets, ...view.yieldReads } : undefined,
+    constants: { yieldFeeBps: ctx.info.yieldFeeBps },
+    verifier: verifierState(view),
+    ...extra,
+  });
+}
+
+/** Refuse when the engine says the action would revert; say so when it could not decide. */
+function engineVerdict(ctx, view, warnings, action, claimantOnly = false) {
+  const a = bondActions(ctx, view).find((x) => x.action === action);
+  if (a.status === 'depends') warnings.push(`${a.reason}; not checked on chain`);
+  return { ok: a.status !== 'blocked', message: `bond #${view.id}: ${a.reason}`, claimantOnly };
+}
+
+const stateThen = (allowed, need, action, claimantOnly) => (view, ctx, warnings) => {
+  const s = stateOk(view, allowed, need, claimantOnly);
+  return s.ok ? engineVerdict(ctx, view, warnings, action, claimantOnly) : s;
+};
+
+const runHarvest = bondActionRunner('claimant harvest', buildHarvest, stateThen([STATE.ACTIVE], 'ACTIVE', 'harvestYield', true));
+const runSkim = bondActionRunner('claimant skim', buildSkim, stateThen([STATE.ACTIVE, STATE.UNBONDING], 'ACTIVE or UNBONDING', 'skimYield', false));
 const runUnbond = bondActionRunner('claimant unbond', buildUnbond, (v) => stateOk(v, [STATE.ACTIVE], 'ACTIVE', true));
 const runSettle = bondActionRunner('claimant settle', buildSettle, (v) => {
   const s = stateOk(v, [STATE.UNBONDING], 'UNBONDING');
   if (!s.ok) return s;
-  const m = v.metrics;
-  const at = (v.bond.unbondReadyAt > v.bond.holdUntil ? v.bond.unbondReadyAt : v.bond.holdUntil) + 1n;
+  const { ready, readyAt } = settleStatus(v.bond, v.metrics.now);
   return {
-    ok: m.settleReady,
-    ready: m.settleReady,
-    message: `bond #${v.id} cannot be settled yet: block.timestamp must be strictly greater than unbondReadyAt (${v.bond.unbondReadyAt}) and holdUntil (${v.bond.holdUntil}); earliest ${formatTimestamp(at)} (${formatDuration(at - m.now)} after the pinned block)`,
+    ok: ready,
+    ready,
+    message: `bond #${v.id} cannot be settled yet: block.timestamp must be strictly greater than unbondReadyAt (${v.bond.unbondReadyAt}) and holdUntil (${v.bond.holdUntil}); earliest ${formatTimestamp(readyAt)} (${formatDuration(readyAt - v.metrics.now)} after the pinned block)`,
   };
 });
 
@@ -534,8 +630,9 @@ async function runTopUp(cfg, env) {
   const ctx = cfg.rpc ? await openRegistry(cfg, env) : null;
   let asset = cfg.asset;
   if (ctx) {
-    const view = await loadBondView(ctx, cfg.bondId);
-    gate(cfg, warnings, view.bond.state === STATE.ACTIVE, `bond #${cfg.bondId} is ${stateName(view.bond.state)}, but topUp needs ACTIVE`);
+    const view = await loadBondView(ctx, cfg.bondId, yieldLoadOpts(ctx.info));
+    const verdict = stateThen([STATE.ACTIVE], 'ACTIVE', 'topUp', false)(view, ctx, warnings);
+    gate(cfg, warnings, verdict.ok, verdict.message);
     const pinned = toChecksumAddress(view.bond.asset);
     if (asset !== null && asset !== pinned) throw new CliError(`--asset ${asset} is not the asset pinned in bond #${cfg.bondId} (${pinned})`, 'ASSET_MISMATCH');
     asset = pinned;
@@ -546,7 +643,7 @@ async function runTopUp(cfg, env) {
   }
   const res = result('claimant topup', cfg, ctx, { bondId: cfg.bondId });
   res.warnings = warnings;
-  res.commands = buildTopUp({ registry: cfg.registry, bondId: cfg.bondId, asset, assets: cfg.assets, minSharesOut: cfg.minSharesOut });
+  res.commands = buildTopUp({ registry: cfg.registry, bondId: cfg.bondId, asset, assets: cfg.assets, minSharesOut: cfg.minSharesOut, chainId: res.chainId });
   return res;
 }
 
@@ -591,7 +688,7 @@ async function runWithdrawShares(cfg, env) {
   const amount = await resolveWithdrawAmount(cfg, ctx, warnings, FN_SHARE_CREDITS, [cfg.vault, cfg.from], 'share');
   const res = result('claimant withdraw-shares', cfg, ctx);
   res.warnings = warnings;
-  res.commands = buildWithdrawShares({ registry: cfg.registry, vault: cfg.vault, to: cfg.to, amount, holder: cfg.from });
+  res.commands = buildWithdrawShares({ registry: cfg.registry, vault: cfg.vault, to: cfg.to, amount, holder: cfg.from, chainId: res.chainId });
   return res;
 }
 
@@ -601,7 +698,7 @@ async function runWithdrawEth(cfg, env) {
   const amount = await resolveWithdrawAmount(cfg, ctx, warnings, FN_ETH_CREDITS, [cfg.from], 'ETH');
   const res = result('claimant withdraw-eth', cfg, ctx);
   res.warnings = warnings;
-  res.commands = buildWithdrawEth({ registry: cfg.registry, to: cfg.to, amount, holder: cfg.from });
+  res.commands = buildWithdrawEth({ registry: cfg.registry, to: cfg.to, amount, holder: cfg.from, chainId: res.chainId });
   return res;
 }
 
@@ -621,7 +718,7 @@ async function runSweep(cfg, env) {
   }
   const res = result('claimant sweep', cfg, ctx);
   res.warnings = warnings;
-  res.commands = buildSweep({ registry: cfg.registry, vault: cfg.vault });
+  res.commands = buildSweep({ registry: cfg.registry, vault: cfg.vault, chainId: res.chainId });
   return res;
 }
 
@@ -659,7 +756,7 @@ function normalizeCommit(r, flags) {
     proofFormat: proofFormat(r),
     salt,
     out: flags.out,
-    depositWei: r.uint('deposit-wei', { positive: true, max: (1n << 96n) - 1n, maxLabel: 'uint96 max' }),
+    depositWei: r.uint('deposit-wei', { positive: true, max: MAX_UINT96, maxLabel: 'uint96 max' }),
   };
 }
 
@@ -669,9 +766,11 @@ async function runCommit(cfg, env) {
   const chainId = ctx ? ctx.info.chainId : cfg.chain;
   if (chainId === null) throw new UsageError('hunter commit needs --chain <id> or --rpc: the chain id is bound into the commit hash');
   let deposit = cfg.depositWei;
+  let bond = null;
   if (ctx) {
     const view = await loadBondView(ctx, cfg.bondId);
     const b = view.bond;
+    bond = b;
     gate(cfg, warnings, b.state === STATE.ACTIVE || b.state === STATE.UNBONDING, `bond #${cfg.bondId} is ${stateName(b.state)}, but commitChallenge needs ACTIVE or UNBONDING (NotSlashable)`);
     if (view.verifierCode && view.verifierCode.size > 0) {
       gate(cfg, warnings, view.verifierCode.hash === b.verifierCodehash.toLowerCase(), `the verifier code of bond #${cfg.bondId} changed since creation (VerifierCodeChanged): the bond can no longer be falsified`);
@@ -682,13 +781,23 @@ async function runCommit(cfg, env) {
     }
     if (deposit !== null && deposit !== b.commitDepositWei) gate(cfg, warnings, false, `--deposit-wei ${deposit} differs from the bond commitDepositWei ${b.commitDepositWei} (WrongDeposit)`);
     deposit = b.commitDepositWei;
+    if (verifierState(view) === 'ok') await checkClaim(cfg, ctx, warnings, toChecksumAddress(b.verifier), b.claimParams);
+    const holdback = holdbackWarning(b, view.metrics.now);
+    if (holdback) warnings.push(holdback);
   } else if (deposit === null) {
     throw new UsageError('hunter commit needs --deposit-wei <n> or --rpc: msg.value must equal the bond commitDepositWei exactly');
   } else {
-    offlineNote(cfg, warnings, 'the bond state, verifier code and commit deposit');
+    offlineNote(cfg, warnings, 'the bond state, verifier code, commit deposit, claim and proof');
   }
 
   const proof = readProofFile(env, cfg.proofFile, cfg.proofFormat);
+  const mistakes = cfg.proofFormat === 'raw' ? rawProofMistakes(proof, { proofFile: shellQuote(cfg.proofFile), claimParams: bond?.claimParams }) : [];
+  if (proof.length > MAX_SHELL_PROOF_BYTES) {
+    refuse(cfg, warnings, [`the proof is ${proof.length} bytes: the reveal command would not run, because Linux takes at most ${MAX_SHELL_PROOF_BYTES} proof bytes as one argument, and a commit that cannot be revealed loses its deposit`, ...mistakes.map((m) => `${m.problem}: ${m.fix}`)].join('; '), 'PROOF_SIZE');
+  }
+  let proofCheck = null;
+  if (bond) proofCheck = checkProof(cfg, env, warnings, bond, proof, mistakes);
+  else noteMistakes(cfg, warnings, mistakes);
   const salt = cfg.salt ?? bytesToHex(env.random(32));
   const proofDigest = proofDigestOf(proof, salt);
   const commitHash = commitHashLocal({ chainId, registry: cfg.registry, bondId: cfg.bondId, hunter: cfg.hunter, proofDigest, salt });
@@ -719,18 +828,19 @@ async function runCommit(cfg, env) {
   res.hunter = cfg.hunter;
   res.commitHash = commitHash;
   res.backup = cfg.out;
+  if (proofCheck) res.proofCheck = proofCheck;
   if (proof.length === 0) res.warnings.push('the proof is empty: only a verifier that ignores the proof (a state-only check such as OnChainInvariant) can accept it, and then ANY mature commit can race the first valid reveal');
   res.lines = [
     `commitHash ${commitHash}  (bond #${cfg.bondId}, hunter ${cfg.hunter}, chain ${chainId})`,
     `backup written to ${shellQuote(cfg.out)} (mode 0600; ${COMMIT_BACKUP_WARNING})`,
-    `next: wait 600 s (COMMIT_MATURITY), then within 24 h run: node tools/popper-cli.mjs hunter reveal --backup ${shellQuote(cfg.out)}`,
+    ...(proofCheck ? [`local proof check: ${proofCheck.status.toUpperCase()}: ${proofCheck.reason}`] : []),
   ];
-  res.commands = buildCommit({ registry: cfg.registry, bondId: cfg.bondId, commitHash, depositWei: deposit });
+  res.next = [
+    `wait 600 s (COMMIT_MATURITY), then within 24 h run: node tools/popper-cli.mjs hunter reveal --backup ${shellQuote(cfg.out)} --rpc <url>`,
+    'send the reveal it prints only when it reports the commit REVEALABLE: a reveal that reverts still publishes the proof',
+  ];
+  res.commands = buildCommit({ registry: cfg.registry, bondId: cfg.bondId, commitHash, depositWei: deposit, chainId });
   return res;
-}
-
-function shellQuote(s) {
-  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : "'" + String(s).replace(/'/g, "'\\''") + "'";
 }
 
 /** Load and fully re-verify a popper-commit-backup/v1 file: schema, field shapes, and BOTH derived hashes. */
@@ -765,6 +875,8 @@ function loadBackup(env, path) {
 function normalizeRevealOrResolve(kind) {
   return (r, flags) => {
     const net = readNet(r, flags, { registryRequired: false });
+    const mode = kind === 'reveal' ? revealModeProblem({ rpc: net.rpc, offline: flags.offline }, 'hunter reveal') : null;
+    if (mode !== null) throw new UsageError(mode);
     const cfg = { ...net, backup: flags.backup ?? null, bondId: r.bond(), hunter: r.address('hunter'), proofFile: flags['proof-file'] ?? null, proofFormat: null, salt: null, commitHash: null };
     if (cfg.backup !== null) {
       for (const n of ['bond', 'hunter', 'proof-file', 'salt', 'commit-hash', 'proof-format']) {
@@ -797,38 +909,75 @@ function applyBackup(cfg, env) {
   if (cfg.registry !== null && cfg.registry !== b.registry) throw new UsageError('--registry differs from the registry stored in --backup');
   if (cfg.chain !== null && cfg.chain !== b.chainId) throw new UsageError('--chain differs from the chain id stored in --backup');
   cfg.registry = b.registry;
+  cfg.backupChain = b.chainId; // not cfg.chain: an RPC mismatch keeps its "backup was made for" message
   cfg.bondId = b.bondId;
   cfg.hunter = b.hunter;
   return b;
 }
 
-/** Classify an on-chain commit (public data only: getCommit + the bond). Never touches the proof or the salt. */
-async function classifyOnChain(ctx, bondId, hunter, commitHash, warnings) {
-  if (typeof ctx.info.commitMaturity !== 'bigint' || typeof ctx.info.revealWindow !== 'bigint') {
+/** Read one commit and its bond (public data only: getCommit + the bond) and judge it by the rule every tool shares. */
+async function judgeOnChain(ctx, env, { bondId, hunter, commitHash }) {
+  const { commitMaturity, revealWindow, block } = ctx.info;
+  if (typeof commitMaturity !== 'bigint' || typeof revealWindow !== 'bigint') {
     throw new CliError('COMMIT_MATURITY / REVEAL_WINDOW could not be read from the registry', 'RPC_ERROR');
   }
-  const raw = await ctx.sources.getCommit(hunter.toLowerCase(), commitHash);
-  const commit = raw && raw.bondId === bondId ? raw : null; // the registry reverts NoSuchCommit when the stored bondId differs
+  const commit = await ctx.sources.getCommit(hunter.toLowerCase(), commitHash);
   const [view] = await ctx.sources.loadBonds([bondId]);
-  let bond = null;
-  let verifierChanged = false;
-  if (view.bond && view.bond.state !== STATE.NONE) {
-    bond = view.bond;
-    if (view.verifierCode) verifierChanged = view.verifierCode.size === 0 || view.verifierCode.hash !== bond.verifierCodehash.toLowerCase();
-    else warnings.push('the verifier code could not be fetched from the RPC; verifier-change refunds were not checked');
-  }
-  return classifyCommitStatus({
-    commit,
-    bond,
-    commitMaturity: ctx.info.commitMaturity,
-    revealWindow: ctx.info.revealWindow,
-    verifierChanged,
-    nowSeconds: ctx.info.block.timestamp,
+  const bond = view.bond && view.bond.state !== STATE.NONE ? view.bond : null;
+  const verifier = bond ? verifierState(view) : 'unknown';
+  // A read the rule uses that one endpoint did not answer is not cross-checked: the other endpoint alone would decide when to reveal. Other
+  // gaps do not count: anyone can make the last bond, or the vault of a bond, unreadable (LAST_BOND_UNAVAILABLE).
+  const partial = (ctx.sources.agreement.caveats || []).some((c) => c === 'CONSTANTS_UNAVAILABLE' || c === 'CODE_UNAVAILABLE')
+    || (view.unchecked || []).some((k) => k === 'bond' || k === 'verifierCode');
+  const asked = ctx.sources.configured.length;
+  const judged = judgeReveal({
+    commit, bondId, bond, verifier, commitMaturity, revealWindow, block, wallClock: BigInt(Math.floor(env.now() / 1000)),
+    endpoints: { asked, answered: partial ? 1 : ctx.sources.active.length },
   });
+  return { ...judged, bond, verifier };
+}
+
+/**
+ * Everything a tool must know before it hands over a reveal with --rpc: judgeReveal, and the local proof check against the claim of the bond.
+ * The proof stays in this process. `env`: {readFile, now}. @returns judgeReveal's result plus {bond, proofCheck}
+ */
+export async function checkReveal(ctx, env, { bondId, hunter, commitHash, proof }) {
+  const judged = await judgeOnChain(ctx, env, { bondId, hunter, commitHash });
+  let proofCheck = null;
+  if (judged.verifier === 'ok') {
+    const { tiers } = loadTiersFile(env, null);
+    proofCheck = checkProofLocally({ kind: claimKindForCodehash(tiers, judged.bond.verifierCodehash), claimParams: judged.bond.claimParams, proof });
+    if (proofCheck.status === 'bad') judged.problems.push(badProof(proofCheck.reason));
+  }
+  return { ...judged, proofCheck };
+}
+
+/** Can a printed command open `path` again later? Not a pipe, nor /dev/stdin or /dev/fd/N even when a file is behind it. */
+export function isRereadable(path) {
+  if (/^\/(dev\/(stdin|fd\/)|proc\/)/.test(resolve(path))) return false;
+  try {
+    return statSync(path).isFile();
+  } catch (_) {
+    return true; // missing or not accessible: the read that follows says so
+  }
+}
+
+/** Where the money is after a reveal or a refunding resolve: it is CREDITED in the registry and must be pulled by the hunter. */
+function collectSteps(cfg, chainId, vault) {
+  const cli = 'node tools/popper-cli.mjs';
+  const net = `--registry ${cfg.registry}${chainId !== null ? ` --chain ${chainId}` : ''} --rpc <url>`;
+  return [
+    `see what is credited: ${cli} status ${cfg.bondId} --who ${cfg.hunter} ${net}`,
+    ...(vault ? [`pull the payout shares (vault ${vault}): ${cli} claimant withdraw-shares --vault ${vault} --to ${cfg.hunter} --amount all --from ${cfg.hunter} ${net}`] : []),
+    `pull the deposit: ${cli} claimant withdraw-eth --to ${cfg.hunter} --amount all --from ${cfg.hunter} ${net}`,
+  ];
 }
 
 async function runReveal(cfg, env) {
   const warnings = [...cfg.warnings];
+  if (cfg.backup !== null && !isRereadable(cfg.backup)) {
+    throw new CliError('--backup must be a regular file, not a pipe or /dev/stdin: the printed command reads this path again when you run it. Save the backup in a file only you can read (umask 077) and use that path', 'FILE');
+  }
   const backup = applyBackup(cfg, env);
   const ctx = cfg.rpc ? await openRegistry(cfg, env) : null;
   let proofHex;
@@ -847,20 +996,34 @@ async function runReveal(cfg, env) {
     }
   }
   const res = result('hunter reveal', cfg, ctx, { bondId: cfg.bondId });
+  let vault = null;
+  let claimParams = null;
   if (ctx) {
     if (commitHash === null) throw new CliError('cannot locate the commit', 'COMMIT_HASH');
-    const status = await classifyOnChain(ctx, cfg.bondId, cfg.hunter, commitHash, warnings);
-    gate(cfg, warnings, status.status === 'REVEALABLE', `commit ${status.status}: ${status.summary}${status.canResolve ? ' Use `hunter resolve`.' : ''}`);
-    res.commitStatus = status.status;
-    res.lines.push(`commit ${status.status}: ${status.summary}`);
+    const checked = await checkReveal(ctx, env, { bondId: cfg.bondId, hunter: cfg.hunter, commitHash, proof: hexToBytes(proofHex, MAX_PROOF_BYTES) });
+    enforce(cfg, warnings, checked.problems);
+    warnings.push(...checked.warnings);
+    res.commitStatus = checked.status;
+    res.lines.push(`commit ${checked.status}: ${checked.summary}`);
+    if (checked.proofCheck) {
+      res.proofCheck = checked.proofCheck;
+      res.lines.push(`local proof check: ${checked.proofCheck.status.toUpperCase()}: ${checked.proofCheck.reason}`);
+    }
+    vault = checked.bond ? toChecksumAddress(checked.bond.vault) : null;
+    claimParams = checked.bond?.claimParams ?? null;
   } else {
-    offlineNote(cfg, warnings, 'the commit status (maturity and reveal window)');
+    warnings.push(REVEAL_NOT_CHECKED);
   }
-  warnings.push(`the printed command contains the proof: once sent it is public. Sign it with the keystore of ${cfg.hunter}, the address the commit is bound to.`);
+  const proofBytes = (proofHex.length - 2) / 2;
+  if (proofBytes > MAX_SHELL_PROOF_BYTES) {
+    warnings.push(`the proof is ${proofBytes} bytes, more than Linux takes as one argument (${MAX_SHELL_PROOF_BYTES}), so the printed command fails with "Argument list too long". For up to ${MAX_EXPORT_PROOF_BYTES} bytes write the transaction to a file instead: node tools/popper-tx.mjs export revealAndFalsify --registry ${cfg.registry} --chain ${res.chainId ?? '<id>'} --backup <commit backup json> --out <new file> --rpc <url>`);
+  }
+  warnings.push(`the printed command ${backup ? 'reads the proof and the salt from the backup file' : 'contains the proof'}: once sent it is public. Sign it with the keystore of ${cfg.hunter}, the address the commit is bound to.`);
   res.warnings = warnings;
   res.hunter = cfg.hunter;
   if (commitHash) res.commitHash = commitHash;
-  res.commands = buildReveal({ registry: cfg.registry, bondId: cfg.bondId, proofHex, salt });
+  res.next = ['once the reveal is mined, the payout and your deposit are only credited to you in the registry:', ...collectSteps(cfg, res.chainId, vault ?? '<vault>')];
+  res.commands = buildReveal({ registry: cfg.registry, bondId: cfg.bondId, proofHex, salt, backupPath: cfg.backup, claimParams, chainId: res.chainId });
   return res;
 }
 
@@ -872,17 +1035,20 @@ async function runResolve(cfg, env) {
   if (backup && ctx && ctx.info.chainId !== backup.chainId) throw new CliError(`the RPC reports chain id ${ctx.info.chainId} but the backup was made for chain ${backup.chainId}`, 'CHAIN_MISMATCH');
   const res = result('hunter resolve', cfg, ctx, { bondId: cfg.bondId });
   if (ctx) {
-    const status = await classifyOnChain(ctx, cfg.bondId, cfg.hunter, commitHash, warnings);
+    const status = await judgeOnChain(ctx, env, { bondId: cfg.bondId, hunter: cfg.hunter, commitHash });
+    if (status.bond && status.verifier === 'unknown') warnings.push('the verifier code could not be fetched from the RPC; verifier-change refunds were not checked');
     gate(cfg, warnings, status.canResolve, `commit ${status.status}: ${status.summary}`);
     res.commitStatus = status.status;
     res.lines.push(`commit ${status.status}: ${status.summary}`);
+    if (status.status === 'REFUNDABLE') res.next = ['once mined, the deposit is credited to the hunter in the registry:', ...collectSteps(cfg, res.chainId, null)];
   } else {
+    res.next = ['if this refunds (it does not forfeit), the hunter then pulls the deposit:', ...collectSteps(cfg, res.chainId, null).slice(-1)];
     offlineNote(cfg, warnings, 'whether the commit is refundable or forfeitable');
   }
   res.warnings = warnings;
   res.hunter = cfg.hunter;
   res.commitHash = commitHash;
-  res.commands = buildResolve({ registry: cfg.registry, bondId: cfg.bondId, hunter: cfg.hunter, commitHash });
+  res.commands = buildResolve({ registry: cfg.registry, bondId: cfg.bondId, hunter: cfg.hunter, commitHash, chainId: res.chainId });
   return res;
 }
 
@@ -909,7 +1075,7 @@ async function runStatus(cfg, env) {
   if (warning) warnings.push(warning);
   const ctx = await openRegistry(cfg, env);
   const { info } = ctx;
-  const view = await loadBondView(ctx, cfg.bondId, claimLoadOpts(tiers));
+  const view = await loadBondView(ctx, cfg.bondId, { ...claimLoadOpts(tiers), ...yieldLoadOpts(info) });
   const b = view.bond;
   const m = view.metrics;
 
@@ -929,7 +1095,7 @@ async function runStatus(cfg, env) {
 
   const regAssess = assessRegistry(tiers, { chainId: info.chainId, address: cfg.registry, code: info.registryCode });
   const assessed = assessBond(tiers, info.chainId, view, { forcedInclusionSeconds: regAssess.entry ? regAssess.entry.forcedInclusionSeconds : null });
-  const actions = legalActions({ bond: b, metrics: m, challenged: view.challenged, feeCredit, shareCredit, ethCredit });
+  const actions = bondActions(ctx, view, { feeCredit, shareCredit, ethCredit, claimRejected: view.claim?.validated === false });
   const live = view.slashable && view.slashable.ok ? view.slashable.assets : null;
   const slashFee = typeof info.slashFeeBps === 'bigint' ? info.slashFeeBps : DEFAULT_SLASH_FEE_BPS;
   let payout = null;
@@ -1003,8 +1169,9 @@ function emitHuman(env, res) {
   const cmt = (s) => env.out(`# ${s}`);
   cmt(`popper-cli ${res.command}${res.bondId !== undefined ? ` (bond #${res.bondId})` : ''}  registry ${res.registry}${res.chainId !== null && res.chainId !== undefined ? `  chain ${res.chainId}` : ''}`);
   if (res.check) cmt(`read-only RPC check: block ${res.check.block}; ${res.check.text}`);
-  for (const w of res.warnings) cmt(`WARNING: ${sanitizeLine(w, 600)}`);
+  for (const w of res.warnings) cmt(`WARNING: ${sanitizeLine(w, MAX_MESSAGE)}`);
   for (const l of res.lines) env.out(res.command === 'status' ? l : `# ${l}`);
+  for (const n of res.next) cmt(`next: ${n}`);
   for (const c of res.commands) {
     env.out('');
     cmt(c.title);
@@ -1057,14 +1224,15 @@ export async function main(argv, io = {}) {
     const { key, spec, flags } = resolveSpec(parsed);
     const reader = makeFlagReader(flags, key, spec);
     const [normalize, run] = HANDLERS[key];
-    const cfg = { ...normalize(reader, flags), force: parsed.force, warnings: reader.warnings };
+    if (parsed.offline && key !== 'hunter reveal') throw new UsageError(`--offline is not valid for "${key}"`);
+    const cfg = { ...normalize(reader, { ...flags, offline: parsed.offline }), force: parsed.force, warnings: reader.warnings };
     const res = await run(cfg, env);
     if (json) emitJson(env, res);
     else emitHuman(env, res);
     return 0;
   } catch (e) {
     const d = describeError(e);
-    const message = sanitizeLine(d.message, 500);
+    const message = sanitizeLine(d.message, MAX_MESSAGE);
     if (json) env.out(JSON.stringify({ ok: false, error: { code: d.code, message } }));
     env.err(`error: ${message}` + (d.exit === 2 ? '\nrun with --help for usage' : ''));
     return d.exit;

@@ -433,3 +433,19 @@ test('L4: badge.js captures tiers load error, sets tiersProblem, and surfaces sa
   assert.match(src, /const \{ tiers, error: tiersError \} = await loadTiers\('tiers\.json'\)/);
   assert.match(src, /tiersProblem: !!tiersError \|\| tiers\.warnings\.length > 0/);
 });
+
+test('loadBadgeView passes the registry: a claim naming another registry reaches the badge as CLAIM NAMES ANOTHER REGISTRY (amber)', async () => {
+  const { decodeClaim } = await import('../js/claims.js');
+  const loaded = await (await connected('true')).loadBonds([1n], claimLoadOpts(claimTiers('canary')));
+  const word = (b) => '00'.repeat(12) + b.repeat(20);
+  loaded[0].claim = { kind: 'registrySolvency', validated: true, validateError: null, decoded: decodeClaim('registrySolvency', '0x' + word('11') + word('22')), targetCodeMatches: null };
+  const sources = { loadBonds: async () => loaded, registry: FAKE_REG, registryCode: null };
+  const v = await loadBadgeView(sources, claimTiers('canary'), 31337n, 1n);
+  const b = badgeFor({ regAssess: { known: true }, view: v, bondId: 1n, source: goodSource });
+  assert.match(b.text, /CLAIM NAMES ANOTHER REGISTRY/);
+  assert.equal(b.level, 'warn');
+});
+
+test('CLAIM_UNDECODED covers a refused claim too: its badge does not say only "not decoded"', () => {
+  assert.match(badgeFor({ regAssess: REG, view: withFlags(['CLAIM_UNDECODED']), bondId: 10n, source: source() }).text, /CLAIM NOT DECODED OR REFUSED/);
+});

@@ -161,7 +161,7 @@ export async function loadBadgeView(sources, tiers, chainId, bondId) {
     const regCode = sources.registryCode;
     const regEntry = regCode && regCode.size > 0 ? classifyRegistry(tiers, { chainId, address: sources.registry, codehash: regCode.hash }).entry : null;
     const opts = regEntry && regEntry.forcedInclusionSeconds ? { forcedInclusionSeconds: regEntry.forcedInclusionSeconds } : {};
-    view.assess = assessBond(tiers, chainId, view, opts);
+    view.assess = assessBond(tiers, chainId, view, { ...opts, registry: sources.registry });
   }
   return view;
 }

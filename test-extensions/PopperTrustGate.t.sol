@@ -7,6 +7,7 @@ import {IERC4626} from "@openzeppelin/contracts/interfaces/IERC4626.sol";
 import {PopperRegistry} from "../src/PopperRegistry.sol";
 import {IPopperRegistry} from "../src/interfaces/IPopperRegistry.sol";
 import {IFalsifier} from "../src/interfaces/IFalsifier.sol";
+import {SafeCalls} from "../src/libraries/SafeCalls.sol";
 import {PopperTrustGateLib, PopperTrustGate} from "../extensions/PopperTrustGate.sol";
 
 import {MockERC20} from "../test/mocks/MockERC20.sol";
@@ -116,7 +117,11 @@ contract PopperTrustGateTest is Test {
             maxTrancheBps: 500,
             requireActive: true,
             requireUnchallenged: true,
-            requireVerifierIntact: true
+            requireVerifierIntact: true,
+            expectedClaimHash: bytes32(0),
+            expectedSpecHash: bytes32(0),
+            requiredClaimant: address(0),
+            maxCommitDepositWei: 0
         });
     }
 
@@ -131,7 +136,11 @@ contract PopperTrustGateTest is Test {
             maxTrancheBps: 10_000,
             requireActive: false,
             requireUnchallenged: false,
-            requireVerifierIntact: false
+            requireVerifierIntact: false,
+            expectedClaimHash: bytes32(0),
+            expectedSpecHash: bytes32(0),
+            requiredClaimant: address(0),
+            maxCommitDepositWei: 0
         });
     }
 
@@ -256,9 +265,13 @@ contract PopperTrustGateTest is Test {
         _assertEvalAndEnforce(999, p, gate.FAIL_NOT_OPEN() | gate.FAIL_NOT_ACTIVE());
 
         // Non-existent bond with live check enabled reports FAIL_LIVE_UNAVAILABLE as well.
+        // The new rule wants a pinned vault for it, and a missing bond has no vault.
         p.requireActive = false;
         p.minLiveSlashableAssets = 1;
-        _assertEvalAndEnforce(999, p, gate.FAIL_NOT_OPEN() | gate.FAIL_LIVE_UNAVAILABLE());
+        p.requiredVault = address(vault);
+        _assertEvalAndEnforce(
+            999, p, gate.FAIL_NOT_OPEN() | gate.FAIL_LIVE_UNAVAILABLE() | gate.FAIL_VAULT_MISMATCH()
+        );
     }
 
     /// @dev Regression (M-2): `NONE` bonds must set `FAIL_VERIFIER_CHANGED` when `requireVerifierIntact` is true
@@ -294,6 +307,7 @@ contract PopperTrustGateTest is Test {
         // Shares are 0 after falsification, so requiring live assets also sets FAIL_LIVE_LOW.
         p.requireActive = false;
         p.minLiveSlashableAssets = 1;
+        p.requiredVault = address(vault);
         _assertEvalAndEnforce(id, p, gate.FAIL_NOT_OPEN() | gate.FAIL_LIVE_LOW());
     }
 
@@ -365,6 +379,7 @@ contract PopperTrustGateTest is Test {
         uint256 nominal = reg.getBond(id).principalAssets;
 
         PopperTrustGateLib.Policy memory p = _permissivePolicy();
+        p.requiredVault = address(vault);
         p.minPrincipalAssets = nominal;
         _assertEvalAndEnforce(id, p, 0);
 
@@ -385,6 +400,7 @@ contract PopperTrustGateTest is Test {
         (, uint256 live0) = reg.slashableAssets(id);
 
         PopperTrustGateLib.Policy memory p = _permissivePolicy();
+        p.requiredVault = address(vault);
         p.minPrincipalAssets = reg.getBond(id).principalAssets;
         p.minLiveSlashableAssets = live0;
         _assertEvalAndEnforce(id, p, 0);
@@ -413,6 +429,7 @@ contract PopperTrustGateTest is Test {
             _createBond(IERC4626(address(advVault)), IFalsifier(address(verifier)), 14 days, 0, PRINCIPAL);
 
         PopperTrustGateLib.Policy memory p = _permissivePolicy();
+        p.requiredVault = address(advVault);
         p.minLiveSlashableAssets = 1;
         _assertEvalAndEnforce(id, p, 0);
 
@@ -432,6 +449,7 @@ contract PopperTrustGateTest is Test {
         uint256 nominal = reg.getBond(id).principalAssets;
 
         PopperTrustGateLib.Policy memory p = _permissivePolicy();
+        p.requiredVault = address(vault);
         p.minSurvivalCapitalSeconds = 1;
         _assertEvalAndEnforce(id, p, gate.FAIL_SCD_LOW());
 
@@ -501,6 +519,249 @@ contract PopperTrustGateTest is Test {
     }
 
     /*//////////////////////////////////////////////////////////////
+                         CLAIM-BINDING FIELDS
+    //////////////////////////////////////////////////////////////*/
+
+    function test_claimBindingConstants_appendedAfterExistingBits() public view {
+        assertEq(gate.FAIL_CLAIM_HASH(), 1 << 12);
+        assertEq(gate.FAIL_SPEC_HASH(), 1 << 13);
+        assertEq(gate.FAIL_CLAIMANT_MISMATCH(), 1 << 14);
+        assertEq(gate.FAIL_COMMIT_DEPOSIT_HIGH(), 1 << 15);
+        assertEq(gate.FAIL_CLAIM_HASH(), PopperTrustGateLib.FAIL_CLAIM_HASH);
+        assertEq(gate.FAIL_SPEC_HASH(), PopperTrustGateLib.FAIL_SPEC_HASH);
+        assertEq(gate.FAIL_CLAIMANT_MISMATCH(), PopperTrustGateLib.FAIL_CLAIMANT_MISMATCH);
+        assertEq(gate.FAIL_COMMIT_DEPOSIT_HIGH(), PopperTrustGateLib.FAIL_COMMIT_DEPOSIT_HIGH);
+    }
+
+    function test_vaultUnpinnedConstant_appendedAfterExistingBits() public view {
+        assertEq(gate.FAIL_VAULT_UNPINNED(), 1 << 16);
+        assertEq(gate.FAIL_VAULT_UNPINNED(), PopperTrustGateLib.FAIL_VAULT_UNPINNED);
+    }
+
+    /// @dev GATE-3: each economic minimum alone, set to a value the bond meets, fails without a pinned vault and passes
+    ///      with it. `evaluate` and `enforce` of the gate and of the library agree.
+    function test_bit_vaultUnpinned_eachMinimumAlone() public {
+        uint256 id = _defaultBond();
+        skip(1 days);
+        for (uint256 i; i < 3; ++i) {
+            PopperTrustGateLib.Policy memory p = _permissivePolicy();
+            if (i == 0) p.minPrincipalAssets = 1;
+            if (i == 1) p.minLiveSlashableAssets = 1;
+            if (i == 2) p.minSurvivalCapitalSeconds = 1;
+            _assertEvalAndEnforce(id, p, gate.FAIL_VAULT_UNPINNED());
+            p.requiredVault = address(vault);
+            _assertEvalAndEnforce(id, p, 0);
+            p.requiredVault = address(otherVault); // pinned, but to another vault: only the mismatch bit
+            _assertEvalAndEnforce(id, p, gate.FAIL_VAULT_MISMATCH());
+        }
+    }
+
+    /// @dev The other checks still run and add their own bits.
+    function test_bit_vaultUnpinned_combinesWithTheMinimumItself() public {
+        uint256 id = _defaultBond();
+        PopperTrustGateLib.Policy memory p = _permissivePolicy();
+        p.minPrincipalAssets = PRINCIPAL + 1;
+        p.minLiveSlashableAssets = PRINCIPAL + 1;
+        p.minSurvivalCapitalSeconds = 1; // same block: nothing accrued
+        _assertEvalAndEnforce(
+            id,
+            p,
+            gate.FAIL_VAULT_UNPINNED() | gate.FAIL_PRINCIPAL_LOW() | gate.FAIL_LIVE_LOW()
+                | gate.FAIL_SCD_LOW()
+        );
+    }
+
+    /// @dev Only the three economic minimums need a vault: a policy without them passes unpinned, whatever else it sets.
+    function test_vaultUnpinned_policyWithoutEconomicMinimumsStillPasses() public {
+        uint256 id = _defaultBond();
+        IPopperRegistry.Bond memory b = reg.getBond(id);
+        _assertEvalAndEnforce(id, _permissivePolicy(), 0);
+        PopperTrustGateLib.Policy memory p = _strictPolicy(0, 0, 0);
+        p.requiredVault = address(0);
+        p.expectedClaimHash = keccak256(b.claimParams);
+        p.expectedSpecHash = b.specHash;
+        p.requiredClaimant = b.claimant;
+        p.maxCommitDepositWei = b.commitDepositWei;
+        _assertEvalAndEnforce(id, p, 0);
+    }
+
+    /// @dev Another party's bond on the same vault, verifier and terms, but with its own claim, spec and deposit.
+    function _junkBond() internal returns (uint256 id) {
+        usd.mint(hunter, PRINCIPAL);
+        vm.startPrank(hunter);
+        usd.approve(address(reg), PRINCIPAL);
+        id = reg.createBond(
+            IPopperRegistry.CreateParams({
+                vault: IERC4626(address(vault)),
+                verifier: IFalsifier(address(verifier)),
+                claimParams: abi.encode(bytes32(uint256(0xdead))), // a hash nobody has a preimage for
+                specHash: keccak256("another spec"),
+                uri: "",
+                unbondingPeriod: 30 days,
+                trancheBps: 500,
+                commitDepositWei: 1 ether,
+                assets: PRINCIPAL,
+                minShares: 0
+            })
+        );
+        vm.stopPrank();
+    }
+
+    /// @dev GATE-1: the ten original fields cannot tell a vendor's claim from a junk claim checked by the same
+    ///      verifier. The claim-binding fields can, and each one sets only its own bit.
+    function test_claimBinding_rejectsJunkClaimOnApprovedVerifier() public {
+        uint256 vendor = _defaultBond();
+        uint256 junk = _junkBond();
+        skip(10 days);
+
+        PopperTrustGateLib.Policy memory p = _strictPolicy(PRINCIPAL, PRINCIPAL - 1, PRINCIPAL * 10 days);
+        _assertEvalAndEnforce(vendor, p, 0);
+        _assertEvalAndEnforce(junk, p, 0); // no claim field set: the codehash alone accepts any claim
+
+        IPopperRegistry.Bond memory b = reg.getBond(vendor);
+        p.expectedClaimHash = keccak256(b.claimParams);
+        p.expectedSpecHash = b.specHash;
+        p.requiredClaimant = b.claimant;
+        p.maxCommitDepositWei = b.commitDepositWei;
+        _assertEvalAndEnforce(vendor, p, 0);
+        _assertEvalAndEnforce(
+            junk,
+            p,
+            gate.FAIL_CLAIM_HASH() | gate.FAIL_SPEC_HASH() | gate.FAIL_CLAIMANT_MISMATCH()
+                | gate.FAIL_COMMIT_DEPOSIT_HIGH()
+        );
+    }
+
+    function test_bit_claimBinding_eachFieldAlone() public {
+        uint256 id = _defaultBond();
+        PopperTrustGateLib.Policy memory p = _permissivePolicy();
+        p.expectedClaimHash = keccak256(abi.encode(keccak256("another claim")));
+        _assertEvalAndEnforce(id, p, gate.FAIL_CLAIM_HASH());
+
+        p = _permissivePolicy();
+        p.expectedSpecHash = keccak256("another spec");
+        _assertEvalAndEnforce(id, p, gate.FAIL_SPEC_HASH());
+
+        p = _permissivePolicy();
+        p.requiredClaimant = hunter;
+        _assertEvalAndEnforce(id, p, gate.FAIL_CLAIMANT_MISMATCH());
+
+        // Inclusive bound, like the other thresholds.
+        p = _permissivePolicy();
+        p.maxCommitDepositWei = DEPOSIT;
+        _assertEvalAndEnforce(id, p, 0);
+        p.maxCommitDepositWei = DEPOSIT - 1;
+        _assertEvalAndEnforce(id, p, gate.FAIL_COMMIT_DEPOSIT_HIGH());
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                    DOCUMENTED LIMITS (README, NATSPEC)
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev GATE-3: every economic minimum is free to satisfy with a token and vault the claimant made itself. Without a
+    ///      pinned vault the gate refuses the policy itself; with one it refuses the bond.
+    function test_bit_vaultUnpinned_refusesMinimumsMetByWorthlessVault() public {
+        MockERC20 worthless = new MockERC20("Worthless", "WTH", 6);
+        MockVault ownVault = new MockVault(worthless, 3);
+        uint256 amount = 1e30;
+        worthless.mint(hunter, amount);
+        vm.startPrank(hunter);
+        worthless.approve(address(reg), amount);
+        uint256 id = reg.createBond(
+            IPopperRegistry.CreateParams({
+                vault: IERC4626(address(ownVault)),
+                verifier: IFalsifier(address(verifier)),
+                claimParams: abi.encode(keccak256(PROOF)),
+                specHash: keccak256("spec"),
+                uri: "",
+                unbondingPeriod: 30 days,
+                trancheBps: 500,
+                commitDepositWei: DEPOSIT,
+                assets: amount,
+                minShares: 0
+            })
+        );
+        vm.stopPrank();
+        skip(1);
+
+        PopperTrustGateLib.Policy memory p =
+            _strictPolicy(100_000_000 * ONE, 100_000_000 * ONE, 5_000_000 * ONE * 1 days);
+        p.requiredVault = address(0);
+        _assertEvalAndEnforce(id, p, gate.FAIL_VAULT_UNPINNED());
+        p.requiredVault = address(vault);
+        _assertEvalAndEnforce(id, p, gate.FAIL_VAULT_MISMATCH());
+    }
+
+    function _evaluateWithGas(uint256 id, PopperTrustGateLib.Policy memory p, uint256 gasLimit)
+        internal
+        returns (bool success, bytes memory ret)
+    {
+        vm.cool(address(reg));
+        vm.cool(address(vault));
+        (success, ret) = address(gate).call{gas: gasLimit}(abi.encodeCall(gate.evaluate, (reg, id, p)));
+    }
+
+    /// @dev GATE-4: with live valuation on, a caller below the floor gets `InsufficientGas`, never a mask, and the
+    ///      floor grows with `claimParams` (measured on anvil: ~572k at 64 bytes, ~716k at the 2048-byte maximum).
+    ///      The recommended 800k is enough even at the maximum with a vault that burns its whole view budget.
+    function test_limit_liveValuationGasFloor_growsWithClaimParams() public {
+        bytes memory big = new bytes(2048);
+        for (uint256 i; i < big.length; ++i) {
+            big[i] = 0x42;
+        }
+        AdvVault advVault = new AdvVault(address(usd), 6, 3);
+        address[2] memory vaults = [address(vault), address(advVault)];
+        uint256[2] memory ids;
+        for (uint256 i; i < 2; ++i) {
+            usd.mint(claimant, PRINCIPAL);
+            vm.startPrank(claimant);
+            usd.approve(address(reg), PRINCIPAL);
+            ids[i] = reg.createBond(
+                IPopperRegistry.CreateParams({
+                    vault: IERC4626(vaults[i]),
+                    verifier: IFalsifier(address(verifier)),
+                    claimParams: big,
+                    specHash: keccak256("spec"),
+                    uri: "",
+                    unbondingPeriod: 30 days,
+                    trancheBps: 500,
+                    commitDepositWei: DEPOSIT,
+                    assets: PRINCIPAL,
+                    minShares: 0
+                })
+            );
+            vm.stopPrank();
+        }
+        uint256 small =
+            _createBond(IERC4626(address(vault)), IFalsifier(address(verifier)), 30 days, 500, PRINCIPAL);
+        skip(1);
+
+        PopperTrustGateLib.Policy memory p = _strictPolicy(1, 1, 1);
+        p.expectedSpecHash = keccak256("spec");
+        p.requiredClaimant = claimant;
+        p.maxCommitDepositWei = DEPOSIT;
+
+        // 600k: enough for a compact claim, not for the largest one.
+        (bool success, bytes memory ret) = _evaluateWithGas(small, p, 600_000);
+        assertTrue(success);
+        assertEq(ret, abi.encode(true, uint256(0)));
+        (success, ret) = _evaluateWithGas(ids[0], p, 600_000);
+        assertFalse(success);
+        assertEq(ret, abi.encodeWithSelector(SafeCalls.InsufficientGas.selector));
+
+        // 800k: enough for the largest claim, also when the vault burns the whole 500k view budget.
+        p.expectedClaimHash = keccak256(big);
+        (success, ret) = _evaluateWithGas(ids[0], p, 800_000);
+        assertTrue(success);
+        assertEq(ret, abi.encode(true, uint256(0)));
+        advVault.setFail(advVault.BIT_CTA(), FailMode.BURN_GAS);
+        p.requiredVault = address(advVault);
+        (success, ret) = _evaluateWithGas(ids[1], p, 800_000);
+        assertTrue(success);
+        assertEq(ret, abi.encode(false, gate.FAIL_LIVE_UNAVAILABLE()));
+    }
+
+    /*//////////////////////////////////////////////////////////////
                            COMBINED BITMASKS
     //////////////////////////////////////////////////////////////*/
 
@@ -522,7 +783,11 @@ contract PopperTrustGateTest is Test {
             maxTrancheBps: 100,
             requireActive: true,
             requireUnchallenged: true,
-            requireVerifierIntact: true
+            requireVerifierIntact: true,
+            expectedClaimHash: bytes32(0),
+            expectedSpecHash: bytes32(0),
+            requiredClaimant: address(0),
+            maxCommitDepositWei: 0
         });
 
         uint256 expected = gate.FAIL_NOT_ACTIVE() | gate.FAIL_VAULT_MISMATCH() | gate.FAIL_VERIFIER_CODEHASH()
@@ -556,7 +821,11 @@ contract PopperTrustGateTest is Test {
             maxTrancheBps: 500,
             requireActive: true,
             requireUnchallenged: true,
-            requireVerifierIntact: true
+            requireVerifierIntact: true,
+            expectedClaimHash: bytes32(0),
+            expectedSpecHash: bytes32(0),
+            requiredClaimant: address(0),
+            maxCommitDepositWei: 0
         });
 
         uint256 expected = gate.FAIL_NOT_ACTIVE() | gate.FAIL_NOT_OPEN() | gate.FAIL_VAULT_MISMATCH()
@@ -588,6 +857,7 @@ contract PopperTrustGateTest is Test {
         uint128 minScd;
         uint40 minUnbond;
         uint16 maxTranche;
+        uint8 bindMode;
     }
 
     function _oracleMask(uint256 id, PopperTrustGateLib.Policy memory p)
@@ -605,6 +875,10 @@ contract PopperTrustGateTest is Test {
         if (p.requiredVault != address(0) && address(b.vault) != p.requiredVault) {
             expected |= gate.FAIL_VAULT_MISMATCH();
         }
+        if (
+            p.requiredVault == address(0)
+                && p.minPrincipalAssets + p.minLiveSlashableAssets + p.minSurvivalCapitalSeconds != 0
+        ) expected |= gate.FAIL_VAULT_UNPINNED();
         if (p.expectedVerifierCodehash != bytes32(0) && b.verifierCodehash != p.expectedVerifierCodehash) {
             expected |= gate.FAIL_VERIFIER_CODEHASH();
         }
@@ -627,6 +901,16 @@ contract PopperTrustGateTest is Test {
         if (b.unbondingPeriod < p.minUnbondingPeriod) expected |= gate.FAIL_UNBONDING_LOW();
         if (b.trancheBps > p.maxTrancheBps) expected |= gate.FAIL_TRANCHE_HIGH();
         if (p.requireUnchallenged && reg.isChallenged(id)) expected |= gate.FAIL_CHALLENGED();
+        if (p.expectedClaimHash != 0 && keccak256(b.claimParams) != p.expectedClaimHash) {
+            expected |= gate.FAIL_CLAIM_HASH();
+        }
+        if (p.expectedSpecHash != 0 && b.specHash != p.expectedSpecHash) expected |= gate.FAIL_SPEC_HASH();
+        if (p.requiredClaimant != address(0) && b.claimant != p.requiredClaimant) {
+            expected |= gate.FAIL_CLAIMANT_MISMATCH();
+        }
+        if (p.maxCommitDepositWei != 0 && b.commitDepositWei > p.maxCommitDepositWei) {
+            expected |= gate.FAIL_COMMIT_DEPOSIT_HIGH();
+        }
     }
 
     function _pickVault(uint8 sel) internal view returns (address) {
@@ -641,6 +925,10 @@ contract PopperTrustGateTest is Test {
         if (m == 0) return bytes32(0);
         if (m == 1) return originalCodehash;
         return bytes32(uint256(1));
+    }
+
+    function _word(address a) internal pure returns (bytes32) {
+        return bytes32(uint256(uint160(a)));
     }
 
     function testFuzz_evaluate_matchesIndependentOracle(FuzzInput memory f) public {
@@ -694,7 +982,12 @@ contract PopperTrustGateTest is Test {
             maxTrancheBps: f.maxTranche,
             requireActive: f.reqActive,
             requireUnchallenged: f.reqUnchallenged,
-            requireVerifierIntact: f.reqIntact
+            requireVerifierIntact: f.reqIntact,
+            // base-3 digits of bindMode: 0 = skip, 1 = match, 2 = mismatch
+            expectedClaimHash: _pickCodehash(f.bindMode, keccak256(abi.encode(keccak256(PROOF)))),
+            expectedSpecHash: _pickCodehash(f.bindMode / 3, keccak256("spec")),
+            requiredClaimant: address(uint160(uint256(_pickCodehash(f.bindMode / 9, _word(claimant))))),
+            maxCommitDepositWei: [uint96(0), DEPOSIT, DEPOSIT - 1][f.bindMode / 27 % 3]
         });
 
         _assertEvalAndEnforce(id, p, _oracleMask(id, p));

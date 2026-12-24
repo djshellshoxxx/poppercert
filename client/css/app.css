@@ -74,6 +74,7 @@ button { min-height: 44px; }
 label { overflow-wrap: anywhere; }
 td, th { overflow-wrap: anywhere; }
 button:hover { border-color: var(--link); }
+button:disabled, button:disabled:hover { color: var(--muted); border-color: var(--line); border-style: dashed; cursor: not-allowed; }
 .actions { display: flex; flex-wrap: wrap; gap: .5rem; margin: .6rem 0; }
 
 .banner { margin: .5rem 0; padding: .5rem .75rem; border-left: 6px solid; border-radius: 3px; }
@@ -161,7 +162,7 @@ footer { margin-top: 2rem; font-size: .85rem; }
   .wrap { word-break: normal; } /* wrap at spaces, not mid-word (break-all splits "chang/ed"); a token too long for a line still breaks via overflow-wrap */
   table.fields th, .claim table.fields th { width: auto; }
   .list-controls { flex-direction: column; align-items: stretch; }
-  .list-ctrl, .list-ctrl-grow { min-width: 0; width: 100%; }
+  .list-ctrl, .list-ctrl-grow { flex: none; min-width: 0; width: 100%; } /* in a column the 14rem basis would be a height */
   .list-ctrl-inline input { flex: 1 1 auto; width: auto; }
   button, input, select, textarea { min-height: 2.75rem; }
   summary { padding: .5rem 0; }
@@ -207,3 +208,12 @@ footer { margin-top: 2rem; font-size: .85rem; }
 .act-head { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
 .act-when, .act-reason, .act-cli { margin-top: .2rem; font-size: .9rem; }
 .chip-muted { background: transparent; color: var(--muted); border-color: var(--muted); }
+.tx-export { border-top: 1px solid var(--line); padding-top: .5rem; }
+.tx-data { max-height: 12rem; overflow-y: auto; }
+.tx-view input[type="text"] { width: 100%; }
+.tx-auto { display: flex; align-items: center; gap: .5rem; min-height: 44px; }
+
+/* certificate check (views-cert.js) */
+.cert-view input[type="text"], .cert-view input[type="file"], .cert-view textarea { width: 100%; }
+.cert-view textarea { resize: vertical; }
+.cert-part { border-top: 1px solid var(--line); padding-top: .5rem; }

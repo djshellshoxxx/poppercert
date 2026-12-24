@@ -5,6 +5,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { STATE, computeMetrics } from '../js/metrics.js';
 import { formatTimestamp } from '../js/format.js';
+import { encodeCall } from '../js/abi.js';
+import { WRITE_ABI } from '../js/tx-export.js';
 import { shapeActions, renderActions, appendActions, ACTION_STATUS } from '../js/views-actions.js';
 import { renderDetail, decorate } from '../js/views.js';
 import { RegistryReader, hashCode } from '../js/registry.js';
@@ -199,10 +201,11 @@ test('renderActions: section with a list item per action, chip text carries the 
       assert.equal(n.attrs.style, undefined, 'no inline style');
       assert.ok(!Object.keys(n.attrs).some((k) => /^on/i.test(k)), 'no inline handlers');
       assert.notEqual(n.tag, 'script');
-      assert.notEqual(n.tag, 'a');
+      if (n.tag === 'a') assert.equal(n.attrs.href, '#/tx', 'the only link is the one of the export panel, inside this page');
     }
-    const [btn] = findAll(sec, (n) => n.tag === 'button');
-    assert.equal(btn.text, 'Show CLI commands');
+    const cliButtons = findAll(sec, (n) => n.tag === 'button' && n.text === 'Show CLI commands');
+    assert.equal(cliButtons.length, 1);
+    const [btn] = cliButtons;
     const drawer = { open: false, scrolled: false, scrollIntoView() { this.scrolled = true; } };
     let asked = null;
     btn.closest = (sel) => (sel === '.detail' ? { querySelector: (q) => ((asked = q), drawer) } : null);
@@ -257,5 +260,25 @@ test('bond detail: the panel sits between the timeline and the verifier section 
     assert.match(text, /READY NOW Settle the bond \(settle\) anyone/);
     assert.match(text, /NOT AVAILABLE Skim the protocol yield fee \(skimYield\)/);
     assert.equal(findAll(root, (n) => n.tag === 'details' && n.attrs.class === 'claimant-actions').length, 1);
+  });
+});
+
+test('a legal action is offered as an unsigned transaction, folded; an action that is not legal now is not', async () => {
+  await withFakeDom(() => {
+    const exportOf = (sec, key) => {
+      const li = findAll(sec, (n) => n.tag === 'li' && n.attrs['data-action'] === key)[0];
+      return findAll(li, (n) => n.attrs.class === 'tx-export')[0] || null;
+    };
+    const active = renderActions(mkView(mkBond(), NOW), ctx);
+    assert.match(textOf(exportOf(active, 'initiateUnbond')), /Unsigned transaction: initiateUnbond.*IRREVERSIBLE/);
+    assert.equal(exportOf(active, 'settle'), null, 'an ACTIVE bond cannot be settled');
+    const ready = exportOf(renderActions(mkView(mkBond({ state: STATE.UNBONDING, unbondReadyAt: NOW - 10n }), NOW), ctx), 'settle');
+    const id = mkView(mkBond(), NOW).id;
+    const data = findAll(ready, (n) => n.tag === 'pre')[0].text;
+    assert.equal(data, encodeCall(WRITE_ABI.settle, [id]));
+    assert.ok(!/no EIP-55 checksum/.test(textOf(ready)), 'the connected registry needs no checksum warning');
+    const waiting = renderActions(mkView(mkBond({ state: STATE.UNBONDING, unbondReadyAt: NOW + 7200n }), NOW), ctx);
+    assert.equal(exportOf(waiting, 'settle'), null);
+    assert.equal(exportOf(renderActions(mkView(mkBond(), NOW), { ...ctx, info: { ...ctx.info, chainId: null }, settings: { ...ctx.settings, chainId: null } }), 'initiateUnbond'), null, 'no chain id, no transaction');
   });
 });

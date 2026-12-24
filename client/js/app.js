@@ -1,4 +1,4 @@
-// app.js - controller: settings form, connection, hash routing (#/, #/bond/<id>, #/hunt), error display.
+// app.js - controller: settings form, connection, hash routing (#/, #/bond/<id>, #/hunt, #/claimant, #/tx, #/certificate), error display.
 // Read-only: the only network traffic is JSON-RPC reads to the user-supplied endpoint(s) plus same-origin tiers.json.
 // Licence: MIT.
 
@@ -10,12 +10,14 @@ import { loadTiers, EMPTY_TIERS, classifyRpcTrust, claimLoadOpts } from './tiers
 import { assessRegistry } from './assess.js';
 import { yieldLoadOpts } from './yield-reads.js';
 import { validateSettings, paramsFromLocation, loadSaved, save, clearSaved, isFramed } from './config.js';
-import { installReevaluation, nowSecondsOf, verdictSignature, registryReadFlags } from './status.js';
+import { installReevaluation, nowSecondsOf, panelSignature, skipToMain, registryReadFlags } from './status.js';
 import { toChecksumAddress } from './address.js';
 import { formatTimestamp, formatDuration, formatNative, formatPercent, rawUnits, parseBondId, shortHex } from './format.js';
 import { BPS } from './metrics.js';
 import { redactRpcUrl } from './display.js';
-import { renderList, renderListSkeleton, renderDetail, renderHunt, renderClaimant, decorate, PAGE_SIZE } from './views.js';
+import { renderList, renderListSkeleton, renderDetail, renderHunt, renderClaimant, decorate, inputCarry, PAGE_SIZE } from './views.js';
+import { renderTx, stopTxViews } from './views-tx.js';
+import { renderCertificate, certConnection, resetCertDraft } from './views-cert.js';
 import { isCompact, settingsOpen, detailsOpen, settingsBrief } from './layout.js';
 
 const $ = (id) => document.getElementById(id);
@@ -44,6 +46,10 @@ const state = {
 
 /** The user's own open/close choices (undefined = no choice: layout.js decides). Reset on every (re)connect. */
 const ui = { settingsOverride: undefined, detailsOverride: undefined };
+
+/** What the user typed, across "Refresh from chain" (views.js inputCarry). Nothing goes to another registry, chain or route. */
+const carry = inputCarry();
+const scopeOf = (settings) => settings.registry.toLowerCase() + ' ' + settings.chainId;
 
 /* ------------------------------------------------------------------ settings form */
 
@@ -133,6 +139,9 @@ function fillForm(inputs, notes, v, fromLink) {
 async function startConnect(settings, source) {
   const conn = ++state.connSeq;
   state.renderSeq++; // anything still rendering for the previous connection is now stale
+  stopTxViews();
+  carry.hold(scopeOf(settings));
+  if (state.settings && scopeOf(state.settings) !== scopeOf(settings)) resetCertDraft();
   state.settings = settings;
   state.source = source;
   state.sources = null;
@@ -144,6 +153,7 @@ async function startConnect(settings, source) {
   const urlBanner = urlErrorsBanner();
   setChildren($('status'), urlBanner, el('p', { role: 'status', text: 'Connecting to ' + redactRpcUrl(settings.rpc) + (settings.rpc2 ? ' and ' + redactRpcUrl(settings.rpc2) : '') + ' ...' }));
   setChildren($('main'));
+  if (parseRoute().name === 'certificate') renderRoute(); // that page works without a connection
   try {
     const readers = [new RegistryReader(new RpcClient(settings.rpc), settings.registry)];
     if (settings.rpc2) readers.push(new RegistryReader(new RpcClient(settings.rpc2), settings.registry));
@@ -159,6 +169,7 @@ async function startConnect(settings, source) {
     if (conn !== state.connSeq) return;
     setChildren($('status'), urlErrorsBanner(), el('div', { class: 'banner banner-red', role: 'alert' }, el('strong', { text: 'Could not connect: ' }), describeFailure(e)));
     applySettingsPanel(); // not connected: the form must be open
+    if (parseRoute().name === 'certificate') renderRoute();
   }
 }
 
@@ -228,7 +239,7 @@ function connectionVerdict() {
   });
 }
 
-/** Signature of the verdict last drawn (status.js verdictSignature); a periodic re-check re-renders only when it changes. */
+/** Signature of the panel last drawn (status.js panelSignature); a periodic re-check re-renders only when it changes. */
 let drawnSignature = null;
 
 /**
@@ -239,7 +250,7 @@ let drawnSignature = null;
 function renderStatus() {
   const { settings, info, regAssess, sources, tiers } = state;
   const verdict = connectionVerdict();
-  drawnSignature = verdictSignature(verdict);
+  drawnSignature = panelSignature(verdict, sources.agreement);
   const srcNote = {
     url: 'from the page URL (a link): used for this visit, NOT saved. Check the RPC and registry below before trusting anything.',
     saved: 'from this browser\'s saved settings',
@@ -319,12 +330,17 @@ function renderStatus() {
 function reevaluateStatus() {
   if (!state.sources || !state.info) return;
   const verdict = connectionVerdict();
-  if (verdictSignature(verdict) !== drawnSignature) {
-    renderStatus();
-    return;
-  }
+  if (panelChanged(verdict)) renderStatus();
+  else patchAge(verdict);
+}
+
+function panelChanged(verdict) {
+  return panelSignature(verdict, state.sources.agreement) !== drawnSignature;
+}
+
+function patchAge(verdict) {
   const t = $('age-text');
-  if (t) t.textContent = verdict.age.text;
+  if (t && t.textContent !== verdict.age.text) t.textContent = verdict.age.text;
 }
 
 function kv(k, ...v) {
@@ -342,6 +358,9 @@ function parseRoute() {
   if (bond) return { name: 'bond', id: parseBondId(bond[1]) };
   if (path === '/hunt') return { name: 'hunt' };
   if (path === '/claimant') return { name: 'claimant' };
+  if (path === '/certificate') return { name: 'certificate' };
+  const tx = /^\/tx(?:\/([^/]*))?$/.exec(path);
+  if (tx) return { name: 'tx', hash: (tx[1] || '').slice(0, 80) }; // the page validates it and says what is wrong
   const p = /^[1-9][0-9]{0,9}$/.test(q.get('page') || '') ? Number(q.get('page')) : 1;
   return { name: 'list', page: p };
 }
@@ -360,13 +379,29 @@ async function renderRoute() {
   const token = ++state.renderSeq;
   const conn = state.connSeq;
   const stale = () => token !== state.renderSeq || conn !== state.connSeq;
-  if (state.sources && state.info) renderStatus(); // the verdict and the age are as of NOW, not as of the connect (DCO-2)
+  stopTxViews(); // leaving (or redrawing) the transaction page ends its auto-refresh
+  // the verdict and the age are as of NOW (DCO-2); the live region is redrawn only if it says something new (CJ-8)
+  if (state.sources && state.info) {
+    const verdict = connectionVerdict();
+    if (panelChanged(verdict)) renderStatus();
+    else patchAge(verdict);
+  }
+  if (parseRoute().name === 'certificate') {
+    // checks a file the user brought, so it needs no connection; the connection only offers values to compare against
+    setChildren(main, sectionNav(), el('div', { class: 'route' }, el('h2', { id: 'view-title', tabindex: -1, text: 'Check a bond certificate' }), renderCertificate(certContext())));
+    $('view-title')?.focus();
+    return;
+  }
   if (!state.sources || blocked()) {
     setChildren(main);
     return;
   }
   const route = parseRoute();
+  // the transaction page keeps its own state (views-tx.js)
+  const place = route.name === 'tx' ? null : [scopeOf(state.settings), location.hash];
+  const builder = place ? carry.open(...place) : undefined;
   const ctx = {
+    claimBuilder: builder,
     reader: state.sources,
     info: state.info,
     settings: state.settings,
@@ -376,7 +411,7 @@ async function renderRoute() {
       if (conn === state.connSeq) renderStatus();
     },
   };
-  const nav = el('nav', { 'aria-label': 'Sections', class: 'section-nav' }, navLink('Bonds', '#/'), ' | ', navLink('Claimant CLI', '#/claimant'), ' | ', navLink('How to hunt', '#/hunt'));
+  const nav = sectionNav();
   const page = el('div', { class: 'route' }); // detached until complete
   setChildren(main, nav, renderListSkeleton()); // synchronous, before any await
   try {
@@ -384,6 +419,8 @@ async function renderRoute() {
       page.append(el('h2', { id: 'view-title', tabindex: -1, text: 'How to hunt' }), renderHunt(ctx));
     } else if (route.name === 'claimant') {
       page.append(el('h2', { id: 'view-title', tabindex: -1, text: 'Claimant CLI (read-only)' }), renderClaimant(ctx));
+    } else if (route.name === 'tx') {
+      page.append(el('h2', { id: 'view-title', tabindex: -1, text: 'Transaction status' }), renderTx(ctx, { hash: route.hash }));
     } else if (route.name === 'bond') {
       if (route.id === null) page.append(el('p', { class: 'banner banner-amber', text: 'Invalid bond id in the URL.' }));
       else {
@@ -403,7 +440,8 @@ async function renderRoute() {
   if (stale()) return;
   // This view reads the block pinned at connect (never "latest"): say so, and say it loudly once that block is no longer fresh.
   const age = connectionVerdict().age;
-  if (age.level !== 'ok') page.prepend(el('div', { class: 'banner banner-amber', role: 'note' }, el('strong', { text: 'WARNING: ' }), `This view shows chain data as of block ${state.info.block.number} (${age.text}). It does not update by itself: press "Refresh from chain" before relying on it.`));
+  if (age.level !== 'ok' && route.name !== 'tx') page.prepend(el('div', { class: 'banner banner-amber', role: 'note' }, el('strong', { text: 'WARNING: ' }), `This view shows chain data as of block ${state.info.block.number} (${age.text}). It does not update by itself: press "Refresh from chain" before relying on it.`));
+  if (place) carry.shown(...place, page, builder);
   setChildren(main, nav, page);
   const t = $('view-title');
   if (t) t.focus();
@@ -432,6 +470,25 @@ async function renderListInto(page, ctx, pageNo) {
   page.append(renderList(ctx, views, p, pages, count));
 }
 
+function sectionNav() {
+  return el('nav', { 'aria-label': 'Sections', class: 'section-nav' }, navLink('Bonds', '#/'), ' | ', navLink('Claimant CLI', '#/claimant'), ' | ', navLink('How to hunt', '#/hunt'), ' | ', navLink('Transaction status', '#/tx'), ' | ', navLink('Check a certificate', '#/certificate'));
+}
+
+/** What the certificate page may take from the connection (views-cert.js certConnection decides). */
+function certContext() {
+  const connected = !!(state.sources && state.info);
+  const urls = connected ? [state.settings.rpc, state.settings.rpc2].filter(Boolean) : [];
+  const conn = certConnection({
+    connected,
+    blocked: connected && !!blocked(),
+    settings: state.settings,
+    source: state.source,
+    rpcTrusted: urls.map((u) => { const c = rpcClassOf(u); return !!(c.saved || c.listed); }),
+    savedRegistry: connected && !FRAMED ? loadSaved()?.registry ?? null : null,
+  });
+  return { ...conn, chainId: connected ? state.settings.chainId : null };
+}
+
 function navLink(text, href) {
   const a = el('a', { text });
   a.setAttribute('href', href);
@@ -445,7 +502,8 @@ async function main() {
   setChildren($('settings-host'), form);
   $('settings-panel').querySelector('summary').addEventListener('click', () => { ui.settingsOverride = !$('settings-panel').open; });
   $('refresh').addEventListener('click', () => state.settings && startConnect(state.settings, state.source));
-  window.addEventListener('hashchange', () => renderRoute());
+  window.addEventListener('hashchange', () => { carry.clear(); resetCertDraft(); renderRoute(); });
+  document.querySelector('a.skip').addEventListener('click', (e) => skipToMain(e, $('main')));
 
   const t = await loadTiers('tiers.json');
   state.tiers = t.tiers;
@@ -471,6 +529,7 @@ async function main() {
     } else if (!fromUrl) {
       setChildren($('status'), el('p', { text: 'Enter an RPC URL (and, for a green verdict, a second independent one), a registry address and the chain ID, then connect. Nothing is sent anywhere except JSON-RPC reads to the URLs you enter.' }));
     }
+    if (!saved && parseRoute().name === 'certificate') renderRoute();
   }
 }
 

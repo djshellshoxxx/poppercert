@@ -24,9 +24,10 @@ interface IPopperRegistryBounds {
 ///         Falsification Bond on `PopperRegistry` (SPEC section 6, design D1).
 /// @dev A `SPONSOR` funds a first-loss junior tranche (`sponsorFirstLoss >= MIN_FIRST_LOSS`) plus an upfront
 ///      `premiumAssets` stream (`>= MIN_PREMIUM`) paid to co-underwriters. Permissionless co-underwriters
-///      deposit senior collateral up to `MAX_UNDERWRITER_ASSETS` before `FUNDING_DEADLINE`. The claim identity
-///      (`VERIFIER`, `CLAIM_PARAMS_HASH = keccak256(claimParams)`, `SPEC_HASH`) is pinned at construction so
-///      the sponsor cannot swap the risk profile before calling {launchBond}. Once the sponsor launches the bond,
+///      deposit senior collateral up to `MAX_UNDERWRITER_ASSETS` until `FUNDING_DEADLINE` and can take it back with
+///      {withdrawUnderwriting} until the bond is launched. The claim identity (`VERIFIER`,
+///      `CLAIM_PARAMS_HASH = keccak256(claimParams)`, `SPEC_HASH`) is pinned at construction so the sponsor
+///      cannot swap the risk profile before calling {launchBond}. Once the sponsor launches the bond,
 ///      the pool itself becomes `b.claimant` on `REGISTRY` with combined capital
 ///      `sponsorFirstLoss + totalUnderwritten`.
 ///      At settlement:
@@ -48,17 +49,58 @@ interface IPopperRegistryBounds {
 ///        - Seniority is denominated in **vault share count**, NOT asset-per-share value: the sponsor's first-loss
 ///          share fraction absorbs yield-skim fee shares and any share-count shortfall below `initialBondShares`;
 ///          standard ERC-4626 asset-per-share drawdowns (e.g., bad debt lowering `convertToAssets`) are borne
-///          pro-rata by share holders.
+///          pro-rata by share holders. On `PopperRegistry` the skim fee is the ONLY shortfall a withdrawn bond of
+///          this pool can show, so the first-loss tranche covers neither vault losses nor a slash.
+///        - A slash costs underwriters 100% of their principal; they keep only the premium.
 ///        - Insider-provable verifiers (e.g. `CanaryPreimage`, `KeyCompromise`, `SignedRelease`) still allow a
-///          malicious sponsor holding the secret/key to self-slash through a burner address (loss capped by
-///          `1 - SLASH_FEE_BPS - TRANCHE_BPS`).
+///          malicious sponsor holding the secret/key to self-slash through a burner address. The sponsor then
+///          recovers `1 - SLASH_FEE_BPS - TRANCHE_BPS` of the WHOLE bond, underwriters' principal included.
+///        - {launchBond} does not check whether the claim is already falsified. If it turns false during `FUNDING`,
+///          {withdrawUnderwriting} saves an underwriter only if it is mined before the sponsor's launch. A sponsor
+///          who learns first, or who sees the withdrawal pending, can still launch, falsify the bond through a
+///          burner and take the principal of everyone still in, with any verifier whose proof it can produce. The
+///          exit helps those who watch the claim; whoever leaves first leaves the loss to the others.
+///          `minUnderwritten` makes this race free for such a sponsor: set to the stake it targets, it lets the
+///          launch through while that stake is in and, once the stake has left, reverts it at the cost of gas.
+///        - Before launch a stake is no commitment. Any underwriter, the sponsor in its own underwriter role
+///          included, can show a large stake and take it back just ahead of {launchBond}. `minUnderwritten` turns
+///          that into a revert but cannot prevent it: someone who joins and leaves again can make one launch after
+///          another fail, for gas. The sponsor's first loss and premium stay locked meanwhile, until launch or
+///          cancellation, so underwriters hold the better hand if they ask for a larger premium.
+///        - `premiumAssets` is a lump sum split over `totalUnderwritten`, however small that is. With
+///          `minUnderwritten == 0`, one base unit deposited just before {launchBond}, or left behind by a large
+///          stake that withdrew just before it, takes the whole premium of an otherwise sponsor-only pool. With or
+///          without a premium it also takes up to one whole vault share from the sponsor (rounding, see below).
+///        - `minUnderwritten` is a floor and nothing else: the bond may launch with exactly that much, the sponsor's
+///          own stake counts towards it, and it cannot express "nobody but me". A sponsor launching alone with a
+///          premium defends against dust by calling {underwrite} itself (its stake dilutes the dust).
+///        - A stake's part of the premium is known only at launch. Count on no more than
+///          `premiumAssets * stake / MAX_UNDERWRITER_ASSETS`: anyone, the sponsor included, can fill the cap just
+///          before the launch, and {underwrite} has no counterpart to `minUnderwritten`.
+///        - Filling `MAX_UNDERWRITER_ASSETS` and leaving again costs only gas and the temporary use of the capital,
+///          so anyone who has it can shut other underwriters out for as long as they like, up to the launch.
+///        - `FUNDING_DEADLINE` is at most `MAX_FUNDING_PERIOD` after deployment. That bounds how long the sponsor's
+///          money can wait for a launch or a cancellation, not the time after a launch: `TERM_SECONDS`, the
+///          unbonding period and any holdback come on top, and there is no exit during them.
+///        - {launchBond} bonds 100% of deposits. If `VAULT` cannot take that much, launch reverts until capacity
+///          frees up, underwriters leave or `FUNDING_DEADLINE` passes. Anyone can cause this by depositing into
+///          `VAULT` or here, and can take a deposit made here back afterwards.
+///        - The sum of the `Underwritten` events is not the current total: subtract `UnderwritingWithdrawn`, or read
+///          `totalUnderwritten` and `underwrites`. {previewUnderwriterClaim} shows nothing during `FUNDING`.
+///        - The underwriters' part is rounded up to a whole share, then each claim is rounded down and the remainder
+///          stays in the pool for good. An underwriter who is alone with a stake worth less than one share is paid
+///          one whole share, at the sponsor's expense; beside other underwriters such a stake may be paid none.
+///          That matters only when one share is worth a lot, as after a donation to a (nearly) empty `VAULT`; the
+///          sponsor alone chooses the `minShares` that would catch it.
 ///        - Direct third-party `REGISTRY.topUp()` shares pushing `returnedShares > initialBondShares` are shared
 ///          pro-rata with underwriters.
 ///        - `finalize()` pulls shares via `REGISTRY.withdrawShares`, so a paused or blocklisting `VAULT`
 ///          temporarily delays `premiumAssets` claims alongside share claims.
 ///        - `launchBond` accepts caller-supplied `minShares` (allowing up to `PopperRegistry.MAX_DEPOSIT_LOSS_BPS`
-///          entry loss); at exact `MAX_AMOUNT`, vault rounding upward by 1 wei can revert `AmountTooLarge` until
-///          `cancelFunding()`.
+///          entry loss). It counts the shares of the whole deposit: quoted for the total on display, a small
+///          withdrawal makes the launch revert (`SlippageExceeded`) although `minUnderwritten` is met. Quote it for
+///          `sponsorFirstLoss + minUnderwritten`; it is then a loose price bound for a larger total. At exact
+///          `MAX_AMOUNT`, vault rounding upward by 1 wei can revert `AmountTooLarge` until `cancelFunding()`.
 ///        - Separate {claimUnderwriter} and {claimSponsor} entry points allow the sponsor to also participate as
 ///          a co-underwriter without claim ambiguity.
 ///        - Token support: fee-on-transfer and rebasing ERC-20 tokens are unsupported for `ASSET` and `VAULT`
@@ -108,6 +150,9 @@ contract CoUnderwritingPool is ReentrancyGuard {
     /// @notice Hard ceiling on `TERM_SECONDS` (10 years) to prevent indefinite lockups without sponsor action.
     uint40 public constant MAX_TERM_SECONDS = 3650 days;
 
+    /// @notice Hard ceiling on the time from deployment to `FUNDING_DEADLINE`: no funding phase is open-ended.
+    uint40 public constant MAX_FUNDING_PERIOD = 180 days;
+
     /*//////////////////////////////////////////////////////////////
                                IMMUTABLES
     //////////////////////////////////////////////////////////////*/
@@ -154,6 +199,7 @@ contract CoUnderwritingPool is ReentrancyGuard {
 
     event SponsorFunded(uint256 firstLoss, uint256 premium);
     event Underwritten(address indexed underwriter, uint256 assets);
+    event UnderwritingWithdrawn(address indexed underwriter, address indexed to, uint256 assets);
     event FundingCanceled();
     event BondLaunched(uint256 indexed bondId, uint256 bondedAssets, uint256 initialShares);
     event UnbondingInitiated(uint256 indexed bondId, address indexed caller);
@@ -176,6 +222,7 @@ contract CoUnderwritingPool is ReentrancyGuard {
     error ZeroAmount();
     error AmountTooLarge();
     error CapExceeded();
+    error DelegatedVerifier();
     error InvalidDeadline();
     error InvalidTerm();
     error TrancheOutOfRange();
@@ -187,6 +234,8 @@ contract CoUnderwritingPool is ReentrancyGuard {
     error FundingActive();
     error InsufficientFirstLoss();
     error InsufficientPremium();
+    error InsufficientUnderwriting();
+    error InsufficientStake();
     error VerifierMismatch();
     error ClaimParamsMismatch();
     error SpecHashMismatch();
@@ -214,6 +263,8 @@ contract CoUnderwritingPool is ReentrancyGuard {
         ) {
             revert NotAContract();
         }
+        // `createBond` refuses such a verifier, so the pool could take deposits but never launch.
+        if (_isDelegated(address(cfg.verifier))) revert DelegatedVerifier();
 
         address asset_ = cfg.vault.asset();
         if (asset_ == address(0)) revert ZeroAddress();
@@ -229,7 +280,12 @@ contract CoUnderwritingPool is ReentrancyGuard {
         }
         if (cfg.minFirstLoss + cfg.maxUnderwriterAssets > MAX_AMOUNT) revert AmountTooLarge();
 
-        if (cfg.fundingDeadline <= block.timestamp) revert InvalidDeadline();
+        if (
+            cfg.fundingDeadline <= block.timestamp
+                || cfg.fundingDeadline > block.timestamp + MAX_FUNDING_PERIOD
+        ) {
+            revert InvalidDeadline();
+        }
         if (cfg.termSeconds == 0 || cfg.termSeconds > MAX_TERM_SECONDS) revert InvalidTerm();
 
         IPopperRegistryBounds bounds = IPopperRegistryBounds(address(cfg.registry));
@@ -307,6 +363,27 @@ contract CoUnderwritingPool is ReentrancyGuard {
         emit Underwritten(msg.sender, assets);
     }
 
+    /// @notice Returns `assets` of `msg.sender`'s own stake to `to` while `FUNDING`: part of it or all of it.
+    /// @dev Also open after `FUNDING_DEADLINE` until somebody calls {cancelFunding}: a launch is impossible by then,
+    ///      so nobody is harmed. Once canceled, {claimUnderwriter} pays the same amount instead. Calls `ASSET` only,
+    ///      so neither the sponsor nor `VAULT` nor `REGISTRY` can stand in the way. The sponsor's first loss and
+    ///      premium cannot leave through it.
+    function withdrawUnderwriting(uint256 assets, address to) external nonReentrant {
+        if (to == address(0)) revert ZeroAddress();
+        if (to == address(this)) revert InvalidRecipient();
+        if (state != PoolState.FUNDING) revert WrongState();
+        if (assets == 0) revert ZeroAmount();
+
+        uint256 stake = underwrites[msg.sender];
+        if (assets > stake) revert InsufficientStake();
+
+        underwrites[msg.sender] = stake - assets;
+        totalUnderwritten -= assets;
+
+        _safeTransferExact(ASSET, to, assets);
+        emit UnderwritingWithdrawn(msg.sender, to, assets);
+    }
+
     /// @notice Permissionlessly cancels the pool once `FUNDING_DEADLINE` has strictly elapsed without launch.
     function cancelFunding() external nonReentrant {
         if (state != PoolState.FUNDING) revert WrongState();
@@ -324,12 +401,18 @@ contract CoUnderwritingPool is ReentrancyGuard {
     /// @dev Restricted to `SPONSOR` at or before `FUNDING_DEADLINE` once `sponsorFirstLoss >= MIN_FIRST_LOSS`,
     ///      `premiumAssets >= MIN_PREMIUM`, and `(verifier, keccak256(claimParams), specHash)` match the
     ///      constructor-pinned immutables.
+    /// @param minShares Least vault shares for the whole deposit. Quote it for `sponsorFirstLoss + minUnderwritten`,
+    ///        not for the total on display, which underwriters can still reduce.
+    /// @param minUnderwritten Least `totalUnderwritten` the sponsor accepts; below it the call reverts
+    ///        {InsufficientUnderwriting} before any external call. `0` accepts any amount: a dust deposit may then
+    ///        collect the whole premium. Set it to what the premium is meant to buy.
     function launchBond(
         IFalsifier verifier,
         bytes calldata claimParams,
         bytes32 specHash,
         string calldata uri,
-        uint256 minShares
+        uint256 minShares,
+        uint256 minUnderwritten
     ) external nonReentrant returns (uint256 id) {
         if (msg.sender != SPONSOR) revert NotSponsor();
         if (state != PoolState.FUNDING) revert WrongState();
@@ -341,6 +424,7 @@ contract CoUnderwritingPool is ReentrancyGuard {
         uint256 firstLoss = sponsorFirstLoss;
         if (firstLoss < MIN_FIRST_LOSS) revert InsufficientFirstLoss();
         if (premiumAssets < MIN_PREMIUM) revert InsufficientPremium();
+        if (totalUnderwritten < minUnderwritten) revert InsufficientUnderwriting();
 
         uint256 bonded = firstLoss + totalUnderwritten;
         state = PoolState.BONDED;
@@ -599,6 +683,18 @@ contract CoUnderwritingPool is ReentrancyGuard {
     /*//////////////////////////////////////////////////////////////
                                 INTERNALS
     //////////////////////////////////////////////////////////////*/
+
+    /// @dev EIP-7702 delegation designator (0xef0100 ++ address, 23 bytes). Same test as `PopperRegistry` (D13).
+    function _isDelegated(address a) private view returns (bool d) {
+        if (a.code.length != 23) return false;
+        bytes32 w;
+        assembly ("memory-safe") {
+            let m := mload(0x40)
+            extcodecopy(a, m, 0, 3)
+            w := and(mload(m), 0xffffff0000000000000000000000000000000000000000000000000000000000)
+        }
+        d = w == 0xef01000000000000000000000000000000000000000000000000000000000000;
+    }
 
     /// @dev Pulls `amount` of `token` from `from` and requires an exact balance increase on this contract.
     function _safeTransferFromExact(IERC20 token, address from, uint256 amount) private {

@@ -363,6 +363,78 @@ contract UsdtVault {
     }
 }
 
+/// @dev TEST ONLY. State-only verifier (ignores the proof): the verdict is whatever a third party last set.
+contract ToggleFalsifier is IFalsifier {
+    bool public falsified;
+
+    function set(bool on) external {
+        falsified = on;
+    }
+
+    function isFalsified(bytes calldata, bytes calldata) external view returns (bool) {
+        return falsified;
+    }
+}
+
+/// @dev TEST ONLY. Asset whose transfer hooks call the pool with a configurable list of mutators. It can act as the
+///      sponsor and as an underwriter itself ({exec}), so the calls it makes are authorized and only the guard stops them.
+contract HookAsset is SimpleERC20 {
+    bytes4 internal constant GUARD = bytes4(keccak256("ReentrancyGuardReentrantCall()"));
+
+    address public pool;
+    bool public armed;
+    uint256 public attempts;
+    uint256 public blocked;
+    bytes[] private _calls;
+
+    constructor() SimpleERC20("Hook Asset", "hAST", 6) {}
+
+    function mint(address to, uint256 amount) external {
+        _mint(to, amount);
+    }
+
+    function arm(address pool_, bytes[] calldata calls_) external {
+        delete _calls;
+        for (uint256 i; i < calls_.length; ++i) {
+            _calls.push(calls_[i]);
+        }
+        pool = pool_;
+        armed = calls_.length != 0;
+        attempts = 0;
+        blocked = 0;
+    }
+
+    function exec(address target, bytes calldata data) external {
+        (bool ok, bytes memory ret) = target.call(data);
+        if (!ok) {
+            assembly ("memory-safe") {
+                revert(add(ret, 32), mload(ret))
+            }
+        }
+    }
+
+    function transfer(address to, uint256 amount) public override returns (bool) {
+        _hook();
+        return super.transfer(to, amount);
+    }
+
+    function transferFrom(address from, address to, uint256 amount) public override returns (bool) {
+        _hook();
+        return super.transferFrom(from, to, amount);
+    }
+
+    function _hook() private {
+        if (!armed) return;
+        armed = false;
+        for (uint256 i; i < _calls.length; ++i) {
+            (bool ok, bytes memory ret) = pool.call(_calls[i]);
+            attempts++;
+            if (!ok && ret.length == 4 && bytes4(ret) == GUARD) blocked++;
+        }
+        armed = true;
+    }
+}
+
 contract CoUnderwritingPoolTest is Test {
     PopperRegistry internal reg;
     MockERC20 internal usd;
@@ -461,7 +533,7 @@ contract CoUnderwritingPoolTest is Test {
     function _launch(CoUnderwritingPool pool) internal returns (uint256 id) {
         vm.prank(sponsor);
         id = pool.launchBond(
-            IFalsifier(address(verifier)), abi.encode(keccak256(PROOF)), SPEC_HASH, "ipfs://spec", 0
+            IFalsifier(address(verifier)), abi.encode(keccak256(PROOF)), SPEC_HASH, "ipfs://spec", 0, 0
         );
     }
 
@@ -644,6 +716,28 @@ contract CoUnderwritingPoolTest is Test {
         assertEq(pool.MIN_PREMIUM(), type(uint128).max);
     }
 
+    /// @dev POOL-9: `createBond` refuses an EIP-7702 delegated verifier, so a pool pinning one could take deposits but
+    ///      never launch. The constructor must refuse it with the registry's own error, and nothing broader.
+    function test_constructor_rejectsDelegatedVerifier_likeRegistry() public {
+        address delegated = makeAddr("delegated");
+        vm.etch(delegated, abi.encodePacked(hex"ef0100", address(verifier)));
+        assertEq(delegated.code.length, 23);
+
+        CoUnderwritingPool.PoolConfig memory cfg = _baseConfig();
+        cfg.verifier = IFalsifier(delegated);
+        vm.expectRevert(IPopperRegistry.DelegatedVerifier.selector);
+        new CoUnderwritingPool(cfg);
+
+        // Near misses the registry accepts: 23 bytes without the prefix, and the prefix bytes elsewhere in 24 bytes.
+        address[2] memory notDelegated = [makeAddr("notDelegatedA"), makeAddr("notDelegatedB")];
+        vm.etch(notDelegated[0], abi.encodePacked(hex"60", address(verifier), bytes2(0)));
+        vm.etch(notDelegated[1], abi.encodePacked(hex"60", address(verifier), hex"ef0100"));
+        for (uint256 i; i < notDelegated.length; ++i) {
+            cfg.verifier = IFalsifier(notDelegated[i]);
+            assertEq(address(new CoUnderwritingPool(cfg).VERIFIER()), notDelegated[i]);
+        }
+    }
+
     /*//////////////////////////////////////////////////////////////
                            HAPPY PATH + YIELD
     //////////////////////////////////////////////////////////////*/
@@ -817,6 +911,9 @@ contract CoUnderwritingPoolTest is Test {
         assertEq(pool.underwriterSharePool() + pool.sponsorSharePayout(), returnedShares);
     }
 
+    /// @dev Waterfall arithmetic only: `PopperRegistry` never returns 20% fewer shares, the mock does. On the real
+    ///      registry a 20% vault loss leaves the share count alone and is shared pro-rata
+    ///      (test_realVaultPriceDrawdown_preservesShareCountAndWaterfall).
     function test_drawdown20Pct_absorbedFirstBySponsor() public {
         AdjustableRegistry adj = new AdjustableRegistry(vault, usd);
         CoUnderwritingPool pool =
@@ -857,6 +954,7 @@ contract CoUnderwritingPoolTest is Test {
         assertEq(vault.balanceOf(sponsor), returnedShares - expectedSenior);
     }
 
+    /// @dev Waterfall arithmetic only: `PopperRegistry` never returns 60% fewer shares, the mock does (see above).
     function test_catastrophicDrawdown_exceedsFirstLossSponsorGetsZero() public {
         AdjustableRegistry adj = new AdjustableRegistry(vault, usd);
         CoUnderwritingPool pool =
@@ -940,6 +1038,75 @@ contract CoUnderwritingPoolTest is Test {
             (initShares * MAX_UW + (MIN_FIRST_LOSS + MAX_UW) - 1) / (MIN_FIRST_LOSS + MAX_UW);
         assertEq(pool.underwriterSharePool(), expectedSenior);
         assertEq(pool.sponsorSharePayout(), initShares - expectedSenior);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                    DOCUMENTED LIMITS (README, NATSPEC)
+    //////////////////////////////////////////////////////////////*/
+
+    function _settleWithdrawn(CoUnderwritingPool pool) internal {
+        _launch(pool);
+        vm.prank(sponsor);
+        pool.initiateUnbond();
+        skip(UNBONDING + 1);
+        pool.finalize();
+    }
+
+    /// @dev POOL-1: with `minUnderwritten == 0` one base unit deposited before launch takes the whole premium of a
+    ///      sponsor-only pool. Besides a minimum, the sponsor can defend by underwriting a little itself.
+    function test_limit_dustUnderwriterTakesWholePremium_whenMinUnderwrittenIsZero() public {
+        CoUnderwritingPool pool = _defaultPool();
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
+        _underwrite(pool, usd, attacker, 1);
+        _settleWithdrawn(pool);
+        vm.prank(attacker);
+        pool.claimUnderwriter(attacker);
+        assertEq(usd.balanceOf(attacker), PREMIUM);
+        assertEq(pool.sponsorPremiumRefund(), 0);
+
+        // Same pool and same attacker; the sponsor adds 1 USD of its own underwriting before launching.
+        pool = _defaultPool();
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
+        _underwrite(pool, usd, uw1, 1);
+        _underwrite(pool, usd, sponsor, ONE);
+        _settleWithdrawn(pool);
+        vm.prank(uw1);
+        pool.claimUnderwriter(uw1);
+        vm.prank(sponsor);
+        pool.claimUnderwriter(sponsor);
+        assertEq(usd.balanceOf(uw1), PREMIUM / (ONE + 1)); // under one cent
+        assertGe(usd.balanceOf(sponsor), PREMIUM - PREMIUM / ONE);
+    }
+
+    /// @dev POOL-3: a claim that turns false during FUNDING can still be launched, an underwriter who has not left with
+    ///      {withdrawUnderwriting} by then loses its principal, and the sponsor's burner collects the hunter payout. Here
+    ///      a third party moves the value of a state-only claim.
+    function test_limit_alreadyFalseClaimCanStillBeLaunched_underwritersWhoStayedLosePrincipal() public {
+        ToggleFalsifier stateOnly = new ToggleFalsifier();
+        verifier = HashPreimageFalsifier(address(stateOnly));
+        CoUnderwritingPool pool = _defaultPool();
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
+        _underwrite(pool, usd, uw1, MAX_UW);
+
+        stateOnly.set(true);
+        vm.startPrank(uw1);
+        vm.expectRevert(CoUnderwritingPool.WrongState.selector);
+        pool.claimUnderwriter(uw1);
+        vm.expectRevert(CoUnderwritingPool.FundingActive.selector);
+        pool.cancelFunding();
+        vm.stopPrank();
+
+        uint256 id = _launch(pool);
+        _externalFalsify(id, attacker, bytes32(uint256(1))); // the sponsor's burner
+        pool.finalize();
+        vm.prank(uw1);
+        pool.claimUnderwriter(uw1);
+        assertEq(vault.balanceOf(uw1), 0);
+        assertEq(usd.balanceOf(uw1), PREMIUM);
+        // 100% less the 3% fee and the 5% tranche: more than twice what the sponsor put in.
+        uint256 burnerValue = vault.convertToAssets(reg.shareCredits(address(vault), attacker));
+        assertApproxEqAbs(burnerValue, (MIN_FIRST_LOSS + MAX_UW) * 92 / 100, 1);
+        assertGt(burnerValue, 2 * (MIN_FIRST_LOSS + PREMIUM));
     }
 
     /*//////////////////////////////////////////////////////////////
@@ -1117,7 +1284,12 @@ contract CoUnderwritingPoolTest is Test {
         vm.prank(sponsor);
         vm.expectRevert(CoUnderwritingPool.DeadlinePassed.selector);
         pool.launchBond(
-            IFalsifier(address(verifier)), abi.encode(keccak256(PROOF)), keccak256("spec"), "ipfs://spec", 0
+            IFalsifier(address(verifier)),
+            abi.encode(keccak256(PROOF)),
+            keccak256("spec"),
+            "ipfs://spec",
+            0,
+            0
         );
 
         vm.prank(keeper);
@@ -1205,7 +1377,12 @@ contract CoUnderwritingPoolTest is Test {
         vm.prank(attacker);
         vm.expectRevert(CoUnderwritingPool.NotSponsor.selector);
         pool.launchBond(
-            IFalsifier(address(verifier)), abi.encode(keccak256(PROOF)), keccak256("spec"), "ipfs://spec", 0
+            IFalsifier(address(verifier)),
+            abi.encode(keccak256(PROOF)),
+            keccak256("spec"),
+            "ipfs://spec",
+            0,
+            0
         );
 
         // Zero amounts
@@ -1239,7 +1416,12 @@ contract CoUnderwritingPoolTest is Test {
         vm.prank(sponsor);
         vm.expectRevert(CoUnderwritingPool.InsufficientFirstLoss.selector);
         pool.launchBond(
-            IFalsifier(address(verifier)), abi.encode(keccak256(PROOF)), keccak256("spec"), "ipfs://spec", 0
+            IFalsifier(address(verifier)),
+            abi.encode(keccak256(PROOF)),
+            keccak256("spec"),
+            "ipfs://spec",
+            0,
+            0
         );
 
         // Claim guards while FUNDING
@@ -1314,7 +1496,7 @@ contract CoUnderwritingPoolTest is Test {
         vm.prank(sponsor);
         vm.expectRevert(CoUnderwritingPool.ZeroShares.selector);
         pool.launchBond(
-            IFalsifier(address(verifier)), abi.encode(keccak256(PROOF)), SPEC_HASH, "ipfs://spec", 0
+            IFalsifier(address(verifier)), abi.encode(keccak256(PROOF)), SPEC_HASH, "ipfs://spec", 0, 0
         );
     }
 
@@ -1328,16 +1510,16 @@ contract CoUnderwritingPoolTest is Test {
 
         vm.prank(sponsor);
         vm.expectRevert(CoUnderwritingPool.VerifierMismatch.selector);
-        pool.launchBond(IFalsifier(address(otherVerifier)), committedClaim, SPEC_HASH, "ipfs://spec", 0);
+        pool.launchBond(IFalsifier(address(otherVerifier)), committedClaim, SPEC_HASH, "ipfs://spec", 0, 0);
 
         vm.prank(sponsor);
         vm.expectRevert(CoUnderwritingPool.ClaimParamsMismatch.selector);
-        pool.launchBond(IFalsifier(address(verifier)), wrongClaim, SPEC_HASH, "ipfs://spec", 0);
+        pool.launchBond(IFalsifier(address(verifier)), wrongClaim, SPEC_HASH, "ipfs://spec", 0, 0);
 
         vm.prank(sponsor);
         vm.expectRevert(CoUnderwritingPool.SpecHashMismatch.selector);
         pool.launchBond(
-            IFalsifier(address(verifier)), committedClaim, keccak256("wrong-spec"), "ipfs://spec", 0
+            IFalsifier(address(verifier)), committedClaim, keccak256("wrong-spec"), "ipfs://spec", 0, 0
         );
 
         // Exact committed identity succeeds.
@@ -1355,7 +1537,7 @@ contract CoUnderwritingPoolTest is Test {
         vm.prank(sponsor);
         vm.expectRevert(CoUnderwritingPool.InsufficientPremium.selector);
         pool.launchBond(
-            IFalsifier(address(verifier)), abi.encode(keccak256(PROOF)), SPEC_HASH, "ipfs://spec", 0
+            IFalsifier(address(verifier)), abi.encode(keccak256(PROOF)), SPEC_HASH, "ipfs://spec", 0, 0
         );
 
         // Top up the remaining 1 wei of premium -> launch succeeds.
@@ -1717,7 +1899,7 @@ contract CoUnderwritingPoolTest is Test {
         vm.prank(sponsor);
         vm.expectRevert(CoUnderwritingPool.WrongState.selector);
         pool.launchBond(
-            IFalsifier(address(verifier)), abi.encode(keccak256(PROOF)), SPEC_HASH, "ipfs://spec", 0
+            IFalsifier(address(verifier)), abi.encode(keccak256(PROOF)), SPEC_HASH, "ipfs://spec", 0, 0
         );
         vm.prank(uw1);
         vm.expectRevert(CoUnderwritingPool.WrongState.selector);
@@ -1766,7 +1948,7 @@ contract CoUnderwritingPoolTest is Test {
         vm.prank(sponsor);
         vm.expectRevert(CoUnderwritingPool.WrongState.selector);
         canceled.launchBond(
-            IFalsifier(address(verifier)), abi.encode(keccak256(PROOF)), SPEC_HASH, "ipfs://spec", 0
+            IFalsifier(address(verifier)), abi.encode(keccak256(PROOF)), SPEC_HASH, "ipfs://spec", 0, 0
         );
         vm.prank(sponsor);
         vm.expectRevert(CoUnderwritingPool.WrongState.selector);
@@ -1896,6 +2078,686 @@ contract CoUnderwritingPoolTest is Test {
         vm.prank(sponsor);
         vm.expectRevert(CoUnderwritingPool.TokenTransferMismatch.selector);
         pool.claimSponsor(sponsor);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+              FUNDING PERIOD CAP (POOL-2, DECIDED 2026-12-24)
+    //////////////////////////////////////////////////////////////*/
+
+    function test_constructor_fundingDeadlineBounds() public {
+        vm.warp(1_800_000_000);
+        CoUnderwritingPool.PoolConfig memory cfg = _baseConfig();
+
+        // Upper boundary: exactly 180 days is allowed, one second more is not.
+        cfg.fundingDeadline = uint40(block.timestamp) + 180 days;
+        CoUnderwritingPool pool = new CoUnderwritingPool(cfg);
+        assertEq(pool.MAX_FUNDING_PERIOD(), 180 days);
+        assertEq(pool.FUNDING_DEADLINE(), block.timestamp + 180 days);
+        cfg.fundingDeadline = uint40(block.timestamp) + 180 days + 1;
+        vm.expectRevert(CoUnderwritingPool.InvalidDeadline.selector);
+        new CoUnderwritingPool(cfg);
+        cfg.fundingDeadline = type(uint40).max;
+        vm.expectRevert(CoUnderwritingPool.InvalidDeadline.selector);
+        new CoUnderwritingPool(cfg);
+
+        // Lower boundary, unchanged: strictly in the future.
+        cfg.fundingDeadline = uint40(block.timestamp) + 1;
+        assertEq(new CoUnderwritingPool(cfg).FUNDING_DEADLINE(), block.timestamp + 1);
+        cfg.fundingDeadline = uint40(block.timestamp);
+        vm.expectRevert(CoUnderwritingPool.InvalidDeadline.selector);
+        new CoUnderwritingPool(cfg);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+              MINIMUM UNDERWRITING (POOL-1, DECIDED 2026-12-24)
+    //////////////////////////////////////////////////////////////*/
+
+    function _launchMin(CoUnderwritingPool pool, uint256 minUnderwritten) internal returns (uint256 id) {
+        vm.prank(sponsor);
+        id = pool.launchBond(
+            IFalsifier(address(verifier)),
+            abi.encode(keccak256(PROOF)),
+            SPEC_HASH,
+            "ipfs://spec",
+            0,
+            minUnderwritten
+        );
+    }
+
+    function _expectLaunchRefused(CoUnderwritingPool pool, uint256 minUnderwritten) internal {
+        vm.expectRevert(CoUnderwritingPool.InsufficientUnderwriting.selector);
+        _launchMin(pool, minUnderwritten);
+        assertEq(uint256(pool.state()), uint256(CoUnderwritingPool.PoolState.FUNDING));
+    }
+
+    function test_launchBond_minUnderwritten_boundary() public {
+        CoUnderwritingPool pool = _defaultPool();
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
+        _expectLaunchRefused(pool, 1); // nobody underwrote yet
+        _underwrite(pool, usd, uw1, 10_000 * ONE);
+        _expectLaunchRefused(pool, 10_000 * ONE + 1);
+        _expectLaunchRefused(pool, type(uint256).max);
+
+        uint256 id = _launchMin(pool, 10_000 * ONE);
+        assertEq(pool.totalBondedAssets(), MIN_FIRST_LOSS + 10_000 * ONE);
+        assertEq(reg.getBond(id).principalAssets, MIN_FIRST_LOSS + 10_000 * ONE);
+    }
+
+    /// @dev The check runs before any external call: it still answers when every contract the pool could call is broken.
+    function test_launchBond_minUnderwritten_checkedBeforeAnyExternalCall() public {
+        CoUnderwritingPool pool = _defaultPool();
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
+        _underwrite(pool, usd, uw1, ONE);
+        vm.etch(address(reg), hex"fe");
+        vm.etch(address(vault), hex"fe");
+        vm.etch(address(usd), hex"fe");
+        _expectLaunchRefused(pool, ONE + 1);
+        vm.expectRevert(); // the minimum is met: now the broken asset is reached
+        _launchMin(pool, ONE);
+    }
+
+    /// @dev POOL-1: the dust deposit of the `test_limit_*` case, refused by a minimum.
+    function test_dustFrontRun_refusedByMinUnderwritten() public {
+        CoUnderwritingPool pool = _defaultPool();
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
+        _underwrite(pool, usd, attacker, 1);
+        _expectLaunchRefused(pool, 20_000 * ONE);
+
+        // Real underwriters arrive: the same call goes through and dust is paid like dust.
+        _underwrite(pool, usd, uw1, 20_000 * ONE);
+        _launchMin(pool, 20_000 * ONE);
+        vm.prank(sponsor);
+        pool.initiateUnbond();
+        skip(UNBONDING + 1);
+        pool.finalize();
+        vm.prank(attacker);
+        pool.claimUnderwriter(attacker);
+        assertEq(usd.balanceOf(attacker), 0); // floor(PREMIUM / (20_000e6 + 1))
+    }
+
+    /*//////////////////////////////////////////////////////////////
+            WITHDRAWAL DURING FUNDING (POOL-3, DECIDED 2026-12-24)
+    //////////////////////////////////////////////////////////////*/
+
+    function _withdraw(CoUnderwritingPool pool, address who, uint256 amount, address to) internal {
+        vm.prank(who);
+        pool.withdrawUnderwriting(amount, to);
+    }
+
+    /// @dev FUNDING invariant: nothing but the tracked deposits is in the pool.
+    function _assertFundingBalance(CoUnderwritingPool pool) internal view {
+        assertEq(
+            usd.balanceOf(address(pool)),
+            pool.sponsorFirstLoss() + pool.premiumAssets() + pool.totalUnderwritten(),
+            "pool balance"
+        );
+    }
+
+    function test_withdrawUnderwriting_partialThenFull() public {
+        CoUnderwritingPool pool = _defaultPool();
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
+        _underwrite(pool, usd, uw1, 15_000 * ONE);
+        _underwrite(pool, usd, uw2, 25_000 * ONE);
+
+        vm.expectEmit(address(pool));
+        emit CoUnderwritingPool.UnderwritingWithdrawn(uw1, payoutDest, 5_000 * ONE);
+        _withdraw(pool, uw1, 5_000 * ONE, payoutDest);
+        assertEq(usd.balanceOf(payoutDest), 5_000 * ONE);
+        assertEq(usd.balanceOf(uw1), 0);
+        assertEq(pool.underwrites(uw1), 10_000 * ONE);
+        assertEq(pool.totalUnderwritten(), 35_000 * ONE);
+        _assertFundingBalance(pool);
+
+        _withdraw(pool, uw1, 10_000 * ONE, uw1);
+        assertEq(usd.balanceOf(uw1), 10_000 * ONE);
+        assertEq(pool.underwrites(uw1), 0);
+        assertEq(pool.underwrites(uw2), 25_000 * ONE);
+        assertEq(pool.totalUnderwritten(), 25_000 * ONE);
+        assertEq(pool.sponsorFirstLoss(), MIN_FIRST_LOSS);
+        assertEq(pool.premiumAssets(), PREMIUM);
+        _assertFundingBalance(pool);
+
+        // Nothing is left to take a second time, neither now nor after a cancellation.
+        vm.expectRevert(CoUnderwritingPool.InsufficientStake.selector);
+        _withdraw(pool, uw1, 1, uw1);
+        skip(FUNDING_WINDOW + 1);
+        pool.cancelFunding();
+        vm.prank(uw1);
+        vm.expectRevert(CoUnderwritingPool.NothingToClaim.selector);
+        pool.claimUnderwriter(uw1);
+        vm.prank(uw2);
+        pool.claimUnderwriter(uw2);
+        assertEq(usd.balanceOf(uw2), 25_000 * ONE);
+        vm.prank(sponsor);
+        pool.claimSponsor(sponsor);
+        assertEq(usd.balanceOf(address(pool)), 0);
+    }
+
+    function test_withdrawUnderwriting_reverts() public {
+        CoUnderwritingPool pool = _defaultPool();
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
+        _underwrite(pool, usd, uw1, 15_000 * ONE);
+        _underwrite(pool, usd, uw2, 25_000 * ONE);
+
+        // Same recipient rules as claimUnderwriter.
+        vm.expectRevert(CoUnderwritingPool.ZeroAddress.selector);
+        _withdraw(pool, uw1, ONE, address(0));
+        vm.expectRevert(CoUnderwritingPool.InvalidRecipient.selector);
+        _withdraw(pool, uw1, ONE, address(pool));
+        vm.expectRevert(CoUnderwritingPool.ZeroAmount.selector);
+        _withdraw(pool, uw1, 0, uw1);
+
+        // Never more than the own stake, whatever the pool holds.
+        vm.expectRevert(CoUnderwritingPool.InsufficientStake.selector);
+        _withdraw(pool, uw1, 15_000 * ONE + 1, uw1);
+        vm.expectRevert(CoUnderwritingPool.InsufficientStake.selector);
+        _withdraw(pool, uw1, type(uint256).max, uw1);
+        vm.expectRevert(CoUnderwritingPool.InsufficientStake.selector);
+        _withdraw(pool, attacker, 1, attacker);
+        // First loss and premium are not a stake: the sponsor can take back only what it underwrote.
+        vm.expectRevert(CoUnderwritingPool.InsufficientStake.selector);
+        _withdraw(pool, sponsor, 1, sponsor);
+        _underwrite(pool, usd, sponsor, ONE);
+        vm.expectRevert(CoUnderwritingPool.InsufficientStake.selector);
+        _withdraw(pool, sponsor, ONE + 1, sponsor);
+        _withdraw(pool, sponsor, ONE, sponsor);
+
+        assertEq(pool.totalUnderwritten(), 40_000 * ONE);
+        assertEq(pool.underwrites(uw1), 15_000 * ONE);
+        _assertFundingBalance(pool);
+    }
+
+    function test_withdrawUnderwriting_wrongStates() public {
+        CoUnderwritingPool pool = _defaultPool();
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
+        _underwrite(pool, usd, uw1, 10_000 * ONE);
+        _launch(pool);
+        _expectWithdrawWrongState(pool, CoUnderwritingPool.PoolState.BONDED);
+        vm.prank(sponsor);
+        pool.initiateUnbond();
+        _expectWithdrawWrongState(pool, CoUnderwritingPool.PoolState.UNBONDING);
+        skip(UNBONDING + 1);
+        pool.finalize();
+        _expectWithdrawWrongState(pool, CoUnderwritingPool.PoolState.SETTLED_WITHDRAWN);
+
+        pool = _defaultPool();
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
+        _underwrite(pool, usd, uw1, 10_000 * ONE);
+        _externalFalsify(_launch(pool), hunter, bytes32(uint256(7)));
+        pool.finalize();
+        _expectWithdrawWrongState(pool, CoUnderwritingPool.PoolState.SETTLED_FALSIFIED);
+
+        pool = _defaultPool();
+        _underwrite(pool, usd, uw1, 10_000 * ONE);
+        skip(FUNDING_WINDOW + 1);
+        pool.cancelFunding();
+        _expectWithdrawWrongState(pool, CoUnderwritingPool.PoolState.CANCELED);
+    }
+
+    function _expectWithdrawWrongState(CoUnderwritingPool pool, CoUnderwritingPool.PoolState st) internal {
+        assertEq(uint256(pool.state()), uint256(st));
+        vm.expectRevert(CoUnderwritingPool.WrongState.selector);
+        _withdraw(pool, uw1, 1, uw1);
+    }
+
+    function test_withdrawUnderwriting_atAndAfterDeadline_untilCanceled() public {
+        CoUnderwritingPool pool = _defaultPool();
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
+        _underwrite(pool, usd, uw1, 30_000 * ONE);
+        _underwrite(pool, usd, uw2, 5_000 * ONE);
+
+        vm.warp(pool.FUNDING_DEADLINE());
+        _withdraw(pool, uw1, 10_000 * ONE, uw1);
+        vm.warp(uint256(pool.FUNDING_DEADLINE()) + 1);
+        _withdraw(pool, uw1, 10_000 * ONE, uw1);
+        // No return ticket after the deadline.
+        vm.startPrank(uw1);
+        usd.approve(address(pool), ONE);
+        vm.expectRevert(CoUnderwritingPool.DeadlinePassed.selector);
+        pool.underwrite(ONE);
+        vm.stopPrank();
+        skip(3650 days); // nobody canceled for ten years
+        _withdraw(pool, uw1, 10_000 * ONE, uw1);
+        assertEq(usd.balanceOf(uw1), 30_000 * ONE);
+        _assertFundingBalance(pool);
+
+        // Everyone else still leaves through cancelFunding.
+        pool.cancelFunding();
+        vm.prank(uw2);
+        pool.claimUnderwriter(uw2);
+        vm.prank(sponsor);
+        pool.claimSponsor(sponsor);
+        assertEq(usd.balanceOf(uw2), 5_000 * ONE);
+        assertEq(usd.balanceOf(sponsor), MIN_FIRST_LOSS + PREMIUM);
+        assertEq(usd.balanceOf(address(pool)), 0);
+    }
+
+    function test_withdrawUnderwriting_thenUnderwriteAgain() public {
+        CoUnderwritingPool pool = _defaultPool();
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
+        _underwrite(pool, usd, uw1, MAX_UW);
+        _withdraw(pool, uw1, MAX_UW, uw1);
+
+        // The capacity is free again, for others and for the one who left.
+        _underwrite(pool, usd, uw2, MAX_UW);
+        usd.mint(uw3, 1);
+        vm.startPrank(uw3);
+        usd.approve(address(pool), 1);
+        vm.expectRevert(CoUnderwritingPool.CapExceeded.selector);
+        pool.underwrite(1);
+        vm.stopPrank();
+        _withdraw(pool, uw2, 40_000 * ONE, uw2);
+        vm.startPrank(uw1);
+        usd.approve(address(pool), 40_000 * ONE);
+        pool.underwrite(40_000 * ONE);
+        vm.stopPrank();
+        assertEq(pool.underwrites(uw1), 40_000 * ONE);
+        assertEq(pool.underwrites(uw2), 30_000 * ONE);
+        assertEq(pool.totalUnderwritten(), MAX_UW);
+        _assertFundingBalance(pool);
+
+        // The round trip leaves no trace in the payout.
+        _settleWithdrawn(pool);
+        vm.prank(uw1);
+        pool.claimUnderwriter(uw1);
+        assertEq(usd.balanceOf(uw1), MAX_UW - 40_000 * ONE + PREMIUM * 4 / 7);
+        assertEq(vault.balanceOf(uw1), pool.underwriterSharePool() * 4 / 7);
+    }
+
+    /// @dev Leaving depends on nothing but the asset: sponsor, vault, registry and verifier are replaced by INVALID.
+    function test_withdrawUnderwriting_needsNoOtherContract() public {
+        CoUnderwritingPool pool = _defaultPool();
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
+        _underwrite(pool, usd, uw1, 10_000 * ONE);
+        vm.etch(sponsor, hex"fe");
+        vm.etch(address(vault), hex"fe");
+        vm.etch(address(reg), hex"fe");
+        vm.etch(address(verifier), hex"fe");
+        _withdraw(pool, uw1, 10_000 * ONE, uw1);
+        assertEq(usd.balanceOf(uw1), 10_000 * ONE);
+    }
+
+    function test_withdrawUnderwriting_reentrancyBlocked() public {
+        HookAsset asset = new HookAsset();
+        CoUnderwritingPool.PoolConfig memory cfg = _baseConfig();
+        cfg.vault = IERC4626(address(new SimpleAssetVault(asset)));
+        cfg.sponsor = address(asset); // the hook speaks as the sponsor and as an underwriter
+        CoUnderwritingPool pool = new CoUnderwritingPool(cfg);
+        bytes memory withdrawOne =
+            abi.encodeCall(CoUnderwritingPool.withdrawUnderwriting, (1, address(asset)));
+        bytes memory launch = abi.encodeCall(
+            CoUnderwritingPool.launchBond,
+            (IFalsifier(address(verifier)), abi.encode(keccak256(PROOF)), SPEC_HASH, "ipfs://spec", 0, 0)
+        );
+        asset.mint(address(asset), 100_000 * ONE);
+        asset.mint(uw1, 10_000 * ONE);
+        asset.exec(address(asset), abi.encodeCall(asset.approve, (address(pool), type(uint256).max)));
+        vm.prank(uw1);
+        asset.approve(address(pool), type(uint256).max);
+
+        // From every mutator that moves the asset into withdrawUnderwriting.
+        bytes[] memory calls = new bytes[](1);
+        calls[0] = withdrawOne;
+        asset.arm(address(pool), calls);
+        asset.exec(address(pool), abi.encodeCall(CoUnderwritingPool.underwrite, (20_000 * ONE)));
+        _assertHooksBlocked(asset, 1);
+        asset.exec(address(pool), abi.encodeCall(CoUnderwritingPool.fundSponsor, (MIN_FIRST_LOSS, PREMIUM)));
+        _assertHooksBlocked(asset, 2);
+        vm.prank(uw1);
+        pool.underwrite(10_000 * ONE);
+        _assertHooksBlocked(asset, 3);
+
+        // From withdrawUnderwriting into every mutator, itself included.
+        calls = new bytes[](9);
+        calls[0] = withdrawOne;
+        calls[1] = launch;
+        calls[2] = abi.encodeCall(CoUnderwritingPool.fundSponsor, (1, 1));
+        calls[3] = abi.encodeCall(CoUnderwritingPool.underwrite, (1));
+        calls[4] = abi.encodeCall(CoUnderwritingPool.cancelFunding, ());
+        calls[5] = abi.encodeCall(CoUnderwritingPool.initiateUnbond, ());
+        calls[6] = abi.encodeCall(CoUnderwritingPool.finalize, ());
+        calls[7] = abi.encodeCall(CoUnderwritingPool.claimUnderwriter, (address(asset)));
+        calls[8] = abi.encodeCall(CoUnderwritingPool.claimSponsor, (address(asset)));
+        asset.arm(address(pool), calls);
+        vm.prank(uw1);
+        pool.withdrawUnderwriting(4_000 * ONE, uw1);
+        _assertHooksBlocked(asset, 9);
+        assertEq(asset.balanceOf(uw1), 4_000 * ONE);
+        assertEq(pool.underwrites(uw1), 6_000 * ONE);
+        assertEq(pool.underwrites(address(asset)), 20_000 * ONE);
+        assertEq(asset.balanceOf(address(pool)), MIN_FIRST_LOSS + PREMIUM + 26_000 * ONE);
+
+        // During launch the registry and the vault pull the asset; the stake cannot leave under the bond.
+        calls = new bytes[](1);
+        calls[0] = withdrawOne;
+        asset.arm(address(pool), calls);
+        uint256 snapshot = vm.snapshotState();
+        asset.exec(address(pool), launch);
+        _assertHooksBlocked(asset, 2);
+        assertEq(pool.totalBondedAssets(), MIN_FIRST_LOSS + 26_000 * ONE);
+        vm.revertToState(snapshot);
+
+        // During the refunds of a canceled pool.
+        skip(FUNDING_WINDOW + 1);
+        pool.cancelFunding();
+        vm.prank(uw1);
+        pool.claimUnderwriter(uw1);
+        asset.exec(address(pool), abi.encodeCall(CoUnderwritingPool.claimSponsor, (address(asset))));
+        _assertHooksBlocked(asset, 2);
+    }
+
+    function _assertHooksBlocked(HookAsset asset, uint256 expected) internal view {
+        assertEq(asset.attempts(), expected, "hook calls");
+        assertEq(asset.blocked(), expected, "guarded calls");
+    }
+
+    function test_withdrawUnderwriting_usdtLikeAsset() public {
+        UsdtLike usdt = new UsdtLike();
+        CoUnderwritingPool pool =
+            _poolWith(reg, IERC4626(address(new UsdtVault(usdt))), MIN_FIRST_LOSS, MAX_UW);
+        usdt.mint(uw1, 10_000 * ONE);
+        vm.startPrank(uw1);
+        usdt.approve(address(pool), 10_000 * ONE);
+        pool.underwrite(10_000 * ONE);
+        pool.withdrawUnderwriting(4_000 * ONE, payoutDest);
+        pool.withdrawUnderwriting(6_000 * ONE, uw1);
+        vm.stopPrank();
+        assertEq(usdt.balanceOf(payoutDest), 4_000 * ONE);
+        assertEq(usdt.balanceOf(uw1), 6_000 * ONE);
+        assertEq(usdt.balanceOf(address(pool)), 0);
+    }
+
+    function test_withdrawUnderwriting_inexactTransfer_reverts() public {
+        WeirdBalanceAsset wa = new WeirdBalanceAsset();
+        CoUnderwritingPool pool =
+            _poolWith(reg, IERC4626(address(new WeirdBalanceVault(wa))), MIN_FIRST_LOSS, MAX_UW);
+        wa.mint(uw1, ONE);
+        vm.startPrank(uw1);
+        wa.approve(address(pool), ONE);
+        pool.underwrite(ONE);
+        for (uint8 mode = 1; mode <= 2; ++mode) {
+            wa.setTransferMode(mode);
+            vm.expectRevert(CoUnderwritingPool.TokenTransferMismatch.selector);
+            pool.withdrawUnderwriting(ONE, uw1);
+        }
+        vm.stopPrank();
+        assertEq(pool.underwrites(uw1), ONE);
+    }
+
+    /// @dev An underwriter leaves in front of the sponsor's launch. With a minimum the launch reverts and changes
+    ///      nothing; with 0 the bond goes up without the capital the sponsor saw.
+    function test_withdrawalFrontRunsLaunch_withAndWithoutMinUnderwritten() public {
+        CoUnderwritingPool pool = _defaultPool();
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
+        _underwrite(pool, usd, uw1, 50_000 * ONE);
+        _underwrite(pool, usd, uw2, 20_000 * ONE);
+        _withdraw(pool, uw1, 50_000 * ONE, uw1);
+
+        _expectLaunchRefused(pool, 70_000 * ONE);
+        _assertFundingBalance(pool);
+        uint256 snapshot = vm.snapshotState();
+        _launchMin(pool, 20_000 * ONE); // the sponsor may accept the smaller total
+        assertEq(pool.totalBondedAssets(), MIN_FIRST_LOSS + 20_000 * ONE);
+        vm.revertToState(snapshot);
+
+        _launchMin(pool, 0);
+        assertEq(pool.totalBondedAssets(), MIN_FIRST_LOSS + 20_000 * ONE);
+        assertEq(usd.balanceOf(uw1), 50_000 * ONE);
+        assertEq(usd.balanceOf(address(pool)), PREMIUM);
+    }
+
+    /// @dev POOL-3: leaving works only until the launch is mined. Same false claim as in the `test_limit_*` case.
+    function test_withdrawal_savesPrincipalOfFalseClaim_onlyBeforeLaunch() public {
+        ToggleFalsifier stateOnly = new ToggleFalsifier();
+        verifier = HashPreimageFalsifier(address(stateOnly));
+        CoUnderwritingPool pool = _defaultPool();
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
+        _underwrite(pool, usd, uw1, 40_000 * ONE);
+        _underwrite(pool, usd, uw2, 30_000 * ONE);
+
+        stateOnly.set(true);
+        _withdraw(pool, uw1, 40_000 * ONE, uw1); // saw it in time
+        uint256 id = _launch(pool); // the sponsor outbids the withdrawal of uw2
+        vm.expectRevert(CoUnderwritingPool.WrongState.selector);
+        _withdraw(pool, uw2, 30_000 * ONE, uw2);
+
+        _externalFalsify(id, attacker, bytes32(uint256(1)));
+        pool.finalize();
+        vm.prank(uw2);
+        pool.claimUnderwriter(uw2);
+        assertEq(usd.balanceOf(uw1), 40_000 * ONE);
+        assertEq(usd.balanceOf(uw2), PREMIUM);
+        assertEq(vault.balanceOf(uw2), 0);
+    }
+
+    /// @dev Consequence of free withdrawal: a total the sponsor has seen is no commitment. One party shows a large stake,
+    ///      takes it back in front of the launch and leaves dust that collects the whole premium. A minimum stops it.
+    function test_limit_shownStakeLeavesBeforeLaunch_dustTakesPremium_whenMinUnderwrittenIsZero() public {
+        CoUnderwritingPool pool = _defaultPool();
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
+        _underwrite(pool, usd, attacker, MAX_UW);
+        _withdraw(pool, attacker, MAX_UW - 1, attacker);
+        _expectLaunchRefused(pool, MAX_UW);
+
+        _launchMin(pool, 0);
+        vm.prank(sponsor);
+        pool.initiateUnbond();
+        skip(UNBONDING + 1);
+        pool.finalize();
+        vm.prank(attacker);
+        pool.claimUnderwriter(attacker);
+        assertEq(usd.balanceOf(attacker), MAX_UW - 1 + PREMIUM);
+    }
+
+    /// @dev POOL-3: the minimum also serves a sponsor who knows that the claim is false. Set to the stake it is after, it
+    ///      makes the race against {withdrawUnderwriting} free: launch and slash if the victim is still in, else a revert.
+    function test_limit_minUnderwritten_makesTheRaceFreeForADishonestSponsor() public {
+        CoUnderwritingPool pool = _defaultPool();
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, 0);
+        _underwrite(pool, usd, uw1, MAX_UW);
+        uint256 snapshot = vm.snapshotState();
+
+        // The victim left in time. With the minimum nothing happens; without it the slash costs the sponsor 8%.
+        _withdraw(pool, uw1, MAX_UW, uw1);
+        _expectLaunchRefused(pool, MAX_UW);
+        _assertFundingBalance(pool);
+        _externalFalsify(_launchMin(pool, 0), attacker, bytes32(uint256(1))); // the sponsor's burner
+        uint256 burnerValue = vault.convertToAssets(reg.shareCredits(address(vault), attacker));
+        assertApproxEqAbs(burnerValue, MIN_FIRST_LOSS * 92 / 100, 1);
+
+        // The victim is still in: the same minimum lets the launch through.
+        vm.revertToState(snapshot);
+        _externalFalsify(_launchMin(pool, MAX_UW), attacker, bytes32(uint256(1)));
+        burnerValue = vault.convertToAssets(reg.shareCredits(address(vault), attacker));
+        assertApproxEqAbs(burnerValue, (MIN_FIRST_LOSS + MAX_UW) * 92 / 100, 1);
+    }
+
+    /// @dev The underwriters' part is rounded UP to a whole share. A lone dust stake therefore takes one share from the
+    ///      sponsor, with no premium in the pool; two of them round down to nothing and the share stays in the pool.
+    function test_limit_coarseShares_loneDustStakeGetsAWholeShare_severalGetNone() public {
+        MockVault coarse = new MockVault(usd, 0);
+        usd.mint(address(this), 10);
+        usd.approve(address(coarse), 10);
+        coarse.deposit(10, address(this));
+        usd.mint(address(coarse), 11_000 * ONE);
+        assertGe(coarse.convertToAssets(1), 1_000 * ONE); // one share is worth 1,000 USD
+        CoUnderwritingPool pool = _poolWith(reg, IERC4626(address(coarse)), MIN_FIRST_LOSS, MAX_UW);
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, 0);
+        _underwrite(pool, usd, uw1, 1);
+        uint256 snapshot = vm.snapshotState();
+
+        _settleWithdrawn(pool);
+        vm.prank(uw1);
+        pool.claimUnderwriter(uw1);
+        assertEq(coarse.balanceOf(uw1), 1);
+        assertEq(pool.sponsorSharePayout(), pool.initialBondShares() - 1);
+
+        vm.revertToState(snapshot);
+        _underwrite(pool, usd, uw2, 1);
+        _settleWithdrawn(pool);
+        vm.prank(uw1);
+        pool.claimUnderwriter(uw1);
+        vm.prank(uw2);
+        pool.claimUnderwriter(uw2);
+        vm.prank(sponsor);
+        pool.claimSponsor(sponsor);
+        assertEq(coarse.balanceOf(uw1) + coarse.balanceOf(uw2), 0);
+        assertEq(coarse.balanceOf(address(pool)), 1);
+    }
+
+    /// @dev A stake's premium share is fixed only at launch. Whoever fills the cap just before it, here the sponsor
+    ///      itself, pushes the share down to `premiumAssets * stake / MAX_UNDERWRITER_ASSETS`, and no lower.
+    function test_limit_premiumShareIsDilutedToTheCapFloor_bySponsorBeforeLaunch() public {
+        CoUnderwritingPool pool = _defaultPool();
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
+        _underwrite(pool, usd, uw1, 1_000 * ONE); // alone it would earn the whole premium
+        _underwrite(pool, usd, sponsor, MAX_UW - 1_000 * ONE);
+        vm.expectRevert(CoUnderwritingPool.CapExceeded.selector);
+        vm.prank(attacker);
+        pool.underwrite(1);
+        _settleWithdrawn(pool);
+        vm.prank(uw1);
+        pool.claimUnderwriter(uw1);
+        assertEq(usd.balanceOf(uw1), PREMIUM * 1_000 * ONE / MAX_UW); // 71 USD of 5,000
+        vm.prank(sponsor);
+        pool.claimUnderwriter(sponsor);
+        assertApproxEqAbs(usd.balanceOf(sponsor), PREMIUM * 69 / 70, 1);
+    }
+
+    /// @dev `minShares` counts the shares of the whole deposit. Quoted for the total on display, it lets a withdrawal of
+    ///      one base unit block a launch whose `minUnderwritten` is met; quoted for the minimum, it does not.
+    function test_limit_minSharesQuotedForTheSeenTotal_revertsAfterASmallWithdrawal() public {
+        CoUnderwritingPool pool = _defaultPool();
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
+        _underwrite(pool, usd, uw1, 50_000 * ONE);
+        _underwrite(pool, usd, uw2, 20_000 * ONE);
+        uint256 forSeen = vault.previewDeposit(MIN_FIRST_LOSS + MAX_UW);
+        uint256 forMinimum = vault.previewDeposit(MIN_FIRST_LOSS + 20_000 * ONE);
+        _withdraw(pool, uw1, 1, uw1);
+
+        bytes memory claim = abi.encode(keccak256(PROOF));
+        vm.startPrank(sponsor);
+        vm.expectRevert(IPopperRegistry.SlippageExceeded.selector);
+        pool.launchBond(IFalsifier(address(verifier)), claim, SPEC_HASH, "", forSeen, 20_000 * ONE);
+        pool.launchBond(IFalsifier(address(verifier)), claim, SPEC_HASH, "", forMinimum, 20_000 * ONE);
+        vm.stopPrank();
+        assertGt(pool.initialBondShares(), forMinimum); // a loose bound for the larger total
+    }
+
+    /// @dev Random deposits, withdrawals and sponsor top-ups: the pool holds exactly what it owes after every step, and
+    ///      everyone gets exactly their stake back, whether by withdrawal or by cancel and claim.
+    function testFuzz_fundingAccounting_depositsAndWithdrawals(uint256 seed) public {
+        CoUnderwritingPool pool = _defaultPool();
+        address[3] memory who = [uw1, uw2, sponsor];
+        uint256[3] memory stake;
+        uint256 sponsorPaid;
+        uint256 purse = 1_000_000 * ONE;
+        for (uint256 i; i < 3; ++i) {
+            usd.mint(who[i], purse);
+            vm.prank(who[i]);
+            usd.approve(address(pool), type(uint256).max);
+        }
+
+        for (uint256 i; i < 24; ++i) {
+            uint256 r = uint256(keccak256(abi.encode(seed, i)));
+            uint256 k = (r >> 128) % 3;
+            uint256 op = (r >> 160) % 8;
+            uint256 amount = uint128(r);
+            uint256 room = MAX_UW - (stake[0] + stake[1] + stake[2]);
+            if (op == 0) {
+                amount = amount % (1_000 * ONE) + 1;
+                sponsorPaid += 2 * amount;
+                vm.prank(sponsor);
+                pool.fundSponsor(amount, amount);
+            } else if (op < 4) {
+                if (room == 0) continue;
+                amount = op == 1 ? room : amount % room + 1;
+                stake[k] += amount;
+                vm.prank(who[k]);
+                pool.underwrite(amount);
+            } else {
+                if (stake[k] == 0) continue;
+                amount = op == 4 ? stake[k] : amount % stake[k] + 1;
+                stake[k] -= amount;
+                _withdraw(pool, who[k], amount, who[k]);
+            }
+            assertEq(pool.underwrites(who[k]), stake[k]);
+            assertEq(pool.totalUnderwritten(), stake[0] + stake[1] + stake[2]);
+            assertEq(
+                usd.balanceOf(address(pool)), sponsorPaid + stake[0] + stake[1] + stake[2], "pool balance"
+            );
+            _assertFundingBalance(pool);
+        }
+
+        skip(FUNDING_WINDOW + 1);
+        if (stake[0] != 0) _withdraw(pool, uw1, stake[0], uw1);
+        pool.cancelFunding();
+        for (uint256 i = 1; i < 3; ++i) {
+            if (stake[i] == 0) continue;
+            vm.prank(who[i]);
+            pool.claimUnderwriter(who[i]);
+        }
+        vm.prank(sponsor);
+        pool.claimSponsor(sponsor);
+        for (uint256 i; i < 3; ++i) {
+            assertEq(usd.balanceOf(who[i]), purse);
+        }
+        assertEq(usd.balanceOf(address(pool)), 0);
+    }
+
+    /// @dev The whole life after a partial withdrawal: every payout follows the stakes that were bonded, not the peak.
+    function test_waterfall_afterPartialWithdrawal() public {
+        CoUnderwritingPool pool = _defaultPool();
+        _fundSponsor(pool, usd, MIN_FIRST_LOSS, PREMIUM);
+        _underwrite(pool, usd, uw1, 40_000 * ONE);
+        _underwrite(pool, usd, uw2, 10_000 * ONE);
+        _withdraw(pool, uw1, 25_000 * ONE, payoutDest); // 15,000 and 10,000 stay
+        uint256 snapshot = vm.snapshotState();
+
+        // Withdrawn with yield: the skim fee is a share shortfall that the first loss absorbs.
+        uint256 id = _launchMin(pool, 25_000 * ONE);
+        uint256 initShares = pool.initialBondShares();
+        assertEq(pool.totalBondedAssets(), 55_000 * ONE);
+        assertEq(reg.getBond(id).principalAssets, 55_000 * ONE);
+        skip(TERM);
+        usd.mint(address(vault), 1_000 * ONE);
+        reg.skimYield(id);
+        pool.initiateUnbond();
+        skip(UNBONDING + 1);
+        pool.finalize();
+        uint256 returned = vault.balanceOf(address(pool));
+        assertLt(returned, initShares);
+        uint256 senior = (initShares * 25 + 54) / 55; // ceil(initShares * 25,000 / 55,000)
+        assertEq(pool.underwriterSharePool(), senior);
+        assertEq(pool.sponsorSharePayout(), returned - senior);
+        vm.prank(uw1);
+        pool.claimUnderwriter(uw1);
+        vm.prank(uw2);
+        pool.claimUnderwriter(uw2);
+        vm.prank(sponsor);
+        pool.claimSponsor(sponsor);
+        assertEq(vault.balanceOf(uw1), senior * 15 / 25);
+        assertEq(vault.balanceOf(uw2), senior * 10 / 25);
+        assertEq(usd.balanceOf(uw1), PREMIUM * 15 / 25);
+        assertEq(usd.balanceOf(uw2), PREMIUM * 10 / 25);
+        assertEq(vault.balanceOf(sponsor), returned - senior);
+        assertEq(usd.balanceOf(payoutDest), 25_000 * ONE);
+        assertEq(usd.balanceOf(address(pool)), 0);
+        assertLe(vault.balanceOf(address(pool)), 1); // rounding dust
+
+        // Falsified: the withdrawn part is safe, the rest is gone, the premium follows the remaining stakes.
+        vm.revertToState(snapshot);
+        _externalFalsify(_launchMin(pool, 25_000 * ONE), hunter, bytes32(uint256(9)));
+        pool.finalize();
+        vm.prank(uw1);
+        pool.claimUnderwriter(uw1);
+        vm.prank(uw2);
+        pool.claimUnderwriter(uw2);
+        assertEq(usd.balanceOf(uw1), PREMIUM * 15 / 25);
+        assertEq(usd.balanceOf(uw2), PREMIUM * 10 / 25);
+        assertEq(vault.balanceOf(uw1) + vault.balanceOf(uw2), 0);
+        assertEq(usd.balanceOf(payoutDest), 25_000 * ONE);
+        assertEq(usd.balanceOf(address(pool)), 0);
     }
 }
 

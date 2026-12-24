@@ -6,6 +6,11 @@
 // net payout, A11 dinner-bell UNBONDING_SOON alerts, verifier codehash integrity checks, and Phase-1
 // verifier classification, and outputs either sanitized human-readable lines or compact NDJSON (--json).
 //
+// Follow mode also watches bonds that are already UNBONDING at startup (read from bondCount/getBond) and prints only their
+// number; each one is named when its UNBONDING_SOON alert fires. Events are emitted chunk by chunk.
+// A single block whose logs keep failing to load (too large, timeout, server error) but load without BondMetadata is
+// reported as BLOCK_DATA_OMITTED: only BondMetadata is left out for that block, every other lifecycle event is shown.
+//
 // Strictly read-only: eth_chainId, eth_getBlockByNumber, eth_getCode, eth_call, eth_getLogs only.
 // Zero private keys, zero signing, zero external npm dependencies.
 //
@@ -52,8 +57,18 @@ export const DEFAULTS = Object.freeze({
   maxLogsPerChunk: 50_000,
   maxUriLength: 256,
   maxSeenEvents: 4_096,
-  maxTrackedUnbonding: 4_096,
+  maxTrackedUnbonding: 8_192, // above maxSeedBonds, so the seed itself never evicts anything
   unbondRefreshSlice: 50,
+  // eth_getLogs only: LOG data costs 8 gas per byte and is hex-doubled on the wire, so 16 MiB covers about 60M gas of logs.
+  maxLogResponseBytes: 16 * 1024 * 1024,
+  maxSeedBonds: 5_000,
+  seedSlice: 100,
+  maxHashHistory: 512,
+  retryAttempts: 5,
+  retryBaseMs: 500,
+  retryMaxMs: 8_000,
+  escalateAfterPolls: 3, // failed polls in a row before a failing log range is narrowed down to single blocks
+  abortGraceMs: 1_000, // time an in-flight eth_getLogs gets to finish after a shutdown signal
 });
 
 /** Expected PopperRegistry protocol constants checked on startup (src/PopperRegistry.sol). */
@@ -75,6 +90,7 @@ const fnOf = (name) => {
 
 const FN_GET_BOND = fnOf('getBond');
 const FN_SLASHABLE_ASSETS = fnOf('slashableAssets');
+const FN_BOND_COUNT = fnOf('bondCount');
 const STARTUP_CONSTANT_FNS = Object.freeze(
   STARTUP_CONSTANT_NAMES.map((name) => Object.freeze({ name, fn: fnOf(name) })),
 );
@@ -663,6 +679,9 @@ export function computeBondEnrichment({
  * and the current canonical block at `lastProcessed.number`.
  * Checks tip height regression even when `lastProcessed.hash` is null.
  *
+ * `knownHashAtHead` is the hash remembered for `currentBlock.number`: a lower head with that same hash is a lagging node
+ * (`headBehind`), not a reorg.
+ *
  * Returns `{ reorg: false }` when the chain extended cleanly, or `{ reorg: true, reason, previousBlock, previousHash,
  * observedBlock, observedHash, rewindToBlock, depth }` when the tip regressed or the block hash changed.
  */
@@ -671,6 +690,7 @@ export function checkReorg({
   currentBlock,
   fetchedLastBlock = null,
   maxReorgDepth = DEFAULTS.maxReorgDepth,
+  knownHashAtHead = null,
 }) {
   if (!lastProcessed) {
     return { reorg: false };
@@ -683,6 +703,9 @@ export function checkReorg({
 
   // Case 1: Chain tip regressed below last processed height (detectable even without block hashes).
   if (currentBlock.number < lastProcessed.number) {
+    if (knownHashAtHead && currentBlock.hash && currentBlock.hash.toLowerCase() === knownHashAtHead.toLowerCase()) {
+      return { reorg: false, headBehind: true };
+    }
     const rewindToBlock = clampRewind(currentBlock.number);
     const depth = currentBlock.number - rewindToBlock;
     return {
@@ -1066,17 +1089,46 @@ export async function verifyStartup(clients, registry, opts = {}) {
 function isSplittableLogError(err) {
   if (!(err instanceof RpcError)) return false;
   if (err.kind === 'size') return true;
+  if (err.kind === 'http') return /HTTP 413$/.test(err.message);
   if (err.kind !== 'rpc') return false;
   const msg = String(err.message || '').toLowerCase();
-  if (/(rate\s*limit|too many requests|compute units|throughput|quota)/.test(msg)) return false;
-  if (err.code === -32005) return true;
-  return /(more than \d+ results|query returned more than|exceed|too many|log response size|block range|max range|range is too large|limit exceeded|response size exceeded|payload too large)/.test(
+  if (RATE_OR_QUOTA.test(msg)) return false;
+  if (err.code === -32005 || err.code === -32008) return true;
+  return /(more than \d+ results|query returned more than|exceed|too many|log response size|block range|max range|range is too large|response too large|response is too big|payload too large)/.test(
     msg,
   );
 }
 
+/** Errors worth trying again: transport, HTTP and provider errors (rate limits included), never disagreement or bad data. */
+function isTransientError(err) {
+  if (!(err instanceof RpcError)) return false;
+  if (err.recoverable) return true;
+  return ['network', 'timeout', 'http', 'rpc'].includes(err.kind) && !isSplittableLogError(err);
+}
+
+const RATE_OR_QUOTA = /(rate\s*limit|request (rate|limit|count)|daily|too many requests|compute units|throughput|quota)/;
+
+/** Failures that one oversized block can also cause, so narrowing the range is worth trying once they persist. */
+function isNarrowableLogError(err) {
+  if (!(err instanceof RpcError)) return false;
+  if (err.kind === 'timeout' || err.kind === 'network') return true;
+  if (err.kind === 'http') return /HTTP 5\d\d$/.test(err.message);
+  return err.kind === 'rpc' && !RATE_OR_QUOTA.test(String(err.message || '').toLowerCase());
+}
+
+/** Say which blocks a failed log query covered. */
+function nameBlocks(err, chunk) {
+  if (err instanceof RpcError) {
+    const range = chunk.fromBlock === chunk.toBlock ? `block ${chunk.fromBlock}` : `blocks ${chunk.fromBlock}..${chunk.toBlock}`;
+    err.message = `${range}: ${err.message}`;
+  }
+  return err;
+}
+
+const noRetry = (fn) => fn();
+
 /** Fetch & cross-check `eth_getLogs` for one chunk across 1 or 2 RPCs. */
-async function fetchChunkLogs(clients, registryLower, chunk, topic0s = ALL_TOPIC0S) {
+async function fetchChunkLogs(clients, registryLower, chunk, topic0s = ALL_TOPIC0S, signal = null) {
   const filter = {
     address: registryLower,
     fromBlock: '0x' + chunk.fromBlock.toString(16),
@@ -1084,7 +1136,10 @@ async function fetchChunkLogs(clients, registryLower, chunk, topic0s = ALL_TOPIC
     topics: [topic0s],
   };
   const perRpc = await Promise.all(
-    clients.map(async (c) => canonicalizeLogs(await c.request('eth_getLogs', [filter]), registryLower, chunk)),
+    clients.map(async (c) => {
+      const raw = await c.request('eth_getLogs', [filter], { maxResponseBytes: DEFAULTS.maxLogResponseBytes, signal });
+      return canonicalizeLogs(raw, registryLower, chunk);
+    }),
   );
 
   if (perRpc.length > 1) {
@@ -1118,9 +1173,108 @@ async function fetchChunkLogs(clients, registryLower, chunk, topic0s = ALL_TOPIC
 }
 
 /**
- * Fetch & cross-check logs across `[fromBlock, toBlock]` in `<= maxRange` chunks, adaptively bisecting any chunk
- * down to single-block granularity when an RPC rejects it for log-count, response-size, or block-range limits.
+ * Last resort for ONE block whose logs cannot be read in one response: query each topic separately and leave out
+ * BondMetadata (its `uri` has no on-chain length limit). Any other topic that still fails throws, so a falsification,
+ * unbonding or challenge event is never skipped. Returns null when there is nothing to leave out.
  */
+async function fetchBlockWithoutMetadata(topic0s, query) {
+  const metadata = EVENT_TOPICS.BondMetadata.toLowerCase();
+  const rest = topic0s.filter((t) => t.toLowerCase() !== metadata);
+  if (rest.length === topic0s.length) return null;
+  const logs = [];
+  for (const t of rest) {
+    for (const l of await query([t])) logs.push(l);
+  }
+  return logs.sort(compareLogOrder);
+}
+
+/** A signal that fires `abortGraceMs` after `signal`, so a quick in-flight answer is kept and a slow one is cut. */
+function graceSignal(signal) {
+  if (!signal) return { signal: null, dispose: () => {} };
+  const ctl = new AbortController();
+  let timer = null;
+  const arm = () => void (timer = setTimeout(() => ctl.abort(), DEFAULTS.abortGraceMs));
+  if (signal.aborted) arm();
+  else signal.addEventListener('abort', arm, { once: true });
+  return {
+    signal: ctl.signal,
+    dispose: () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', arm);
+    },
+  };
+}
+
+/**
+ * Walk `[fromBlock, toBlock]` in `<= maxRange` chunks, adaptively bisecting any chunk down to single-block granularity
+ * when an RPC rejects it for log-count, response-size, or block-range limits, or, with `narrow`, when it keeps failing
+ * in a way an oversized block can cause. Yields one result per answered query, in chain order, so callers hold only one
+ * response at a time. Stops early once `signal` is aborted.
+ */
+async function* iterateRangeLogs(clients, registryLower, start, end, step, topic0s, { signal = null, retry = noRetry, narrow = false } = {}) {
+  const stack = []; // holds only bisected sub-chunks of the current top-level chunk
+  let cursor = start;
+  const cancel = graceSignal(signal);
+
+  try {
+    while (stack.length > 0 || cursor <= end) {
+      if (signal && signal.aborted) return;
+      let chunk;
+      if (stack.length > 0) {
+        chunk = stack.pop();
+      } else {
+        const hi = cursor + step - 1n < end ? cursor + step - 1n : end;
+        chunk = { fromBlock: cursor, toBlock: hi, narrowing: false };
+        cursor = hi + 1n;
+      }
+      const { fromBlock, toBlock, narrowing } = chunk;
+      const attempt = (topics = topic0s) =>
+        fetchChunkLogs(clients, registryLower, chunk, topics, cancel.signal).catch((e) => {
+          throw nameBlocks(e, chunk);
+        });
+      let logs;
+      let omittedBlock = null;
+      let omittedReason = null;
+      try {
+        try {
+          // A range that already failed all its retries is not retried again at every bisection step.
+          logs = narrowing ? await attempt() : await retry(() => attempt());
+        } catch (e) {
+          if (e instanceof DisagreementError) throw e;
+          const tooLarge = isSplittableLogError(e);
+          if (!tooLarge && !(narrow && isNarrowableLogError(e))) {
+            if (!narrowing) throw e;
+            logs = await retry(() => attempt());
+          } else if (fromBlock < toBlock) {
+            const mid = fromBlock + (toBlock - fromBlock) / 2n;
+            const next = narrowing || !tooLarge;
+            stack.push({ fromBlock: mid + 1n, toBlock, narrowing: next });
+            stack.push({ fromBlock, toBlock: mid, narrowing: next });
+            continue;
+          } else {
+            try {
+              logs = await attempt(); // one more full read before anything is left out
+            } catch (again) {
+              if (!isSplittableLogError(again) && !isNarrowableLogError(again)) throw again;
+              logs = await fetchBlockWithoutMetadata(topic0s, (topics) => retry(() => attempt(topics)));
+              if (!logs) throw again;
+              omittedBlock = fromBlock;
+              omittedReason = isSplittableLogError(again) ? 'too large to read' : sanitizeErrorMessage(again, 80).replace(/^block \d+: /, '');
+            }
+          }
+        }
+      } catch (e) {
+        if (signal && signal.aborted && e instanceof RpcError) return;
+        throw e;
+      }
+      yield { fromBlock, toBlock, logs, omittedBlock, omittedReason };
+    }
+  } finally {
+    cancel.dispose();
+  }
+}
+
+/** Fetch & cross-check all logs of `[fromBlock, toBlock]`. `omittedBlocks` lists blocks read without BondMetadata. */
 export async function fetchRangeLogs(clients, registryLower, fromBlock, toBlock, maxRange, topic0s = ALL_TOPIC0S) {
   const start = typeof fromBlock === 'bigint' ? fromBlock : BigInt(fromBlock);
   const end = typeof toBlock === 'bigint' ? toBlock : BigInt(toBlock);
@@ -1129,37 +1283,16 @@ export async function fetchRangeLogs(clients, registryLower, fromBlock, toBlock,
   if (end < 0n) throw new RangeError('toBlock must be >= 0');
   if (step < 1n) throw new RangeError('maxRange must be >= 1');
 
-  const stack = []; // holds only bisected sub-chunks of the current top-level chunk
   const logs = [];
+  const omittedBlocks = [];
   let chunksScanned = 0;
-  let cursor = start;
-
-  while (stack.length > 0 || cursor <= end) {
-    let chunk;
-    if (stack.length > 0) {
-      chunk = stack.pop();
-    } else {
-      const hi = cursor + step - 1n < end ? cursor + step - 1n : end;
-      chunk = { fromBlock: cursor, toBlock: hi };
-      cursor = hi + 1n;
-    }
-    try {
-      const chunkLogs = await fetchChunkLogs(clients, registryLower, chunk, topic0s);
-      chunksScanned++;
-      for (const l of chunkLogs) logs.push(l);
-    } catch (e) {
-      if (e instanceof DisagreementError) throw e;
-      if (chunk.fromBlock < chunk.toBlock && isSplittableLogError(e)) {
-        const mid = chunk.fromBlock + (chunk.toBlock - chunk.fromBlock) / 2n;
-        stack.push({ fromBlock: mid + 1n, toBlock: chunk.toBlock });
-        stack.push({ fromBlock: chunk.fromBlock, toBlock: mid });
-        continue;
-      }
-      throw e;
-    }
+  for await (const part of iterateRangeLogs(clients, registryLower, start, end, step, topic0s)) {
+    chunksScanned++;
+    for (const l of part.logs) logs.push(l);
+    if (part.omittedBlock !== null) omittedBlocks.push(part.omittedBlock);
   }
 
-  return { logs, chunksScanned };
+  return { logs, chunksScanned, omittedBlocks };
 }
 
 /**
@@ -1289,7 +1422,8 @@ async function fetchEnrichmentBatch(clients, registryLower, bondIds, block, slas
 /**
  * Scan `[fromBlock, toBlock]` in `<= maxRange` chunks (with adaptive bisection on size/limit errors),
  * verify pinned block hash consistency on tip logs, decode all 7 lifecycle events, and enrich qualifying
- * events with live bond state at `pinnedBlock`.
+ * events with live bond state at `pinnedBlock`. With `onChunk`, each chunk's `{fromBlock, toBlock, events,
+ * omittedBlock, omittedReason}` is handed over as soon as it is ready and nothing is accumulated.
  */
 export async function scanRange({
   clients,
@@ -1301,47 +1435,56 @@ export async function scanRange({
   slashFeeBps = EXPECTED_CONSTANTS.SLASH_FEE_BPS,
   forcedInclusionSeconds = null,
   enrich = true,
+  onChunk = null,
+  signal = null,
+  retry = noRetry,
+  narrow = false,
 }) {
   const registryLower = registry.toLowerCase();
-  const { logs, chunksScanned } = await fetchRangeLogs(clients, registryLower, fromBlock, toBlock, maxRange);
   const pinnedHashLower = pinnedBlock && pinnedBlock.hash ? pinnedBlock.hash.toLowerCase() : null;
-  const events = [];
+  const all = [];
+  let chunksScanned = 0;
+  const parts = iterateRangeLogs(clients, registryLower, BigInt(fromBlock), BigInt(toBlock), BigInt(maxRange), ALL_TOPIC0S, { signal, retry, narrow });
 
-  for (const log of logs) {
-    if (pinnedHashLower && log.blockNumber === pinnedBlock.number && log.blockHash !== pinnedHashLower) {
-      throw new RpcError(
-        'shape',
-        `log blockHash mismatch with pinned block ${pinnedBlock.number} (${log.blockHash} !== ${pinnedHashLower})`,
-      );
-    }
-    const ev = decodeEventLog(log, registryLower);
-    if (ev) events.push(ev);
-  }
-
-  if (enrich && events.length > 0) {
-    const toEnrichIds = events.filter((e) => ENRICHED_EVENT_NAMES.has(e.event)).map((e) => e.bondId);
-    const enrichById = await fetchEnrichmentBatch(
-      clients,
-      registryLower,
-      toEnrichIds,
-      pinnedBlock,
-      slashFeeBps,
-      forcedInclusionSeconds,
-    );
-
-    for (const ev of events) {
-      if (!ENRICHED_EVENT_NAMES.has(ev.event)) continue;
-      const e = enrichById.get(ev.bondId);
-      if (!e) continue;
-      ev.enrichment = e.enrichment;
-      ev.alerts = [...e.alerts];
-      ev.scanBlockNumber = pinnedBlock.number;
-      ev.scanBlockTimestamp = pinnedBlock.timestamp;
-      if (ev.event === 'BondCreated') {
-        ev.verifierInfo = e.enrichment.verifierInfo;
+  for await (const part of parts) {
+    const events = [];
+    for (const log of part.logs) {
+      if (pinnedHashLower && log.blockNumber === pinnedBlock.number && log.blockHash !== pinnedHashLower) {
+        const err = new RpcError(
+          'shape',
+          `log blockHash mismatch with pinned block ${pinnedBlock.number} (${log.blockHash} !== ${pinnedHashLower})`,
+        );
+        err.recoverable = true; // most likely a reorg of the tip while scanning
+        throw err;
       }
+      const ev = decodeEventLog(log, registryLower);
+      if (ev) events.push(ev);
     }
-  } else if (!enrich) {
+
+    if (enrich) {
+      const ids = [...new Set(events.filter((e) => ENRICHED_EVENT_NAMES.has(e.event)).map((e) => e.bondId))];
+      const enrichById = new Map();
+      for (let i = 0; i < ids.length; i += DEFAULTS.seedSlice) {
+        if (signal && signal.aborted) return { events: all, chunksScanned };
+        const slice = ids.slice(i, i + DEFAULTS.seedSlice);
+        const got = await retry(() =>
+          fetchEnrichmentBatch(clients, registryLower, slice, pinnedBlock, slashFeeBps, forcedInclusionSeconds),
+        );
+        for (const [id, v] of got) enrichById.set(id, v);
+      }
+      for (const ev of events) {
+        if (!ENRICHED_EVENT_NAMES.has(ev.event)) continue;
+        const e = enrichById.get(ev.bondId);
+        if (!e) continue;
+        ev.enrichment = e.enrichment;
+        ev.alerts = [...e.alerts];
+        ev.scanBlockNumber = pinnedBlock.number;
+        ev.scanBlockTimestamp = pinnedBlock.timestamp;
+        if (ev.event === 'BondCreated') {
+          ev.verifierInfo = e.enrichment.verifierInfo;
+        }
+      }
+    } else {
     // Even without RPC live enrichment, UnbondingStarted can still evaluate readyAt vs pinnedBlock.timestamp.
     for (const ev of events) {
       if (ev.event === 'UnbondingStarted' && pinnedBlock) {
@@ -1356,9 +1499,14 @@ export async function scanRange({
         if (prox.soon) ev.alerts.push('UNBONDING_SOON');
       }
     }
+    }
+
+    chunksScanned++;
+    if (onChunk) onChunk({ fromBlock: part.fromBlock, toBlock: part.toBlock, events, omittedBlock: part.omittedBlock, omittedReason: part.omittedReason });
+    else for (const ev of events) all.push(ev);
   }
 
-  return { events, chunksScanned };
+  return { events: all, chunksScanned };
 }
 
 /* ------------------------------------------------------------------ serialization & formatting */
@@ -1462,14 +1610,20 @@ export function formatHumanRecord(rec) {
         return `[ALERT] UNBONDING_SOON bond=#${rec.bondId} | remaining=${formatDuration(BigInt(rec.unbondRemainingSeconds))} | readyAt=${rec.unbondReadyAt} | hunterNetShares=${netShares}${alertTag}`;
       }
       return `[ALERT] ${sanitizeUntrustedString(String(rec.alert || 'UNKNOWN'), 60).value}: ${sanitizeUntrustedString(String(rec.message || ''), 200).value}`;
+    case 'seed':
+      return `[SEED] block=${rec.blockNumber} | bonds=${rec.bondCount} | checked=${rec.checked} | unbonding=${rec.unbonding}`;
     case 'heartbeat':
       return `[HEARTBEAT] block=${rec.blockNumber} | range=${rec.scannedFrom ?? '-'}..${rec.scannedTo ?? '-'} | events=${rec.eventsFound}`;
     case 'summary':
       return `[DONE] block=${rec.blockNumber} | range=${rec.scannedFrom ?? '-'}..${rec.scannedTo ?? '-'} | chunks=${rec.chunksScanned} | events=${rec.eventsFound}`;
     case 'error':
-      return `[ERROR] ${rec.code}${rec.kind ? ` (${rec.kind})` : ''}: ${sanitizeUntrustedString(String(rec.message || ''), 240).value}`;
+      return `[ERROR] ${rec.code}${rec.kind ? ` (${rec.kind})` : ''}: ${sanitizeUntrustedString(String(rec.message || ''), 240).value}${
+        rec.resumeFromBlock !== undefined ? ` | resume with --from-block ${rec.resumeFromBlock}` : ''
+      }`;
     case 'shutdown':
-      return `[SHUTDOWN] ${sanitizeUntrustedString(String(rec.reason || 'stopped'), 80).value}`;
+      return `[SHUTDOWN] ${sanitizeUntrustedString(String(rec.reason || 'stopped'), 80).value}${
+        rec.resumeFromBlock !== undefined ? ` | resume with --from-block ${rec.resumeFromBlock}` : ''
+      }`;
     default:
       return sanitizeUntrustedString(serializeNdjson(rec), 300).value;
   }
@@ -1507,6 +1661,8 @@ function sleepAbortable(ms, signal) {
  *   maxPolls?: number,
  *   maxReorgDepth?: bigint,
  *   maxSeenEvents?: number,
+ *   maxSeedBonds?: number,
+ *   retryBaseMs?: number,
  * }} [hooks]
  */
 export async function watchBonds(rawConfig, hooks = {}) {
@@ -1521,11 +1677,38 @@ export async function watchBonds(rawConfig, hooks = {}) {
     maxSeenEvents = DEFAULTS.maxSeenEvents,
     maxTrackedUnbonding = DEFAULTS.maxTrackedUnbonding,
     unbondRefreshSlice = DEFAULTS.unbondRefreshSlice,
+    maxSeedBonds = DEFAULTS.maxSeedBonds,
+    retryBaseMs = DEFAULTS.retryBaseMs,
     warn = (msg) => process.stderr.write(msg + '\n'),
   } = hooks;
 
   const clients = cfg.rpcs.map((u) => mkClient(u));
-  const startup = await verifyStartup(clients, cfg.registry);
+  const aborted = () => Boolean(signal && signal.aborted);
+  const depth = BigInt(maxReorgDepth);
+
+  const reportError = (e) =>
+    onRecord({
+      type: 'error',
+      code: e instanceof RpcError ? 'RPC_ERROR' : 'POLL_ERROR',
+      transient: true,
+      message: sanitizeErrorMessage(e),
+    });
+
+  // Bounded retry with exponential backoff, used at startup and during the initial backfill (later polls retry by themselves).
+  const retry = async (fn) => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await fn();
+      } catch (e) {
+        if (!isTransientError(e) || e.recoverable || attempt >= DEFAULTS.retryAttempts || aborted()) throw e;
+        reportError(e);
+        await sleepAbortable(Math.min(retryBaseMs * 2 ** (attempt - 1), DEFAULTS.retryMaxMs), signal);
+        if (aborted()) throw e;
+      }
+    }
+  };
+
+  const startup = await retry(() => verifyStartup(clients, cfg.registry));
 
   const initialFrom = cfg.fromBlock === 'latest' ? startup.block.number : cfg.fromBlock;
   const initialTo = cfg.toBlock !== null ? cfg.toBlock : startup.block.number;
@@ -1536,7 +1719,7 @@ export async function watchBonds(rawConfig, hooks = {}) {
 
   const scanBlock =
     cfg.toBlock !== null && cfg.toBlock < startup.block.number
-      ? await fetchVerifiedBlock(clients, cfg.toBlock)
+      ? await retry(() => fetchVerifiedBlock(clients, cfg.toBlock))
       : startup.block;
 
   onRecord({
@@ -1571,9 +1754,25 @@ export async function watchBonds(rawConfig, hooks = {}) {
     return true;
   };
 
-  // Track UNBONDING bonds seen during streaming so we can fire standalone UNBONDING_SOON alerts
+  // Track UNBONDING bonds (seeded at startup or seen during streaming) so we can fire standalone UNBONDING_SOON alerts
   // if a bond enters the A11 window on a later poll with no new log emitted, and prune once settled/expired.
   const trackedUnbonding = new Map(); // bondId -> { readyAt, holdUntil, alerted }
+  // Recently closed bonds (bondId -> block of the closing event): re-read after a reorg that may have orphaned it.
+  const closedBonds = new Map();
+  const recheck = new Set();
+
+  let dropped = 0; // bonds evicted from the tracking table since the last report
+  const reportDropped = () => {
+    if (dropped === 0) return;
+    onRecord({
+      type: 'alert',
+      alert: 'UNBONDING_TRACKING_CAPPED',
+      transient: false,
+      dropped,
+      message: `Stopped watching ${dropped} unbonding bond(s), earliest readyAt first: more than ${maxTrackedUnbonding} are unbonding`,
+    });
+    dropped = 0;
+  };
 
   const evictTrackedUnbonding = () => {
     let victimId = null;
@@ -1586,57 +1785,322 @@ export async function watchBonds(rawConfig, hooks = {}) {
     }
     if (victimId !== null) {
       trackedUnbonding.delete(victimId);
+      dropped++;
       warn(`[WARN] trackedUnbonding exceeded cap (${maxTrackedUnbonding}); evicted bond=#${victimId} (readyAt=${victimReadyAt})`);
     }
   };
 
-  const trackEvents = (events) => {
+  const track = (bondId, meta) => {
+    if (maxTrackedUnbonding <= 0) return;
+    if (!trackedUnbonding.has(bondId) && trackedUnbonding.size >= maxTrackedUnbonding) evictTrackedUnbonding();
+    trackedUnbonding.set(bondId, meta);
+  };
+
+  let prunedByLiveState = new Set(); // bonds the current scan stopped watching because of state read at its head
+
+  // `printed` holds the events actually emitted now: only those count as an already delivered UNBONDING_SOON.
+  const trackEvents = (events, printed) => {
     for (const ev of events) {
       if (ev.event === 'UnbondingStarted') {
         const enr = ev.enrichment;
         if (enr && (enr.state !== 'UNBONDING' || enr.settleReady)) {
-          trackedUnbonding.delete(ev.bondId);
+          if (trackedUnbonding.delete(ev.bondId) || !closedBonds.has(ev.bondId)) prunedByLiveState.add(ev.bondId);
           continue;
         }
-        const alreadyAlerted = Array.isArray(ev.alerts) && ev.alerts.includes('UNBONDING_SOON');
-        if (!trackedUnbonding.has(ev.bondId) && maxTrackedUnbonding > 0 && trackedUnbonding.size >= maxTrackedUnbonding) {
-          evictTrackedUnbonding();
-        }
-        if (maxTrackedUnbonding > 0) {
-          trackedUnbonding.set(ev.bondId, {
-            readyAt: ev.args.readyAt,
-            holdUntil: enr && enr.holdUntil !== undefined ? enr.holdUntil : 0n,
-            alerted: alreadyAlerted,
-          });
-        }
+        const prev = trackedUnbonding.get(ev.bondId);
+        const shown = printed.has(ev) && Array.isArray(ev.alerts) && ev.alerts.includes('UNBONDING_SOON');
+        track(ev.bondId, {
+          readyAt: ev.args.readyAt,
+          holdUntil: enr && enr.holdUntil !== undefined ? enr.holdUntil : 0n,
+          alerted: shown || Boolean(prev && prev.alerted && prev.readyAt === ev.args.readyAt),
+        });
       } else if (ev.event === 'BondFalsified' || ev.event === 'BondWithdrawn') {
         trackedUnbonding.delete(ev.bondId);
+        closedBonds.delete(ev.bondId);
+        closedBonds.set(ev.bondId, ev.blockNumber);
+        if (closedBonds.size > maxTrackedUnbonding) closedBonds.delete(closedBonds.keys().next().value);
       }
     }
   };
 
-  // Initial scan pass.
   let totalEvents = 0;
   let chunksScanned = 0;
-  if (initialFrom <= initialTo) {
-    const res = await scanRange({
-      clients,
-      registry: cfg.registry,
-      fromBlock: initialFrom,
-      toBlock: initialTo,
-      maxRange: cfg.maxRange,
-      pinnedBlock: scanBlock,
-      slashFeeBps: startup.constants.SLASH_FEE_BPS,
-      forcedInclusionSeconds: cfg.forcedInclusionSeconds,
-      enrich,
-    });
-    chunksScanned = res.chunksScanned;
-    for (const ev of res.events) {
+  let completedTo = null; // last block whose events have all been emitted by the running scan
+
+  const emitChunk = (part) => {
+    if (part.omittedBlock !== null) {
+      onRecord({
+        type: 'alert',
+        alert: 'BLOCK_DATA_OMITTED',
+        transient: false,
+        blockNumber: part.omittedBlock,
+        omittedEvent: 'BondMetadata',
+        message: `Logs of block ${part.omittedBlock} ${
+          part.omittedReason === 'too large to read' ? 'are too large to read' : `could not be read in full (${part.omittedReason})`
+        }; BondMetadata omitted, all other events are shown`,
+      });
+    }
+    const printed = new Set();
+    for (const ev of part.events) {
       if (!cfg.once && !rememberEvent(ev)) continue;
+      printed.add(ev);
       totalEvents++;
       onRecord(ev);
     }
-    trackEvents(res.events);
+    trackEvents(part.events, printed);
+    reportDropped();
+    chunksScanned++;
+    completedTo = part.toBlock;
+  };
+
+  const scan = (fromBlock, toBlock, pinnedBlock, retryFn, narrow) =>
+    scanRange({
+      clients,
+      registry: cfg.registry,
+      fromBlock,
+      toBlock,
+      maxRange: cfg.maxRange,
+      pinnedBlock,
+      slashFeeBps: startup.constants.SLASH_FEE_BPS,
+      forcedInclusionSeconds: cfg.forcedInclusionSeconds,
+      enrich,
+      onChunk: emitChunk,
+      signal,
+      retry: retryFn,
+      narrow,
+    });
+
+  /* -------------------------------- block hash history (fork point search and lagging-node detection) */
+
+  const history = new Map(); // block number -> hash, oldest first
+  const remember = (number, hash) => {
+    if (!hash) return;
+    history.delete(number);
+    history.set(number, hash);
+    if (history.size > DEFAULTS.maxHashHistory) history.delete(history.keys().next().value);
+  };
+
+  // Best effort: remember the hashes of the last `depth` blocks below `head`, only where all endpoints agree.
+  const fillHistory = async (head) => {
+    const wanted = [];
+    for (let n = head.number > depth ? head.number - depth : 0n; n < head.number; n++) if (!history.has(n)) wanted.push(n);
+    if (wanted.length > 0) {
+      try {
+        const calls = wanted.map((n) => ({ method: 'eth_getBlockByNumber', params: ['0x' + n.toString(16), false] }));
+        const perRpc = await Promise.all(clients.map((c) => c.batch(calls)));
+        wanted.forEach((n, i) => {
+          const got = perRpc.map((rs) => (rs[i].ok && rs[i].result ? rs[i].result : null));
+          const hash = got[0] && typeof got[0].hash === 'string' && isHexN(got[0].hash, 32) ? got[0].hash.toLowerCase() : null;
+          const agree = got.every((b) => b && String(b.number) === '0x' + n.toString(16) && String(b.hash).toLowerCase() === hash);
+          if (hash && agree) remember(n, hash);
+        });
+      } catch (_) {
+        /* a shorter history only makes a later reorg rewind further and say so */
+      }
+    }
+    remember(head.number, head.hash);
+  };
+
+  /** Newest remembered block at or below `maxNumber` whose hash is still canonical, or null. */
+  const findForkPoint = async (maxNumber) => {
+    const numbers = [...history.keys()].filter((n) => n <= maxNumber).sort((a, b) => (a < b ? 1 : -1));
+    for (const n of numbers) {
+      const block = await fetchVerifiedBlock(clients, n);
+      if (block.hash === history.get(n)) return block;
+    }
+    return null;
+  };
+
+  /* -------------------------------- unbonding seed and refresh */
+
+  // Read every bond (newest `maxSeedBonds`) at `block` and track those already UNBONDING.
+  const seedUnbonding = async (block) => {
+    const tag = block.numberHex;
+    const read = async (calls, what) => {
+      const perRpc = await Promise.all(clients.map((c) => c.ethCallBatch(calls, tag)));
+      return calls.map((_, i) => {
+        const items = perRpc.map((rs) => rs[i]);
+        const failed = items.find((x) => !x.ok);
+        if (failed) throw failed.error;
+        if (items.some((x) => x.data !== items[0].data)) {
+          throw new DisagreementError('bond_state', `RPC endpoints disagree on ${what} at block ${block.number}`, {
+            blockNumber: block.number,
+          });
+        }
+        return items[0].data;
+      });
+    };
+    const [countData] = await retry(() => read([{ to: cfg.registry, data: encodeCall(FN_BOND_COUNT, []) }], 'bondCount'));
+    const count = decodeOutputs(FN_BOND_COUNT, countData)[0];
+    const first = count > BigInt(maxSeedBonds) ? count - BigInt(maxSeedBonds) + 1n : 1n;
+    let unbonding = 0;
+    for (let lo = first; lo <= count && !aborted(); lo += BigInt(DEFAULTS.seedSlice)) {
+      const ids = [];
+      for (let id = lo; id <= count && id < lo + BigInt(DEFAULTS.seedSlice); id++) ids.push(id);
+      const data = await retry(() => read(ids.map((id) => ({ to: cfg.registry, data: encodeCall(FN_GET_BOND, [id]) })), 'getBond'));
+      data.forEach((d, i) => {
+        const bond = decodeOutputs(FN_GET_BOND, d)[0];
+        const settleReady = block.timestamp > bond.unbondReadyAt && block.timestamp > bond.holdUntil;
+        if (bond.state !== STATE.UNBONDING || settleReady) return;
+        unbonding++;
+        if (!trackedUnbonding.has(ids[i])) {
+          track(ids[i], { readyAt: bond.unbondReadyAt, holdUntil: bond.holdUntil, alerted: false });
+        }
+      });
+    }
+    if (aborted()) return;
+    const checked = count - first + 1n;
+    onRecord({ type: 'seed', blockNumber: block.number, bondCount: count, checked, unbonding });
+    if (first > 1n) {
+      onRecord({
+        type: 'alert',
+        alert: 'UNBONDING_SEED_CAPPED',
+        transient: false,
+        message: `Only the newest ${checked} of ${count} bonds were checked; rescan with --from-block <deploy block> to cover the rest`,
+      });
+    }
+  };
+
+  // Restore bonds whose closing event a reorg may have orphaned, then alert / prune tracked UNBONDING bonds.
+  const refreshUnbonding = async (head) => {
+    if (!enrich) return;
+    const sliceSize = unbondRefreshSlice > 0 ? unbondRefreshSlice : DEFAULTS.unbondRefreshSlice;
+    const read = (ids) =>
+      fetchEnrichmentBatch(clients, cfg.registry, ids, head, startup.constants.SLASH_FEE_BPS, cfg.forcedInclusionSeconds);
+    const guard = async (fn) => {
+      try {
+        await fn();
+      } catch (e) {
+        if (e instanceof DisagreementError) throw e;
+        reportError(e);
+      }
+    };
+
+    for (const id of recheck) if (closedBonds.has(id)) recheck.delete(id); // the rescan saw it closed again
+    const reopened = [...recheck];
+    for (let offset = 0; offset < reopened.length && !aborted(); offset += sliceSize) {
+      const slice = reopened.slice(offset, offset + sliceSize);
+      await guard(async () => {
+        const live = await read(slice);
+        for (const bondId of slice) {
+          recheck.delete(bondId);
+          const enr = live.get(bondId)?.enrichment;
+          if (enr && enr.state === 'UNBONDING' && !enr.settleReady) {
+            track(bondId, { readyAt: enr.unbondReadyAt, holdUntil: enr.holdUntil, alerted: false });
+            reportDropped();
+          }
+        }
+      });
+    }
+
+    // Check tracked UNBONDING bonds that have newly crossed into the A11 window or passed readyAt (for pruning).
+    const candidates = [];
+    for (const [bondId, meta] of trackedUnbonding.entries()) {
+      const pastReady = head.timestamp > meta.readyAt;
+      if (!meta.alerted) {
+        const prox = checkUnbondingSoon({
+          state: STATE.UNBONDING,
+          unbondReadyAt: meta.readyAt,
+          holdUntil: meta.holdUntil ?? 0n,
+          blockTimestamp: head.timestamp,
+          forcedInclusionSeconds: cfg.forcedInclusionSeconds,
+        });
+        if (prox.soon || pastReady) candidates.push(bondId);
+      } else if (pastReady) {
+        // Re-check live state once past readyAt so settled / settle-ready bonds are pruned.
+        candidates.push(bondId);
+      }
+    }
+
+    for (let offset = 0; offset < candidates.length && !aborted(); offset += sliceSize) {
+      const slice = candidates.slice(offset, offset + sliceSize);
+      await guard(async () => {
+        const live = await read(slice);
+        for (const bondId of slice) {
+          const entry = live.get(bondId);
+          if (!entry) continue;
+          if (entry.enrichment.state !== 'UNBONDING' || entry.enrichment.settleReady) {
+            trackedUnbonding.delete(bondId);
+            continue;
+          }
+          const meta = trackedUnbonding.get(bondId);
+          if (meta) {
+            meta.readyAt = entry.enrichment.unbondReadyAt;
+            meta.holdUntil = entry.enrichment.holdUntil ?? 0n;
+          }
+          if (meta && !meta.alerted && entry.alerts.includes('UNBONDING_SOON')) {
+            meta.alerted = true;
+            onRecord({
+              type: 'alert',
+              alert: 'UNBONDING_SOON',
+              bondId,
+              blockNumber: head.number,
+              blockTimestamp: head.timestamp,
+              unbondReadyAt: entry.enrichment.unbondReadyAt,
+              unbondRemainingSeconds: entry.enrichment.unbondRemainingSeconds,
+              unbondWarnWindowSeconds: entry.enrichment.unbondWarnWindowSeconds,
+              hunterNetShares: entry.enrichment.hunterNetShares,
+              hunterNetAssets: entry.enrichment.hunterNetAssets,
+              trancheBps: entry.enrichment.trancheBps,
+              verifierCodeMatch: entry.enrichment.verifierCodeMatch,
+              alerts: [...entry.alerts],
+              message: `Bond #${bondId} is within the A11 unbonding warning window (${entry.enrichment.unbondRemainingSeconds}s remaining)`,
+            });
+          }
+        }
+      });
+    }
+  };
+
+  /* -------------------------------- startup: seed, then initial scan */
+
+  let seeded = cfg.once || !enrich;
+  const trySeed = async (block) => {
+    try {
+      await seedUnbonding(block);
+      seeded = true;
+    } catch (e) {
+      if (e instanceof DisagreementError) throw e;
+      seeded = !isTransientError(e); // transient: try again on the next poll
+      onRecord({
+        type: 'alert',
+        alert: 'UNBONDING_SEED_FAILED',
+        transient: !seeded,
+        message: `Could not list bonds already unbonding: ${sanitizeErrorMessage(e, 120)}`,
+      });
+      return;
+    } finally {
+      reportDropped();
+    }
+    await refreshUnbonding(block);
+  };
+
+  if (!cfg.once) await fillHistory(startup.block);
+  if (!seeded) await trySeed(startup.block);
+
+  let initialComplete = true;
+  if (initialFrom <= initialTo) {
+    const resumeFrom = () => (completedTo === null ? initialFrom : completedTo + 1n);
+    try {
+      await scan(initialFrom, initialTo, scanBlock, retry, true);
+      initialComplete = completedTo === initialTo;
+    } catch (e) {
+      if (e instanceof DisagreementError) throw e;
+      if (!aborted() && (cfg.once || !isTransientError(e))) {
+        e.resumeFromBlock = resumeFrom();
+        throw e;
+      }
+      initialComplete = false;
+      if (!aborted()) {
+        onRecord({
+          type: 'error',
+          code: 'RPC_ERROR',
+          transient: true,
+          resumeFromBlock: resumeFrom(),
+          message: sanitizeErrorMessage(e),
+        });
+      }
+    }
   }
 
   if (cfg.once) {
@@ -1648,7 +2112,7 @@ export async function watchBonds(rawConfig, hooks = {}) {
       blockHash: scanBlock.hash,
       blockTimestamp: scanBlock.timestamp,
       scannedFrom: initialFrom <= initialTo ? initialFrom : null,
-      scannedTo: initialFrom <= initialTo ? initialTo : null,
+      scannedTo: initialFrom <= initialTo ? completedTo : null,
       chunksScanned,
       eventsFound: totalEvents,
     };
@@ -1663,11 +2127,13 @@ export async function watchBonds(rawConfig, hooks = {}) {
     hash: startup.block.hash,
   };
   let nextFrom = initialFrom > startup.block.number ? initialFrom : startup.block.number + 1n;
+  if (!initialComplete) nextFrom = completedTo === null ? initialFrom : completedTo + 1n;
   let pollsDone = 1;
+  let failedScans = 0; // in a row
 
-  while (pollsDone < maxPolls && !(signal && signal.aborted)) {
+  while (pollsDone < maxPolls && !aborted()) {
     await sleepAbortable(cfg.pollMs, signal);
-    if (signal && signal.aborted) break;
+    if (aborted()) break;
     pollsDone++;
 
     try {
@@ -1683,12 +2149,29 @@ export async function watchBonds(rawConfig, hooks = {}) {
         currentBlock: head,
         fetchedLastBlock: fetchedLast,
         maxReorgDepth,
+        knownHashAtHead: history.get(head.number) ?? null,
       });
 
+      if (reorg.headBehind) {
+        onRecord({
+          type: 'alert',
+          alert: 'HEAD_BEHIND',
+          blockNumber: head.number,
+          previousBlock: lastProcessed.number,
+          message: `RPC head ${head.number} is behind block ${lastProcessed.number} on the same chain; waiting`,
+        });
+        continue;
+      }
+
       if (reorg.reorg) {
+        const fork = await findForkPoint(head.number);
+        // Always rewind at least maxReorgDepth; further when the fork point (or the end of our history) is lower.
+        let rewind = reorg.rewindToBlock;
+        if (fork && fork.number + 1n < rewind) rewind = fork.number + 1n;
+        const oldest = [...history.keys()].reduce((m, n) => (m === null || n < m ? n : m), null);
+        if (!fork && oldest !== null && oldest - depth < rewind) rewind = oldest > depth ? oldest - depth : 0n;
         // Clamp rewind against explicit numeric --from-block so we never scan earlier than requested.
-        const effectiveRewind =
-          cfg.fromBlock !== 'latest' && reorg.rewindToBlock < initialFrom ? initialFrom : reorg.rewindToBlock;
+        const effectiveRewind = cfg.fromBlock !== 'latest' && rewind < initialFrom ? initialFrom : rewind;
         onRecord({
           type: 'alert',
           alert: 'REORG_DETECTED',
@@ -1698,37 +2181,63 @@ export async function watchBonds(rawConfig, hooks = {}) {
           observedBlock: reorg.observedBlock,
           observedHash: reorg.observedHash,
           rewindToBlock: effectiveRewind,
-          depth: reorg.depth,
+          depth: reorg.depth + reorg.rewindToBlock - rewind,
           message: `Chain reorg detected (${reorg.reason}); rewinding scan cursor to block ${effectiveRewind}`,
         });
-        nextFrom = effectiveRewind;
+        if (!fork) {
+          onRecord({
+            type: 'alert',
+            alert: 'REORG_DEEPER_THAN_HISTORY',
+            transient: false,
+            rewindToBlock: effectiveRewind,
+            message: `Fork point is older than the tracked history; events before block ${effectiveRewind} may be missing, rescan earlier`,
+          });
+        }
+        for (const n of [...history.keys()]) if (!fork || n > fork.number) history.delete(n);
+        for (const [bondId, block] of closedBonds) {
+          if (block >= effectiveRewind) {
+            closedBonds.delete(bondId);
+            recheck.add(bondId);
+          }
+        }
+        if (enrich) seeded = false; // a bond closed before startup may be unbonding again on the new chain
+        if (effectiveRewind < nextFrom) nextFrom = effectiveRewind;
+        lastProcessed = fork ?? { number: effectiveRewind > 0n ? effectiveRewind - 1n : 0n, hash: null };
       }
 
-      let pollEvents = 0;
+      if (!seeded) await trySeed(head);
+      await fillHistory(head); // before the scan, so a reorg during it is rewound too far rather than missed
+
+      const before = totalEvents;
       const scannedFrom = nextFrom <= head.number ? nextFrom : null;
-      const scannedTo = nextFrom <= head.number ? head.number : null;
+      let scannedTo = null;
 
       if (nextFrom <= head.number) {
-        const res = await scanRange({
-          clients,
-          registry: cfg.registry,
-          fromBlock: nextFrom,
-          toBlock: head.number,
-          maxRange: cfg.maxRange,
-          pinnedBlock: head,
-          slashFeeBps: startup.constants.SLASH_FEE_BPS,
-          forcedInclusionSeconds: cfg.forcedInclusionSeconds,
-          enrich,
-        });
-        const emitted = [];
-        for (const ev of res.events) {
-          if (!rememberEvent(ev)) continue;
-          emitted.push(ev);
-          pollEvents++;
-          totalEvents++;
-          onRecord(ev);
+        completedTo = null;
+        prunedByLiveState = new Set();
+        try {
+          await scan(nextFrom, head.number, head, noRetry, failedScans >= DEFAULTS.escalateAfterPolls - 1);
+          failedScans = 0;
+        } catch (e) {
+          failedScans++;
+          // Events up to `completedTo` are out: anchor the reorg check there, and re-read anything dropped on live state.
+          if (completedTo !== null && completedTo > lastProcessed.number && history.has(completedTo)) {
+            lastProcessed = { number: completedTo, hash: history.get(completedTo) };
+          }
+          for (const id of prunedByLiveState) recheck.add(id);
+          // Keep the progress made, but stay outside the reorg window: those blocks have no remembered anchor yet.
+          if (completedTo !== null) {
+            const stable = head.number > depth ? head.number - depth : 0n;
+            const done = completedTo + 1n < stable ? completedTo + 1n : stable;
+            if (done > nextFrom) nextFrom = done;
+          }
+          throw e;
         }
-        trackEvents(emitted);
+        if (aborted()) {
+          if (completedTo !== null) nextFrom = completedTo + 1n;
+          break;
+        }
+        scannedTo = head.number;
         nextFrom = head.number + 1n;
       }
 
@@ -1736,81 +2245,7 @@ export async function watchBonds(rawConfig, hooks = {}) {
       // so a transient enrichment error below can never desynchronize the block cursor and reorg anchor.
       lastProcessed = { number: head.number, numberHex: head.numberHex, hash: head.hash };
 
-      // Check tracked UNBONDING bonds that have newly crossed into the A11 window or passed readyAt (for pruning).
-      if (enrich && trackedUnbonding.size > 0) {
-        const candidates = [];
-        for (const [bondId, meta] of trackedUnbonding.entries()) {
-          const pastReady = head.timestamp > meta.readyAt;
-          if (!meta.alerted) {
-            const prox = checkUnbondingSoon({
-              state: STATE.UNBONDING,
-              unbondReadyAt: meta.readyAt,
-              holdUntil: meta.holdUntil ?? 0n,
-              blockTimestamp: head.timestamp,
-              forcedInclusionSeconds: cfg.forcedInclusionSeconds,
-            });
-            if (prox.soon || pastReady) candidates.push(bondId);
-          } else if (pastReady) {
-            // Re-check live state once past readyAt so settled / settle-ready bonds are pruned.
-            candidates.push(bondId);
-          }
-        }
-        if (candidates.length > 0) {
-          const sliceSize = unbondRefreshSlice > 0 ? unbondRefreshSlice : DEFAULTS.unbondRefreshSlice;
-          for (let offset = 0; offset < candidates.length; offset += sliceSize) {
-            const slice = candidates.slice(offset, offset + sliceSize);
-            try {
-              const live = await fetchEnrichmentBatch(
-                clients,
-                cfg.registry,
-                slice,
-                head,
-                startup.constants.SLASH_FEE_BPS,
-                cfg.forcedInclusionSeconds,
-              );
-              for (const bondId of slice) {
-                const entry = live.get(bondId);
-                if (!entry) continue;
-                if (entry.enrichment.state !== 'UNBONDING' || entry.enrichment.settleReady) {
-                  trackedUnbonding.delete(bondId);
-                  continue;
-                }
-                const meta = trackedUnbonding.get(bondId);
-                if (meta) {
-                  meta.holdUntil = entry.enrichment.holdUntil ?? 0n;
-                }
-                if (meta && !meta.alerted && entry.alerts.includes('UNBONDING_SOON')) {
-                  meta.alerted = true;
-                  onRecord({
-                    type: 'alert',
-                    alert: 'UNBONDING_SOON',
-                    bondId,
-                    blockNumber: head.number,
-                    blockTimestamp: head.timestamp,
-                    unbondReadyAt: entry.enrichment.unbondReadyAt,
-                    unbondRemainingSeconds: entry.enrichment.unbondRemainingSeconds,
-                    unbondWarnWindowSeconds: entry.enrichment.unbondWarnWindowSeconds,
-                    hunterNetShares: entry.enrichment.hunterNetShares,
-                    hunterNetAssets: entry.enrichment.hunterNetAssets,
-                    trancheBps: entry.enrichment.trancheBps,
-                    verifierCodeMatch: entry.enrichment.verifierCodeMatch,
-                    alerts: [...entry.alerts],
-                    message: `Bond #${bondId} is within the A11 unbonding warning window (${entry.enrichment.unbondRemainingSeconds}s remaining)`,
-                  });
-                }
-              }
-            } catch (e) {
-              if (e instanceof DisagreementError) throw e;
-              onRecord({
-                type: 'error',
-                code: e instanceof RpcError ? 'RPC_ERROR' : 'POLL_ERROR',
-                transient: true,
-                message: sanitizeErrorMessage(e),
-              });
-            }
-          }
-        }
-      }
+      await refreshUnbonding(head);
 
       if (!cfg.quietHeartbeats) {
         onRecord({
@@ -1820,22 +2255,20 @@ export async function watchBonds(rawConfig, hooks = {}) {
           blockTimestamp: head.timestamp,
           scannedFrom,
           scannedTo,
-          eventsFound: pollEvents,
+          eventsFound: totalEvents - before,
         });
       }
     } catch (e) {
       // Disagreements between two RPC endpoints ALWAYS hard-fail immediately.
       if (e instanceof DisagreementError) throw e;
-      onRecord({
-        type: 'error',
-        code: e instanceof RpcError ? 'RPC_ERROR' : 'POLL_ERROR',
-        transient: true,
-        message: sanitizeErrorMessage(e),
-      });
+      if (aborted()) break;
+      reportError(e);
     }
   }
 
-  return { startup, eventsFound: totalEvents, pollsDone, trackedUnbondingCount: trackedUnbonding.size };
+  const result = { startup, eventsFound: totalEvents, pollsDone, trackedUnbondingCount: trackedUnbonding.size };
+  if (aborted()) result.resumeFromBlock = nextFrom;
+  return result;
 }
 
 /* ------------------------------------------------------------------ CLI entrypoint */
@@ -1861,6 +2294,14 @@ export const USAGE = [
   '  --json                       Emit compact NDJSON (one JSON object per line) to stdout',
   '  --quiet-heartbeats           Suppress periodic heartbeat lines in streaming mode',
   '  --help, -h                   Show this help message',
+  '',
+  'Follow mode also watches bonds already UNBONDING at startup (newest ' + DEFAULTS.maxSeedBonds + ' bonds at most). It prints only their number',
+  '([SEED], or the "seed" record with --json) and names each one when its UNBONDING_SOON alert fires.',
+  '--once reports only events inside the scanned block range.',
+  'BLOCK_DATA_OMITTED: one block could not be read in full (too large, timeout or server error); its BondMetadata was left',
+  'out, all other events are shown.',
+  'UNBONDING_TRACKING_CAPPED: more bonds are unbonding than can be watched; the earliest readyAt ones were dropped.',
+  'REORG_DEEPER_THAN_HISTORY: the fork point is unknown, older events may be missing; rescan from an earlier block.',
   '',
   'Exit codes: 0 = clean pass/shutdown, 1 = runtime/RPC/disagreement error, 2 = CLI usage error.',
 ].join('\n');
@@ -1911,7 +2352,7 @@ export async function main(argv, io = {}) {
   }
 
   try {
-    await watchBonds(cfg, {
+    const result = await watchBonds(cfg, {
       mkClient,
       onRecord: emit,
       signal: io.signal || ctl.signal,
@@ -1919,6 +2360,7 @@ export async function main(argv, io = {}) {
     });
     if (shutdownSignal) {
       const rec = { type: 'shutdown', reason: shutdownSignal };
+      if (result.resumeFromBlock !== undefined) rec.resumeFromBlock = result.resumeFromBlock;
       if (cfg.json) writeOut(serializeNdjson(rec));
       else writeErr(formatHumanRecord(rec));
     }
@@ -1941,6 +2383,7 @@ export async function main(argv, io = {}) {
       code: e instanceof RpcError ? 'RPC_ERROR' : 'ERROR',
       message: sanitizeErrorMessage(e, 240),
     };
+    if (e && e.resumeFromBlock !== undefined) rec.resumeFromBlock = e.resumeFromBlock;
     if (cfg.json) writeOut(serializeNdjson(rec));
     writeErr(formatHumanRecord(rec));
     return 1;

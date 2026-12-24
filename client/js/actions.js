@@ -12,8 +12,11 @@ import {
   GAS_UNBOND,
   GAS_WITHDRAW_SHARES,
   GAS_WITHDRAW_ETH,
+  MAX_AMOUNT,
   PLACEHOLDER_RPC,
 } from './claimant.js';
+
+export { MAX_AMOUNT };
 
 /* ------------------------------------------------------------------ constants */
 
@@ -24,8 +27,6 @@ export const DEFAULT_MAX_SKIM_ELAPSED = 90n * 86_400n;
 export const DEFAULT_MAX_YIELD_BPS_PER_YEAR = 10_000n;
 export const DEFAULT_COMMIT_MATURITY = 600n;
 export const DEFAULT_REVEAL_WINDOW = 86_400n;
-/** PopperRegistry.MAX_AMOUNT = type(uint128).max: a skim whose new mark would exceed it returns false (VaultCallFailed). */
-export const MAX_AMOUNT = (1n << 128n) - 1n;
 export const BURN_ADDRESS = '0x000000000000000000000000000000000000dead';
 /** Keeper policy defaults (not protocol rules): skim at least weekly, warn two weeks before the 90-day clamp. */
 export const DEFAULT_SKIM_MIN_INTERVAL_SECONDS = 7n * 86_400n;
@@ -215,6 +216,7 @@ export function skimOutcome({ bond, now, constants, yieldInfo }) {
   if (fs === undefined) return { status: 'needs-fee-shares', why: 'vault convertToShares(feeAssets) not read yet', ...same };
   if (fs === null) return { status: 'blocked', why: 'vault convertToShares failed (skim would revert VaultCallFailed)', ...same };
   if (fs === 0n || fs >= bond.shares) return { status: 'noop', why: 'fee rounds to 0 shares (or would exceed the bond)', ...same, feeShares: fs };
+  // a skim whose new mark would exceed MAX_AMOUNT returns false in the contract (VaultCallFailed)
   if (math.newBase > MAX_AMOUNT) return { status: 'blocked', why: 'new baseline would exceed MAX_AMOUNT (skim would revert VaultCallFailed)', ...same, feeShares: fs };
   return { status: 'effective', math, feeShares: fs, sharesAfter: bond.shares - fs, baseAfter: math.newBase };
 }

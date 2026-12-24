@@ -575,6 +575,121 @@ contract RegistrySolvencyFalsifierTest is Test {
     }
 
     /*//////////////////////////////////////////////////////////////
+                    DOCUMENTED LIMITS (README, NATSPEC)
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev SOLV-4: `validateClaim` checks that `registry` is a contract, not that it is a `PopperRegistry`. A claim
+    ///      that names another contract passes the lint and can never be falsified.
+    function test_limit_validateClaim_acceptsContractsThatAreNotARegistry() public {
+        uint256[] memory ids = new uint256[](1);
+        ids[0] = _createDummyBond(vault, PRINCIPAL);
+        _drainShares(vault, 1); // the real registry is insolvent
+        bytes memory proof = _shareProof(ids, new address[](0));
+        assertTrue(verifier.isFalsified(_claim(address(reg), address(vault)), proof));
+
+        address[3] memory notRegistries = [address(usd), address(vault), address(verifier)];
+        for (uint256 i; i < notRegistries.length; ++i) {
+            bytes memory claim = _claim(notRegistries[i], address(vault));
+            assertTrue(verifier.validateClaim(claim));
+            assertFalse(verifier.isFalsified(claim, proof));
+        }
+    }
+
+    /// @dev SOLV-1: the witness is public state, so blinding the commitment hides nothing. Whoever keeps a mature commit
+    ///      standing on a predictable witness reveals first when the shortfall appears; the hunter who found it gets
+    ///      nothing. The bond is slashed either way.
+    function test_limit_standingCommitOnPublicWitness_beatsHunter() public {
+        uint256 id = _createDogfoodBond(address(vault), PRINCIPAL);
+        uint256[] memory ids = new uint256[](1);
+        ids[0] = id;
+        address[] memory holders = new address[](1);
+        holders[0] = sink; // no credit yet: accepted, and there for later
+        bytes memory proof = _shareProof(ids, holders);
+
+        _commit(id, hunter2, proof, bytes32(uint256(1))); // while the registry is solvent
+        skip(20 hours);
+        _drainShares(vault, reg.getBond(id).shares / 2);
+        _commit(id, hunter, proof, bytes32(uint256(2))); // the hunter reacts in the same second
+
+        vm.prank(hunter2);
+        reg.revealAndFalsify(id, proof, bytes32(uint256(1)));
+        skip(reg.COMMIT_MATURITY());
+        vm.prank(hunter);
+        vm.expectRevert(IPopperRegistry.NotSlashable.selector);
+        reg.revealAndFalsify(id, proof, bytes32(uint256(2)));
+        assertGt(reg.shareCredits(address(vault), hunter2), 0);
+        assertEq(reg.shareCredits(address(vault), hunter), 0);
+    }
+
+    /// @dev SOLV-2, share mode: permissionless calls move liabilities from listed bonds to share credits while the
+    ///      registry stays short. A witness that also lists every account they can move to keeps its sum.
+    function test_limit_liabilityMigration_shareWitnessNeedsZeroCreditHolders() public {
+        uint256[] memory ids = new uint256[](2);
+        ids[0] = _createDummyBond(vault, PRINCIPAL);
+        ids[1] = _createDummyBond(vault, PRINCIPAL);
+        bytes32 salt = bytes32(uint256(3));
+        bytes32 digest = keccak256(abi.encodePacked(salt, bytes("secret")));
+        vm.startPrank(claimant);
+        reg.initiateUnbond(ids[0]);
+        vm.stopPrank();
+        vault.simulateYield(PRINCIPAL / 10);
+        skip(UNBOND + 1);
+        bytes32 h = reg.commitHashOf(ids[1], hunter2, digest, salt);
+        vm.prank(hunter2);
+        reg.commitChallenge{value: DEPOSIT}(ids[1], h); // a live commit on a listed bond
+        _drainShares(vault, (reg.getBond(ids[0]).shares + reg.getBond(ids[1]).shares) / 1000);
+
+        bytes memory claim = _claim(address(reg), address(vault));
+        address[] memory holders = new address[](4);
+        holders[0] = sink;
+        holders[1] = reg.BURN_ADDRESS();
+        holders[2] = claimant;
+        holders[3] = hunter2;
+        _sortAddresses(holders);
+        bytes memory bare = _shareProof(ids, new address[](0));
+        bytes memory padded = _shareProof(ids, holders);
+        for (uint256 i; i < holders.length; ++i) {
+            assertEq(reg.shareCredits(address(vault), holders[i]), 0); // `bare` is complete at this point
+        }
+        assertTrue(verifier.isFalsified(claim, bare));
+        assertTrue(verifier.isFalsified(claim, padded));
+
+        reg.skimYield(ids[1]); // to FEE_SINK
+        assertFalse(verifier.isFalsified(claim, bare));
+        assertTrue(verifier.isFalsified(claim, padded));
+
+        reg.settle(ids[0]); // the whole bond, to its claimant
+        assertEq(reg.getBond(ids[0]).shares, 0);
+        assertTrue(verifier.isFalsified(claim, padded));
+
+        skip(reg.COMMIT_MATURITY());
+        vm.prank(hunter2);
+        reg.revealAndFalsify(ids[1], "secret", salt); // to the hunter, FEE_SINK and BURN_ADDRESS
+        assertEq(reg.getBond(ids[1]).shares, 0);
+        assertTrue(verifier.isFalsified(claim, padded));
+    }
+
+    /// @dev SOLV-2, ETH mode: `resolveCommit` moves an expired deposit to `ethCredits[BURN_ADDRESS]`.
+    function test_limit_liabilityMigration_ethWitnessNeedsBurnAddress() public {
+        uint256 id = _createDummyBond(vault, PRINCIPAL);
+        RegistrySolvencyFalsifier.CommitRef[] memory commits = new RegistrySolvencyFalsifier.CommitRef[](1);
+        commits[0] = RegistrySolvencyFalsifier.CommitRef(hunter2, _commit(id, hunter2, "junk", bytes32(0)));
+        skip(uint256(reg.COMMIT_MATURITY()) + reg.REVEAL_WINDOW() + 1);
+        vm.deal(address(reg), DEPOSIT / 2);
+
+        bytes memory claim = _claim(address(reg), address(0));
+        address[] memory holders = new address[](1);
+        holders[0] = reg.BURN_ADDRESS();
+        bytes memory bare = _ethProof(commits, new address[](0));
+        bytes memory padded = _ethProof(commits, holders);
+        assertTrue(verifier.isFalsified(claim, bare));
+
+        reg.resolveCommit(id, hunter2, commits[0].commitHash);
+        assertFalse(verifier.isFalsified(claim, bare));
+        assertTrue(verifier.isFalsified(claim, padded));
+    }
+
+    /*//////////////////////////////////////////////////////////////
                       MODE 1: SHARE INSOLVENCY
     //////////////////////////////////////////////////////////////*/
 

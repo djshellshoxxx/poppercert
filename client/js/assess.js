@@ -4,6 +4,7 @@
 import { MSG, classifyRegistry, classifyVerifier, classifyVault, effectiveRisk } from './tiers.js';
 import { shortHex, formatRatio, formatDuration } from './format.js';
 import { STATE, unbondingProximity, unbondWarnThreshold } from './metrics.js';
+import { foreignRegistryWarning } from './claims.js';
 
 const deepFreeze = (o) => Object.freeze(Object.fromEntries(Object.entries(o).map(([k, v]) => [k, Object.freeze(v)])));
 
@@ -30,8 +31,9 @@ export const FLAGS = deepFreeze({
   // claim
   CLAIM_INVALID: { level: 'red', badge: 'CLAIM PARAMS REJECTED' },
   CLAIM_TARGET_CHANGED: { level: 'red', badge: 'CLAIM TARGET CHANGED (bond can no longer be falsified)' },
-  CLAIM_UNDECODED: { level: 'amber', badge: 'CLAIM NOT DECODED' },
+  CLAIM_UNDECODED: { level: 'amber', badge: 'CLAIM NOT DECODED OR REFUSED' },
   CLAIM_UNVALIDATED: { level: 'amber', badge: 'CLAIM NOT VALIDATED (the verifier check failed)' },
+  CLAIM_OTHER_REGISTRY: { level: 'amber', badge: 'CLAIM NAMES ANOTHER REGISTRY' },
   // vault and token
   NO_VAULT_CODE: { level: 'red', badge: 'NO VAULT CODE' },
   VAULT_CODE_UNAVAILABLE: { level: 'amber', badge: 'VAULT CODE UNAVAILABLE' },
@@ -100,7 +102,7 @@ export function assessRegistry(tiers, reg) {
  * @param {object} tiers parsed tiers
  * @param {bigint} chainId
  * @param {object} view {bond, verifierCode, vaultCode, metrics, claim?}
- * @param {{forcedInclusionSeconds?: bigint|number|null}} [opts]
+ * @param {{forcedInclusionSeconds?: bigint|number|null, registry?: string}} [opts] registry: the one the bond was read from
  */
 export function assessBond(tiers, chainId, view, opts = {}) {
   const { bond, verifierCode, vaultCode, metrics } = view;
@@ -149,8 +151,11 @@ export function assessBond(tiers, chainId, view, opts = {}) {
       flags.push(flag('CLAIM_UNVALIDATED', 'validateClaim(claimParams) could not be read from the verifier (' + (claim.validateError || 'no answer') + '); the claim is not validated'));
     }
     if (claim.decoded && claim.decoded.ok === false) {
-      flags.push(flag('CLAIM_UNDECODED', 'claimParams could not be decoded for display (' + claim.decoded.error + ')'));
+      // with rows the bytes were decoded, and `error` is why the verifier refuses them
+      flags.push(flag('CLAIM_UNDECODED', claim.decoded.rows ? 'Claim parameters refused: ' + claim.decoded.error : 'claimParams could not be decoded for display (' + claim.decoded.error + ')'));
     }
+    const foreign = foreignRegistryWarning(claim.decoded, opts.registry);
+    if (foreign) flags.push(flag('CLAIM_OTHER_REGISTRY', foreign));
     if (claim.targetCodeMatches === false) {
       flags.push(flag('CLAIM_TARGET_CHANGED', 'The invariant target no longer has the codehash pinned in the claim: the verifier will treat the claim as not falsified'));
     }

@@ -8,6 +8,7 @@ import { mkdtempSync, readFileSync, writeFileSync, statSync, existsSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
 import { parseArgs, main, USAGE, UsageError } from './popper-cli.mjs';
 import { GAS_REVEAL } from './lib/cli-builders.mjs';
 import { fakeNode, REG, VAULT, ASSET, VERIFIER, word } from '../client/test/helpers/fake-node.js';
@@ -17,8 +18,11 @@ import { REGISTRY_ABI } from '../client/js/registry-abi.js';
 import { decode, selector } from '../client/js/abi.js';
 import { toChecksumAddress } from '../client/js/address.js';
 import { bytesToHex, utf8ToBytes } from '../client/js/bytes.js';
+import { keccak256Hex } from '../client/js/keccak.js';
 import { commitHashLocal, proofDigestOf, COMMIT_BACKUP_WARNING } from '../client/js/commit.js';
 import { STATE } from '../client/js/metrics.js';
+import { buildCanaryBackup } from '../client/js/claim-build.js';
+import { shellQuote } from '../client/js/claimant.js';
 
 const dir = mkdtempSync(join(tmpdir(), 'popper-cli-test-'));
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -51,7 +55,7 @@ const ethFn = { type: 'function', name: 'ethCredits', inputs: [{ type: 'address'
  */
 const VERIFIER_CODEHASH = hashCode('0x60016000').hash; // what the fake node serves as code for every non-registry address
 
-function mockNode({ shareCredits = {}, ethCredits = {}, badFormula = false, log = [], bondOverrides = {}, ...opts } = {}) {
+function mockNode({ shareCredits = {}, ethCredits = {}, badFormula = false, vaultBroken = false, log = [], bondOverrides = {}, ...opts } = {}) {
   const base = fakeNode({ ...opts, bondOverrides: { verifierCodehash: VERIFIER_CODEHASH, ...bondOverrides } });
   const inner = base.fetch;
   const chainId = BigInt(opts.chainIdHex ?? '0x7a69');
@@ -61,6 +65,7 @@ function mockNode({ shareCredits = {}, ethCredits = {}, badFormula = false, log 
       const { to, data } = r.params[0];
       const sel = data.slice(0, 10);
       const ok = (result) => ({ jsonrpc: '2.0', id: r.id, result });
+      if (vaultBroken && sel === selector(fn('slashableAssets'))) return ok(word(0) + word(0).slice(2));
       if (sel === SEL_COMMIT_HASH_OF) {
         const [bondId, hunter, proofDigest, salt] = decode(fn('commitHashOf').inputs, '0x' + data.slice(10));
         return ok(badFormula ? '0x' + '00'.repeat(32) : commitHashLocal({ chainId, registry: to, bondId, hunter, proofDigest, salt }));
@@ -95,6 +100,7 @@ async function run(argv, { nodes = {}, files = {} } = {}) {
   const code = await main(argv, {
     writeOut: (l) => out.push(l),
     writeErr: (l) => err.push(l),
+    now: () => NOW * 1000, // the clock of the fake chain: a reveal is refused on a stale block
     mkClient: (u) => {
       const key = u.replace(/\/$/, '');
       if (!nodes[key]) throw new Error('no mock node for ' + key);
@@ -106,6 +112,8 @@ async function run(argv, { nodes = {}, files = {} } = {}) {
 }
 
 const one = (opts) => ({ [RPC1]: mockNode(opts) });
+/** The default fake bond is below its baseline, where harvestYield reverts: this one has recognised yield to harvest. */
+const YIELD = { baselineAssets: 1_100_000n };
 const withReg = (...a) => [...a, '--registry', REGISTRY];
 const parseJson = (s) => JSON.parse(s);
 
@@ -255,7 +263,7 @@ test('withdraw-shares / withdraw-eth / sweep print pull-payment commands; --amou
 /* ------------------------------------------------------------------ claimant: legality checks over a mocked RPC */
 
 test('with --rpc, claimant actions are refused (exit 1) when the bond state would revert, and --force prints them with a warning', async () => {
-  const active = one();
+  const active = one({ bondOverrides: YIELD });
   const unbonding = one({ bondOverrides: { state: STATE.UNBONDING, unbondReadyAt: BigInt(NOW + 5000), holdUntil: 0n } });
   const falsified = one({ bondOverrides: { state: STATE.FALSIFIED, closedAt: 200n } });
   const base = (action) => ['claimant', action, ...withReg('--bond', '1', '--rpc', RPC1)];
@@ -333,7 +341,7 @@ test('--rpc validation: bad URL, --rpc2 without --rpc, same-host --rpc2 are usag
   const mismatch = await run([...base, '--rpc', RPC1, '--chain', '1'], { nodes: one() });
   assert.equal(mismatch.code, 1);
   assert.match(mismatch.err, /chain id 31337 but --chain is 1/);
-  assert.equal((await run([...base, '--rpc', RPC1, '--chain', '0x7a69'], { nodes: one() })).code, 0);
+  assert.equal((await run([...base, '--rpc', RPC1, '--chain', '0x7a69'], { nodes: one({ bondOverrides: YIELD }) })).code, 0);
   const nocode = await run(['claimant', 'harvest', '--registry', toChecksumAddress('0x' + 'ee'.repeat(20)), '--bond', '1', '--rpc', RPC1], { nodes: one() });
   assert.equal(nocode.code, 1);
   assert.match(nocode.err, /no contract code at --registry/);
@@ -344,7 +352,7 @@ test('--rpc validation: bad URL, --rpc2 without --rpc, same-host --rpc2 are usag
 
 test('the RPC URL (which may hold an API key) is never printed; errors are JSON-wrapped in --json mode', async () => {
   const secretUrl = 'https://rpc-one.example/v2/SECRETKEY123';
-  const nodes = { 'https://rpc-one.example/v2/SECRETKEY123': mockNode() };
+  const nodes = { 'https://rpc-one.example/v2/SECRETKEY123': mockNode({ bondOverrides: YIELD }) };
   const ok = await run(['claimant', 'harvest', ...withReg('--bond', '1', '--rpc', secretUrl)], { nodes });
   assert.equal(ok.code, 0);
   assert.ok(!ok.out.includes('SECRETKEY123') && !ok.err.includes('SECRETKEY123'));
@@ -493,14 +501,14 @@ async function makeBackup(extraNode = {}) {
   return { path: out, backup: JSON.parse(readFileSync(out, 'utf8')) };
 }
 
-test('hunter reveal from a backup prints revealAndFalsify with the proof, the salt and the 500,000 gas limit; a tampered backup is refused', async () => {
+test('hunter reveal prints revealAndFalsify with the proof, the salt (read from a backup, or as given) and a sufficient gas limit; a tampered backup is refused', async () => {
   const { path, backup } = await makeBackup();
-  const r = await run(['hunter', 'reveal', '--backup', path]);
+  const r = await run(['hunter', 'reveal', '--backup', path, '--offline']);
   assert.equal(r.code, 0, r.err);
   assert.equal(GAS_REVEAL, 500_000);
-  assert.ok(r.out.includes(`cast send ${REGISTRY} "revealAndFalsify(uint256,bytes,bytes32)" 1 ${backup.proofHex} ${backup.salt} --gas-limit 500000 --rpc-url ${PLACEHOLDER} --account <keystore>`));
+  assert.ok(r.out.includes(`cast send ${REGISTRY} "revealAndFalsify(uint256,bytes,bytes32)" 1 "$(jq -r .proofHex ${path})" "$(jq -r .salt ${path})" --gas-limit 642000 --rpc-url ${PLACEHOLDER} --account <keystore>`), 'offline the claim length is unknown: the limit covers the longest one');
   assert.match(r.out, new RegExp(`Sign it with the keystore of ${HUNTER}`));
-  const manual = await run(['hunter', 'reveal', ...withReg('--bond', '1', '--hunter', HUNTER, '--proof-file', writeProof('flow-proof-bytes'), '--salt', backup.salt)]);
+  const manual = await run(['hunter', 'reveal', ...withReg('--bond', '1', '--hunter', HUNTER, '--proof-file', writeProof('flow-proof-bytes'), '--salt', backup.salt), '--offline']);
   assert.equal(manual.code, 0);
   assert.ok(manual.out.includes(`${backup.proofHex} ${backup.salt}`));
 
@@ -515,15 +523,57 @@ test('hunter reveal from a backup prints revealAndFalsify with the proof, the sa
     ['hunter edited', (b) => ({ ...b, hunter: OTHER })],
     ['wrong schema', (b) => ({ ...b, schema: 'other' })],
   ]) {
-    const t = await run(['hunter', 'reveal', '--backup', tamper(mut)]);
+    const t = await run(['hunter', 'reveal', '--backup', tamper(mut), '--offline']);
     assert.equal(t.code, 1, name);
     assert.match(t.err, /not a valid popper-commit-backup\/v1 file/);
   }
-  assert.equal((await run(['hunter', 'reveal', '--backup', path, '--registry', OTHER])).code, 2, '--registry must match the backup');
-  assert.equal((await run(['hunter', 'reveal', '--backup', path, '--chain', '1'])).code, 2, '--chain must match the backup');
-  assert.equal((await run(['hunter', 'reveal', '--backup', path, '--bond', '1'])).code, 2, 'backup excludes individual fields');
-  assert.equal((await run(['hunter', 'reveal', '--bond', '1'])).code, 2);
-  assert.equal((await run(['hunter', 'reveal', '--backup', join(dir, 'nope.json')])).code, 1);
+  for (const [argv, why] of [
+    [['--backup', path, '--registry', OTHER], /differs from the registry/],
+    [['--backup', path, '--chain', '1'], /differs from the chain id/],
+    [['--backup', path, '--bond', '1'], /do not combine/],
+    [['--bond', '1'], /needs --backup <file> or the individual fields/],
+  ]) {
+    const t = await run(['hunter', 'reveal', ...argv, '--offline']); // --offline, so the guard under test is what refuses
+    assert.equal(t.code, 2, argv.join(' '));
+    assert.match(t.err, why);
+  }
+  assert.equal((await run(['hunter', 'reveal', '--backup', join(dir, 'nope.json'), '--offline'])).code, 1);
+});
+
+test('hunter reveal --backup: the command reads the file with jq, whatever its path; the proof and the salt are printed nowhere', { skip: spawnSync('jq', ['--version']).status !== 0 && !process.env.CI_REQUIRE_BUILD && 'needs jq' }, async () => {
+  const { path, backup } = await makeBackup();
+  const text = readFileSync(path, 'utf8');
+  for (const name of ['plain.json', 'my backup.json', "it's $(touch pwned) `x` \"q\".json", '-r.json', '--arg']) {
+    const where = mkdtempSync(join(dir, 'cwd-'));
+    writeFileSync(join(where, name), text);
+    const r = await run(['hunter', 'reveal', '--backup', name, '--offline', '--json'], { files: { readFile: (p, enc) => readFileSync(p === name ? join(where, p) : p, enc) } });
+    assert.equal(r.code, 0, r.err);
+    assert.ok(!(r.out + r.err).includes(backup.proofHex.slice(2)) && !(r.out + r.err).includes(backup.salt.slice(2)), name);
+    const [{ command, note }] = parseJson(r.out).commands;
+    assert.match(note, /needs jq/);
+    // run as printed; `cast` stands for a program that shows its arguments
+    const sh = spawnSync('bash', ['-c', `set -eu\ncast() { printf '%s\\n' "$@"; }\n${command.replace('<keystore>', 'k')}`], { cwd: where, encoding: 'utf8' });
+    assert.equal(sh.status, 0, sh.stderr);
+    assert.deepEqual(sh.stdout.split('\n').slice(0, 6), ['send', REGISTRY, 'revealAndFalsify(uint256,bytes,bytes32)', '1', backup.proofHex, backup.salt], name);
+    assert.deepEqual(readdirSync(where), [name], 'nothing in the path was executed');
+  }
+});
+
+test('hunter reveal --backup refuses a pipe or /dev/stdin, which the printed command could not read again; resolve prints no such command and takes one', async () => {
+  const { path, backup } = await makeBackup();
+  const cli = `node ${shellQuote(fileURLToPath(new URL('./popper-cli.mjs', import.meta.url)))} hunter`;
+  const file = shellQuote(path);
+  const sh = (line) => spawnSync('bash', ['-c', line], { encoding: 'utf8' });
+  for (const line of [`cat ${file} | ${cli} reveal --backup /dev/stdin --offline`, `${cli} reveal --backup <(cat ${file}) --offline`, `${cli} reveal --backup /dev/stdin --offline < ${file}`]) {
+    const r = sh(line);
+    assert.equal(r.status, 1, line);
+    assert.match(r.stderr, /^error: --backup must be a regular file.*reads this path again/, line);
+    assert.equal(r.stdout, '', line);
+  }
+  assert.equal(sh(`${cli} reveal --backup ${file} --offline`).status, 0);
+  const resolved = sh(`${cli} resolve --backup <(cat ${file})`);
+  assert.equal(resolved.status, 0, resolved.stderr);
+  assert.ok(resolved.stdout.includes(backup.commitHash));
 });
 
 test('hunter reveal with --rpc checks the commit window (maturing, revealable, forfeitable, unknown) using only public data', async () => {
@@ -534,14 +584,20 @@ test('hunter reveal with --rpc checks the commit window (maturing, revealable, f
 
   const live = await reveal({ commits: commitAt(NOW - 700) });
   assert.equal(live.code, 0, live.err);
+  assert.match(live.out, /--gas-limit 500000 /);
+  assert.match(live.out, /500,000 gas/);
+  const longClaim = await reveal({ commits: commitAt(NOW - 700), bondOverrides: { claimParams: '0x' + 'ab'.repeat(2048) } });
+  assert.match(longClaim.out, /--gas-limit 642000 /, 'the claimParams of the bond are part of the reveal cost');
   assert.match(live.out, /commit REVEALABLE: Reveal window is open/);
   const maturing = await reveal({ commits: commitAt(NOW - 100) });
   assert.equal(maturing.code, 1);
   assert.match(maturing.err, /commit MATURING/);
   const edgeMature = await reveal({ commits: commitAt(NOW - 600) });
   assert.equal(edgeMature.code, 0, 'exactly at maturity (now == committedAt + 600) is revealable (inclusive)');
+  assert.equal((await reveal({ commits: commitAt(NOW - 600 - 86400 + 1) })).code, 0, 'one second before the deadline');
   const edgeDeadline = await reveal({ commits: commitAt(NOW - 600 - 86400) });
-  assert.equal(edgeDeadline.code, 0, 'exactly at the deadline is still revealable (inclusive)');
+  assert.equal(edgeDeadline.code, 1, 'the registry accepts a reveal in a block exactly at the deadline (inclusive), but that block is already mined');
+  assert.match(edgeDeadline.err, /reveal window closes at .*, which is now/);
   const expired = await reveal({ commits: commitAt(NOW - 600 - 86400 - 1) });
   assert.equal(expired.code, 1);
   assert.match(expired.err, /FORFEITABLE.*hunter resolve/s);
@@ -647,6 +703,244 @@ test('status needs --rpc and a valid bond id; reports a missing bond and a two-s
   const badTiers = await run(['status', '1', ...withReg('--rpc', RPC1, '--tiers', join(dir, 'missing-tiers.json'))], { nodes: one() });
   assert.equal(badTiers.code, 0);
   assert.match(badTiers.out, /WARNING: tiers file unavailable/);
+});
+
+/* ------------------------------------------------------------------ operator safety: proof, chain, claim, holdback, legality */
+
+/** A trust list that names the fake node's verifier code a canary, so the local proof check applies to it. */
+const CANARY_TIERS = JSON.stringify({ version: 1, registries: [], vaults: [], verifiers: [{ name: 'CanaryPreimageFalsifier', codehash: VERIFIER_CODEHASH, audited: false, tier: 'test', source: 'test', insiderProvable: true, flipContestable: false, claimKind: 'canary', claimClass: 'A', needsPublicData: false }] });
+const canaryFiles = { readFile: (p, enc) => (p.endsWith('tiers.json') ? CANARY_TIERS : readFileSync(p, enc)) };
+const canaryBond = { claimParams: keccak256Hex(utf8ToBytes('s3cret')) };
+
+async function commitProof(content, { extra = [], nodeOpts = {}, log = [] } = {}) {
+  const out = tmpPath('proofcheck.json');
+  const nodes = one({ log, bondOverrides: canaryBond, ...nodeOpts });
+  const r = await run(['hunter', 'commit', ...withReg('--bond', '1', '--hunter', HUNTER, '--proof-file', writeProof(content), '--out', out, '--rpc', RPC1, ...extra)], { nodes, files: canaryFiles });
+  return { r, out };
+}
+
+test('hunter commit refuses a proof that cannot falsify (no backup, no command), names the fix, and never sends the proof', async () => {
+  const good = await commitProof('s3cret');
+  assert.equal(good.r.code, 0, good.r.err);
+  assert.match(good.r.out, /local proof check: OK/);
+
+  const log = [];
+  const newline = await commitProof('s3cret\n', { log });
+  assert.equal(newline.r.code, 1);
+  assert.match(newline.r.err, /fails the local check.*newline.*--proof-format hex.*corrected bytes pass/);
+  assert.ok(!existsSync(newline.out) && !newline.r.out.includes('cast send'));
+  assert.ok(!log.join('').toLowerCase().includes(bytesToHex(utf8ToBytes('s3cret')).slice(2)), 'the proof stays local');
+
+  const asText = await commitProof(bytesToHex(utf8ToBytes('s3cret')) + '\n');
+  assert.equal(asText.r.code, 1);
+  assert.match(asText.r.err, /0x hex text.*use --proof-format hex \(the corrected bytes pass\)/);
+  assert.equal((await commitProof(bytesToHex(utf8ToBytes('s3cret')), { extra: ['--proof-format', 'hex'] })).r.code, 0);
+
+  const forced = await commitProof('wrong', { extra: ['--force'] });
+  assert.equal(forced.r.code, 0, forced.r.err);
+  assert.match(forced.r.out, /WARNING: the proof fails the local check.*printed anyway because of --force\)/);
+  assert.ok(!/would revert this today/.test(forced.r.out), 'the registry would accept a commit: do not claim otherwise');
+});
+
+test('a canary secret backup given as the raw proof is refused, online and offline, with the exact popper-claim command; its bytes stay legal where they are the secret', async () => {
+  const secret = utf8ToBytes('correct horse battery staple');
+  const backupText = JSON.stringify(buildCanaryBackup(secret), null, 2) + '\n';
+  const secretFile = join(mkdtempSync(join(dir, 'it is ')), 'my canary.json'); // a path that needs quoting
+  writeFileSync(secretFile, backupText);
+  const claimParams = keccak256Hex(secret);
+  const commit = async (where, { proofFile = secretFile, extra = [], files = canaryFiles } = {}) => {
+    const out = tmpPath('canary-commit.json');
+    const net = where === 'offline' ? ['--chain', '31337', '--deposit-wei', '1'] : ['--rpc', RPC1];
+    const r = await run(['hunter', 'commit', ...withReg('--bond', '1', '--hunter', HUNTER, '--proof-file', proofFile, '--out', out, ...net, ...extra)], { nodes: one({ bondOverrides: { claimParams, ...where } }), files });
+    return { ...r, out: r.out, file: out };
+  };
+  const tool = 'node tools/popper-claim.mjs proof canary --claim-params';
+  for (const [name, where, files, claim] of [
+    ['a canary bond', {}, canaryFiles, claimParams], ['an unknown verifier', {}, {}, claimParams], ['offline', 'offline', {}, '<claimParams of the bond>'],
+  ]) {
+    const r = await commit(where, { files });
+    assert.equal(r.code, 1, name);
+    assert.ok(!existsSync(r.file) && !r.out.includes('cast send'), `${name}: no backup, no command`);
+    assert.ok(r.err.includes(`popper-canary-secret/v1 backup, not the secret in it: run ${tool} ${claim} --secret-file '${secretFile}' --secret-format json --out <new file>`), `${name}: ${r.err}`);
+    assert.ok(!r.err.includes(bytesToHex(secret).slice(2)), `${name}: the secret is not printed`);
+    const forced = await commit(where, { files, extra: ['--force'] });
+    assert.equal(forced.code, 0, forced.err);
+    assert.match(forced.out, /WARNING: .*popper-canary-secret\/v1 backup.*because of --force/);
+  }
+
+  // the named command, run as printed, gives a proof that is accepted
+  const fixed = tmpPath('proof.hex');
+  const command = /run (node tools\/popper-claim\.mjs .*?) and commit/.exec((await commit({})).err)[1].replace('<new file>', fixed);
+  const made = spawnSync('bash', ['-c', command], { cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8' });
+  assert.equal(made.status, 0, made.stderr);
+  const good = await commit({}, { proofFile: fixed, extra: ['--proof-format', 'hex'] });
+  assert.equal(good.code, 0, good.err);
+  assert.match(good.out, /local proof check: OK/);
+
+  // whoever bonded the hash of exactly this file reveals exactly this file
+  for (const files of [canaryFiles, {}]) {
+    const exact = await commit({ claimParams: keccak256Hex(utf8ToBytes(backupText)) }, { files });
+    assert.equal(exact.code, 0, exact.err);
+    assert.doesNotMatch(exact.out, /popper-claim/);
+  }
+});
+
+test('a proof too long for one shell argument: hunter commit refuses it, hunter reveal says that the command will not run and names the export', async () => {
+  const commitSize = async (content, ...extra) => {
+    const out = tmpPath('big.json');
+    const r = await run(['hunter', 'commit', ...withReg('--bond', '1', '--hunter', HUNTER, '--proof-file', writeProof(content), '--out', out, '--chain', '31337', '--deposit-wei', '1', ...extra)]);
+    return { r, out };
+  };
+  assert.equal((await commitSize('x'.repeat(65_534))).r.code, 0);
+  const big = await commitSize('x'.repeat(65_535));
+  assert.equal(big.r.code, 1);
+  assert.match(big.r.err, /the proof is 65535 bytes.*at most 65534 proof bytes as one argument.*loses its deposit/);
+  assert.ok(!existsSync(big.out) && !big.r.out.includes('cast send'));
+  assert.match((await commitSize('0x' + 'ab'.repeat(40_000))).r.err, /0x hex text.*--proof-format hex/, 'the likely reason is still named');
+
+  const forced = await commitSize('x'.repeat(65_535), '--force');
+  assert.equal(forced.r.code, 0, forced.r.err);
+  const reveal = await run(['hunter', 'reveal', '--backup', forced.out, '--offline']);
+  assert.equal(reveal.code, 0, reveal.err);
+  assert.match(reveal.out, /WARNING: the proof is 65535 bytes.*Argument list too long.*up to 65536 bytes.*popper-tx\.mjs export revealAndFalsify --registry 0x\w{40} --chain 31337 --backup <commit backup json> --out <new file> --rpc <url>/);
+  assert.doesNotMatch((await run(['hunter', 'reveal', '--backup', (await commitSize('short')).out, '--offline'])).out, /Argument list too long/);
+});
+
+test('an unknown verifier is not judged but a trailing newline is still pointed out; reveal re-checks the proof', async () => {
+  const out = tmpPath('unknown.json');
+  const u = await run(['hunter', 'commit', ...withReg('--bond', '1', '--hunter', HUNTER, '--proof-file', writeProof('abc\n'), '--out', out, '--rpc', RPC1)], { nodes: one() });
+  assert.equal(u.code, 0, u.err);
+  assert.match(u.out, /WARNING: the proof ends in a newline/);
+  assert.match(u.out, /local proof check: UNKNOWN/);
+
+  const { out: backupPath } = await commitProof('wrong', { extra: ['--force'] });
+  const b = JSON.parse(readFileSync(backupPath, 'utf8'));
+  const nodes = one({ bondOverrides: canaryBond, commits: { [b.commitHash]: { bondId: 1n, deposit: 1n, committedAt: BigInt(NOW - 700) } } });
+  const reveal = await run(['hunter', 'reveal', '--backup', backupPath, '--rpc', RPC1], { nodes, files: canaryFiles });
+  assert.equal(reveal.code, 1);
+  assert.match(reveal.err, /fails the local check/);
+  assert.ok(!reveal.out.includes(b.proofHex));
+});
+
+test('every printed send carries --chain once the chain id is known, including reveal and resolve from a backup', async () => {
+  const sends = (out) => out.split('\n').filter((l) => l.startsWith('cast send'));
+  const all = (out) => sends(out).length > 0 && sends(out).every((l) => l.endsWith('--account <keystore> --chain 31337'));
+  const { path } = await makeBackup();
+  for (const argv of [
+    ['hunter', 'reveal', '--backup', path, '--offline'],
+    ['hunter', 'resolve', '--backup', path],
+    [...CREATE_ARGS, '--chain', '31337'],
+    ['claimant', 'topup', ...withReg('--bond', '1', '--assets', '1', '--asset', ASSET_C, '--chain', '31337')],
+    ...['harvest', 'skim', 'unbond', 'settle'].map((a) => ['claimant', a, ...withReg('--bond', '1', '--chain', '31337')]),
+    ['claimant', 'withdraw-shares', ...withReg('--vault', VAULT_C, '--to', OTHER, '--amount', '1', '--chain', '31337')],
+    ['claimant', 'withdraw-eth', ...withReg('--to', OTHER, '--amount', '1', '--chain', '31337')],
+    ['claimant', 'sweep', ...withReg('--vault', VAULT_C, '--chain', '31337')],
+  ]) {
+    const r = await run(argv);
+    assert.equal(r.code, 0, r.err);
+    assert.ok(all(r.out), `${argv.slice(0, 2).join(' ')}: ${r.out}`);
+  }
+  const rpc = await run(['claimant', 'unbond', ...withReg('--bond', '1', '--rpc', RPC1)], { nodes: one() });
+  assert.ok(all(rpc.out), 'chain id learned from the RPC');
+});
+
+test('the next step after commit is a checked reveal; reveal without --rpc needs an explicit --offline', async () => {
+  const { r } = await commitProof('s3cret');
+  assert.match(r.out, /# next: .*hunter reveal --backup \S+ --rpc <url>/);
+  assert.match(r.out, /# next: send the reveal it prints only when it reports the commit REVEALABLE/);
+  const { path } = await makeBackup();
+  const bare = await run(['hunter', 'reveal', '--backup', path]);
+  assert.equal(bare.code, 2);
+  assert.match(bare.err, /--offline/);
+  assert.ok(!bare.out.includes('cast send'));
+  assert.equal((await run(['hunter', 'reveal', '--backup', path, '--offline', '--rpc', RPC1], { nodes: one() })).code, 2);
+  assert.equal((await run(['hunter', 'resolve', '--backup', path, '--offline'])).code, 2, '--offline belongs to reveal only');
+});
+
+test('a claim the verifier rejects is refused on create and on commit; a revert or no answer only warns', async () => {
+  const create = (validate, extra = []) => run([...CREATE_ARGS, '--rpc', RPC1, ...extra], { nodes: one({ validate }) });
+  const no = await create('false');
+  assert.equal(no.code, 1);
+  assert.match(no.err, /validateClaim\(claimParams\) returned false/);
+  assert.ok(!no.out.includes('cast send'));
+  assert.equal((await create('false', ['--force'])).code, 0);
+  for (const v of ['revert', 'error']) {
+    const w = await create(v);
+    assert.equal(w.code, 0, w.err);
+    assert.match(w.out, /WARNING: the verifier's validateClaim\(claimParams\) could not be read/);
+  }
+  assert.match((await run(CREATE_ARGS)).out, /WARNING: offline: claimParams were not checked/);
+
+  const commit = await commitProof('s3cret', { nodeOpts: { validate: 'false' } });
+  assert.equal(commit.r.code, 1);
+  assert.match(commit.r.err, /can ever falsify|falsify this bond/);
+  assert.ok(!existsSync(commit.out));
+  const status = await run(['status', '1', ...withReg('--rpc', RPC1)], { nodes: one({ validate: 'false', bondOverrides: canaryBond }), files: canaryFiles });
+  assert.match(status.out, /hunter commit .*the verifier rejects these claimParams/);
+});
+
+test('holdback: commit and status warn exactly where src/PopperRegistry.sol stops extending holdUntil', async () => {
+  const at = (readyAt, holdUntil = 0) => ({ state: STATE.UNBONDING, unbondReadyAt: BigInt(readyAt), holdUntil: BigInt(holdUntil) });
+  const outputs = async (bondOverrides) => {
+    const { r } = await commitProof('s3cret', { nodeOpts: { bondOverrides: { ...canaryBond, ...bondOverrides } } });
+    assert.equal(r.code, 0, r.err);
+    const s = await run(['status', '1', ...withReg('--rpc', RPC1)], { nodes: one({ bondOverrides }) });
+    return [r.out, s.out.split('\n').find((l) => l.includes('hunter commit'))];
+  };
+  for (const [name, o, pattern] of [
+    ['now == unbondReadyAt: no extension (strict <)', at(NOW), /NO HOLDBACK/],
+    ['past, an old holdback ends before maturity', at(NOW - 10, NOW + 599), /NO HOLDBACK/],
+    ['past, holdUntil is exactly maturity: the commit is mined later, so no window is left', at(NOW - 10, NOW + 600), /NO HOLDBACK/],
+    ['past, an old holdback leaves less than the margin', at(NOW - 10, NOW + 899), /NO HOLDBACK/],
+    ['past, an old holdback reaches maturity plus the margin', at(NOW - 10, NOW + 900), /NO NEW HOLDBACK/],
+    ['1 s before', at(NOW + 1), /HOLDBACK AT RISK/],
+    ['600 s before', at(NOW + 600), /HOLDBACK AT RISK/],
+  ]) {
+    for (const out of await outputs(o)) assert.match(out, pattern, name);
+  }
+  for (const o of [at(NOW + 601), { state: STATE.ACTIVE }]) {
+    for (const out of await outputs(o)) assert.ok(!/HOLDBACK/.test(out));
+  }
+});
+
+test('status and the claimant gates use the keeper legality engine: drawdown, broken vault and changed verifier are not "ready"', async () => {
+  const row = (out, cli) => out.split('\n').find((l) => l.includes(` ${cli} `));
+  const status = async (opts) => (await run(['status', '1', ...withReg('--rpc', RPC1)], { nodes: one(opts) })).out;
+  const claimant = (action, opts, extra = []) => run(['claimant', action, ...withReg('--bond', '1', '--rpc', RPC1, ...extra)], { nodes: one(opts) });
+
+  const drawdown = { bondOverrides: { baselineAssets: 1_000_001n } }; // recognised yield on paper, live 900000 below it
+  assert.match(row(await status(drawdown), 'claimant harvest'), /depends|blocked/);
+  const lost = await claimant('harvest', {}); // baseline == principal, nothing recognised
+  assert.equal(lost.code, 1);
+  assert.match(lost.err, /NothingToHarvest/);
+
+  const broken = await status({ vaultBroken: true });
+  for (const cli of ['claimant topup', 'claimant skim']) assert.match(row(broken, cli), /blocked .*convertToAssets failed/);
+  for (const action of ['skim', 'topup', 'harvest']) {
+    const r = await claimant(action, { vaultBroken: true, bondOverrides: YIELD }, action === 'topup' ? ['--assets', '1'] : []);
+    assert.equal(r.code, 1, action);
+    assert.match(r.err, /convertToAssets failed/);
+  }
+
+  const changed = await status({ bondOverrides: { verifierCodehash: '0x' + '99'.repeat(32) } });
+  for (const cli of ['hunter commit', 'hunter reveal']) assert.match(row(changed, cli), /blocked .*VerifierCodeChanged/);
+});
+
+test('reveal and refunding resolve say how to collect the credited shares and ETH', async () => {
+  const { path, backup } = await makeBackup();
+  const commits = { [backup.commitHash]: { bondId: 1n, deposit: 1n, committedAt: BigInt(NOW - 700) } };
+  const reveal = await run(['hunter', 'reveal', '--backup', path, '--rpc', RPC1], { nodes: one({ commits }) });
+  assert.equal(reveal.code, 0, reveal.err);
+  const flags = `--registry ${REGISTRY} --chain 31337 --rpc <url>`;
+  assert.ok(reveal.out.includes(`status 1 --who ${HUNTER} ${flags}`));
+  assert.ok(reveal.out.includes(`claimant withdraw-shares --vault ${VAULT_C} --to ${HUNTER} --amount all --from ${HUNTER} ${flags}`));
+  assert.ok(reveal.out.includes(`claimant withdraw-eth --to ${HUNTER} --amount all --from ${HUNTER} ${flags}`));
+  const resolve = (opts) => run(['hunter', 'resolve', '--backup', path, '--rpc', RPC1], { nodes: one(opts) });
+  const refund = await resolve({ commits, bondOverrides: { state: STATE.FALSIFIED, closedAt: BigInt(NOW - 300) } });
+  assert.match(refund.out, /claimant withdraw-eth /);
+  assert.ok(!refund.out.includes('withdraw-shares'));
+  const forfeit = await resolve({ commits: { [backup.commitHash]: { bondId: 1n, deposit: 1n, committedAt: BigInt(NOW - 600 - 86400 - 1) } } });
+  assert.ok(!forfeit.out.includes('withdraw-eth'), 'a forfeited deposit goes to the burn address: nothing to collect');
 });
 
 /* ------------------------------------------------------------------ non-custodial guarantees */

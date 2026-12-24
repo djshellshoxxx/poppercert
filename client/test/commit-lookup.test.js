@@ -10,6 +10,9 @@ import {
 import { renderCommitLookup } from '../js/views-commit.js';
 import { renderHunt, REVEAL_GAS as VIEWS_REVEAL_GAS } from '../js/views.js';
 import { toChecksumAddress } from '../js/address.js';
+import { RegistryReader } from '../js/registry.js';
+import { Sources } from '../js/sources.js';
+import { liveClients, REG as NODE_REG } from './helpers/fake-node.js';
 import { withFakeDom, textOf, findAll, fire } from './helpers/fake-dom.js';
 
 const REG = '0x5fbdb2315678afecb367f032d93f642f64180aa3';
@@ -123,7 +126,7 @@ test('lookupRows: deposit, commit time, deadline and both actions are described'
 });
 
 test('buildLookupCommands: reveal only while revealable, resolve only while resolvable, never a key', () => {
-  const cmds = (o) => buildLookupCommands({ registry: REG, evaluation: ev(o), hunter: HUNTER.toLowerCase(), commitHash: HASH });
+  const cmds = (o, more = { claimParams: H1 }) => buildLookupCommands({ registry: REG, evaluation: ev(o), hunter: HUNTER.toLowerCase(), commitHash: HASH, ...more });
   const live = cmds({ nowSeconds: MATURES });
   assert.equal(live.resolve, null);
   assert.ok(live.reveal.startsWith('cast send ' + toChecksumAddress(REG) + ' "revealAndFalsify(uint256,bytes,bytes32)" 5 '));
@@ -131,6 +134,14 @@ test('buildLookupCommands: reveal only while revealable, resolve only while reso
   assert.equal(REVEAL_GAS, 500000);
   assert.match(live.reveal, /--account <keystore> --rpc-url https:\/\/rpc\.example\.org$/);
   assert.match(live.reveal, /"\$\(jq -r \.proofHex <path\/to\/your-commit-backup\.json>\)" "\$\(jq -r \.salt <path\/to\/your-commit-backup\.json>\)"/);
+
+  // the limit follows the claim and the proof; what is not known is taken at its worst (longest claim)
+  assert.match(cmds({ nowSeconds: MATURES }, {}).reveal, /--gas-limit 642000 /);
+  assert.match(cmds({ nowSeconds: MATURES }, { claimParams: '0x' + 'ab'.repeat(1024) }).reveal, /--gas-limit 570000 /);
+  assert.match(cmds({ nowSeconds: MATURES }, { claimParams: H1, proof: new Uint8Array(12_288).fill(1) }).reveal, /--gas-limit 709000 /);
+  // CLI-2: the connected chain id is pinned on every send
+  assert.ok(cmds({ nowSeconds: MATURES }, { claimParams: H1, chainId: 8453n }).reveal.endsWith(live.reveal.slice(-60) + ' --chain 8453'));
+  assert.ok(cmds({ nowSeconds: DEADLINE + 1n }, { chainId: 8453n }).resolve.endsWith(' --rpc-url https://rpc.example.org --chain 8453'));
 
   const maturing = cmds({ nowSeconds: MATURES - 1n });
   assert.deepEqual(maturing, { reveal: null, resolve: null });
@@ -167,9 +178,9 @@ function panel({ now, closedAt = 0n, verifierHash = H1, record = rec, preset = {
   const calls = [];
   const reader = {
     getCommit: getCommit || (async (hunter, commitHash) => { calls.push({ m: 'getCommit', hunter, commitHash }); return record; }),
-    loadBonds: loadBonds || (async ([id]) => { calls.push({ m: 'loadBonds', id }); return [{ id, bond: { state: closedAt ? 4n : 1n, closedAt, verifierCodehash: H1 }, verifierCode: { hash: verifierHash, size: 10 } }]; }),
+    loadBonds: loadBonds || (async ([id]) => { calls.push({ m: 'loadBonds', id }); return [{ id, bond: { state: closedAt ? 4n : 1n, closedAt, verifierCodehash: H1, claimParams: H1 }, verifierCode: { hash: verifierHash, size: 10 } }]; }),
   };
-  const ctx = { reader, settings: { chainId: 31337n, registry: REG }, info: { commitMaturity: MATURITY, revealWindow: WINDOW, block: { timestamp: now }, ...extraInfo } };
+  const ctx = { reader, settings: { chainId: 31337n, registry: REG }, info: { commitMaturity: MATURITY, revealWindow: WINDOW, block: { number: 42n, timestamp: now }, ...extraInfo } };
   const root = renderCommitLookup(ctx, preset);
   const byId = (id) => findAll(root, (n) => n.attrs.id === id)[0];
   const run = async (fields = {}) => {
@@ -252,6 +263,13 @@ test('panel: no record, wrong bond id, unreadable bond state, bad inputs and a s
     const blind = await panel({ now: DEADLINE + 1n, loadBonds: async () => [{ id: 5n, bond: null, verifierCode: null }] }).run();
     assert.match(blind, /Cannot verify commit status/);
     assert.ok(!/FORFEITABLE|REVEALABLE|cast send/.test(blind));
+    // ... but the block and its age are named, as in every other answer
+    for (const view of [{ bond: null, verifierCode: null }, { bond: { state: 1n, closedAt: 0n, verifierCodehash: H1 }, verifierCode: null }]) {
+      const t = await panel({ now: BigInt(NOW), loadBonds: async () => [{ id: 5n, ...view }], extraInfo: { sources: 1 } }).run();
+      assert.match(t, /Cannot verify commit status/);
+      assert.match(t, /As of block 42 \(2027-01-15 08:00:00 UTC, [^)]+\); one RPC endpoint, not cross-checked\./);
+    }
+    assert.match(blind, /As of block 42 .*behind your clock/);
 
     const badHunter = await panel({ now: MATURES }).run({ hunter: HUNTER.replace('C51812dc', 'c51812dc') });
     assert.match(badHunter, /bad EIP-55 checksum/);
@@ -300,4 +318,193 @@ test('source: views-commit.js and commit-lookup.js stay textContent-only and nev
     assert.ok(!/ethereum|window\.|eth_sendTransaction|eth_sendRawTransaction|eth_sign|personal_sign|--private-key/.test(src), f + ': no wallet, signing or send');
     assert.ok(!/fetch\(|XMLHttpRequest|WebSocket|sendBeacon/.test(src), f + ': makes no network call of its own');
   }
+});
+
+/* ------------------------------------------------------------------ CJ-1: the lookup reads the newest block, not the pinned one */
+
+const NOW = 1_800_000_000;
+
+/** The lookup on real readers and fake nodes: a test moves `chain` ({latest, timestamp, commits}) on after the page connected. */
+async function livePanel({ chain, nodes = [{}], preset = {} }) {
+  const sent = [];
+  const sources = new Sources(liveClients(chain, nodes, sent).map((client) => new RegistryReader(client, NODE_REG)));
+  const info = await sources.connect();
+  let disagreements = 0;
+  const ctx = { reader: sources, info, settings: { chainId: 31337n, registry: NODE_REG }, onDisagreement: () => { disagreements++; } };
+  const root = renderCommitLookup(ctx, preset);
+  const byId = (id) => findAll(root, (n) => n.attrs.id === id)[0];
+  const run = async (hash = HASH, hunter = HUNTER) => {
+    byId('hc-hunter').value = hunter;
+    byId('hc-hash').value = hash;
+    await fire(findAll(root, (n) => n.attrs.class === 'commit-check-form')[0], 'submit');
+    return textOf(byId('hc-out'));
+  };
+  return { root, byId, run, ctx, sent, disagreements: () => disagreements };
+}
+const chainAt = (over = {}) => ({ latest: 5n, timestamp: Math.floor(Date.now() / 1000), commits: {}, ...over });
+const commitAt = (t, bondId = 1n) => ({ [HASH]: { bondId, deposit: 10n ** 16n, committedAt: BigInt(t) } });
+
+test('CJ-1: a commit mined after the page connected is found, on one endpoint and on two, and the block and its age are named', async () => {
+  await withFakeDom(async () => {
+    for (const nodes of [[{}], [{}, {}]]) {
+      const chain = chainAt();
+      const p = await livePanel({ chain, nodes });
+      const before = await p.run();
+      assert.match(before, /NOT_FOUND/);
+      assert.match(before, /As of block 5 \(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC, \d+s old\)/, 'the block and its age, also when nothing was found');
+      assert.match(before, /A commit mined after that block is not visible yet/);
+      assert.match(before, /Do not commit again/);
+      // the hunter sends the commit; the page is still the one that connected at block 5
+      chain.latest = 9n;
+      chain.commits = commitAt(chain.timestamp - 60);
+      const after = await p.run();
+      assert.match(after, /MATURING/);
+      assert.match(after, /As of block 9 /);
+      assert.match(after, nodes.length === 2 ? /the same on both RPC endpoints/ : /one RPC endpoint, not cross-checked/);
+      assert.equal(p.ctx.reader.block.number, 5n, 'the rest of the page stays pinned');
+      // the phase follows the chain, not the connect time
+      chain.latest = 10n;
+      chain.commits = commitAt(chain.timestamp - 700);
+      assert.match(await p.run(), /REVEALABLE/);
+      assert.equal(p.disagreements(), 0);
+    }
+  });
+});
+
+test('CJ-1: two endpoints are read at one common block, and a different record turns the whole session red', async () => {
+  await withFakeDom(async () => {
+    const chain = chainAt();
+    chain.latest = 9n;
+    chain.commits = commitAt(chain.timestamp - 60);
+    // the second endpoint is two blocks behind: both are asked at ITS head
+    const lagging = await livePanel({ chain, nodes: [{}, { latest: 7n }] });
+    assert.match(await lagging.run(), /As of block 7 /);
+    const getCommit = lagging.sent.filter((b) => b.includes(HASH.slice(2)));
+    assert.equal(getCommit.length, 2);
+    for (const b of getCommit) assert.ok(b.includes('"0x7"'), 'asked at the common block');
+
+    const split = await livePanel({ chain, nodes: [{}, { commits: commitAt(1) }] });
+    assert.equal(split.ctx.reader.agreement.level, 'ok');
+    const t = await split.run();
+    assert.match(t, /RPC DISAGREE/);
+    assert.match(t, /different commit records/);
+    assert.equal(split.disagreements(), 1);
+    assert.equal(split.ctx.reader.agreement.level, 'red', 'the verdict of the page reads the agreement of its own sources');
+  });
+});
+
+test('CJ-1: a second endpoint that fails is named, another chain is refused, and no command is printed for it', async () => {
+  await withFakeDom(async () => {
+    const chain = chainAt({ commits: commitAt(Math.floor(Date.now() / 1000) - 700) });
+    const second = {};
+    const p = await livePanel({ chain, nodes: [{}, second] });
+    second.latestOnly = true; // it stops serving pinned reads after the page connected
+    const t = await p.run();
+    assert.match(t, /REVEALABLE/);
+    assert.match(t, /NOT FULLY CROSS-CHECKED/);
+    assert.doesNotMatch(t, /the same on both RPC endpoints/);
+
+    const q = await livePanel({ chain });
+    chain.chainIdHex = '0x1';
+    const other = await q.run();
+    assert.match(other, /now reports chain 1/);
+    assert.doesNotMatch(other, /REVEALABLE|cast send/);
+  });
+});
+
+test('CJ-1: the lookup sends the hunter and the commit hash only; a pasted salt, proof or proofDigest is refused before any request (D23)', async () => {
+  await withFakeDom(async () => {
+    const secrets = { ['0x' + '5a'.repeat(32)]: 'salt', ['0x' + '5b'.repeat(32)]: 'proofDigest' };
+    const p = await livePanel({ chain: chainAt(), preset: { local: { secretName: (v) => secrets[v] || null, commitment: () => null } } });
+    const connected = p.sent.length;
+    for (const [value, name] of Object.entries(secrets)) {
+      const t = await p.run('0x' + value.slice(2).toUpperCase());
+      assert.match(t, new RegExp('That is your ' + name + ', not the commit hash'));
+      assert.match(t, /Nothing was sent/);
+      assert.ok(!t.toLowerCase().includes(value.slice(2)), 'and it is not echoed');
+    }
+    assert.equal(p.sent.length, connected, 'no request was made');
+    await p.run();
+    assert.ok(p.sent.length > connected);
+    assert.ok(p.sent.join().includes(HASH.slice(2)) && !Object.keys(secrets).some((v) => p.sent.join().includes(v.slice(2))));
+  });
+});
+
+test('CJ-7: a slow answer never replaces the result of a later check, and editing the fields clears the shown result', async () => {
+  await withFakeDom(async () => {
+    const waiting = [];
+    const p = panel({ now: BigInt(NOW), getCommit: (hunter, commitHash) => new Promise((resolve) => waiting.push({ commitHash, resolve })) });
+    const form = findAll(p.root, (n) => n.attrs.class === 'commit-check-form')[0];
+    const submit = (hash) => {
+      p.byId('hc-hunter').value = HUNTER;
+      p.byId('hc-hash').value = hash;
+      return fire(form, 'submit');
+    };
+    const tick = () => new Promise((r) => setTimeout(r, 0));
+    const first = submit(HASH);
+    await tick();
+    const second = submit('0x' + '99'.repeat(32));
+    await tick();
+    assert.deepEqual(waiting.map((w) => w.commitHash), [HASH, '0x' + '99'.repeat(32)]);
+    waiting[1].resolve({ bondId: 0n, deposit: 0n, committedAt: 0n });
+    await second;
+    waiting[0].resolve({ bondId: 5n, deposit: 1n, committedAt: BigInt(NOW - 700) });
+    await first;
+    assert.match(textOf(p.byId('hc-out')), /NOT_FOUND/);
+    assert.doesNotMatch(textOf(p.byId('hc-out')), /REVEALABLE/);
+    fire(form, 'input');
+    assert.doesNotMatch(textOf(p.byId('hc-out')), /NOT_FOUND/);
+    assert.match(textOf(p.byId('hc-out')), /check again/);
+    // an answer that arrives after an edit is dropped too
+    const third = submit(HASH);
+    await tick();
+    fire(form, 'input');
+    waiting[2].resolve({ bondId: 5n, deposit: 1n, committedAt: BigInt(NOW - 700) });
+    await third;
+    assert.doesNotMatch(textOf(p.byId('hc-out')), /REVEALABLE/);
+  });
+});
+
+test('an export that cannot be built never hides the commit status and the command next to it', async () => {
+  await withFakeDom(async () => {
+    const own = { bondId: 1n, hunter: HUNTER.toLowerCase(), commitHash: HASH, proof: new Uint8Array(65_537).fill(0xa7), salt: '0x' + '5a'.repeat(32) };
+    const p = await livePanel({ chain: chainAt({ commits: commitAt(Math.floor(Date.now() / 1000) - 700) }), preset: { local: { secretName: () => null, commitment: () => own } } });
+    const t = await p.run();
+    assert.match(t, /Commit status: REVEALABLE/);
+    assert.match(t, /cast send .*revealAndFalsify/);
+    assert.match(t, /could not be built: Proof must be .* at most 65536 bytes/);
+    assert.doesNotMatch(t, /CHECK FAILED/);
+  });
+});
+
+test('the reveal is exported from the lookup only for a matured commit that this page computed itself, and shows nothing secret until asked', async () => {
+  await withFakeDom(async () => {
+    const proof = new Uint8Array(1500).fill(0xa7);
+    const salt = '0x' + '5a'.repeat(32);
+    const mine = { bondId: 1n, hunter: HUNTER.toLowerCase(), commitHash: HASH, proof, salt };
+    const now = Math.floor(Date.now() / 1000);
+    const show = async (commitment, age) => {
+      const p = await livePanel({ chain: chainAt({ commits: commitAt(now - age) }), preset: { local: { secretName: () => null, commitment: () => commitment } } });
+      return { t: await p.run(), out: p.byId('hc-out') };
+    };
+    const { t, out } = await show(mine, 700);
+    assert.match(t, /Unsigned transaction: revealAndFalsify/);
+    assert.ok(!t.includes('a7a7a7a7') && !t.includes('5a5a5a5a'), 'neither the proof nor the salt is in the page');
+    assert.match(t, /--gas-limit 5\d\d000 --account <keystore> --rpc-url https:\/\/rpc\.example\.org --chain 31337/);
+    assert.doesNotMatch(t, /--gas-limit 500000 /, 'the known proof length is part of the limit');
+    const reveal = findAll(out, (n) => n.tag === 'button' && n.text === 'Show secret reveal data')[0];
+    reveal.listeners.click[0]();
+    assert.ok(textOf(out).includes('a7a7a7a7'));
+
+    for (const [name, commitment, age] of [
+      ['not matured', mine, 60],
+      ['window over', mine, 600 + 86400 + 60],
+      ['no commitment on this page', null, 700],
+      ['another hash', { ...mine, commitHash: '0x' + '11'.repeat(32) }, 700],
+      ['another bond', { ...mine, bondId: 2n }, 700],
+      ['another hunter', { ...mine, hunter: '0x' + '01'.repeat(20) }, 700],
+    ]) {
+      assert.doesNotMatch((await show(commitment, age)).t, /Unsigned transaction: revealAndFalsify/, name);
+    }
+  });
 });

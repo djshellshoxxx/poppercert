@@ -9,6 +9,7 @@ out-fork/
 cache-fork/
 .worktrees/
 broadcast/
+solvency-proof-*.hex
 .env
 *.log
 coverage/

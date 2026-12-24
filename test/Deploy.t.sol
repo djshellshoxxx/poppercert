@@ -74,6 +74,11 @@ contract DeployTest is Test {
         _checkCreate2NonZeroSaltDeterminismAndArgSensitivity();
         _checkCreate2WithContractSink();
 
+        // Phase 5: CREATE2 reuse of existing verifiers, taken registry address, FEE_SINK checksum
+        _checkCreate2ReusesExistingVerifiers();
+        _checkCreate2Refusals();
+        _checkFeeSinkChecksum();
+
         // Leave the process environment in a safe default state (M-5).
         _env("ALLOW_CONTRACT_SINK", "0");
     }
@@ -411,6 +416,94 @@ contract DeployTest is Test {
 
         vm.revertToState(snap);
         _env("ALLOW_CONTRACT_SINK", "0");
+    }
+
+    // ------------------------------------------------------------------ Phase 5: reuse, refusals, checksum
+
+    /// @dev The verifier init code is public and the factory permissionless, so anyone may occupy a verifier address first.
+    function _checkCreate2ReusesExistingVerifiers() internal {
+        uint256 snap = vm.snapshotState();
+        _env("DEPLOY_SALT", vm.toString(NONZERO_SALT));
+        _setCoreEnv(eoaSink, MIN_DEP, MAX_DEP);
+        address[4] memory verifiers = _expectedVerifiersC2(NONZERO_SALT);
+
+        _factoryDeploy(NONZERO_SALT, type(CanaryPreimageFalsifier).creationCode);
+        assertGt(verifiers[0].code.length, 0, "precondition: canary pre-deployed by a stranger");
+        PopperRegistry reg = new Deploy().run();
+        assertEq(address(reg), _expectedRegistryC2(NONZERO_SALT, eoaSink, MIN_DEP, MAX_DEP));
+        _assertFullDeployment(reg, verifiers, eoaSink, MIN_DEP, MAX_DEP);
+
+        // Same salt, corrected FEE_SINK: all four verifiers are reused and only the registry is new.
+        _setCoreEnv(altSink, MIN_DEP, MAX_DEP);
+        uint64 n = vm.getNonce(DEFAULT_SENDER);
+        PopperRegistry reg2 = new Deploy().run();
+        assertEq(address(reg2), _expectedRegistryC2(NONZERO_SALT, altSink, MIN_DEP, MAX_DEP));
+        assertEq(vm.getNonce(DEFAULT_SENDER), n + 1, "only the registry may be broadcast");
+        _assertFullDeployment(reg2, verifiers, altSink, MIN_DEP, MAX_DEP);
+        vm.revertToState(snap);
+    }
+
+    function _checkCreate2Refusals() internal {
+        _env("DEPLOY_SALT", vm.toString(NONZERO_SALT));
+        _setCoreEnv(eoaSink, MIN_DEP, MAX_DEP);
+
+        // A taken registry address is never reused, and nothing else is deployed on the way.
+        uint256 snap = vm.snapshotState();
+        _factoryDeploy(
+            NONZERO_SALT,
+            abi.encodePacked(type(PopperRegistry).creationCode, abi.encode(eoaSink, MIN_DEP, MAX_DEP))
+        );
+        Deploy script = new Deploy();
+        vm.expectRevert(bytes("PopperRegistry already exists at its CREATE2 address: use a new DEPLOY_SALT"));
+        script.run();
+        vm.stopBroadcast(); // the reverted script never reached its own stopBroadcast
+        assertEq(_expectedVerifiersC2(NONZERO_SALT)[0].code.length, 0, "no verifier deployed");
+        vm.revertToState(snap);
+
+        // Wrong code at a verifier address is refused before the registry is deployed.
+        snap = vm.snapshotState();
+        vm.etch(_expectedVerifiersC2(NONZERO_SALT)[3], hex"00");
+        script = new Deploy();
+        vm.expectRevert(bytes("OnChainInvariantFalsifier: unexpected code at its CREATE2 address"));
+        script.run();
+        vm.stopBroadcast();
+        assertEq(
+            _expectedRegistryC2(NONZERO_SALT, eoaSink, MIN_DEP, MAX_DEP).code.length,
+            0,
+            "no registry deployed"
+        );
+        vm.revertToState(snap);
+    }
+
+    /// @dev EIP-55: a wrong mixed-case checksum is refused; a single-case address is accepted (the printed warning is not observable here).
+    function _checkFeeSinkChecksum() internal {
+        uint256 snap = vm.snapshotState();
+        _setCoreEnv(eoaSink, MIN_DEP, MAX_DEP);
+        Deploy script = new Deploy();
+
+        // Valid address is 0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed; the last digit is changed.
+        _env("FEE_SINK", "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAeE");
+        uint64 n = vm.getNonce(DEFAULT_SENDER);
+        vm.expectRevert(bytes("FEE_SINK has a wrong EIP-55 checksum: check the address against its source"));
+        script.run();
+        assertEq(vm.getNonce(DEFAULT_SENDER), n, "nothing broadcast");
+
+        string[2] memory singleCase =
+            ["0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed", "0x5AAEB6053F3E94C9B9A09F33669435E7EF1BEAED"];
+        for (uint256 i; i < 2; ++i) {
+            _env("FEE_SINK", singleCase[i]);
+            uint256 s = vm.snapshotState(); // DEPLOY_SALT stays set: one registry per address
+            assertEq(script.run().FEE_SINK(), 0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed);
+            vm.revertToState(s);
+        }
+        _env("FEE_SINK", vm.toString(eoaSink));
+        script.run();
+        vm.revertToState(snap);
+    }
+
+    function _factoryDeploy(bytes32 salt, bytes memory initCode) internal {
+        (bool ok,) = CREATE2_FACTORY.call(abi.encodePacked(salt, initCode));
+        assertTrue(ok, "factory deploy");
     }
 
     // ------------------------------------------------------------------ Helpers

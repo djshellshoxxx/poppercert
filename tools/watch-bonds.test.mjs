@@ -401,6 +401,8 @@ test('parseArgs & validateConfig: rejects invalid flags/addresses/schemes, harde
   const errLines = [];
   assert.equal(await main(['--help'], { writeOut: (l) => helpLines.push(l), writeErr: (l) => errLines.push(l) }), 0);
   assert.match(helpLines.join('\n'), /PopperRegistry Hunter Watcher CLI/);
+  // bonds already unbonding are watched, not listed: the seed record carries only their number
+  assert.match(helpLines.join('\n'), /Follow mode also watches bonds already UNBONDING at startup[^]*only their number/);
   assert.equal(await main(['--unknown-flag'], { writeOut: () => {}, writeErr: (l) => errLines.push(l) }), 2);
   assert.match(errLines.join('\n'), /unknown argument/);
 });
@@ -2138,3 +2140,386 @@ test('stress: 150-bond event burst through watchBonds keeps trackedUnbonding bou
   assert.ok(res.trackedUnbondingCount <= cap);
 });
 
+
+/* ------------------------------------------------------------------ 7. Regressions: oversized data, reorgs, seeding, retry, signals */
+
+const fnAbi = (name) => REGISTRY_ABI.find((f) => f.type === 'function' && f.name === name);
+
+/**
+ * A small mutable chain: `head`, a fork point (`forkFrom`: blocks at or above it carry a different hash), logs by block
+ * and live bonds. `at(n)` / `hashOf(n)` follow the current fork, so tests only move the head and re-fork.
+ */
+function mkChain({ head, time = 1_000_000n, bonds = new Map() }) {
+  const chain = { head, time, forkFrom: null, logs: [], bonds, requests: [], failLogs: null };
+  chain.hashOf = (n) => bytesToHex(keccak256(utf8ToBytes(`${chain.forkFrom !== null && n >= chain.forkFrom ? 'fork' : 'main'}:${n}`)));
+  chain.log = (name, args, block, logIndex = 0) => ({ block, make: () => makeRawLog(name, args, { blockNumber: '0x' + block.toString(16), blockHash: chain.hashOf(block), logIndex: '0x' + logIndex.toString(16) }) });
+  const tuple = (b) => ({
+    claimant: ADDR_A, state: b.state, createdAt: 1_000n, unbondReadyAt: b.readyAt, unbondingPeriod: 1_209_600n, holdUntil: 0n,
+    challengeDeadline: 0n, scdCheckpoint: 1_000n, closedAt: 0n, lastSkimAt: 1_000n, trancheBps: 500n, vault: ADDR_B, verifier: ADDR_C,
+    asset: ADDR_D, commitDepositWei: 1n, verifierCodehash: HASH_1, specHash: HASH_1, shares: 10_000n, principalAssets: 10_000n,
+    baselineAssets: 10_000n, scdAccum: 0n, claimParams: '0x',
+  });
+  chain.state = {
+    getBlock: (tag) => {
+      const n = tag === 'latest' ? chain.head : BigInt(tag);
+      return { number: n, timestamp: chain.time, hash: chain.hashOf(n) };
+    },
+    getLogs: (filter) => {
+      const from = BigInt(filter.fromBlock);
+      const to = BigInt(filter.toBlock);
+      chain.requests.push([from, to]);
+      const failure = chain.failLogs && chain.failLogs(from, to);
+      if (failure) return { error: failure };
+      return chain.logs.filter((l) => l.block >= from && l.block <= to).map((l) => l.make()).filter((l) => filter.topics[0].includes(l.topics[0]));
+    },
+    ethCall: (tx) => {
+      const sel = tx.data.slice(0, 10);
+      if (sel === selector(fnAbi('bondCount'))) return bytesToHex(bigintToBytes(BigInt(chain.bonds.size), 32));
+      if (sel === selector(fnAbi('getBond'))) return bytesToHex(encode(fnAbi('getBond').outputs, [tuple(chain.bonds.get(BigInt('0x' + tx.data.slice(10))))]));
+      if (sel === selector(fnAbi('slashableAssets'))) return bytesToHex(encode(fnAbi('slashableAssets').outputs, [true, 10_000n]));
+      return undefined;
+    },
+  };
+  chain.mkClient = (u) => makeMockClient(u, chain.state);
+  return chain;
+}
+
+/** Run a follow-mode watcher, calling `steps[i](records)` just before poll i+2 observes the head. */
+async function follow(chain, steps, { rawConfig = {}, hooks = {} } = {}) {
+  const records = [];
+  let polls = 0;
+  let started = false;
+  const mkClient = (u) => {
+    const c = chain.mkClient(u);
+    const chainId = c.chainId.bind(c);
+    c.chainId = async () => {
+      if (started) steps[polls++]?.(records);
+      started = true;
+      return chainId();
+    };
+    return c;
+  };
+  const result = await watchBonds(
+    { rpc: 'https://rpc-chain.example', registry: REG_ADDR, pollMs: 250, ...rawConfig },
+    { mkClient, onRecord: (r) => records.push(r), maxPolls: steps.length + 1, retryBaseMs: 1, ...hooks },
+  );
+  return { records, result };
+}
+
+const alertsNamed = (records, name) => records.filter((r) => r.type === 'alert' && r.alert === name);
+const eventsNamed = (records, name) => records.filter((r) => r.type === 'event' && r.event === name);
+
+test('W1: logs above 2 MiB are read; a block too large even then drops only BondMetadata, loudly, and the cursor advances', async () => {
+  const chain = mkChain({ head: 12n });
+  const meta = (bondId, bytes, block, logIndex) =>
+    chain.log('BondMetadata', { bondId, claimParams: '0x', uri: 'u'.repeat(bytes) }, block, logIndex);
+  chain.logs = [
+    chain.log('BondWithdrawn', { bondId: 1n, claimantShares: 1n }, 3n),
+    meta(2n, 600_000, 5n, 0),
+    meta(3n, 600_000, 5n, 1),
+    meta(4n, 4_500_000, 8n, 0),
+    meta(5n, 4_500_000, 8n, 1),
+    chain.log('BondFalsified', { bondId: 6n, hunter: ADDR_A, hunterShares: 1n, feeShares: 1n, trancheShares: 1n }, 8n, 2),
+  ];
+  chain.state.ethCall = () => undefined; // only constants: no seeding, no enrichment needed for these events
+
+  const { records } = await follow(
+    chain,
+    [
+      () => {
+        chain.head = 13n;
+        chain.logs.push(chain.log('BondWithdrawn', { bondId: 9n, claimantShares: 9n }, 13n));
+      },
+    ],
+    { rawConfig: { fromBlock: 0n } },
+  );
+  assert.deepEqual(eventsNamed(records, 'BondMetadata').map((e) => e.bondId), [2n, 3n], '1.2 MB of uri in one block is read in full');
+  const omitted = alertsNamed(records, 'BLOCK_DATA_OMITTED');
+  assert.equal(omitted.length, 1);
+  assert.equal(omitted[0].blockNumber, 8n);
+  assert.equal(omitted[0].transient, false);
+  assert.match(formatHumanRecord(omitted[0]), /BLOCK_DATA_OMITTED: Logs of block 8 /);
+  assert.equal(eventsNamed(records, 'BondFalsified').length, 1);
+  assert.deepEqual(eventsNamed(records, 'BondWithdrawn').map((e) => e.bondId), [1n, 9n], 'the next block is reached');
+});
+
+test('W1: a single block is never skipped when a non-metadata query still fails', async () => {
+  const chain = mkChain({ head: 2n });
+  chain.failLogs = () => ({ code: -32005, message: 'response size exceeded' });
+  await assert.rejects(
+    watchBonds({ rpc: 'https://a.example', registry: REG_ADDR, fromBlock: 2n, once: true }, { mkClient: chain.mkClient }),
+    (e) => e instanceof RpcError && e.resumeFromBlock === 2n,
+  );
+});
+
+test('W2: a reorged-out BondFalsified / BondWithdrawn puts the bond back under the unbonding watch', async () => {
+  for (const closing of ['BondFalsified', 'BondWithdrawn']) {
+    const readyAt = 3_000_000n;
+    const chain = mkChain({ head: 101n, bonds: new Map([[1n, { state: STATE.UNBONDING, readyAt }]]) });
+    const args = { bondId: 1n, hunter: ADDR_A, hunterShares: 1n, feeShares: 1n, trancheShares: 1n, claimantShares: 1n };
+    const { records, result } = await follow(chain, [
+      () => {
+        chain.head = 102n;
+        chain.logs = [chain.log(closing, args, 102n)];
+        chain.bonds.get(1n).state = STATE.FALSIFIED;
+      },
+      () => {
+        chain.head = 103n;
+        chain.forkFrom = 102n; // the closing block is orphaned and never lands again
+        chain.logs = [];
+        chain.bonds.get(1n).state = STATE.UNBONDING;
+      },
+      () => {
+        chain.head = 104n;
+        chain.time = readyAt - 100n;
+      },
+    ]);
+    assert.equal(alertsNamed(records, 'REORG_DETECTED').length, 1, closing);
+    assert.equal(alertsNamed(records, 'UNBONDING_SOON').length, 1, closing);
+    assert.equal(result.trackedUnbondingCount, 1, closing);
+  }
+});
+
+test('W5: a reorg deeper than maxReorgDepth rewinds to the real fork point found in the hash history', async () => {
+  const chain = mkChain({ head: 101n });
+  const { records } = await follow(chain, [
+    () => void (chain.head = 110n),
+    () => void (chain.head = 120n),
+    () => void (chain.head = 130n),
+    () => {
+      chain.head = 131n;
+      chain.forkFrom = 95n;
+      chain.logs = [chain.log('BondWithdrawn', { bondId: 7n, claimantShares: 7n }, 96n)];
+    },
+  ], { rawConfig: { fromBlock: 'latest' }, hooks: { maxReorgDepth: 8n, enrich: false } });
+  const reorg = alertsNamed(records, 'REORG_DETECTED')[0];
+  assert.equal(reorg.rewindToBlock, 95n);
+  assert.equal(eventsNamed(records, 'BondWithdrawn').length, 1);
+  assert.equal(alertsNamed(records, 'REORG_DEEPER_THAN_HISTORY').length, 0);
+});
+
+test('W5: a reorg older than all remembered hashes says that events may be missing', async () => {
+  const chain = mkChain({ head: 101n });
+  const { records } = await follow(chain, [
+    () => {
+      chain.head = 102n;
+      chain.forkFrom = 10n;
+    },
+  ], { hooks: { maxReorgDepth: 8n, enrich: false } });
+  const deep = alertsNamed(records, 'REORG_DEEPER_THAN_HISTORY');
+  assert.equal(deep.length, 1);
+  assert.equal(deep[0].rewindToBlock, 85n); // oldest remembered (93) minus the depth
+  assert.match(formatHumanRecord(deep[0]), /may be missing/);
+});
+
+test('W6: a lagging node on the same chain reports HEAD_BEHIND, not a reorg, and does not rewind', async () => {
+  const chain = mkChain({ head: 102n });
+  const { records } = await follow(chain, [101n, 103n, 101n, 104n].map((n) => () => void (chain.head = n)), { hooks: { enrich: false } });
+  assert.equal(alertsNamed(records, 'REORG_DETECTED').length, 0);
+  assert.equal(alertsNamed(records, 'HEAD_BEHIND').length, 2);
+  assert.deepEqual(chain.requests, [[102n, 102n], [103n, 103n], [104n, 104n]]);
+});
+
+test('W3: follow mode seeds bonds that were already UNBONDING before the start block', async () => {
+  const chain = mkChain({
+    head: 101n,
+    time: 1_000_000n,
+    bonds: new Map([
+      [1n, { state: STATE.ACTIVE, readyAt: 0n }],
+      [2n, { state: STATE.UNBONDING, readyAt: 1_000_100n }],
+      [3n, { state: STATE.UNBONDING, readyAt: 9_000_000n }],
+      [4n, { state: STATE.UNBONDING, readyAt: 500n }], // settle-ready: nothing left to warn about
+    ]),
+  });
+  const { records, result } = await follow(chain, [() => void (chain.head = 102n)]);
+  assert.deepEqual(alertsNamed(records, 'UNBONDING_SOON').map((a) => a.bondId), [2n]);
+  assert.equal(result.trackedUnbondingCount, 2);
+  const seed = records.find((r) => r.type === 'seed');
+  assert.equal(seed.bondCount, 4n);
+  assert.equal(seed.unbonding, 2);
+  assert.match(formatHumanRecord(seed), /\[SEED\] .*bonds=4 .*unbonding=2/);
+
+  const capped = await follow(chain, [], { hooks: { maxSeedBonds: 2 } });
+  assert.equal(capped.records.find((r) => r.type === 'seed').checked, 2n);
+  assert.match(alertsNamed(capped.records, 'UNBONDING_SEED_CAPPED')[0].message, /newest 2 of 4 bonds/);
+});
+
+test('W4: a transient error during the backfill is retried; when retries run out --once exits 1 with a resume block', async () => {
+  const chain = mkChain({ head: 9n });
+  chain.logs = [chain.log('BondWithdrawn', { bondId: 1n, claimantShares: 1n }, 1n), chain.log('BondWithdrawn', { bondId: 2n, claimantShares: 2n }, 9n)];
+  const limited = { code: -32005, message: 'rate limit exceeded' };
+  let failures = 1;
+  chain.failLogs = (from) => (from === 4n && failures-- > 0 ? limited : null);
+  const rawConfig = { rpc: 'https://a.example', registry: REG_ADDR, fromBlock: 0n, maxRange: 4, once: true };
+  const records = [];
+  const hooks = { mkClient: chain.mkClient, onRecord: (r) => records.push(r), enrich: false, retryBaseMs: 1 };
+  await watchBonds(rawConfig, hooks);
+  assert.equal(eventsNamed(records, 'BondWithdrawn').length, 2);
+  assert.equal(records.filter((r) => r.type === 'error' && r.transient).length, 1);
+
+  records.length = 0;
+  chain.failLogs = (from) => (from === 4n ? limited : null);
+  await assert.rejects(watchBonds(rawConfig, hooks), (e) => e.resumeFromBlock === 4n);
+  assert.equal(eventsNamed(records, 'BondWithdrawn').length, 1, 'events before the failing chunk were already emitted');
+
+  // Follow mode keeps what it has and resumes from the same block on the next poll.
+  let down = true;
+  chain.failLogs = (from) => (down && from === 4n ? limited : null);
+  const run = await follow(chain, [() => void (down = false)], { rawConfig: { fromBlock: 0n, maxRange: 4 }, hooks: { enrich: false } });
+  assert.ok(run.records.some((r) => r.type === 'error' && r.resumeFromBlock === 4n));
+  assert.deepEqual(eventsNamed(run.records, 'BondWithdrawn').map((e) => e.bondId), [1n, 2n]);
+});
+
+test('W7: an abort during the backfill stops after the current chunk and reports where to resume', async () => {
+  const chain = mkChain({ head: 1_000_000n });
+  const ctl = new AbortController();
+  chain.failLogs = () => {
+    if (chain.requests.length === 3) ctl.abort();
+    return chain.requests.length > 50 ? { code: 3, message: 'the abort was ignored' } : null;
+  };
+  const result = await watchBonds(
+    { rpc: 'https://a.example', registry: REG_ADDR, fromBlock: 0n, maxRange: 10, pollMs: 250 },
+    { mkClient: chain.mkClient, signal: ctl.signal, enrich: false },
+  );
+  assert.equal(chain.requests.length, 3);
+  assert.equal(result.resumeFromBlock, 30n);
+});
+
+/* ------------------------------------------------------------------ 8. Regressions: unreadable blocks, quotas, caps, half-failed polls */
+
+const ALICE_FALSIFIED = { hunter: ADDR_A, hunterShares: 1n, feeShares: 1n, trancheShares: 1n };
+
+/** Make every getLogs query that covers `block` and asks for BondMetadata fail with `failure` ({status} or a JSON-RPC error). */
+function poisonBlock(chain, block, failure) {
+  const inner = chain.mkClient;
+  chain.mkClient = (u) => {
+    const c = inner(u);
+    const send = c.fetch;
+    c.fetch = async (url, init) => {
+      const req = JSON.parse(init.body);
+      const f = req.method === 'eth_getLogs' ? req.params[0] : null;
+      const hit = f && BigInt(f.fromBlock) <= block && BigInt(f.toBlock) >= block && f.topics[0].includes(EVENT_TOPICS.BondMetadata);
+      if (!hit) return send(url, init);
+      if (failure.status) return new Response('x', { status: failure.status });
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: req.id, error: failure }));
+    };
+    return c;
+  };
+}
+
+const UNREADABLE = [{ status: 504 }, { status: 502 }, { code: -32008, message: 'Response is too big' }, { code: -32003, message: 'response too large' }];
+
+test('W1: one block that always fails (5xx or any "too large" wording) is read without BondMetadata, in --once and follow mode', async () => {
+  for (const failure of UNREADABLE) {
+    const label = JSON.stringify(failure);
+    const chain = mkChain({ head: 40n });
+    chain.logs = [chain.log('BondFalsified', { bondId: 50n, ...ALICE_FALSIFIED }, 30n), chain.log('BondFalsified', { bondId: 51n, ...ALICE_FALSIFIED }, 32n)];
+    poisonBlock(chain, 30n, failure);
+    const records = [];
+    await watchBonds(
+      { rpc: 'https://a.example', registry: REG_ADDR, fromBlock: 0n, once: true },
+      { mkClient: chain.mkClient, onRecord: (r) => records.push(r), enrich: false, retryBaseMs: 1 },
+    );
+    assert.deepEqual(eventsNamed(records, 'BondFalsified').map((e) => e.bondId), [50n, 51n], label);
+    assert.deepEqual(alertsNamed(records, 'BLOCK_DATA_OMITTED').map((a) => a.blockNumber), [30n], label);
+
+    chain.head = 29n;
+    const run = await follow(chain, Array.from({ length: 6 }, (_, i) => () => void (chain.head = 32n + BigInt(i))), { hooks: { enrich: false } });
+    assert.deepEqual(eventsNamed(run.records, 'BondFalsified').map((e) => e.bondId), [50n, 51n], label);
+    assert.deepEqual(alertsNamed(run.records, 'BLOCK_DATA_OMITTED').map((a) => a.blockNumber), [30n], label);
+    // Size wordings are handled within one poll; other failures first show as poll errors that name the blocks.
+    if (failure.status) assert.match(run.records.find((r) => r.type === 'error').message, /^blocks \d+\.\.\d+: |^block 30: /, label);
+  }
+});
+
+test('W1: an endpoint that is simply down never drops data; the poll error names the range', async () => {
+  const chain = mkChain({ head: 29n });
+  chain.failLogs = () => ({ code: -32603, message: 'internal error' });
+  const run = await follow(chain, Array.from({ length: 5 }, () => () => void (chain.head = 32n)), { rawConfig: { fromBlock: 'latest' }, hooks: { enrich: false } });
+  assert.equal(alertsNamed(run.records, 'BLOCK_DATA_OMITTED').length, 0);
+  assert.ok(run.records.filter((r) => r.type === 'error').every((r) => /^blocks? (29|30)\b/.test(r.message)));
+});
+
+test('W1: a one-off quota or size error on a one-block poll does not drop that block\'s BondMetadata', async () => {
+  for (const message of ['project ID request rate exceeded', 'daily request limit exceeded', 'daily request count exceeded', 'response size exceeded']) {
+    const chain = mkChain({ head: 100n });
+    let once = true;
+    chain.failLogs = (from) => (from === 101n && once ? ((once = false), { code: -32005, message }) : null);
+    const run = await follow(chain, [
+      () => {
+        chain.head = 101n;
+        chain.logs = [chain.log('BondMetadata', { bondId: 7n, claimParams: '0x', uri: 'u' }, 101n)];
+      },
+      () => void (chain.head = 102n),
+    ], { hooks: { enrich: false } });
+    assert.equal(alertsNamed(run.records, 'BLOCK_DATA_OMITTED').length, 0, message);
+    assert.deepEqual(eventsNamed(run.records, 'BondMetadata').map((e) => e.bondId), [7n], message);
+  }
+});
+
+test('W3: the default seed fits in the tracking table, and dropping a tracked bond is reported as a record', async () => {
+  assert.ok(DEFAULTS.maxTrackedUnbonding >= DEFAULTS.maxSeedBonds);
+  const bonds = new Map([1n, 2n, 3n].map((id) => [id, { state: STATE.UNBONDING, readyAt: 9_000_000n + id }]));
+  const run = await follow(mkChain({ head: 101n, bonds }), [], { hooks: { maxTrackedUnbonding: 2, warn: () => {} } });
+  const capped = alertsNamed(run.records, 'UNBONDING_TRACKING_CAPPED');
+  assert.equal(capped.length, 1);
+  assert.equal(capped[0].dropped, 1);
+});
+
+test('W2: a closing event shown by a half-failed poll and then orphaned is detected and the bond is watched again', async () => {
+  const readyAt = 3_000_000n;
+  const chain = mkChain({ head: 100n, bonds: new Map([[1n, { state: STATE.UNBONDING, readyAt }]]) });
+  const { records, result } = await follow(chain, [
+    () => {
+      chain.head = 103n;
+      chain.logs = [chain.log('BondFalsified', { bondId: 1n, ...ALICE_FALSIFIED }, 101n)];
+      chain.bonds.get(1n).state = STATE.FALSIFIED;
+      let once = true;
+      chain.failLogs = (from) => (from === 102n && once ? ((once = false), { code: -32005, message: 'rate limit exceeded' }) : null);
+    },
+    () => {
+      chain.head = 104n;
+      chain.forkFrom = 101n;
+      chain.logs = [];
+      chain.bonds.get(1n).state = STATE.UNBONDING;
+    },
+    () => {
+      chain.head = 105n;
+      chain.time = readyAt - 100n;
+    },
+  ], { rawConfig: { fromBlock: 50n, maxRange: 1 } });
+  assert.equal(alertsNamed(records, 'REORG_DETECTED').length, 1);
+  assert.equal(alertsNamed(records, 'UNBONDING_SOON').length, 1);
+  assert.equal(result.trackedUnbondingCount, 1);
+});
+
+test('W2: a bond closed just before startup is seeded again when a reorg reopens it', async () => {
+  const chain = mkChain({ head: 101n, bonds: new Map([[1n, { state: STATE.FALSIFIED, readyAt: 3_000_000n }]]) });
+  const { result } = await follow(chain, [
+    () => {
+      chain.head = 102n;
+      chain.forkFrom = 101n;
+      chain.bonds.get(1n).state = STATE.UNBONDING;
+    },
+  ]);
+  assert.equal(result.trackedUnbondingCount, 1);
+});
+
+test('W7: an abort cancels a log response that never finishes', async () => {
+  const chain = mkChain({ head: 9n });
+  const ctl = new AbortController();
+  const mkClient = (u) => {
+    const c = chain.mkClient(u);
+    const send = c.fetch;
+    c.fetch = async (url, init) => {
+      if (JSON.parse(init.body).method !== 'eth_getLogs') return send(url, init);
+      setTimeout(() => ctl.abort(), 10);
+      return { ok: true, status: 200, headers: { get: () => null }, body: { getReader: () => ({ read: () => new Promise(() => {}), cancel: async () => {} }) } };
+    };
+    return c;
+  };
+  const t0 = Date.now();
+  const result = await watchBonds({ rpc: 'https://a.example', registry: REG_ADDR, fromBlock: 0n, pollMs: 250 }, { mkClient, signal: ctl.signal, enrich: false });
+  assert.ok(Date.now() - t0 < 5_000);
+  assert.equal(result.resumeFromBlock, 0n);
+});

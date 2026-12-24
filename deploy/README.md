@@ -7,6 +7,14 @@ node tools/deploy-plan.mjs --config deploy/base-sepolia.example.json   # fails u
 node tools/deploy-plan.mjs --config <your-config.json> [--json]
 ```
 
+The plan also prints what must **not** be set: `unset DEPLOY_SALT` when the config has no `deploySalt`, and
+`export ALLOW_CONTRACT_SINK=0` when `allowContractSink` is false (JSON output: `unsetEnv` and `neutralEnv`). Foundry
+also loads a project `.env` file, and a `DEPLOY_SALT` there survives the `unset`, so check the "deploy mode" line of the
+dry run.
+
+In CREATE2 mode a verifier already at its address is reused: the log says `reusing existing <Name> <address>` and the
+contract is not in `run-latest.json`. A registry already at its address stops the run.
+
 Config keys: `name`, `chainId`, `feeSink` (EIP-55 address, nonzero), `minCommitDeposit` and `maxCommitDeposit` (decimal wei strings, `0 < min <= max <= 2^96-1`), `allowContractSink` (boolean), `rpcEnvVar` (name of the env var holding the RPC URL, never the URL itself), optional `deploySalt` (bytes32; presence selects CREATE2). Unknown keys are rejected.
 
 - Base chains (8453, 84532) must use the Q1 bounds: `5000000000000000` and `1000000000000000000`.

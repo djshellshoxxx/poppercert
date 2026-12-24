@@ -34,7 +34,7 @@ Status key: **verified fixed** = landed and verified on this branch; **fixed in 
 
 | ID | Finding | Found | Verdict | Status |
 |---|---|---|---|---|
-| ACC-1 | The documented "about 2.5% of the mark per call" is only the fee leg; the harvest leg is up to about 22.2% of the mark (about 17.8% of shares) per call after >= 90 days idle on a flash-manipulable vault | medium | downgraded (low): precondition is the already-accepted T8 residual, claimant-only, bound understated | **verified fixed** in docs (design D21, T8), `src/PopperRegistry.sol` NatSpec, and `test/Registry.AccountingPins.t.sol`. Exposure is a **pinned residual** (T8, Medium); constant tuning is **open owner decision (Q12)** |
+| ACC-1 | The documented "about 2.5% of the mark per call" is only the fee leg; the harvest leg is up to about 22.2% of the mark (about 17.8% of shares) per call after >= 90 days idle on a flash-manipulable vault | medium | downgraded (low): precondition is the already-accepted T8 residual, claimant-only, bound understated | **verified fixed** in docs (design D21, T8), `src/PopperRegistry.sol` NatSpec, and `test/Registry.AccountingPins.t.sol`. Exposure is a **pinned residual** (T8, Medium); constant tuning is **open owner decision (Q12)** (since decided 2026-12-17: keep, design section 12 item 13) |
 | ACC-2 | "Yield faster than 100%/yr is charged over later calls" is wrong: the 90-day clamp forgoes fee on ordinary yield when nobody skims for a long time | low | confirmed | **fixed in docs** (D21, design section 7, T7). Keeper duty (skim at least every ~90 days, nothing pays the caller) is a **pinned residual** |
 | ACC-3 | D22 "+1 wei" rounding and "approve exactly assets" not pinned by any test | low | confirmed (test gap) | **verified fixed** (`test/Registry.AccountingPins.t.sol`) |
 | ACC-4 | `IPopperRegistry.Bond.principalAssets` NatSpec says "sum of deposited assets" but the code books realised value (D22) | low | confirmed | **verified fixed** (`src/interfaces/IPopperRegistry.sol` NatSpec matches D22 realised value) |
@@ -111,5 +111,5 @@ Status key: **verified fixed** = landed and verified on this branch; **fixed in 
 ## What changed in the docs because of it
 
 New decision **D23** (the proof is blinded inside the commitment) and deviation **V15** in the design; threat-model rows
-T1, T2, T3, T5, T7, T8, T9, T10, T12, T13 rewritten; open owner decision **Q12** (skim constants); this table; a new
+T1, T2, T3, T5, T7, T8, T9, T10, T12, T13 rewritten; open owner decision **Q12** (skim constants; since decided 2026-12-17: keep, design section 12 item 13); this table; a new
 [deployment checklist](deployment-checklist.md). Open owner decisions are listed in design section 12.

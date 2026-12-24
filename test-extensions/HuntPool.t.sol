@@ -17,6 +17,7 @@ import {MockVault} from "../test/mocks/MockVault.sol";
 import {HashPreimageFalsifier} from "../test/mocks/MockFalsifiers.sol";
 import {AdvAsset} from "../test/mocks/adv/AdvAsset.sol";
 import {AdvVault} from "../test/mocks/adv/AdvVault.sol";
+import {CapBurnVerifier} from "../test/mocks/adv/CapBurnVerifier.sol";
 import {UsdtLike, FalseReturnToken} from "../test/mocks/adv/TokenQuirks.sol";
 
 /// @dev TEST ONLY. Bounty token that attempts to reenter `HuntPool` during `transferFrom` and `transfer`.
@@ -321,6 +322,86 @@ contract HuntPoolTest is Test {
         _externalFalsify(id2, hunter1, bytes32(uint256(1)));
         vm.expectRevert(HuntPool.BondNotOpen.selector);
         new HuntPool(reg, id2, IERC20(address(bounty)), uint40(block.timestamp) + DURATION);
+    }
+
+    /*//////////////////////////////////////////////////////////////
+                    DOCUMENTED LIMITS (README, NATSPEC)
+    //////////////////////////////////////////////////////////////*/
+
+    /// @dev POOL-5: on an insider-provable claim the claimant can falsify its own bond through a burner and collect the
+    ///      pledges. Without them a self-slash costs the 3% fee plus the tranche; at that amount of pledges it is free.
+    function test_limit_insiderSelfSlash_breaksEvenAtFeePlusTranche() public {
+        uint16 trancheBps = 1500;
+        uint256 id = _createBond(IERC4626(address(vault)), trancheBps);
+        HuntPool pool = new HuntPool(reg, id, IERC20(address(usd)), uint40(block.timestamp) + DURATION);
+        uint256 breakEven = PRINCIPAL * (reg.SLASH_FEE_BPS() + trancheBps) / 10_000;
+        _pledge(pool, usd, pledger1, breakEven);
+
+        address burner = attacker; // the claimant's own second address, holding the claimant's own preimage
+        _poolCommit(pool, burner, NONCE_1, PROOF, bytes32(uint256(5)));
+        skip(reg.COMMIT_MATURITY());
+        vm.startPrank(burner);
+        pool.revealAndFalsify(NONCE_1, PROOF, bytes32(uint256(5)));
+        pool.claimBounty(burner);
+        pool.claimRegistryShares(burner, pool.poolRegistryShares());
+        pool.withdrawEth(NONCE_1, burner, DEPOSIT);
+        vm.stopPrank();
+
+        uint256 recovered = usd.balanceOf(burner) + vault.convertToAssets(vault.balanceOf(burner));
+        assertApproxEqAbs(recovered, PRINCIPAL, 2);
+        assertEq(burner.balance, 10 ether); // the commit deposit came back too
+    }
+
+    /// @dev POOL-6: the 500k limit advised for a direct reveal is too low through the pool when the verifier spends its
+    ///      300k cap. Minimum transaction gas limits measured on anvil, short proof: ~555k at 32 bytes of
+    ///      `claimParams` (~477k direct), ~692k at the 2048-byte maximum. The documented 800k covers both.
+    function test_limit_revealGas_500kTooLowForCapBurningVerifier_800kEnough() public {
+        IPopperRegistry.CreateParams memory p = IPopperRegistry.CreateParams({
+            vault: IERC4626(address(vault)),
+            verifier: new CapBurnVerifier(true),
+            claimParams: abi.encode(keccak256(PROOF)),
+            specHash: keccak256("spec"),
+            uri: "",
+            unbondingPeriod: 14 days,
+            trancheBps: 1500,
+            commitDepositWei: DEPOSIT,
+            assets: PRINCIPAL,
+            minShares: 0
+        });
+        _assertRevealGas(p);
+        p.claimParams = new bytes(2048);
+        for (uint256 i; i < 2048; ++i) {
+            p.claimParams[i] = 0x42;
+        }
+        _assertRevealGas(p);
+    }
+
+    function _assertRevealGas(IPopperRegistry.CreateParams memory p) internal {
+        usd.mint(claimant, PRINCIPAL);
+        vm.startPrank(claimant);
+        usd.approve(address(reg), PRINCIPAL);
+        HuntPool pool = _defaultPool(reg.createBond(p));
+        vm.stopPrank();
+        _pledge(pool, bounty, pledger1, ONE);
+        (address escrow,) = _poolCommit(pool, hunter1, NONCE_1, PROOF, bytes32(uint256(5)));
+        skip(reg.COMMIT_MATURITY());
+
+        bytes memory data = abi.encodeCall(HuntPool.revealAndFalsify, (NONCE_1, PROOF, bytes32(uint256(5))));
+        uint256 intrinsic = 21_000;
+        for (uint256 i; i < data.length; ++i) {
+            intrinsic += data[i] == 0 ? 4 : 16;
+        }
+        uint256[2] memory limits = [uint256(500_000), 800_000];
+        for (uint256 i; i < limits.length; ++i) {
+            vm.cool(address(reg));
+            vm.cool(address(pool));
+            vm.cool(escrow);
+            vm.cool(address(p.verifier));
+            vm.prank(hunter1);
+            (bool success,) = address(pool).call{gas: limits[i] - intrinsic}(data);
+            assertEq(success, i == 1);
+            assertEq(pool.winner(), i == 1 ? hunter1 : address(0));
+        }
     }
 
     /*//////////////////////////////////////////////////////////////
