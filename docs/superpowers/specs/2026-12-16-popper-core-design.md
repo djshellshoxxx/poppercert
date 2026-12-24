@@ -440,12 +440,12 @@ deploying with real value.
       `tools/verify-deployment.mjs` + `client/`.
     - **Audit Wave 2:** `extensions/HuntPool.sol` + `extensions/HuntCommitEscrow.sol` (518 LOC) +
       `extensions/RegistrySolvencyFalsifier.sol` (544 LOC) + `extensions/CoUnderwritingPool.sol` (722 LOC) before
-      promoting those extensions for real value; and, since 2026-12-24 (item 19), `tools/popper-cli.mjs` (1,250 LOC),
-      `tools/popper-keeper.mjs` (698 LOC), `tools/deploy-plan.mjs` (258 LOC), `tools/lib/cli-builders.mjs` (302 LOC),
-      `tools/popper-claim.mjs` (417 LOC), `tools/popper-cert.mjs` (420 LOC), `tools/popper-tx.mjs` (271 LOC),
-      `tools/popper-pools.mjs` (1,491 LOC), `tools/solvency-witness.mjs` (851 LOC), `tools/target-probe.mjs` (839 LOC),
-      `tools/rehearse-local.mjs` (675 LOC), `script/DeployExtensions.s.sol` (87 LOC) and
-      `script/DeployTestVault.s.sol` (230 LOC), and `tools/watch-bonds.mjs` (2,406 LOC).
+      promoting those extensions for real value; and, since 2026-12-24 (item 19), `tools/popper-cli.mjs` (1,287 LOC),
+      `tools/popper-keeper.mjs` (698 LOC), `tools/deploy-plan.mjs` (258 LOC), `tools/lib/cli-builders.mjs` (283 LOC),
+      `tools/popper-claim.mjs` (423 LOC), `tools/popper-cert.mjs` (438 LOC), `tools/popper-tx.mjs` (294 LOC),
+      `tools/popper-pools.mjs` (1,642 LOC), `tools/solvency-witness.mjs` (845 LOC), `tools/target-probe.mjs` (839 LOC),
+      `tools/rehearse-local.mjs` (678 LOC), `script/DeployExtensions.s.sol` (87 LOC) and
+      `script/DeployTestVault.s.sol` (230 LOC), and `tools/watch-bonds.mjs` (2,622 LOC).
 13. **Q12 skim constants — DECIDED:** Keep `MAX_SKIM_ELAPSED = 90 days` and `MAX_YIELD_BPS_PER_YEAR = 10_000` (zero
     core bytecode change; matches blue-chip ERC-4626 vaults with ~90-day keeper cadence).
 14. **Research-note fidelity — UNVERIFIED (non-blocking):** Notes in `docs/research/` remain paraphrased summaries with
