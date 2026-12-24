@@ -20,6 +20,7 @@ import { main as anchorMain } from '../../tools/popper-anchor.mjs';
 import { main as manifestMain } from '../../tools/popper-cert-manifest.mjs';
 import { main as currentMain } from '../../tools/popper-verify-current.mjs';
 import { main as exampleMain } from '../../examples/verify-certificate.mjs';
+import { main as reportExampleMain } from '../../examples/verify-with-report.mjs';
 import { REGISTRY, VERIFIER, makeChain } from './helpers/fake-chain.js';
 import { withFakeDom, textOf, findAll, fire } from './helpers/fake-dom.js';
 import { certConnection, renderCertificate, resetCertDraft } from '../js/views-cert.js';
@@ -87,6 +88,7 @@ const TOOLS = {
   'tools/popper-cert-manifest.mjs': manifestMain,
   'tools/popper-verify-current.mjs': currentMain,
   'examples/verify-certificate.mjs': exampleMain,
+  'examples/verify-with-report.mjs': reportExampleMain,
 };
 
 /** Run one tool with everything outside faked: any file is the demo certificate, and every RPC call fails. */
@@ -410,5 +412,15 @@ test('what the guide says about the client, the SDK and the registry list is sti
   assert.equal(JSON.parse(source('client/tiers.json')).registries.length, 0, 'a registry is published now: update "What you bring yourself"');
   const sdk = source('sdk/index.mjs');
   assert.match(sdk, /export \* as certificate from/);
-  assert.ok(!/cert-report|cert-manifest|block-anchor/.test(sdk), 'the SDK exports more now: update the integrator section');
+  // Every namespace the integrator section names is exported under that name, from the module the name suggests.
+  const named = { certReport: 'cert-report', blockAnchor: 'block-anchor', certManifest: 'cert-manifest', certCompare: 'cert-compare', codeCheck: 'code-check' };
+  const section = doc.slice(doc.indexOf('**From the SDK.**'));
+  for (const [name, file] of Object.entries(named)) {
+    assert.ok(section.includes(`\`${name}\``), `${name} is not named in the integrator section`);
+    assert.ok(sdk.includes(`export * as ${name} from '../client/js/${file}.js';`), `${name} is not exported by the SDK`);
+  }
+  for (const example of ['verify-certificate.mjs', 'verify-with-report.mjs']) {
+    assert.ok(section.includes(`node examples/${example} `), example);
+    assert.ok(source(`examples/${example}`).length > 0);
+  }
 });

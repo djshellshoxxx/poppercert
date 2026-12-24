@@ -508,16 +508,18 @@ one: this tool never broadcasts. Exit codes: 0 = scan done, 1 = runtime / RPC / 
 ## tools/popper-pool-keeper.mjs
 
 ```text
-popper-pool-keeper: what is due on your hunt pools, and where did your commit go. Read-only: no keys, no signing, no sending.
+popper-pool-keeper: what is due on your hunt and co-underwriting pools, and where did your commit go. Read-only: no keys, no signing,
+no sending.
 
   node tools/popper-pool-keeper.mjs scan --pools <0x..,0x..> --registry <0x..> --rpc <url> [options]
+  node tools/popper-pool-keeper.mjs co-scan --pools <0x..,0x..> --registry <0x..> --rpc <url> [--accounts <0x..,0x..>]
   node tools/popper-pool-keeper.mjs commits --pool <0x..> --committer <0x..> --from-block <n> --rpc <url> [--to-block <n>]
 
 Common options:
   --rpc <url>          https JSON-RPC endpoint (plain http only for localhost / 127.0.0.1)
   --rpc2 <url>         a second endpoint on another host; any disagreement is an error
   --chain <id>         the chain id you expect
-  --max-range <n>      block span of one log request (default 2000)
+  --max-range <n>      block span of one log request (scan and commits, default 2000)
   --json               one JSON line on stdout
   --help, -h           this text
 
@@ -530,6 +532,11 @@ scan options:
 scan prints resolveCommit, refundPledge, claimBounty, claimRegistryShares and withdrawEth when the pool state allows them. The
 recipient in a printed command is the signing account itself; change it if you want the funds elsewhere. An OPTIONAL
 resolveCommit burns a forfeited deposit. A reveal is never printed: the scan only says when a window is open.
+co-scan reads CoUnderwritingPool addresses. It prints cancelFunding, finalize, claimSponsor and an unbond as soon as the pool state
+allows them, and claimUnderwriter for the sponsor and the addresses in --accounts (at most 20). An OPTIONAL
+initiateUnbond is the sponsor's choice and can not be undone. A pool that is ready for a launch gets a pointer, not a command:
+node tools/popper-pools.mjs underwrite launch. Taking a stake back before the launch is
+`underwrite withdraw` in the same tool. co-scan has no --unsigned.
 commits finds the nonce and escrow of your commits. It cannot recover the proof or the salt: without the backup you cannot
 reveal. The ETH deposit then comes back only if the bond closes before the reveal window ends or its verifier code changes.
 Otherwise it is burned once somebody resolves the commit after the window.

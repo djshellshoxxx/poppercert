@@ -6,7 +6,8 @@
 // What this can not do: prove that the code at an address is a genuine HuntPool. A look-alike can answer every getter.
 // The proof, the salt and the proof digest are never an argument here (that is why commitHashFor is not read). A reveal is
 // listed as a hint only, marked not exportable: it is prepared by tools/popper-pools.mjs. The
-// extensions are in no audit wave: they need an owner decision before real use. Licence: MIT.
+// extension contracts are not audited (a human audit is planned and has not happened), and this module is in no audit
+// wave: it needs an owner decision before real use. Licence: MIT.
 //
 // Another extension contract gets its own collect/derive pair next to these two; readAgreed and the cell format are shared.
 
@@ -49,7 +50,7 @@ export const HUNT_LIMITS = Object.freeze([
   'If someone wins, every pledge goes to the winner.',
   'Tokens that charge a transfer fee or rebase are not supported as a bounty token.',
   'Commit-reveal does not remove sequencer censorship, transaction-ordering risk, or front-running of a verifier that only looks at chain state.',
-  'The contract code at this address is NOT verified here. The extension contracts are in no audit wave: they need an owner decision before real use.',
+  'The contract code at this address is NOT verified here. The extension contracts are not audited: a human audit is planned for them and has not happened. This client code is in no audit wave: it needs an owner decision before real use.',
 ]);
 
 /* ------------------------------------------------------------------ CREATE2 */

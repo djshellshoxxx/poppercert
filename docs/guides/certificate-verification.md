@@ -406,13 +406,19 @@ Check the status text, not only the exit code. An exit 0 from `popper-cert verif
 
 **In the browser.** Point your readers at [the certificate page](#in-the-browser) of a copy you host, and tell them where to get the registry address and block hash, not what they are. To build your own page instead, the verifier modules under `client/js` are plain ES modules that run in a browser.
 
-**From the SDK.** `sdk/index.mjs` re-exports `certificate` (parse and verify). It does not re-export the report, anchor or manifest modules. See [the SDK notes](../../sdk/README.md). The example script:
+**From the SDK.** `sdk/index.mjs` re-exports `certificate` (parse and verify). It also re-exports the report, anchor, manifest, comparison and code-check modules as `certReport`, `blockAnchor`, `certManifest`, `certCompare` and `codeCheck`. See [the SDK notes](../../sdk/README.md). The example script:
 
 ```sh
 node examples/verify-certificate.mjs --cert demo.cert.json --trusted-block-hash $BLOCK_HASH --registry $REGISTRY
 ```
 
 It exits 0 for `PROVEN`, 1 for anything else, 2 for usage. Note that it takes `--trusted-block-hash`, not `--block-hash`.
+
+A second example builds the four-part report through the SDK, with the registry code as optional evidence, and uses no network:
+
+```sh
+node examples/verify-with-report.mjs --cert demo.cert.json --trusted-block-hash $BLOCK_HASH --registry $REGISTRY
+```
 
 **Your own verifier.** [certificate-format.md](../reference/certificate-format.md) is written so you can build one from that page alone. [The Python verifier](#a-second-verifier-in-python) was built that way and its README says how it is compared with the JavaScript one.
 

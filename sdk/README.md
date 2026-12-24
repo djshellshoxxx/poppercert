@@ -43,11 +43,12 @@ surface is repository-local and unversioned until the owner decides otherwise.
 | `commit` | commit hashes, the commit backup format, commit status | reads |
 | `commitBackup` | strict parser for a commit backup file (it holds a secret) | reads |
 | `conditions` | the conditions of a bond in plain sentences | reads |
+| `copoolRead` | state of a `CoUnderwritingPool` and which calls are open to whom | reads |
 | `createTx` | the reads before `createBond`, then the approve and create transactions | reads, unsigned data |
 | `deadlines` | dates that matter for bonds and commits, with a JSON export | reads |
 | `discover` | scan, filter and sort bonds | reads |
 | `extRead` | state and next steps of a `HuntPool` and its escrows | reads, unsigned data |
-| `extTxExport` | `HuntPool` and escrow transactions, never a reveal | unsigned data |
+| `extTxExport` | `HuntPool`, escrow and `CoUnderwritingPool` transactions, never a reveal | unsigned data |
 | `format` | safe text, numbers and dates for output | reads |
 | `huntJournal` | where one commit stands and what to do next | reads, unsigned data |
 | `jsonSchema` | the small validator for `docs/schemas` | reads |
@@ -64,6 +65,7 @@ surface is repository-local and unversioned until the owner decides otherwise.
 | `sources` | cross-check two RPC endpoints | reads |
 | `tiers` | local risk labels for verifiers and vaults | reads |
 | `timeline` | what happened to a bond | reads |
+| `trustGateRead` | check a `PopperTrustGate` policy and ask the gate about one bond | reads |
 | `txExport` | unsigned registry transactions and Safe batches | unsigned data |
 | `txStatus` | follow a transaction hash | reads |
 

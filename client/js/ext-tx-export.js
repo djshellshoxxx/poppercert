@@ -4,8 +4,9 @@
 // contract at the given address really is the one it is named after: the caller has to establish that. Calls are encoded from
 // the generated extension ABI by name; a name that is gone is an error, never a guess. There is NO reveal here: reveals are
 // prepared by the pools tool only (tools/popper-pools.mjs hunt reveal), and asking for one throws RevealNotExportedError.
-// PopperTrustGate has no state-changing function, so it has no action here. The extensions are in no audit wave: they need an
-// owner decision before real use. Another contract gets its own entries in ACTIONS, the API stays the same. Licence: MIT.
+// PopperTrustGate has no state-changing function, so it has no action here. The extension contracts are not audited (a human
+// audit is planned and has not happened), and this module is in no audit wave: it needs an owner decision before real use.
+// Another contract gets its own entries in ACTIONS, the API stays the same. Licence: MIT.
 
 import { encodeCall } from './abi.js';
 import { parseAddress, ZERO_ADDRESS } from './address.js';
@@ -367,7 +368,7 @@ export function buildExtensionTx({ action, chainId, contract, params = {}, known
   if (target === k.registry) throw new TxError(`${a.contractName} must not be the registry address`);
   plain(params, a.params, 'parameters');
   const built = a.build(params, { contract: target, contractName: a.contractName, known: k, warnings });
-  warnings.push(`This client does not verify that the contract at this address is a genuine ${a.contractName}. The extension contracts are in no audit wave: they need an owner decision before real use.`);
+  warnings.push(`This client does not verify that the contract at this address is a genuine ${a.contractName}. The extension contracts are not audited: a human audit is planned for them and has not happened. This client code is in no audit wave: it needs an owner decision before real use.`);
   return {
     chainId: chain.toString(),
     to: built.to || target,

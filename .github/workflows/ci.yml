@@ -7,7 +7,8 @@ on:
   push:
     branches: [main]
     # Prose does not start a run, except the files that a test of the contracts job reads: the runbook, the generated
-    # reference, the JSON schemas and four READMEs. Order matters, the last match wins.
+    # reference, the JSON schemas, the integration guide (its Solidity snippet is compiled) and four READMEs.
+    # Order matters, the last match wins.
     # Keep in step with the `changes` job; client/test/ci-paths.test.js compares the two lists.
     paths:
       - "**"
@@ -16,6 +17,7 @@ on:
       - "!LICENSE"
       - "!THIRD-PARTY-NOTICES"
       - "docs/base-sepolia-runbook.md"
+      - "docs/guides/integration.md"
       - "docs/reference/**"
       - "docs/schemas/**"
       - "sdk/README.md"
@@ -76,8 +78,9 @@ jobs:
             files="$(git diff --no-renames --name-only HEAD^1 HEAD)"
             printf '%s\n' "$files"
             # Prose that counts as code, because a test that only the contracts job runs reads it: the runbook, the
-            # generated reference (ABI files, interface and CLI pages), the JSON schemas and four READMEs.
-            pinned='^docs/base-sepolia-runbook\.md$|^docs/reference/|^docs/schemas/|^(sdk|examples|tools|tools/py)/README\.md$'
+            # integration guide (its Solidity snippet is compiled), the generated reference (ABI files, interface and
+            # CLI pages), the JSON schemas and four READMEs.
+            pinned='^docs/(base-sepolia-runbook|guides/integration)\.md$|^docs/reference/|^docs/schemas/|^(sdk|examples|tools|tools/py)/README\.md$'
             if [ -n "$files" ] && ! grep -qE "$pinned" <<<"$files" \
               && ! grep -qvE '^docs/|\.md$|^LICENSE$|^THIRD-PARTY-NOTICES$' <<<"$files"; then code=false; fi
           fi

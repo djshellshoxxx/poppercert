@@ -29,11 +29,11 @@ human audit, whatever its row says below.
 | `popper-config-check.mjs` | anyone holding an operator file | is a tiers, deploy config, backup, claim document, manifest, anchor or evidence bundle well formed | offline | no | none |
 | `popper-cli.mjs` | claimant, hunter, keeper | checks input and bond state, prints `cast` commands | optional node; `status` needs one | hunter commit backup | 2 |
 | `popper-doctor.mjs` | developer, deployer | is the checkout ready: Node, Foundry pin, locked dependencies, build output, generated files, frozen sources | offline; runs local `forge` and the generators' checks | no | none |
-| `popper-ext-tx.mjs` | pool users signing elsewhere | unsigned HuntPool and escrow transaction or Safe batch (no reveal) | offline | the export with `--out` | none |
+| `popper-ext-tx.mjs` | pool users signing elsewhere | unsigned HuntPool, escrow and CoUnderwritingPool transaction or Safe batch (no reveal) | offline | the export with `--out` | none |
 | `popper-hunt.mjs` | hunter | which bonds are open, what they might pay, next step | node | no | none |
 | `popper-journal.mjs` | hunter | where your commitments stand, from their backup files | node; `verify` is offline | no | none |
 | `popper-keeper.mjs` | keeper | which calls are due now, printed as `cast` lines | node | no | 2 |
-| `popper-pool-keeper.mjs` | pool keeper, pool users | which HuntPool calls are due, where its commitments stand (no reveal) | node | no | none |
+| `popper-pool-keeper.mjs` | pool keeper, pool users | which HuntPool and CoUnderwritingPool calls are due, where a HuntPool's commitments stand (no reveal) | node | no | none |
 | `popper-pools.mjs` | pool users, integrator | HuntPool, co-underwriting and trust gate commands and checks | optional node; `status` needs one | pool commit backup | 2 |
 | `popper-release.mjs` | release publisher | hashes artifacts into a release manifest, or checks them | offline | manifest (`create`) | none |
 | `popper-track.mjs` | anyone who sent a transaction | waits until it is final, exit code says if it worked | node | no | none |
@@ -93,9 +93,6 @@ The owner's scope decision is under "Audit Scope" in [docs/audit-prep.md](../doc
   `popper-tx.mjs`, `popper-pools.mjs`, `solvency-witness.mjs`, `target-probe.mjs`, `rehearse-local.mjs` and
   `lib/cli-builders.mjs`.
 - `none` means in no audit wave: it needs an owner decision before real use.
-
-Heads up: the copy of audit-prep.md in the tree this was written against only named `verify-deployment.mjs` among these in
-its wave lines. The full Wave 2 tool list comes from the newer copy on the engineering branch that extends the scope.
 
 A wave is a plan for a human audit, not a result. No such audit has happened. Some listed tools have also gained features
 since the list was drawn up, so check the scope again before relying on it. The other files under `lib/` are on no list.

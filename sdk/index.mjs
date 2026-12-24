@@ -20,6 +20,7 @@ export * as codeCheck from '../client/js/code-check.js';
 export * as commit from '../client/js/commit.js';
 export * as commitBackup from '../client/js/commit-backup.js';
 export * as conditions from '../client/js/conditions.js';
+export * as copoolRead from '../client/js/copool-read.js';
 export * as createTx from '../client/js/create-tx.js';
 export * as deadlines from '../client/js/deadlines.js';
 export * as discover from '../client/js/discover.js';
@@ -41,9 +42,9 @@ export * as rpc from '../client/js/rpc.js';
 export * as sources from '../client/js/sources.js';
 export * as tiers from '../client/js/tiers.js';
 export * as timeline from '../client/js/timeline.js';
+export * as trustGateRead from '../client/js/trust-gate-read.js';
 export * as txExport from '../client/js/tx-export.js';
 export * as txStatus from '../client/js/tx-status.js';
 
-// Not here yet: client/js/copool-read.js and client/js/trust-gate-read.js (read models for CoUnderwritingPool and
-// PopperTrustGate). Once they are in the tree, export them as copoolRead and trustGateRead, add them to README.md and run
-// node sdk/gen-surface.mjs --write. Views (views-*.js) and routes.js are left out on purpose: they are page code.
+// Views (views-*.js) and routes.js are left out on purpose: they are page code. After adding a line here, add the namespace
+// to README.md and to tools/sdk.test.mjs, then run node sdk/gen-surface.mjs --write.

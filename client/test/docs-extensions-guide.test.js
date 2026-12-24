@@ -160,7 +160,7 @@ test('every cast signature in the guide is an extension function, or a listed se
 });
 
 test('every popper-ext-tx action the guide names exists', () => {
-  const named = [...new Set([...DOC.matchAll(/\b(?:hunt|escrow)\.[a-z][A-Za-z]+\b(?!\.)/g)].map((m) => m[0]))].filter((a) => !/\.(json|bin|hex)$/.test(a));
+  const named = [...new Set([...DOC.matchAll(/\b(?:hunt|escrow|co)\.[a-z][A-Za-z]+\b(?!\.)/g)].map((m) => m[0]))].filter((a) => !/\.(json|bin|hex)$/.test(a));
   for (const a of named) assert.ok(EXTENSION_ACTIONS.includes(a), a);
   for (const a of EXTENSION_ACTIONS) assert.ok(named.includes(a), `${a} is not in the guide`);
 });
@@ -219,7 +219,7 @@ test('the co-pool chapter runs every underwrite action and says what is lost', (
     /All of your stake if the bond is falsified/, /all of your first loss if the bond is falsified\. The premium is spent either way/, /comes back to you only if nobody underwrote or the pool is canceled/,
     /registry's yield skim fee comes out of your shares first/, /How much premium you earn is known only at launch/,
     /A launch someone can make fail/, /one base unit left behind collects the whole premium/, /`launchBond` never checks the claim/,
-    /Seniority is counted in vault shares/, /no unsigned files or Safe batches for the co-pool/,
+    /Seniority is counted in vault shares/, /`popper-ext-tx` writes the same calls as unsigned files or Safe batches/,
   ]) assert.match(flat(body), re);
   // the funding cap and the sixth argument of launchBond are the contract's
   const source = readFileSync(resolve(ROOT, 'extensions/CoUnderwritingPool.sol'), 'utf8');

@@ -219,6 +219,19 @@
   "conditions": [
     "bondConditions"
   ],
+  "copoolRead": [
+    "COPOOL_LAUNCH_TOOL",
+    "COPOOL_LIMITS",
+    "COPOOL_PHASES",
+    "COPOOL_STATES",
+    "coPoolActions",
+    "coPoolPhase",
+    "readAll",
+    "readAtOneBlock",
+    "readCoPool",
+    "readCode",
+    "requireAddress"
+  ],
   "createTx": [
     "CreateError",
     "prepareCreate",
@@ -429,6 +442,15 @@
   "timeline": [
     "STEP_STATUS",
     "deriveTimeline"
+  ],
+  "trustGateRead": [
+    "GATE_FAIL_BITS",
+    "GATE_VERDICT_LIMIT",
+    "POLICY_FIELDS",
+    "decodeFailMask",
+    "evaluateGate",
+    "policyWarnings",
+    "validatePolicy"
   ],
   "txExport": [
     "ACTION_GAS",

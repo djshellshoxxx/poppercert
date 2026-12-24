@@ -81,6 +81,7 @@ const CODE = [
   'client/tiers.json',
   '.github/workflows/ci.yml',
   'docs/base-sepolia-runbook.md',
+  'docs/guides/integration.md',
   'docs/reference/cli.md',
   'docs/reference/interface.md',
   'docs/reference/abi/PopperRegistry.abi.json',
@@ -171,6 +172,7 @@ test('every documentation file that a tools test names counts as code', () => {
  * on purpose: list here what it reads.
  */
 const BUILD_TEST_DOCS = {
+  'docs-guides.test.js': ['docs/guides/integration.md'], // its Solidity snippet is compiled with forge
   'docs-interface.test.js': ['docs/reference/interface.md', 'docs/reference/abi/PopperRegistry.abi.json'],
   'schema-verification-report.test.js': ['docs/schemas/verification-report.schema.json'],
 };

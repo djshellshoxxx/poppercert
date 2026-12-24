@@ -80,8 +80,9 @@ The first treats any argument other than `--check` as "write the file", the seco
 | `audit-freeze-invariants` | 5,000 runs by 200 calls per invariant property | manual `audit-freeze` dispatch only |
 
 The workflow's comments name `contracts`, `static-analysis` and `client` as required checks. Some prose counts as code,
-because a test that only the `contracts` job runs reads it: the Base Sepolia runbook, everything under `docs/reference/`
-and `docs/schemas/`, and the READMEs of `sdk/`, `examples/`, `tools/` and `tools/py/`. A push to main that touches only
+because a test that only the `contracts` job runs reads it: the Base Sepolia runbook, the integration guide (its Solidity
+snippet is compiled), everything under `docs/reference/` and `docs/schemas/`, and the READMEs of `sdk/`, `examples/`,
+`tools/` and `tools/py/`. A push to main that touches only
 other prose starts no run at all, and a skipped job shows as passed, so look at what really ran. The rebuild from a clean
 copy runs with the tool tests on main, nightly and manual runs, not on pull requests.
 
@@ -214,21 +215,15 @@ Decisions already taken are numbered 1 to 19 in
 
 Each was checked against the files named.
 
-- **Pages nobody can reach.** [routes.js](../../client/js/routes.js) registers `#/account`, `#/deadlines`, `#/discover` and
-  `#/prepare`, but [app.js](../../client/js/app.js) does not import it, so none of them has a link or a route.
-  `client/js/views-create.js` (`#/create`) is not even registered.
-- **No pool page.** No browser page uses `client/js/ext-read.js`.
+- **Pages nobody can reach.** [routes.js](../../client/js/routes.js) registers `#/account`, `#/deadlines`, `#/discover`,
+  `#/prepare` and `#/create`, but [app.js](../../client/js/app.js) does not import it, so none of them has a link or a
+  route. `client/js/views-extensions.js` (`#/extensions`) is not registered.
 - **`popper-cli.mjs` and `popper-pools.mjs` print `cast` commands only.** For unsigned registry transactions use
-  `tools/popper-tx.mjs export`, and for HuntPool and its escrow `tools/popper-ext-tx.mjs`.
-- **No unsigned transactions for `CoUnderwritingPool`.** `PopperTrustGate` needs none, it has only read functions.
-  [The extensions guide](extensions-guide.md) still marks its section on each of the two as pending.
-- **The extensions guide contradicts the audit plan.** [It](extensions-guide.md) says the extension contracts are in no
-  audit wave. Section 2 above has them in Wave 1 or 2.
+  `tools/popper-tx.mjs export`, and for `HuntPool`, its escrow and `CoUnderwritingPool` use `tools/popper-ext-tx.mjs`.
+  `PopperTrustGate` needs none, it has only read functions.
 - **Deploy planning and pins skip extensions.** `tools/deploy-plan-extensions.mjs` does not cover `CoUnderwritingPool`,
   and [build-manifest.json](../../deploy/build-manifest.json) pins no extension.
 - **The interface reference covers the core only.** See [interface.md](../reference/interface.md).
 - **The runbook is behind the tools.** [It](../base-sepolia-runbook.md) does not use `--deploy-tx` or `--fee-sink-kind` of
   `tools/verify-deployment.mjs`, or `--report` of `client/tools/pin-registry.mjs`.
-- **A stale note.** [tools/README.md](../../tools/README.md) still says the tree's copy of `audit-prep.md` names only
-  `verify-deployment.mjs` in its wave lines. The current copy lists Wave 2 as above.
 - **No changelog file and no release process.**

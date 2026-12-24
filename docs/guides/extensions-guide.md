@@ -190,7 +190,9 @@ The second pool shows the failure: a commit that is never revealed, and a pledge
 
 ## Unsigned transactions for a hardware wallet or a Safe
 
-`popper-ext-tx` writes `{chainId, to, value, data, gas}` for one `HuntPool` or `HuntCommitEscrow` call, or a Safe Transaction Builder batch. It reads no network. Actions: `hunt.approve`, `hunt.pledge`, `hunt.commit`, `hunt.resolve`, `hunt.claimBounty`, `hunt.claimShares`, `hunt.withdrawEth`, `hunt.refund` and `escrow.withdrawEth`. There is no reveal and nothing for co-underwriting or the trust gate.
+`popper-ext-tx` writes `{chainId, to, value, data, gas}` for one `HuntPool`, `HuntCommitEscrow` or `CoUnderwritingPool` call, or a Safe Transaction Builder batch. It reads no network. Actions for hunting: `hunt.approve`, `hunt.pledge`, `hunt.commit`, `hunt.resolve`, `hunt.claimBounty`, `hunt.claimShares`, `hunt.withdrawEth`, `hunt.refund` and `escrow.withdrawEth`. Actions for a co-pool: `co.approve`, `co.fundSponsor`, `co.underwrite`, `co.withdrawUnderwriting`, `co.cancelFunding`, `co.launchBond`, `co.initiateUnbond`, `co.finalize`, `co.claimUnderwriter` and `co.claimSponsor`. There is no reveal, and nothing for the trust gate, which has no call that changes state.
+
+With `--safe`, `hunt.pledge`, `co.fundSponsor` and `co.underwrite` become a batch of the exact approve and then the call, so give `--token` too. `co.launchBond` needs `--min-underwritten`; 0 turns that bound off and the tool warns.
 
 **What you can lose:** the same as the printed commands, plus you can sign something wrong. The tool checks your inputs only, so the contract may still revert, and a wrong address is exported happily. Decode and compare `to` and `data` on your device.
 
@@ -243,7 +245,7 @@ A `CoUnderwritingPool` posts one bond with several people's money. A **sponsor**
 
 **A launch someone can make fail:** any underwriter, or the sponsor in that role, can show a large stake and take it back just before the launch. With `minUnderwritten` set, the launch then reverts and costs the sponsor gas. It can be repeated. With `minUnderwritten` at 0, one base unit left behind collects the whole premium.
 
-`popper-pools` does not check the pool's code. Run `verify-extension` first. There are no unsigned files or Safe batches for the co-pool in `popper-ext-tx`, only the printed `cast` commands below.
+`popper-pools` does not check the pool's code. Run `verify-extension` first. The walk below uses the printed `cast` commands. `popper-ext-tx` writes the same calls as unsigned files or Safe batches (the `co.` actions under [Unsigned transactions](#unsigned-transactions-for-a-hardware-wallet-or-a-safe)); it checks your inputs only.
 
 Deploy a practice pool (no script covers this contract), check it, and mint mock tokens to an underwriter. The sponsor is the seed's claimant, the claim is one the seed's test verifier accepts (`underwritten proof`), and the premium minimum is 100 mock USD (6 decimals).
 
