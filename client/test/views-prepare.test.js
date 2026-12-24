@@ -1,0 +1,372 @@
+// views-prepare.test.js - the #/prepare page over a real two-reader Sources and fake nodes: the exported data, when the
+// transaction is withheld, when it is cleared, and the form's labels.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { withFakeDom, textOf, findAll, fire } from './helpers/fake-dom.js';
+import { fakeNode, REG, VAULT, VERIFIER, ASSET } from './helpers/fake-node.js';
+import { renderPrepare, route, stopPrepareViews } from '../js/views-prepare.js';
+import { PREPARE_ACTIONS } from '../js/prepare.js';
+import { WRITE_ABI } from '../js/tx-export.js';
+import { encodeCall } from '../js/abi.js';
+import { RegistryReader } from '../js/registry.js';
+import { Sources } from '../js/sources.js';
+import { RpcError } from '../js/rpc.js';
+
+const CLAIMANT = '0x' + '01'.repeat(20);
+const OTHER = '0x' + '02'.repeat(20);
+const HASH = '0x' + '33'.repeat(32);
+const UNBONDING = { 3: { state: 2n, unbondReadyAt: 200n } };
+
+/** `sim(call)` answers the simulation (the only eth_call that carries a gas limit); `calls` records them. */
+function node(url, opts = {}, sim = () => '0x', calls = []) {
+  const rpc = fakeNode({ url, consts: { bondCount: 3 }, ...opts });
+  const request = rpc.request.bind(rpc);
+  rpc.request = async (method, params, extra) => {
+    if (method === 'eth_call' && params[0].gas) {
+      calls.push(params[0]);
+      return sim(params[0]);
+    }
+    return request(method, params, extra);
+  };
+  return rpc;
+}
+
+async function context({ opts = {}, sim, sim2, single = false, calls = [] } = {}) {
+  const readers = [new RegistryReader(node('https://rpc-a.example', opts, sim, calls), REG)];
+  if (!single) readers.push(new RegistryReader(node('https://rpc-b.example', opts, sim2 || sim, calls), REG));
+  const reader = new Sources(readers);
+  const info = await reader.connect();
+  let disagreements = 0;
+  return {
+    reader, info, settings: { registry: REG, chainId: info.chainId }, calls,
+    onDisagreement: () => { disagreements++; }, disagreements: () => disagreements,
+  };
+}
+
+const byId = (page, id) => findAll(page, (n) => n.attrs.id === id)[0];
+const panel = (page) => findAll(page, (n) => n.attrs.class === 'tx-export')[0];
+const data = (page) => findAll(page, (n) => /tx-data/.test(n.attrs.class || ''))[0]?.text;
+const submit = (page) => fire(findAll(page, (n) => n.tag === 'form')[0], 'submit');
+const revert = () => { throw new RpcError('revert', 'execution reverted', { data: '0x' }); };
+const type = (page, values) => { for (const [k, v] of Object.entries(values)) byId(page, 'prep-' + k).value = v; };
+const open = (ctx, action, bond) => renderPrepare(ctx, { query: new URLSearchParams(bond ? { action, bond } : { action }) });
+const tick = (page, id, on = true) => { const b = byId(page, id); b.checked = on; return fire(b, 'change'); };
+
+test('the Sources methods this page calls still exist', () => {
+  for (const m of ['loadBonds', 'getCommit', '_agreeCall']) assert.equal(typeof Sources.prototype[m], 'function', m);
+});
+
+test('settle on bond 3 from a deep link: exact data, documented gas, Safe batch, both endpoints simulated', async () => {
+  await withFakeDom(async () => {
+    const ctx = await context({ opts: { bondOverridesById: UNBONDING } });
+    const page = renderPrepare(ctx, { query: { action: 'settle', bond: '3' } });
+    assert.equal(byId(page, 'prep-bondId').value, '3');
+    assert.equal(panel(page), undefined);
+    await submit(page);
+    assert.equal(data(page), encodeCall(WRITE_ABI.settle, [3n]));
+    const t = textOf(page);
+    assert.match(t, /Suggested gas limit 3000000/);
+    assert.match(t, /Chain id 31337, from your connection/);
+    assert.match(t, /Allowed: .*PopperRegistry\.sol:240/);
+    assert.match(t, /Simulation did not revert/);
+    assert.ok(findAll(page, (n) => n.tag === 'button' && n.text === 'Download Safe batch').length);
+    assert.equal(ctx.calls.length, 2);
+    assert.equal(ctx.calls[0].data, data(page));
+    assert.equal(ctx.calls[0].from, undefined);
+  });
+});
+
+test('the deep link is read from the address bar when no query is passed', async () => {
+  await withFakeDom(async () => {
+    globalThis.location = { hash: '#/prepare?action=skimYield&bond=2' };
+    try {
+      const page = renderPrepare(await context());
+      assert.equal(byId(page, 'prep-action').value, 'skimYield');
+      assert.equal(byId(page, 'prep-bondId').value, '2');
+    } finally {
+      delete globalThis.location;
+    }
+    assert.equal(byId(renderPrepare(await context(), { query: { action: 'constructor' } }), 'prep-action').value, 'settle');
+  });
+});
+
+test('every action exports encodeCall of its WRITE_ABI entry with the typed values', async () => {
+  const cases = {
+    approve: [{ token: ASSET, amount: '55' }, [REG, 55n]],
+    topUp: [{ bondId: '1', assets: '77', minSharesOut: '3' }, [1n, 77n, 3n]],
+    harvestYield: [{ bondId: '1' }, [1n]],
+    skimYield: [{ bondId: '1' }, [1n]],
+    initiateUnbond: [{ bondId: '1' }, [1n]],
+    settle: [{ bondId: '3' }, [3n]],
+    withdrawShares: [{ vault: VAULT, to: OTHER, amount: '9' }, [VAULT, OTHER, 9n]],
+    withdrawEth: [{ to: OTHER, amount: '10' }, [OTHER, 10n]],
+    sweepFees: [{ vault: VAULT }, [VAULT]],
+    resolveCommit: [{ bondId: '1', hunter: OTHER, commitHash: HASH }, [1n, OTHER, HASH]],
+  };
+  assert.deepEqual(Object.keys(cases).sort(), Object.keys(PREPARE_ACTIONS).sort());
+  await withFakeDom(async () => {
+    const ctx = await context({ opts: { bondOverridesById: UNBONDING, commits: { [HASH]: { bondId: 1n, deposit: 1n, committedAt: 100n } } } });
+    for (const [action, [values, args]] of Object.entries(cases)) {
+      const page = open(ctx, action);
+      type(page, values);
+      if (PREPARE_ACTIONS[action].confirm) tick(page, 'prep-confirm');
+      await submit(page);
+      if (action === 'harvestYield') tick(page, 'prep-anyway'); // the fake vault has no yield; every other panel must show unasked
+      assert.equal(data(page), encodeCall(WRITE_ABI[action], args), action);
+    }
+  });
+});
+
+test('a simulated revert withholds the transaction until "show anyway"; unticking removes it again', async () => {
+  await withFakeDom(async () => {
+    const page = open(await context({ opts: { bondOverridesById: UNBONDING }, sim: revert }), 'settle', '3');
+    await submit(page);
+    assert.equal(panel(page), undefined);
+    assert.match(textOf(page), /Simulation reverted/);
+    assert.ok(!textOf(page).includes(encodeCall(WRITE_ABI.settle, [3n])));
+    tick(page, 'prep-anyway');
+    assert.ok(panel(page));
+    tick(page, 'prep-anyway', false);
+    assert.equal(panel(page), undefined);
+  });
+});
+
+test('a static "would revert" also withholds it, with no simulation needed', async () => {
+  await withFakeDom(async () => {
+    const page = open(await context(), 'settle', '1'); // ACTIVE
+    tick(page, 'prep-simulate', false);
+    await submit(page);
+    assert.equal(panel(page), undefined);
+    assert.match(textOf(page), /Would revert now, because settle needs an UNBONDING bond/);
+    assert.match(textOf(page), /Not simulated: simulation is switched off/);
+  });
+});
+
+test('a transport error is an amber "not simulated", not a pass', async () => {
+  await withFakeDom(async () => {
+    const down = () => { throw new RpcError('timeout', 'request timed out'); };
+    const page = open(await context({ opts: { bondOverridesById: UNBONDING }, sim: down }), 'settle', '3');
+    await submit(page);
+    const t = textOf(page);
+    assert.match(t, /Not simulated: request timed out/);
+    assert.doesNotMatch(t, /did not revert/);
+    assert.ok(panel(page));
+  });
+});
+
+test('a revert from one endpoint still withholds when the other endpoint fails', async () => {
+  await withFakeDom(async () => {
+    const down = () => { throw new RpcError('timeout', 'request timed out'); };
+    for (const [sim, sim2] of [[revert, down], [down, revert]]) {
+      const ctx = await context({ opts: { bondOverridesById: UNBONDING }, sim, sim2 });
+      const page = open(ctx, 'settle', '3');
+      await submit(page);
+      assert.equal(panel(page), undefined);
+      assert.match(textOf(page), /Simulation reverted: .*other endpoint did not answer/);
+      assert.equal(ctx.disagreements(), 0);
+    }
+  });
+});
+
+test('resolveCommit tells a burn from a refund by the verifier code the chain has now', async () => {
+  await withFakeDom(async () => {
+    const commits = { [HASH]: { bondId: 1n, deposit: 1n, committedAt: 100n } }; // its reveal window is over
+    const [view] = await (await context()).reader.loadBonds([1n]);
+    for (const [bondOverrides, expected] of [[{ verifierCodehash: view.verifierCode.hash }, /the deposit is burned/], [{ verifierCodehash: '0x' + '99'.repeat(32) }, /refunded to the hunter \(verifier code changed\)/]]) {
+      const page = open(await context({ opts: { commits, bondOverrides } }), 'resolveCommit', '1');
+      type(page, { hunter: OTHER, commitHash: HASH });
+      await submit(page);
+      assert.match(textOf(page), expected);
+    }
+  });
+});
+
+test('a simulation answer that is not hex is "not simulated", never a pass; hex case is not a disagreement', async () => {
+  await withFakeDom(async () => {
+    for (const bad of [null, {}, 'ok', '0x1', 1]) {
+      const page = open(await context({ opts: { bondOverridesById: UNBONDING }, single: true, sim: () => bad }), 'settle', '3');
+      await submit(page);
+      assert.match(textOf(page), /Not simulated: eth_call result is not hex/, JSON.stringify(bad));
+      assert.doesNotMatch(textOf(page), /did not revert/);
+    }
+    const page = open(await context({ opts: { bondOverridesById: UNBONDING }, sim: () => '0xAB', sim2: () => '0xab' }), 'settle', '3');
+    await submit(page);
+    assert.match(textOf(page), /Simulation did not revert/);
+  });
+});
+
+test('an approve whose simulation returns false is flagged', async () => {
+  await withFakeDom(async () => {
+    const word = (n) => '0x' + String(n).padStart(64, '0');
+    for (const [answer, flagged] of [[word(0), true], [word(1), false]]) {
+      const page = open(await context({ sim: () => answer }), 'approve');
+      type(page, { token: ASSET, amount: '5', signer: OTHER });
+      await submit(page);
+      assert.equal(/token returned false/.test(textOf(page)), flagged);
+    }
+  });
+});
+
+test('an amount is not carried into an action with another unit; the bond id and addresses are', async () => {
+  await withFakeDom(async () => {
+    const page = open(await context(), 'withdrawShares', '3');
+    type(page, { vault: VAULT, to: OTHER, amount: '1000' });
+    byId(page, 'prep-action').value = 'withdrawEth';
+    fire(byId(page, 'prep-action'), 'change');
+    assert.equal(byId(page, 'prep-amount').value, '');
+    assert.equal(byId(page, 'prep-to').value, OTHER);
+    byId(page, 'prep-action').value = 'settle';
+    fire(byId(page, 'prep-action'), 'change');
+    assert.equal(byId(page, 'prep-bondId').value, '3');
+  });
+});
+
+test('"show anyway" does not promise that sending changes nothing', async () => {
+  await withFakeDom(async () => {
+    const page = open(await context(), 'initiateUnbond', '1');
+    byId(page, 'prep-signer').value = OTHER; // not the claimant: reverts for OTHER, irreversible if the claimant signs it
+    tick(page, 'prep-confirm');
+    await submit(page);
+    tick(page, 'prep-anyway');
+    assert.ok(panel(page));
+    assert.doesNotMatch(textOf(page), /cost gas and change nothing/);
+    assert.match(textOf(page), /can still take effect if another account signs it or the state changes/);
+  });
+});
+
+test('endpoints that disagree on the simulation or on the bond show nothing', async () => {
+  await withFakeDom(async () => {
+    const ctx = await context({ opts: { bondOverridesById: UNBONDING }, sim: () => '0x', sim2: revert });
+    const page = open(ctx, 'settle', '3');
+    await submit(page);
+    assert.equal(panel(page), undefined);
+    assert.match(textOf(page), /disagree/);
+    assert.equal(ctx.disagreements(), 1);
+    await submit(page); // the session stays red
+    assert.equal(panel(page), undefined);
+
+    const lying = await context({ opts: { bondOverridesById: UNBONDING } });
+    const b = lying.reader.configured[1];
+    const load = b.loadBonds.bind(b);
+    b.loadBonds = async (ids, o) => (await load(ids, o)).map((v) => ({ ...v, bond: { ...v.bond, shares: 6n } }));
+    const bondPage = open(lying, 'settle', '1');
+    await submit(bondPage);
+    assert.equal(panel(bondPage), undefined);
+    assert.match(textOf(bondPage), /different data for bond #1/);
+  });
+});
+
+test('claimant actions are simulated as the claimant; signer actions need a typed address', async () => {
+  await withFakeDom(async () => {
+    const ctx = await context({ single: true });
+    const page = open(ctx, 'initiateUnbond', '1');
+    await submit(page);
+    assert.equal(panel(page), undefined);
+    assert.match(textOf(page), /Tick the box first/);
+    assert.equal(ctx.calls.length, 0);
+    tick(page, 'prep-confirm');
+    await submit(page);
+    assert.equal(ctx.calls.at(-1).from, CLAIMANT);
+    assert.match(textOf(page), /One endpoint only/);
+
+    const eth = open(ctx, 'withdrawEth');
+    type(eth, { to: OTHER, amount: '1' });
+    const before = ctx.calls.length;
+    await submit(eth);
+    assert.equal(ctx.calls.length, before);
+    assert.match(textOf(eth), /Not simulated: the result depends on the signing account/);
+    byId(eth, 'prep-signer').value = OTHER;
+    await submit(eth);
+    assert.equal(ctx.calls.at(-1).from.toLowerCase(), OTHER);
+  });
+});
+
+test('editing any field, ticking off or switching action clears the panel; navigation does too', async () => {
+  await withFakeDom(async () => {
+    const page = open(await context({ opts: { bondOverridesById: UNBONDING } }), 'settle', '3');
+    for (const [id, ev] of [['prep-bondId', 'input'], ['prep-signer', 'input'], ['prep-simulate', 'change'], ['prep-action', 'change']]) {
+      byId(page, 'prep-action').value = 'settle';
+      await submit(page);
+      assert.ok(panel(page), id);
+      fire(byId(page, id), ev);
+      assert.equal(panel(page), undefined, id);
+    }
+    await submit(page);
+    route.stop();
+    assert.equal(panel(page), undefined);
+  });
+});
+
+test('an answer arriving after an edit is discarded', async () => {
+  await withFakeDom(async () => {
+    let release;
+    const ctx = await context({ opts: { bondOverridesById: UNBONDING }, single: true, sim: () => new Promise((r) => { release = r; }) });
+    const page = open(ctx, 'settle', '3');
+    const pending = submit(page);
+    while (!release) await new Promise((r) => setImmediate(r));
+    fire(byId(page, 'prep-bondId'), 'input');
+    release('0x');
+    await pending;
+    assert.equal(panel(page), undefined);
+    stopPrepareViews();
+  });
+});
+
+test('hostile input is refused before anything is read, and is not echoed', async () => {
+  await withFakeDom(async () => {
+    const ctx = await context();
+    const secret = '0x' + 'f'.repeat(64);
+    const bad = [['settle', { bondId: '0' }], ['settle', { bondId: '03' }], ['settle', { bondId: secret }], ['sweepFees', { vault: secret }],
+      ['withdrawEth', { to: OTHER, amount: '1e18' }], ['resolveCommit', { bondId: '1', hunter: OTHER, commitHash: '0x12' }], ['settle', {}]];
+    for (const [action, values] of bad) {
+      const page = open(ctx, action);
+      type(page, values);
+      await submit(page);
+      assert.equal(panel(page), undefined, action);
+      assert.ok(!textOf(page).includes(secret), action);
+    }
+    const page = open(ctx, 'settle', '3');
+    byId(page, 'prep-signer').value = secret;
+    await submit(page);
+    assert.match(textOf(page), /Signing account: must be a 0x address/);
+    assert.ok(!textOf(page).includes(secret));
+    assert.equal(ctx.calls.length, 0);
+
+    const other = open({ ...ctx, settings: { registry: REG, chainId: 1n } }, 'settle', '3');
+    await submit(other);
+    assert.match(textOf(other), /chain id is not the one in your settings/);
+  });
+});
+
+test('a bond that cannot be read is "not checked", never allowed', async () => {
+  await withFakeDom(async () => {
+    const ctx = await context({ single: true, sim: () => { throw new RpcError('network', 'offline'); } });
+    ctx.reader.loadBonds = async () => { throw new RpcError('network', 'offline'); };
+    const page = open(ctx, 'settle', '3');
+    await submit(page);
+    assert.match(textOf(page), /Not checked: a read failed: offline/);
+    assert.doesNotMatch(textOf(page), /Allowed:/);
+  });
+});
+
+test('labels, button types, the view title and the honest wording', async () => {
+  await withFakeDom(async () => {
+    assert.deepEqual({ path: route.path, name: route.name, title: route.title, navLabel: route.navLabel }, { path: '/prepare', name: 'prepare', title: 'Prepare a transaction', navLabel: 'Prepare' });
+    const ctx = await context();
+    const node = route.render(ctx, { query: { action: 'initiateUnbond' } });
+    const h2 = findAll(node, (n) => n.tag === 'h2')[0];
+    assert.deepEqual([h2.attrs.id, h2.attrs.tabindex, h2.text], ['view-title', '-1', 'Prepare a transaction']);
+    for (const action of Object.keys(PREPARE_ACTIONS)) {
+      const page = open(ctx, action);
+      const labelled = new Set(findAll(page, (n) => n.tag === 'label').map((n) => n.attrs.for));
+      for (const f of findAll(page, (n) => n.tag === 'input' || n.tag === 'select')) assert.ok(labelled.has(f.attrs.id), action + ' ' + f.attrs.id);
+      for (const b of findAll(page, (n) => n.tag === 'button')) assert.ok(['button', 'submit'].includes(b.attrs.type) && b.text, action);
+    }
+    const t = textOf(node);
+    assert.match(t, /sign it in your own wallet/i);
+    assert.match(t, /never asks for a private key/);
+    assert.match(t, /not been falsified is not proof/);
+    assert.equal(byId(node, 'prep-live').attrs['aria-live'], 'polite');
+    assert.ok(VERIFIER); // fake-node bond verifier, read by resolveCommit
+  });
+});
