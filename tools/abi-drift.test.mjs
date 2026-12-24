@@ -101,7 +101,7 @@ test('keeper KEEPER_ABI and the solvency witness isFalsified', opts, (t) => {
 /* ---- fragments that are not exported, read from the source */
 
 const json = (s) => JSON.parse(s.replaceAll("'", '"'));
-const CONTRACT_OF = { balanceOf: 'erc20', validateClaim: 'falsifier' };
+const CONTRACT_OF = { balanceOf: 'erc20', validateClaim: 'falsifier', maxDeposit: 'erc4626' };
 const contractOf = (name) => CONTRACT_OF[name] ?? 'registry';
 
 const count = (text, re) => [...text.matchAll(re)].length;
@@ -112,7 +112,7 @@ function literalOutputs(list) {
 }
 function solvencyFunctions() {
   const text = src('tools/solvency-witness.mjs');
-  const viaHelper = [...text.matchAll(/\bview\('(\w+)', (\[\]|\[\[.*?\]\]), (\[\[.*?\]\])\);/g)]
+  const viaHelper = [...text.matchAll(/\bview\('(\w+)', (\[\]|\[\[.*?\]\]), (\[\]|\[\[.*?\]\])\);/g)]
     .map(([, name, i, o]) => ({ name, inputs: json(i).map(([, type]) => type), outputs: json(o).map(([, type]) => type) }));
   const literal = [...text.matchAll(/type: 'function', name: '(\w+)'[^\n]*\n\s*inputs: \[([^\]]*)\],\n\s*outputs: \[(.*)\],\n/g)]
     .map(([, name, i, o]) => ({ name, inputs: [...i.matchAll(/type: '(\w+)'/g)].map((m) => m[1]), outputs: literalOutputs(o) }));
@@ -141,6 +141,16 @@ function bondFunctions() {
     .map(([, name, i]) => ({ name, inputs: [...i.matchAll(/type: '(\w+)'/g)].map((m) => m[1]), outputs: null })); // only the call is encoded
   assert.equal(writes.length, count(text, /type: 'function'/g) - 1, 'tools/popper-bond.mjs: a literal fragment the pattern cannot read: update this test');
   return [...viaHelper, ...writes];
+}
+/** popper-pools takes its pool, gate and token ABI from the generated extensions-abi.js; only a vault read and a verifier
+ * read are written by hand, with view(name, [types], [types]). */
+function poolsFunctions() {
+  const text = src('tools/popper-pools.mjs');
+  const found = [...text.matchAll(/\bview\('(\w+)', (\[[^\]]*\]), (\[[^\]]*\])\)/g)]
+    .map(([, name, i, o]) => ({ name, inputs: json(i), outputs: json(o) }));
+  assert.equal(found.length, count(text, /\bview\(/g), 'tools/popper-pools.mjs: a view() call the pattern cannot read: update this test');
+  assert.equal(count(text, /type: '(function|event)'/g), 1, 'tools/popper-pools.mjs: a fragment outside view(): update this test');
+  return found;
 }
 /** popper-journal builds its two credit reads with view1(name, [{ name, type }, ...]); the output is always uint256. */
 function journalFunctions() {
@@ -171,6 +181,12 @@ test('unexported fragments in popper-bond, popper-hunt and popper-journal', opts
   // isFalsified is declared by every falsifier with the same shape; popper-hunt calls it on the bond's own verifier
   report(t, 'tools/popper-hunt.mjs', hunt.map((f) => [f.name, functionProblem('falsifier', f.name, f.inputs, f.outputs)]));
   report(t, 'tools/popper-journal.mjs', journal.map((f) => [f.name, functionProblem('registry', f.name, f.inputs, f.outputs)]));
+});
+
+test('unexported view fragments in popper-pools', opts, (t) => {
+  const pools = poolsFunctions();
+  assert.equal(pools.length, 2, 'the source pattern no longer finds the fragments: update this test');
+  report(t, 'tools/popper-pools.mjs', pools.map((f) => [f.name, functionProblem(contractOf(f.name) === 'registry' ? 'falsifier' : contractOf(f.name), f.name, f.inputs, f.outputs)]));
 });
 
 test('verify-deployment getter table and the expected constants', opts, (t) => {
@@ -251,6 +267,6 @@ test('every quoted signature string names a real function with that argument lis
 
 test('coverage: hand-written ABI fragments live only in the files checked above', () => {
   const withAbi = TOOL_FILES.filter((f) => /type: '(function|event)'/.test(src(f)));
-  const checked = ['popper-bond', 'popper-cli', 'popper-hunt', 'popper-journal', 'popper-keeper', 'solvency-witness', 'target-probe', 'verify-deployment', 'watch-bonds'].map((n) => `tools/${n}.mjs`);
+  const checked = ['popper-bond', 'popper-cli', 'popper-hunt', 'popper-journal', 'popper-keeper', 'popper-pools', 'solvency-witness', 'target-probe', 'verify-deployment', 'watch-bonds'].map((n) => `tools/${n}.mjs`);
   assert.deepEqual(withAbi.filter((f) => !checked.includes(f)), [], 'a tool declares its own ABI: add it to tools/abi-drift.test.mjs');
 });

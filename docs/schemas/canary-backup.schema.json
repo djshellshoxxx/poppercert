@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:canary-backup",
   "title": "popper-canary-secret/v1",
-  "description": "This file is SECRET: keep it private, never upload it, paste it or send it to an RPC. The canary secret backup built by buildCanaryBackup (client/js/claim-build.js:397), written by popper-claim --generate-secret and the claim builder page. secretHex is the secret: whoever learns it can take the bond. The builder requires 16 to 1024 bytes and so does this schema (the reader, parseCanaryBackup at client/js/claim-build.js:403, is more lenient about short ones). Passing this schema means the file is well formed, it is NOT verification; parseCanaryBackup checks that canaryHash is the keccak256 of secretHex.",
+  "description": "This file is SECRET: keep it private, never upload it, paste it or send it to an RPC. The canary secret backup built by buildCanaryBackup (client/js/claim-build.js), written by popper-claim --generate-secret and the claim builder page. secretHex is the secret: whoever learns it can take the bond. The builder requires 16 to 1024 bytes and so does this schema (the reader, parseCanaryBackup at client/js/claim-build.js, is more lenient about short ones). Passing this schema means the file is well formed, it is NOT verification; parseCanaryBackup checks that canaryHash is the keccak256 of secretHex.",
   "$defs": {
     "hash": {
       "type": "string",

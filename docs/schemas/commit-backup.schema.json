@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:commit-backup",
   "title": "popper-commit-backup/v1",
-  "description": "This file is SECRET: keep it private, never upload it, paste it or send it to an RPC. The hunter commit backup built by buildCommitBackup (client/js/commit.js:109) and read back by popper-cli (tools/popper-cli.mjs:833). proofHex, salt and proofDigest are the secret members. Passing this schema means the file is well formed, it is NOT verification; popper-cli recomputes proofDigest and commitHash from the other members and refuses a file that does not match itself. The schema lists what the builder writes, so extra members fail here even though the loader ignores them.",
+  "description": "This file is SECRET: keep it private, never upload it, paste it or send it to an RPC. The hunter commit backup built by buildCommitBackup (client/js/commit.js) and read back by popper-cli (tools/popper-cli.mjs). proofHex, salt and proofDigest are the secret members. Passing this schema means the file is well formed, it is NOT verification; popper-cli recomputes proofDigest and commitHash from the other members and refuses a file that does not match itself. The schema lists what the builder writes, so extra members fail here even though the loader ignores them.",
   "$defs": {
     "addressAnyCase": {
       "type": "string",

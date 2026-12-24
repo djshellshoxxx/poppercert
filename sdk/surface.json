@@ -85,31 +85,39 @@
     "CANARY_BACKUP_SCHEMA",
     "CANARY_BACKUP_WARNING",
     "ClaimBuildError",
+    "HALF_N",
     "KEY_COMPROMISE_DOMAIN",
     "MAX_CANARY_SECRET",
     "MIN_CANARY_SECRET",
+    "ORDER_N",
     "RELEASE_DOMAIN",
     "UNCHECKED",
     "buildCanaryBackup",
     "buildClaimParams",
     "buildProof",
+    "keyCompromiseDigest",
     "parseCanaryBackup",
     "parseClaimParams",
     "recoverSigner",
+    "releaseDigest",
+    "signerProblem",
     "signingRequest"
   ],
   "claims": [
     "MAX_INVARIANT_CALLDATA",
     "OP_SYMBOLS",
     "claimCaveat",
-    "decodeClaim"
+    "decodeClaim",
+    "foreignRegistryWarning"
   ],
   "commit": [
     "COMMIT_BACKUP_WARNING",
     "COMMIT_DOMAIN_HASH",
+    "REVEAL_RISK",
     "buildCommitBackup",
     "classifyCommitStatus",
     "commitHashLocal",
+    "commitProblem",
     "crossCheckVector",
     "parseCommitLookupInput",
     "parseHuntInput",
@@ -152,7 +160,6 @@
     "verifyStorageProof"
   ],
   "proofCheck": [
-    "MAX_MERKLE_DEPTH",
     "MAX_PREIMAGE_BYTES",
     "checkProofLocally",
     "rawProofMistakes"
@@ -251,7 +258,6 @@
     "WRITE_ABI",
     "buildSafeBatch",
     "buildUnsignedTx",
-    "revealGas",
     "safeChecksum",
     "txFromDueAction"
   ],

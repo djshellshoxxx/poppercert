@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:unsigned-tx",
   "title": "Popper unsigned transaction",
-  "description": "The unsigned transaction built by buildUnsignedTx (client/js/tx-export.js:208), as popper-tx export and the client print or save it. Nothing in it is signed. When secret is true (revealAndFalsify) the data member carries the proof and salt, so keep the file private until it is mined. Passing this schema means the file is well formed, it is NOT verification; the calldata is not decoded or compared with action, description, to or value here. Review it in your wallet before signing; it was built by client/js/tx-export.js.",
+  "description": "The unsigned transaction built by buildUnsignedTx (client/js/tx-export.js), as popper-tx export and the client print or save it. Nothing in it is signed. When secret is true (revealAndFalsify) the data member carries the proof and salt, so keep the file private until it is mined. Passing this schema means the file is well formed, it is NOT verification; the calldata is not decoded or compared with action, description, to or value here. Review it in your wallet before signing; it was built by client/js/tx-export.js.",
   "$defs": {
     "addressAnyCase": {
       "type": "string",

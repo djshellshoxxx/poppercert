@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:certificate-verdict",
   "title": "popper-certificate-verdict/v1",
-  "description": "The result of verifyCertificate (client/js/certificate.js:395) as JSON, with every integer as a decimal string; popper-cert verify --json prints it with blockHashSource added (tools/popper-cert.mjs:324). The error object popper-cert prints when it cannot run at all ({status:\"ERROR\"}) is not a verdict and does not match. Passing this schema means the file is well formed, it is NOT verification; a verdict file is only as honest as whoever wrote it, so rerun verifyCertificate on the certificate instead of trusting it. verified is true only with status PROVEN, and no status proves the claim itself.",
+  "description": "The result of verifyCertificate (client/js/certificate.js) as JSON, with every integer as a decimal string; popper-cert verify --json prints it with blockHashSource added (tools/popper-cert.mjs). The error object popper-cert prints when it cannot run at all ({status:\"ERROR\"}) is not a verdict and does not match. Passing this schema means the file is well formed, it is NOT verification; a verdict file is only as honest as whoever wrote it, so rerun verifyCertificate on the certificate instead of trusting it. verified is true only with status PROVEN, and no status proves the claim itself.",
   "$defs": {
     "dec": {
       "type": "string",

@@ -83,7 +83,9 @@ test('live: an old certificate verifies with a hash derived from a newer trusted
       await rpc.request('anvil_setCode', [HISTORY_CONTRACT, runtime]);
       await rpc.request('anvil_impersonateAccount', [system]);
       await rpc.request('anvil_setBalance', [system, '0xde0b6b3a7640000']);
-      await rpc.request('anvil_mine', ['0x2000']); // past 8191, so that the ring has wrapped
+      // 8192 blocks, past 8191 so that the ring has wrapped. In chunks: one call for all of them can outlast the RPC
+      // client's 12 s limit on a busy machine.
+      for (let i = 0; i < 8; i++) await rpc.request('anvil_mine', ['0x400']);
       const parent = await rpc.latestBlock();
       assert.ok(parent.number > 8191n);
       execFileSync('cast', ['send', '--unlocked', '--from', system, '--rpc-url', url, HISTORY_CONTRACT, parent.hash], { env: ENV, stdio: ['ignore', 'pipe', 'pipe'] });

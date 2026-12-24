@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:safe-batch",
   "title": "Safe Transaction Builder batch made by Popper",
-  "description": "A batch file made by buildSafeBatch (client/js/tx-export.js:264) for the Safe Transaction Builder. This describes what Popper writes, not every file the Safe app accepts. Passing this schema means the file is well formed, it is NOT verification; meta.checksum is computed by safeChecksum (client/js/tx-export.js) and checked by the Safe app, and the calldata is not decoded here. meta.name and meta.description are cut to 80 and 1000 characters plus a one-character ellipsis. Popper never exports a reveal as a Safe batch.",
+  "description": "A batch file made by buildSafeBatch (client/js/tx-export.js) for the Safe Transaction Builder. This describes what Popper writes, not every file the Safe app accepts. Passing this schema means the file is well formed, it is NOT verification; meta.checksum is computed by safeChecksum (client/js/tx-export.js) and checked by the Safe app, and the calldata is not decoded here. meta.name and meta.description are cut to 80 and 1000 characters plus a one-character ellipsis. Popper never exports a reveal as a Safe batch.",
   "$defs": {
     "addressAnyCase": {
       "type": "string",

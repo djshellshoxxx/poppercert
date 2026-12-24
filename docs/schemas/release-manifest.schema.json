@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:release-manifest",
   "title": "popper-release-manifest/v1",
-  "description": "The release manifest behind a SignedReleaseFalsifier bond, parsed by normalizeManifest (client/js/release-manifest.js:90) and written canonically by serializeManifest (client/js/release-manifest.js:137). Entries may be in any order and hex in any case on input. Passing this schema means the file is well formed, it is NOT verification; the 2 MiB file limit, duplicate JSON keys, one entry per (name, version) and the all-zero hash are refused by parseManifest (client/js/release-manifest.js:118), and the Merkle root is computed by manifestRoot.",
+  "description": "The release manifest behind a SignedReleaseFalsifier bond, parsed by normalizeManifest (client/js/release-manifest.js) and written canonically by serializeManifest (client/js/release-manifest.js). Entries may be in any order and hex in any case on input. Passing this schema means the file is well formed, it is NOT verification; the 2 MiB file limit, duplicate JSON keys, one entry per (name, version) and the all-zero hash are refused by parseManifest (client/js/release-manifest.js), and the Merkle root is computed by manifestRoot.",
   "type": "object",
   "required": [
     "schema",

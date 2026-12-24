@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:certificate",
   "title": "popper-certificate/v1",
-  "description": "A portable bond certificate, as written by popper-cert export and buildCertificate (client/js/certificate.js:461) and read by readCertificate (client/js/certificate.js:131). Numbers are decimal strings, bytes are lower-case 0x hex. Passing this schema means the file is well formed, it is NOT verification; canonical form (sorted unique keys, parseCertificate), integer bit widths, the header hash, every trie proof and every cross-field rule are checked by verifyCertificate (client/js/certificate.js:395), which also needs a block hash and registry address you got from somewhere else. A proven certificate is state at one block and never proves the claim.",
+  "description": "A portable bond certificate, as written by popper-cert export and buildCertificate (client/js/certificate.js) and read by readCertificate (client/js/certificate.js). Numbers are decimal strings, bytes are lower-case 0x hex. Passing this schema means the file is well formed, it is NOT verification; canonical form (sorted unique keys, parseCertificate), integer bit widths, the header hash, every trie proof and every cross-field rule are checked by verifyCertificate (client/js/certificate.js), which also needs a block hash and registry address you got from somewhere else. A proven certificate is state at one block and never proves the claim.",
   "$defs": {
     "address": {
       "type": "string",

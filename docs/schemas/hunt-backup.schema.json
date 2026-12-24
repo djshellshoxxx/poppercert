@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:hunt-backup",
   "title": "popper-hunt-backup/v1",
-  "description": "This file is SECRET: keep it private, never upload it, paste it or send it to an RPC. The pooled hunt commit backup written by popper-pools hunt commit (tools/popper-pools.mjs:661) and read by loadBackup (tools/popper-pools.mjs:499): the commit backup members (hunter is the escrow address) plus pool, committer and commitNonce. proofHex, salt and proofDigest are the secret members. Passing this schema means the file is well formed, it is NOT verification; popper-pools recomputes the escrow address, proofDigest and commitHash and refuses a file that does not match itself.",
+  "description": "This file is SECRET: keep it private, never upload it, paste it or send it to an RPC. The pooled hunt commit backup written by popper-pools hunt commit (tools/popper-pools.mjs) and read by loadBackup (tools/popper-pools.mjs): the commit backup members (hunter is the escrow address) plus pool, committer and commitNonce. proofHex, salt and proofDigest are the secret members. Passing this schema means the file is well formed, it is NOT verification; popper-pools recomputes the escrow address, proofDigest and commitHash and refuses a file that does not match itself.",
   "$defs": {
     "addressAnyCase": {
       "type": "string",
