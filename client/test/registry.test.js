@@ -10,7 +10,7 @@ import { commitHashLocal, proofDigestOf, crossCheckVector, COMMIT_DOMAIN_HASH } 
 import { utf8ToBytes, bytesToHex } from '../js/bytes.js';
 import { keccak256Hex } from '../js/keccak.js';
 import { computeMetrics, STATE, stateName } from '../js/metrics.js';
-import { RegistryReader, BlockMismatchError, hashCode, describeFailure } from '../js/registry.js';
+import { RegistryReader, BlockMismatchError, hashCode, verifierCodeProblem, describeFailure } from '../js/registry.js';
 import { RpcError } from '../js/rpc.js';
 import { decodeClaim } from '../js/claims.js';
 import { RpcClient } from '../js/rpc.js';
@@ -18,6 +18,18 @@ import { selector, encodeCall } from '../js/abi.js';
 
 const fx = JSON.parse(readFileSync(new URL('./fixtures/getbond-anvil.json', import.meta.url), 'utf8'));
 const getBond = REGISTRY_ABI.find((f) => f.name === 'getBond');
+
+test('verifierCodeProblem: exactly the code for which createBond reverts (PopperRegistry._isDelegated: 23 bytes that start with 0xef0100)', () => {
+  const at = '0x70997970C51812dc3A010C7d01b50e0d17dc79C8';
+  const delegated = hashCode('0xef0100' + at.slice(2).toLowerCase());
+  assert.equal(delegated.delegate, at.toLowerCase());
+  assert.match(verifierCodeProblem(delegated), new RegExp(`delegates its code to ${at} \\(EIP-7702\\).*DelegatedVerifier`));
+  assert.match(verifierCodeProblem(hashCode('0x')), /no contract code.*NotAContract/);
+  for (const code of ['0x6001', '0xef0100', '0xef0100' + '11'.repeat(19), '0xef0100' + '11'.repeat(21), '0xef0101' + '11'.repeat(20), '0x' + '11'.repeat(23)]) {
+    assert.equal(verifierCodeProblem(hashCode(code)), null, code);
+    assert.deepEqual(Object.keys(hashCode(code)), ['hash', 'size'], code);
+  }
+});
 
 test('golden: getBond() return captured from anvil decodes to the cast-decoded values', () => {
   for (const [id, { raw, expected }] of Object.entries(fx.bonds)) {

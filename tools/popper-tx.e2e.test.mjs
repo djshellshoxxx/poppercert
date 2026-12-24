@@ -49,19 +49,23 @@ test('live: exported fields sign and confirm; reverts are reported as reverted',
     const seedOut = execFileSync('forge', ['script', 'script/SeedLocal.s.sol', '--rpc-url', url, '--broadcast'], { cwd: ROOT, encoding: 'utf8', env: ENV, maxBuffer: 1 << 26 });
     const seed = JSON.parse(/SEED_JSON=(\{.*\})/.exec(seedOut)[1]);
     const net = ['--registry', seed.registry, '--chain', '31337'];
-    const popper = (...a) => {
+    /** `exit` is the exit code that this call must have; `ok` in the JSON is true with 0 only. */
+    const popper = (exit, ...a) => {
       const r = spawnSync(process.execPath, [CLI, ...a, '--json'], { encoding: 'utf8', env: ENV });
-      assert.equal(r.status, 0, `popper-tx ${a.join(' ')}: ${r.stderr}`);
-      return JSON.parse(r.stdout);
+      assert.equal(r.status, exit, `popper-tx ${a.join(' ')}: ${r.stderr}`);
+      const body = JSON.parse(r.stdout);
+      if (a[0] === 'status') assert.equal(body.ok, exit === 0);
+      return body;
     };
-    const exported = (action, ...flags) => popper('export', action, ...net, ...flags);
+    const exported = (action, ...flags) => popper(0, 'export', action, ...net, ...flags);
     // sign exactly what was exported
     const send = (tx, key = PK) => cast('send', tx.to, tx.data, '--value', tx.value, '--gas-limit', tx.gas, '--private-key', key, '--async');
-    const status = (hash, ...extra) => popper('status', hash, ...net, '--rpc', url, ...extra).status;
+    const statusExits = (exit, hash, ...extra) => popper(exit, 'status', hash, ...net, '--rpc', url, ...extra).status;
+    const status = (...a) => statusExits(0, ...a);
 
     send(exported('approve', '--token', seed.asset, '--amount', '1000000'));
     const topUpHash = send(exported('topUp', '--bond', '1', '--assets', '1000000'));
-    const early = status(topUpHash, '--confirmations', '3');
+    const early = statusExits(3, topUpHash, '--confirmations', '3');
     assert.equal(early.state, 'succeeded');
     assert.equal(early.final, false);
     cast('rpc', 'anvil_mine', '3');
@@ -71,7 +75,7 @@ test('live: exported fields sign and confirm; reverts are reported as reverted',
     const create = () => send(exported('createBond', '--vault', seed.vaultA, '--verifier', seed.honestVerifier, '--spec-hash', '0x' + '22'.repeat(32),
       '--unbonding-days', '30', '--commit-deposit-wei', '10000000000000000', '--assets', '1000000'));
     // the topUp consumed the whole allowance, so this one reverts inside the token
-    const unapproved = status(create(), '--confirmations', '1');
+    const unapproved = statusExits(4, create(), '--confirmations', '1');
     assert.equal(unapproved.state, 'reverted');
     assert.ok(unapproved.revertReason);
     send(exported('approve', '--token', seed.asset, '--amount', '1000000'));
@@ -84,10 +88,10 @@ test('live: exported fields sign and confirm; reverts are reported as reverted',
     assert.equal(commit.state, 'succeeded');
     assert.match(commit.meaning[0], /NOT a falsification/);
 
-    const bad = status(send(exported('settle', '--bond', '1')), '--confirmations', '1');
+    const bad = statusExits(4, send(exported('settle', '--bond', '1')), '--confirmations', '1');
     assert.deepEqual([bad.state, bad.final, bad.revertReason], ['reverted', true, 'WrongState']);
 
-    assert.equal(status('0x' + '44'.repeat(32)).state, 'not-found');
+    assert.equal(statusExits(3, '0x' + '44'.repeat(32)).state, 'not-found');
 
     // a 10 KB reveal: the exported gas limit has to carry the proof, or it is published for nothing
     const dir = mkdtempSync(join(tmpdir(), 'popper-tx-'));

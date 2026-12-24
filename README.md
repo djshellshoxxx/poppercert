@@ -31,7 +31,7 @@ Capital-Seconds*. There is no owner, proxy, pause switch, allowlist, oracle, gov
 | `tools/popper-cli.mjs` | non-custodial CLI: validates inputs, reads bond state, prints `cast` commands for claimant (create, topup, harvest, skim, unbond, settle, withdraw, sweep) and hunter (commit, reveal, resolve) flows; never signs or sends |
 | `tools/popper-claim.mjs` | encodes `claimParams` and proofs, raw signing digests and release manifest roots; never signs or sends |
 | `tools/popper-cert.mjs` | exports and verifies portable bond certificates (chain state of one bond at one block) |
-| `tools/popper-tx.mjs` | tracks a transaction, or exports an unsigned one (and a Safe batch) |
+| `tools/popper-tx.mjs` | tracks a transaction (exit code 0 only when it succeeded and is final), or exports an unsigned one (and a Safe batch) |
 | `tools/popper-pools.mjs` | reads `HuntPool`, `CoUnderwritingPool` and `PopperTrustGate` state and prints `cast` commands |
 | `tools/solvency-witness.mjs` | checks the registry's share or ETH ledger and builds a solvency proof on a shortfall |
 | `tools/target-probe.mjs` | read-only measurements on a target chain for the deployment checklist |
@@ -85,8 +85,23 @@ Behaviour worth knowing:
 - `popper-cli hunter commit --rpc` checks the proof locally and refuses one that cannot falsify (`--force` overrides).
   With `--rpc`, `claimant create` and `hunter commit` also refuse `claimParams` for which the verifier's `validateClaim`
   returns false (`--force` overrides). Offline, or if the call cannot be read, this is only a warning.
-- `popper-cli hunter reveal` needs `--rpc` or an explicit `--offline`. Printed sends carry `--chain <id>` when the id is
-  known.
+- `popper-cli claimant create --rpc` refuses a verifier without code or with EIP-7702 delegated code, because `createBond`
+  reverts on both (`--force` overrides). It names the known verifier, or warns with the code hash of an unknown one. A
+  delegated vault is only a warning: the registry accepts it. `popper-claim claim --rpc --verifier` applies the same verifier
+  check without an override, and with `--rpc2` a second endpoint must give the same answers at the same block.
+- `popper-cli hunter reveal` and `popper-tx export revealAndFalsify` need `--rpc` (refuses a commit that is not revealable)
+  or an explicit `--offline`. From `--backup`, `hunter reveal` prints a command that reads the file with `jq`. Printed sends
+  carry `--chain <id>` when the id is known.
+- A commit mined at or after `unbondReadyAt` does not hold `settle()` back. With `--rpc`, `hunter commit` warns before the
+  deposit is spent, and both reveal paths warn when `settle()` can land first or less than 10 minutes are left: a reveal that
+  lands too late reverts and has still published the proof. At the deadline, by the later of the newest block and your own
+  clock, a reveal is refused (`--force` overrides).
+- `popper-tx status` exits 0 only when the transaction succeeded and has the wanted confirmations, 3 while it is not final
+  (pending, not found, reorged, too few confirmations, or not confirmed by both endpoints), 4 when it is final and failed, 1
+  on a runtime error, a disagreement, a wrong chain or a Safe transaction whose effect no event shows (always so for a
+  `skimYield` without a fee), 2 on a usage error, also for `--confirmations` above 256. `ok` in `--json` is true only with 0.
+- `popper-cert verify --json` always prints one JSON object. `INVALID` means that the input was read and is not a valid
+  certificate (also when it is not JSON), `ERROR` that there is no verdict (unreadable file, RPC failure, usage error).
 - In follow mode, `watch-bonds` also watches bonds that were already unbonding at startup (newest 5000; the `seed` record
   gives the count) and alerts when they enter the warning window. It reports `BLOCK_DATA_OMITTED`, reorg and capping alerts.
 - `popper-keeper` retries transient RPC failures after one good scan; watch for repeated `error` records. It still exits 1

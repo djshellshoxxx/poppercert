@@ -17,9 +17,10 @@ import {
 } from './commit.js';
 import { REVEAL_GAS, BLOCK_SKEW_WARN_SECONDS, buildRevealCommand } from './commit-lookup.js';
 import { checkProofLocally, rawProofMistakes } from './proof-check.js';
+import { holdbackWarning, laterOf } from './holdback.js';
 import { buildUnsignedTx } from './tx-export.js';
 import {
-  renderCommitLookup, resultArea, exportDetails, atNewestBlock, blockText, blockAge, isDisagreement, OtherChain,
+  renderCommitLookup, resultArea, exportDetails, atNewestBlock, blockText, blockAge, wallClock, isDisagreement, OtherChain,
 } from './views-commit.js';
 import { renderClaimBuilder } from './views-claim-builder.js';
 import { bytesToHex, hexToBytes, isHex, isHexN } from './bytes.js';
@@ -624,7 +625,10 @@ const rememberSecret = (value, name) => {
 const RAW_PROOF_WARNING = Object.freeze({
   HEX_TEXT: 'The proof looks like 0x hex, and the format is set to UTF-8 text: the digest would cover the characters "0x...", not the bytes they stand for. A commit made with the wrong choice cannot be revealed and loses its deposit.',
   LINE_BREAK: 'The proof ends in a line break, which is part of the committed bytes. Delete it unless the verifier expects it.',
+  CANARY_BACKUP: 'The proof is a canary backup file, not the secret in it. Give the value of its secretHex field as the proof, with the format "proof is 0x hex bytes". A commit made with the file itself cannot be revealed and loses its deposit.',
 });
+/** What the hunt panel says about one entry of rawProofMistakes: its own words, else those of the check, so that no kind is passed over. */
+export const proofMistakeText = ({ code, problem, fix }) => RAW_PROOF_WARNING[code] ?? `${problem.charAt(0).toUpperCase()}${problem.slice(1)}: ${fix}.`;
 
 /** The registry holds nothing under this id at the block that was read. */
 const isMissing = (view) => !!(view && view.bond && view.bond.state === STATE.NONE);
@@ -733,8 +737,11 @@ export function renderHunt(ctx, preset = {}) {
       const verdict = bond
         ? checkProofLocally({ kind: claimKindForCodehash(ctx.tiers || EMPTY_TIERS, bond.verifierCodehash), claimParams, proof: p.proof })
         : { status: 'unknown', reason: 'the claim of the bond could not be read' };
-      const mistakes = typed.fmt === 'hex' || verdict.status === 'ok' ? [] : rawProofMistakes(p.proof).map((m) => m.code);
-      if (mistakes.includes('HEX_TEXT') && textProof !== typed.proof) return askFormat(crossCheck);
+      // a verifier this page does not know can still be bonded to the hash of these exact bytes: then nothing is wrong with them
+      const exact = verdict.status === 'ok' || (verdict.status !== 'bad' && isHex(claimParams) && keccak256Hex(p.proof) === claimParams.toLowerCase());
+      const mistakes = typed.fmt === 'hex' || exact ? [] : rawProofMistakes(p.proof);
+      if (mistakes.some((m) => m.code === 'HEX_TEXT') && textProof !== typed.proof) return askFormat(crossCheck);
+      const isBackup = mistakes.some((m) => m.code === 'CANARY_BACKUP');
       if (p.proof.length > MAX_SHELL_PROOF_BYTES) {
         return area.show(alertBanner('amber', `The proof is ${withCommas(p.proof.length)} bytes long. The reveal command can carry at most ${withCommas(MAX_SHELL_PROOF_BYTES)} bytes, and a commit that cannot be revealed loses its deposit, so nothing is computed for it.`));
       }
@@ -769,7 +776,11 @@ export function renderHunt(ctx, preset = {}) {
           : el('p', { class: 'muted', text: seen }));
       }
       if (agreement && agreement.level === 'amber') lines.push(alertBanner('amber', 'NOT FULLY CROSS-CHECKED: ' + agreement.text + '.'));
-      if (mistakes.includes('LINE_BREAK')) lines.push(alertBanner('amber', RAW_PROOF_WARNING.LINE_BREAK));
+      const holdback = bond && !(problem && problem.level === 'red')
+        ? holdbackWarning(bond, age === null ? wallClock() : laterOf(info.block.timestamp, wallClock()), ctx.info.commitMaturity ?? undefined) : null;
+      if (holdback) lines.push(alertBanner('amber', holdback + '.'));
+      // HEX_TEXT was asked about above, and kept as text
+      for (const m of mistakes) if (m.code !== 'HEX_TEXT') lines.push(alertBanner(m.code === 'CANARY_BACKUP' ? 'red' : 'amber', proofMistakeText(m)));
       if (verdict.status === 'bad') lines.push(alertBanner('red', 'Local proof check: this proof cannot falsify the bond: ' + verdict.reason + '. A commit made with it would lose its deposit.'));
       else if (verdict.status === 'ok') lines.push(el('p', { text: 'Local proof check: no problem found (' + verdict.reason + '). This is not a guarantee: only the verifier decides, when you reveal, and another hunter can be first.' }));
       else lines.push(el('p', { text: 'Local proof check: not conclusive: ' + verdict.reason + '. Try the proof against the verifier on a local fork before you commit.' }));
@@ -786,7 +797,7 @@ export function renderHunt(ctx, preset = {}) {
 
       const blocked = (problem && problem.level === 'red') || (checked && checked.blocked);
       const commands = () => huntCommands(ctx, { bondId: p.bondId, commitHash: local, proof: p.proof, deposit, claimParams });
-      if (!blocked && verdict.status === 'bad') {
+      if (!blocked && (verdict.status === 'bad' || isBackup)) {
         const box = el('input', { id: 'h-override', type: 'checkbox' });
         const slot = el('div', {});
         box.addEventListener('change', () => setChildren(slot, box.checked ? commands() : null));
@@ -1037,6 +1048,7 @@ export function renderClaimant(ctx) {
     for (const w of parsed.warnings) items.push(el('div', { class: 'banner banner-amber', role: 'note', text: w }));
     items.push(
       el('p', { class: 'muted', text: cmds.note }),
+      el('p', { class: 'muted', text: 'This page did not read the code at the vault and verifier addresses. createBond reverts for a verifier without code or with EIP-7702 delegated code, and the approve before it is then already mined. node tools/popper-cli.mjs claimant create --rpc <url> checks both.' }),
       cmdBlock('Approve exact collateral amount', 'Reads vault.asset() and approves PopperRegistry.', cmds.approveCmd),
       cmdBlock('Create bond', 'Uses explicit --gas-limit ' + GAS_CREATE_OR_VAULT + ' so SafeCalls receives its full vault-view gas floor.', cmds.createCmd),
       tx ? exportDetails('Unsigned createBond transaction', () => tx) : null,

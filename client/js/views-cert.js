@@ -9,6 +9,7 @@ import { el, setChildren, chip } from './dom.js';
 import {
   STATUS, MAX_CERTIFICATE_CHARS, CertificateError, parseCertificate, verifyCertificate,
 } from './certificate.js';
+import { principalNote, standingText } from './cert-text.js';
 import { BOND_LAYOUT, BOND_STATES } from './storage-layout.js';
 import { RpcClient } from './rpc.js';
 import { describeFailure } from './registry.js';
@@ -67,19 +68,13 @@ const list = (rows) => el('dl', { class: 'summary' }, rows);
 const section = (title, ...body) => el('section', { class: 'cert-part' }, el('h3', { text: title }), ...body);
 
 const TIMES = new Set(['createdAt', 'unbondReadyAt', 'holdUntil', 'challengeDeadline', 'scdCheckpoint', 'closedAt', 'lastSkimAt']);
-function bondValue(m, v) {
+function bondValue(m, v, state) {
   if (m.name === 'state') return BOND_STATES[Number(v)];
+  if (m.name === 'principalAssets') return [v, principalNote(state)].filter((x) => x !== null).join(', ');
   if (m.kind === 'address') return toChecksumAddress(v);
   if (TIMES.has(m.name)) return formatTimestamp(v);
   return v;
 }
-
-const STANDING = {
-  ACTIVE: 'Not falsified so far: the registry had accepted no counterexample as of this block.',
-  UNBONDING: 'Not falsified so far: the registry had accepted no counterexample as of this block. The claimant has started to withdraw.',
-  FALSIFIED: 'Falsified: the verifier accepted a counterexample and the registry closed the bond.',
-  WITHDRAWN: 'Withdrawn: the claimant closed the bond without an accepted counterexample. Nobody is staking anything on the claim any more.',
-};
 
 function trustLines(used) {
   const hash = used.hash === null
@@ -102,13 +97,6 @@ const HEADLINE = {
   [STATUS.INVALID]: ['INVALID', 'red', 'The certificate does not check out.'],
 };
 
-/** A live commit outranks the bond state: the registry's isChallenged calls such a bond challenged. */
-function standing(p) {
-  if (!p.challengePending) return STANDING[p.state] || p.state;
-  return 'Under challenge: a commit was pending at this block. The registry had accepted no counterexample so far.'
-    + (p.state === 'UNBONDING' ? ' The claimant has started to withdraw.' : '');
-}
-
 /** DOM for one verifyCertificate verdict. `used` says which inputs were relied on and where they came from. */
 export function renderVerdict(verdict, used) {
   const [label, level, text] = HEADLINE[verdict.status] || HEADLINE[STATUS.INVALID];
@@ -130,7 +118,7 @@ export function renderVerdict(verdict, used) {
           row('Registry', toChecksumAddress(f.registry.address)),
           row('Registry code hash', f.registry.codeHash),
           row('Bond', `#${f.bondId} of ${f.bondCount}`),
-          ...BOND_LAYOUT.members.map((m) => row(m.name, bondValue(m, f.bond[m.name]))),
+          ...BOND_LAYOUT.members.map((m) => row(m.name, bondValue(m, f.bond[m.name], p.state))),
           row('Survival capital-seconds', f.survivalCapitalSeconds),
           row('Verifier code hash at this block', f.verifier.codeHash),
           f.vault ? row('Vault code hash at this block', f.vault.codeHash) : null,
@@ -143,7 +131,7 @@ export function renderVerdict(verdict, used) {
           row('Settleable', p.settleable ? 'yes' : 'no'),
           row('Verifier code unchanged since creation', p.verifierCodeUnchanged ? 'yes' : 'NO: the bond can no longer be falsified, so surviving means nothing'),
         ])),
-      section('3. Standing of the claim', el('p', { text: standing(p) })),
+      section('3. Standing of the claim', el('p', { text: standingText(p) })),
     );
   } else {
     out.push(el('p', { text: 'No facts from the file are shown, because nothing was proven.' }));

@@ -5,7 +5,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { renderHunt, HUNT_PROTECTION_TEXT, REVEAL_GAS } from '../js/views.js';
+import { buildCanaryBackup } from '../js/claim-build.js';
+import { renderHunt, proofMistakeText, HUNT_PROTECTION_TEXT, REVEAL_GAS } from '../js/views.js';
 import { commitHashLocal, proofDigestOf, COMMIT_DOMAIN_HASH } from '../js/commit.js';
 import { utf8ToBytes, bytesToHex } from '../js/bytes.js';
 import { keccak256Hex } from '../js/keccak.js';
@@ -26,8 +27,8 @@ const REAL_COMMIT = '0x97fc6c04933288f59f55a6474281ea30379feadda9424dfe68873f5fd
 const HASH_A = '0x' + '11'.repeat(32);
 const HASH_B = '0x' + '22'.repeat(32);
 /** A loaded bond view as the detail page hands it over; the verifier is unknown to this client unless `codehash` says otherwise. */
-const bondView = ({ id = 3n, state = 1n, claimParams = HASH_A, codehash = HASH_B, code = { hash: codehash, size: 10 }, deposit = 10n ** 16n } = {}) =>
-  ({ id, bond: { state, claimParams, verifierCodehash: codehash, commitDepositWei: deposit, closedAt: 0n }, verifierCode: code });
+const bondView = ({ id = 3n, state = 1n, claimParams = HASH_A, codehash = HASH_B, code = { hash: codehash, size: 10 }, deposit = 10n ** 16n, ...bond } = {}) =>
+  ({ id, bond: { state, claimParams, verifierCodehash: codehash, commitDepositWei: deposit, closedAt: 0n, ...bond }, verifierCode: code });
 
 const baseCtx = (reader) => ({ reader, settings: { chainId: 31337n, registry: REGISTRY }, info: { commitMaturity: 600n, revealWindow: 86400n } });
 
@@ -468,6 +469,61 @@ test('CJ-4: hex typed as text asks which one is meant, unless the text itself is
     const nl = await panel({});
     nl.byId('h-proof').value = PROOF + '\n';
     assert.match(await nl.compute(), /ends in a line break/);
+  });
+});
+
+test('a commit that would not hold settlement open is warned about before the deposit is spent, by the later of the block and this clock', async () => {
+  await withFakeDom(async () => {
+    const show = async (bond, block = null) => {
+      const info = { commitMaturity: 600n, revealWindow: 86400n, ...(block === null ? {} : { block: { number: 9n, timestamp: BigInt(block) } }) };
+      const { out, compute } = await panel({}, { bondId: 3n, view: bondView({ state: 2n, ...bond }) }, { info });
+      const t = await compute();
+      assert.match(t, /cast send .*commitChallenge/, 'a warning: the hunter decides');
+      return findAll(out, (n) => (n.attrs.class || '') === 'banner banner-amber').map((n) => textOf(n)).join(' ');
+    };
+    const now = seconds();
+    for (const block of [null, now, now - 7200]) {
+      assert.match(await show({ unbondReadyAt: BigInt(now - 5), holdUntil: 0n }, block), /NO HOLDBACK: .*settle\(\) can close the bond before you can reveal/);
+      assert.match(await show({ unbondReadyAt: BigInt(now + 300), holdUntil: 0n }, block), /HOLDBACK AT RISK/);
+      assert.doesNotMatch(await show({ unbondReadyAt: BigInt(now + 86400), holdUntil: 0n }, block), /HOLDBACK/);
+    }
+    assert.match(await show({ unbondReadyAt: BigInt(now + 3600), holdUntil: 0n }, now + 7200), /NO HOLDBACK/, 'the chain can be ahead of this clock');
+    assert.match(await show({}), /HOLDBACK UNKNOWN/, 'not read is said, not passed over');
+    const { compute } = await panel({}, { bondId: 3n, view: bondView() });
+    assert.doesNotMatch(await compute(), /HOLDBACK/);
+  });
+});
+
+test('a canary secret backup typed as the proof is named and gets no command without an override; no kind of mistake is passed over', async () => {
+  await withFakeDom(async () => {
+    const backup = buildCanaryBackup(utf8ToBytes('correct horse battery staple'));
+    const text = JSON.stringify(backup, null, 2);
+    const canary = Object.entries(PHASE1_BY_CODEHASH).find(([, v]) => v.claimKind === 'canary')[0];
+    for (const view of [bondView(), bondView({ codehash: canary, claimParams: backup.canaryHash })]) {
+      const p = await panel({}, { bondId: 3n, view });
+      p.byId('h-proof').value = text;
+      const t = await p.compute();
+      const red = findAll(p.out, (n) => (n.attrs.class || '') === 'banner banner-red').map((n) => textOf(n)).join(' ');
+      assert.match(red, /backup file, not the secret in it.*secretHex.*0x hex/);
+      assert.ok(!t.includes(backup.secretHex.slice(2)), 'the secret is not repeated in the page');
+      assert.doesNotMatch(t, /cast send|Unsigned transaction/);
+      const box = p.byId('h-override');
+      box.checked = true;
+      fire(box, 'change');
+      assert.match(textOf(p.out), /cast send .*commitChallenge/);
+      // what the text says to do works
+      p.byId('h-proof').value = backup.secretHex;
+      p.byId('h-fmt').value = 'hex';
+      assert.match(await p.compute(), /cast send .*commitChallenge/);
+      assert.doesNotMatch(textOf(p.out), /backup file, not the secret/);
+    }
+    // the bond asks for exactly these bytes, at a verifier this page does not know: as in popper-cli, there is nothing to point out
+    const exact = await panel({}, { bondId: 3n, view: bondView({ claimParams: keccak256Hex(utf8ToBytes(text)) }) });
+    exact.byId('h-proof').value = text;
+    assert.match(await exact.compute(), /cast send .*commitChallenge/);
+
+    assert.deepEqual(proofMistakeText({ code: 'NEW_KIND', problem: 'the proof is odd', fix: 'make it even' }), 'The proof is odd: make it even.');
+    for (const code of ['HEX_TEXT', 'LINE_BREAK', 'CANARY_BACKUP']) assert.doesNotMatch(proofMistakeText({ code, problem: 'x', fix: 'y' }), /x: y/, 'the page has its own words: it has no --proof-format');
   });
 });
 

@@ -7,39 +7,41 @@
 // It never holds a key, never signs, never sends a transaction. The encoders live in client/js/claim-build.js and release-manifest.js.
 // Secrets (canary secret, signature) are read from a file or stdin ("-"), never from the command line, and are never printed: a
 // generated secret and a proof only ever go to a NEW file with mode 0600. The one network use is the optional
-// `claim --rpc --verifier` check (eth_chainId, eth_getBlockByNumber, eth_getCode, eth_call of validateClaim) with the public
-// claimParams; `proof` has no --rpc at all, because a proof must not reach an RPC before the reveal (design D23).
+// `claim --rpc [--rpc2] --verifier` check (eth_chainId, eth_getBlockByNumber, eth_getCode, eth_call of validateClaim) with the public
+// claimParams; with --rpc2 both endpoints are read at one block and must give the same answers. `proof` has no --rpc at all, because a
+// proof must not reach an RPC before the reveal (design D23).
 //
-// Exit codes: 0 = ok, 1 = file / RPC error, evidence that does not falsify the claim, or claim refused by the verifier, 2 = usage error.
+// Exit codes: 0 = ok, 1 = file / RPC error or disagreement, evidence that does not falsify the claim, a claim the verifier refuses, or a
+// verifier the registry refuses, 2 = usage error.
 // Licence: MIT.
 
 import { closeSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { UsageError, CliError } from './popper-cli.mjs';
+import { UsageError, CliError, knownVerifier } from './popper-cli.mjs';
+import { readFlags, same, agreedChainId, agreedBlockHash } from './popper-cert.mjs';
 import { decodeOutputs, encodeCall } from '../client/js/abi.js';
 import { parseAddress, ZERO_ADDRESS } from '../client/js/address.js';
 import { bytesToHex, bytesToUtf8, hexToBytes, isHex, isHexN } from '../client/js/bytes.js';
 import {
   buildCanaryBackup, buildClaimParams, buildProof, CANARY_BACKUP_SCHEMA, ClaimBuildError, parseCanaryBackup, parseClaimParams, signingRequest, UNCHECKED,
 } from '../client/js/claim-build.js';
-import { parseChainId } from '../client/js/config.js';
 import { sanitizeLine } from '../client/js/format.js';
 import { keccak256Hex } from '../client/js/keccak.js';
-import { describeFailure, hashCode } from '../client/js/registry.js';
+import { describeFailure, hashCode, verifierCodeProblem } from '../client/js/registry.js';
 import { VERIFIER_ABI } from '../client/js/registry-abi.js';
 import {
   inclusionPath, ManifestError, manifestRoot, MAX_MANIFEST_BYTES, parseManifest, serializeManifest,
 } from '../client/js/release-manifest.js';
-import { RpcClient, RpcError, validateRpcUrl } from '../client/js/rpc.js';
-import { CLAIM_KINDS, claimKindForCodehash, parseTiers } from '../client/js/tiers.js';
+import { RpcClient, RpcError } from '../client/js/rpc.js';
+import { CLAIM_KINDS, parseTiers } from '../client/js/tiers.js';
 
 const TIERS_URL = new URL('../client/tiers.json', import.meta.url);
 const MAX_SMALL_FILE = 64 * 1024;
 
 /** Value flags per command: anything else is a usage error, so a stray --private-key or --secret can never be swallowed silently. */
-const CHECK = ['rpc', 'verifier', 'chain'];
+const CHECK = ['rpc', 'rpc2', 'verifier', 'chain'];
 const SPECS = {
   'claim canary': { value: [...CHECK, 'hash', 'secret-file', 'secret-format', 'generate-secret'], required: [] },
   'claim keyCompromise': { value: [...CHECK, 'key', 'tag'], required: ['key', 'tag'] },
@@ -73,7 +75,8 @@ export const USAGE = [
   'claim signedRelease     --key <0x..> (--manifest <file> | --root <0x..32>)',
   "claim onChainInvariant  --target <0x..> --codehash <0x..32> --call-data <0x..> --op <0..5 or '<' '<=' '>' '>=' '==' '!='> --bound <uint256>",
   'claim registrySolvency  --registry <0x..> --vault <0x.. | zero address for ETH only>',
-  '  any claim: [--rpc <url> --verifier <0x..> [--chain <id>]]  read-only: asks the verifier validateClaim(claimParams)',
+  '  any claim: [--rpc <url> --verifier <0x..> [--rpc2 <url>] [--chain <id>]]  read-only: asks the verifier validateClaim(claimParams)',
+  '    and checks its code. --rpc2 is a second, independent endpoint (different host): any difference is an error.',
   '',
   'digest keyCompromise    --claim-params <0x..> | --key <0x..> --tag <0x..32>',
   'digest signedRelease    --name <s> --version <s> --signed-hash <0x..32>',
@@ -90,7 +93,8 @@ export const USAGE = [
   'back with --secret-format json). A proof is written as 0x hex with mode 0600 for `popper-cli hunter commit --proof-format hex`.',
   'Nothing secret is ever printed, and no existing file is overwritten. Keep a proof offline until the reveal.',
   '  --json  one JSON object on stdout      --help, -h  this help',
-  'Exit codes: 0 = ok, 1 = file/RPC error, evidence does not falsify the claim, or verifier refuses it, 2 = usage or input error.',
+  'Exit codes: 0 = ok, 1 = file/RPC error or disagreement, evidence does not falsify the claim, or verifier refuses it or is refused by',
+  '            the registry, 2 = usage or input error.',
 ].join('\n');
 
 /* ------------------------------------------------------------------ arguments */
@@ -206,48 +210,50 @@ const readManifest = (env, flags) => parseManifest(bytesToUtf8(readInput(env, fl
 /* ------------------------------------------------------------------ optional read-only verifier check */
 
 function checkTarget(flags) {
-  if (flags.rpc === undefined && flags.verifier === undefined && flags.chain === undefined) return null;
+  if (CHECK.every((n) => flags[n] === undefined)) return null;
   if (flags.rpc === undefined || flags.verifier === undefined) throw new UsageError('the verifier check needs both --rpc and --verifier');
-  let url;
-  try {
-    url = validateRpcUrl(flags.rpc).toString();
-  } catch (e) {
-    throw new UsageError('--rpc: ' + sanitizeLine(e.message, 160));
-  }
+  const { urls, chain } = readFlags({ rpc: flags.rpc, rpc2: flags.rpc2, chain: flags.chain }); // --registry here is part of a claim
   const v = parseAddress(flags.verifier);
   if (!v.ok) throw new UsageError('--verifier: ' + v.error);
   if (v.address === ZERO_ADDRESS) throw new UsageError('--verifier must not be the zero address');
-  const chain = flags.chain === undefined ? null : parseChainId(flags.chain);
-  if (flags.chain !== undefined && chain === null) throw new UsageError('--chain must be a positive chain id (decimal or 0x hex)');
-  return { url, verifier: v.checksum, chain };
+  return { urls, verifier: v.checksum, chain };
 }
 
 /**
  * Ask the verifier itself. Its codehash matters as much as its answer: a keyCompromise, a signedRelease and a registrySolvency claim
- * are all 64 bytes, so the WRONG verifier can lint a claim valid.
+ * are all 64 bytes, so the WRONG verifier can lint a claim valid. With two endpoints every read is made on both at their newest common
+ * block; a difference, or an endpoint that does not answer, is an error.
  */
 async function checkOnChain(env, target, built, warnings) {
-  const rpc = env.mkClient(target.url);
-  const chainId = await rpc.chainId();
+  const clients = target.urls.map((u) => env.mkClient(u));
+  const chainId = await agreedChainId(clients, null);
   if (target.chain !== null && chainId !== target.chain) throw new CliError(`the RPC reports chain id ${chainId} but --chain is ${target.chain}`, 'CHAIN_MISMATCH');
-  const block = await rpc.latestBlock();
-  const code = hashCode(await rpc.getCode(target.verifier, block.numberHex));
-  if (code.size === 0) throw new CliError('no contract code at --verifier on this chain (wrong address or wrong chain)', 'NO_VERIFIER');
-  const kind = claimKindForCodehash(parseTiers(JSON.parse(readFileSync(TIERS_URL, 'utf8'))), code.hash);
+  const block = (await Promise.all(clients.map((c) => c.latestBlock()))).reduce((a, b) => (b.number < a.number ? b : a));
+  if (clients.length > 1) await agreedBlockHash(clients, block.number);
+  const codeAt = async (address, what) => {
+    const codes = (await Promise.all(clients.map((c) => c.getCode(address, block.numberHex)))).map(hashCode);
+    same(codes.map((c) => c.hash), what);
+    return codes[0];
+  };
+  const code = await codeAt(target.verifier, 'verifier code');
+  const problem = verifierCodeProblem(code);
+  if (problem !== null) throw new CliError(problem, code.size === 0 ? 'NO_VERIFIER' : 'DELEGATED_VERIFIER');
+  const { name, claimKind: kind } = knownVerifier(parseTiers(JSON.parse(readFileSync(TIERS_URL, 'utf8'))), code.hash);
   if (kind !== null && kind !== built.kind) throw new CliError(`the contract at --verifier is the ${kind} verifier, not a ${built.kind} one`, 'KIND_MISMATCH');
   if (kind === null) warnings.push(`the codehash at --verifier (${code.hash}) is not one this repository knows: its validateClaim answer may mean anything`);
-  const [valid] = decodeOutputs(VERIFIER_ABI[0], await rpc.ethCall(target.verifier, encodeCall(VERIFIER_ABI[0], [built.claimParams]), block.numberHex));
+  const data = encodeCall(VERIFIER_ABI[0], [built.claimParams]);
+  const valid = same(await Promise.all(clients.map(async (c) => decodeOutputs(VERIFIER_ABI[0], await c.ethCall(target.verifier, data, block.numberHex))[0])), 'answer of validateClaim');
   if (!valid) throw new CliError('the verifier refuses these claimParams (validateClaim returned false)', 'CLAIM_REFUSED');
   // The builder's "Not checked here" warnings are now out of date: keep only what is still unchecked.
   if (kind === 'registrySolvency') warnings.splice(warnings.indexOf(UNCHECKED.registrySolvency), 1); // it answers true only if both have code
   if (built.kind === 'onChainInvariant') {
     warnings[warnings.indexOf(UNCHECKED.onChainInvariant)] = 'Not checked here: that the call returns one 32-byte word. If it does not, the claim can never be falsified.';
     const claim = parseClaimParams(built.kind, built.claimParams);
-    if (hashCode(await rpc.getCode(claim.target, block.numberHex)).hash !== claim.targetCodehash) {
+    if ((await codeAt(claim.target, 'target code')).hash !== claim.targetCodehash) {
       warnings.push('the target does not have the pinned codehash on this chain now, so the claim cannot be falsified as it stands');
     }
   }
-  return { chainId, block: block.number, verifier: target.verifier, codehash: code.hash, knownKind: kind, validateClaim: true, sources: 1 };
+  return { chainId, block: block.number, verifier: target.verifier, codehash: code.hash, knownKind: kind, knownName: name, validateClaim: true, sources: clients.length };
 }
 
 /* ------------------------------------------------------------------ commands: each returns {fields for --json, lines for people} */
@@ -297,8 +303,9 @@ async function runClaim(kind, flags, env) {
   }
   if (signing) lines.push(`Falsifying digest: ${signing.digest}`, signing.note);
   if (check) {
-    lines.push(`validateClaim: true at ${check.verifier} (chain ${check.chainId}, block ${check.block}, single RPC source).`,
+    lines.push(`validateClaim: true at ${check.verifier} (chain ${check.chainId}, block ${check.block}, ${check.sources > 1 ? `${check.sources} RPC endpoints agree` : 'single RPC source'}).`,
       'It checks the format, not whether the claim is true.');
+    if (check.knownName) lines.push(`Verifier code: ${check.knownName}, code hash ${check.codehash}`);
   }
   return {
     ...extra, kind, claimParams: built.claimParams, decoded: Object.fromEntries(built.rows), warnings, caveat, check,
@@ -374,13 +381,13 @@ function runManifest(action, flags, env) {
 // Input properties whose value comes from a file: a problem there is bad evidence (exit 1), not a bad command line (exit 2).
 const FROM_FILE = new Set(['secret', 'signature', 'manifest']);
 
-function describeError(e) {
+function describeError(e, argv) {
   if (e instanceof UsageError) return { exit: 2, code: 'USAGE', message: e.message };
   if (e instanceof ClaimBuildError && e.code === 'INPUT' && !FROM_FILE.has(e.field)) return { exit: 2, code: 'USAGE', message: e.message };
   if (e instanceof ClaimBuildError) return { exit: 1, code: e.code, message: e.message };
   if (e instanceof CliError) return { exit: 1, code: e.code, message: e.message };
   if (e instanceof ManifestError) return { exit: 1, code: 'MANIFEST', message: e.message };
-  if (e instanceof RpcError) return { exit: 1, code: 'RPC_ERROR', message: describeFailure(e) };
+  if (e instanceof RpcError) return { exit: 1, code: 'RPC_ERROR', message: describeFailure(e, argv) };
   return { exit: 1, code: 'ERROR', message: describeFailure(e) };
 }
 
@@ -404,7 +411,7 @@ export async function main(argv, io = {}) {
     }
     return 0;
   } catch (e) {
-    const d = describeError(e);
+    const d = describeError(e, argv);
     const message = sanitizeLine(d.message, 500);
     if (json) env.out(JSON.stringify({ ok: false, error: { code: d.code, message } }));
     env.err(`error: ${message}` + (d.exit === 2 ? '\nrun with --help for usage' : ''));

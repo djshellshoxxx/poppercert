@@ -17,7 +17,7 @@ import { randomBytes } from 'node:crypto';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { RpcClient, RpcError, validateRpcUrl } from '../client/js/rpc.js';
-import { RegistryReader, describeFailure } from '../client/js/registry.js';
+import { RegistryReader, describeFailure, uncheckedReads, verifierCodeProblem } from '../client/js/registry.js';
 import { Sources, SourceDisagreement, hostKey } from '../client/js/sources.js';
 import { encodeCall, decodeOutputs } from '../client/js/abi.js';
 import { parseAddress, toChecksumAddress, ZERO_ADDRESS } from '../client/js/address.js';
@@ -37,6 +37,7 @@ import { MAX_SHELL_PROOF_BYTES, MAX_AMOUNT, MAX_UINT96, shellQuote } from '../cl
 import { MAX_PROOF_BYTES as MAX_EXPORT_PROOF_BYTES } from '../client/js/tx-export.js';
 import { yieldLoadOpts } from '../client/js/yield-reads.js';
 import { settleStatus } from '../client/js/actions.js';
+import { holdbackWarning, laterOf } from '../client/js/holdback.js';
 import { VERIFIER_ABI } from '../client/js/registry-abi.js';
 import {
   STATE,
@@ -44,7 +45,7 @@ import {
   computeHunterPayout,
   DEFAULT_SLASH_FEE_BPS,
 } from '../client/js/metrics.js';
-import { EMPTY_TIERS, parseTiers, claimLoadOpts, claimKindForCodehash } from '../client/js/tiers.js';
+import { EMPTY_TIERS, parseTiers, claimLoadOpts, claimKindForCodehash, phase1Verifier } from '../client/js/tiers.js';
 import { assessBond, assessRegistry } from '../client/js/assess.js';
 import { amountText } from '../client/js/display.js';
 import {
@@ -63,7 +64,6 @@ import {
   buildReveal,
   buildResolve,
   legalActions,
-  holdbackWarning,
 } from './lib/cli-builders.mjs';
 import { judgeReveal, revealModeProblem, revealRiskHelp, REVEAL_NOT_CHECKED } from './lib/reveal-rule.mjs';
 
@@ -160,6 +160,7 @@ export const USAGE = [
   '  --help, -h               This help',
   '',
   'claimant create:  --vault --verifier --spec-hash --unbonding-days --commit-deposit-wei --assets [--claim-params 0x..] [--metadata-ref s] [--tranche-bps n] [--min-shares-out n]',
+  '                  With --rpc a verifier without code or with EIP-7702 delegated code is refused: createBond reverts on both.',
   'claimant topup:   --bond --assets [--min-shares-out n] [--asset <0x..>  (or --rpc to read it from the bond)]',
   'claimant harvest | skim | unbond | settle:   --bond',
   'claimant withdraw-shares:  --vault --to --amount <n|all> [--from <0x..>]     (amount "all" needs --from and --rpc)',
@@ -169,8 +170,10 @@ export const USAGE = [
   '                  The proof stays local: only the salt-blinded commit hash is printed. The 0600 backup (proof + salt) is written to --out',
   '                  (never overwritten). Keep it secret until reveal. --salt on the command line lands in shell history: prefer the random default.',
   '                  With --rpc the proof is first checked LOCALLY against the bond claim; a proof that cannot falsify is refused.',
+  '                  It also warns when the commit would not hold settle() back: then the bond can close before the reveal.',
   'hunter reveal:    --backup <backup.json> | (--bond --hunter --proof-file <path> --salt 0x..)     [--registry --chain]',
   '                  Needs --rpc (checks the commit is revealable) or an explicit --offline (nothing is checked): a reveal publishes the proof.',
+  '                  With --rpc it warns when settle() can land before the reveal, or when little time is left.',
   '                  With --backup (a file, not a pipe) the printed command reads the proof and the salt from it (jq); neither is printed.',
   ...revealRiskHelp('                  '),
   'hunter resolve:   --backup <backup.json> | (--bond --hunter --commit-hash 0x..)                [--registry]',
@@ -358,6 +361,8 @@ function readUserFile(env, path, enc, label) {
   }
 }
 
+const wallClock = (env) => BigInt(Math.floor(env.now() / 1000));
+
 const jsonReplacer = (_k, v) => (typeof v === 'bigint' ? v.toString() : v);
 
 /* ------------------------------------------------------------------ RPC session (read-only) */
@@ -398,6 +403,25 @@ async function agreedCall(ctx, fn, args, to = ctx.sources.registry) {
   const answers = await Promise.all(ctx.sources.active.map((r) => r.rpc.ethCall(to, data, r.tag)));
   if (answers.some((a) => a !== answers[0])) throw new CliError('the RPC endpoints returned different answers to the same read: one of them is wrong or lying', 'DISAGREEMENT');
   return decodeOutputs(fn, answers[0])[0];
+}
+
+/**
+ * The code at an address on every active endpoint: a hashCode result, or null when none answered. Different code is an error; an endpoint
+ * that did not answer is a warning, because the read was then not cross-checked. `gap` says what stays unknown when none answered.
+ */
+async function agreedCode(ctx, warnings, label, address, gap) {
+  const got = await Promise.all(ctx.sources.active.map((r) => r.codeInfo(address)));
+  const known = got.filter(Boolean);
+  if (known.some((c) => c.hash !== known[0].hash)) throw new CliError(`the RPC endpoints returned different ${label} code: one of them is wrong or lying`, 'DISAGREEMENT');
+  if (known.length === 0) warnings.push(`the ${label} code could not be read from the RPC, so ${gap}`);
+  else if (known.length < got.length) warnings.push(`the ${label} code came from one endpoint only: the other did not answer, so it was not cross-checked`);
+  return known[0] ?? null;
+}
+
+/** What is known about verifier code by its hash: {name, claimKind}, both null for code that is neither built in nor in the trust list. */
+export function knownVerifier(tiers, codehash) {
+  const entry = phase1Verifier(codehash) ?? tiers.verifiers.find((v) => v.codehash === codehash.toLowerCase()) ?? null;
+  return { name: entry ? entry.name : null, claimKind: claimKindForCodehash(tiers, codehash) };
 }
 
 /** Print-anyway valve: a failed legality check is an error unless --force, then it becomes a loud warning. */
@@ -515,20 +539,35 @@ async function runCreate(cfg, env) {
   if (/[(),"']/.test(v.value.metadataRef)) {
     warnings.push('metadata reference contains , ( ) or quotes: cast parses the createBond tuple argument and may split or reject it; prefer a plain URI such as ipfs://<cid>');
   }
+  let verifierCode = null;
   if (ctx) {
-    const codes = await ctx.sources.primary.codesFor([v.value.vault, v.value.verifier]);
-    for (const [label, a] of [['vault', v.value.vault], ['verifier', v.value.verifier]]) {
-      const c = codes.get(a.toLowerCase());
-      if (c === null || c === undefined) warnings.push(`the ${label} code could not be fetched from the RPC; its existence was not checked`);
-      else gate(cfg, warnings, c.size > 0, `no contract code at the ${label} address on this chain (createBond would revert NotAContract)`);
+    const vaultCode = await agreedCode(ctx, warnings, 'vault', v.value.vault, 'neither missing code (createBond reverts) nor EIP-7702 delegation (the holder of a key can change that code) was checked');
+    if (vaultCode) {
+      gate(cfg, warnings, vaultCode.size > 0, 'no contract code at the vault address on this chain (createBond would revert NotAContract)');
+      if (vaultCode.delegate) {
+        warnings.push(`the vault is an account that delegates its code to ${toChecksumAddress(vaultCode.delegate)} (EIP-7702): the registry accepts it, but the holder of its key can change that code at any time, and with it who can take the collateral`);
+      }
     }
-    if (codes.get(v.value.verifier.toLowerCase())?.size > 0) await checkClaim(cfg, ctx, warnings, v.value.verifier, v.value.claimParams);
+    verifierCode = await agreedCode(ctx, warnings, 'verifier', v.value.verifier,
+      'neither missing code nor EIP-7702 delegation was checked (createBond reverts on both, after the approve is mined), and validateClaim(claimParams) was not asked: a bond it rejects can never be falsified');
+    if (verifierCode) {
+      const problem = verifierCodeProblem(verifierCode);
+      gate(cfg, warnings, problem === null, problem);
+      if (verifierCode.size > 0) await checkClaim(cfg, ctx, warnings, v.value.verifier, v.value.claimParams);
+    }
   } else {
+    warnings.push('offline: the code at the vault and verifier addresses was not read. createBond reverts for a verifier without code or with EIP-7702 delegated code, and the approve before it is then already mined (pass --rpc to check)');
     warnings.push(`offline: claimParams${v.value.claimParams === '0x' ? ' are EMPTY and' : ''} were not checked with the verifier's validateClaim; a bond it rejects can never be falsified (pass --rpc to check)`);
   }
   const res = result('claimant create', cfg, ctx);
   const built = buildCreateBondCommands({ registry: cfg.registry, validated: v.value, chainId: res.chainId });
   res.warnings = warnings;
+  if (verifierCode && verifierCode.size > 0) {
+    const { name, claimKind } = knownVerifier(loadTiersFile(env, null).tiers, verifierCode.hash);
+    res.verifierCode = { ...verifierCode, name, claimKind };
+    if (name !== null) res.lines.push(`verifier code: ${sanitizeLine(name, 60)}${claimKind ? ` (${claimKind} claims)` : ''}, code hash ${verifierCode.hash}`);
+    else warnings.push(`UNKNOWN verifier code: hash ${verifierCode.hash} is not one this repository knows. Read its source before you bond: its code alone decides what falsifies the bond`);
+  }
   res.commands = [{ title: 'Create a bond (approve the collateral, then createBond)', note: built.note, command: `${built.approveCmd}\n${built.createCmd}` }];
   res.params = {
     vault: v.value.vault,
@@ -782,7 +821,7 @@ async function runCommit(cfg, env) {
     if (deposit !== null && deposit !== b.commitDepositWei) gate(cfg, warnings, false, `--deposit-wei ${deposit} differs from the bond commitDepositWei ${b.commitDepositWei} (WrongDeposit)`);
     deposit = b.commitDepositWei;
     if (verifierState(view) === 'ok') await checkClaim(cfg, ctx, warnings, toChecksumAddress(b.verifier), b.claimParams);
-    const holdback = holdbackWarning(b, view.metrics.now);
+    const holdback = holdbackWarning(b, laterOf(view.metrics.now, wallClock(env)));
     if (holdback) warnings.push(holdback);
   } else if (deposit === null) {
     throw new UsageError('hunter commit needs --deposit-wei <n> or --rpc: msg.value must equal the bond commitDepositWei exactly');
@@ -925,13 +964,10 @@ async function judgeOnChain(ctx, env, { bondId, hunter, commitHash }) {
   const [view] = await ctx.sources.loadBonds([bondId]);
   const bond = view.bond && view.bond.state !== STATE.NONE ? view.bond : null;
   const verifier = bond ? verifierState(view) : 'unknown';
-  // A read the rule uses that one endpoint did not answer is not cross-checked: the other endpoint alone would decide when to reveal. Other
-  // gaps do not count: anyone can make the last bond, or the vault of a bond, unreadable (LAST_BOND_UNAVAILABLE).
-  const partial = (ctx.sources.agreement.caveats || []).some((c) => c === 'CONSTANTS_UNAVAILABLE' || c === 'CODE_UNAVAILABLE')
-    || (view.unchecked || []).some((k) => k === 'bond' || k === 'verifierCode');
+  const partial = uncheckedReads(ctx.sources.agreement, view).length > 0;
   const asked = ctx.sources.configured.length;
   const judged = judgeReveal({
-    commit, bondId, bond, verifier, commitMaturity, revealWindow, block, wallClock: BigInt(Math.floor(env.now() / 1000)),
+    commit, bondId, bond, verifier, commitMaturity, revealWindow, block, wallClock: wallClock(env),
     endpoints: { asked, answered: partial ? 1 : ctx.sources.active.length },
   });
   return { ...judged, bond, verifier };
@@ -1094,7 +1130,7 @@ async function runStatus(cfg, env) {
   const ethCredit = cfg.who ? await tryRead(FN_ETH_CREDITS, [cfg.who]) : null;
 
   const regAssess = assessRegistry(tiers, { chainId: info.chainId, address: cfg.registry, code: info.registryCode });
-  const assessed = assessBond(tiers, info.chainId, view, { forcedInclusionSeconds: regAssess.entry ? regAssess.entry.forcedInclusionSeconds : null });
+  const assessed = assessBond(tiers, info.chainId, view, { forcedInclusionSeconds: regAssess.entry ? regAssess.entry.forcedInclusionSeconds : null, registry: cfg.registry });
   const actions = bondActions(ctx, view, { feeCredit, shareCredit, ethCredit, claimRejected: view.claim?.validated === false });
   const live = view.slashable && view.slashable.ok ? view.slashable.assets : null;
   const slashFee = typeof info.slashFeeBps === 'bigint' ? info.slashFeeBps : DEFAULT_SLASH_FEE_BPS;
@@ -1203,11 +1239,11 @@ const HANDLERS = {
   status: [normalizeStatus, runStatus],
 };
 
-function describeError(e) {
+function describeError(e, argv) {
   if (e instanceof UsageError) return { exit: 2, code: 'USAGE', message: e.message };
   if (e instanceof CliError) return { exit: 1, code: e.code, message: e.message };
   if (e instanceof SourceDisagreement) return { exit: 1, code: 'DISAGREEMENT', message: e.message };
-  if (e instanceof RpcError) return { exit: 1, code: 'RPC_ERROR', message: describeFailure(e) };
+  if (e instanceof RpcError) return { exit: 1, code: 'RPC_ERROR', message: describeFailure(e, argv) };
   return { exit: 1, code: 'ERROR', message: describeFailure(e) };
 }
 
@@ -1231,7 +1267,7 @@ export async function main(argv, io = {}) {
     else emitHuman(env, res);
     return 0;
   } catch (e) {
-    const d = describeError(e);
+    const d = describeError(e, argv);
     const message = sanitizeLine(d.message, MAX_MESSAGE);
     if (json) env.out(JSON.stringify({ ok: false, error: { code: d.code, message } }));
     env.err(`error: ${message}` + (d.exit === 2 ? '\nrun with --help for usage' : ''));

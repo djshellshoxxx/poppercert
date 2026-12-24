@@ -36,6 +36,8 @@ const ENV = { ...process.env, PATH: `${process.env.HOME}/.foundry/bin:${process.
 const PK_CLAIMANT = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80'; // account 0, owns the mUSD
 const PK_HUNTER = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d'; // account 1
 const PK_KEEPER = '0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a'; // account 4, a permissionless caller
+const PK_DELEGATED = '0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba'; // account 5, delegates its code (EIP-7702)
+const DELEGATED_ADDR = '0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc';
 const KEEPER_ADDR = '0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65';
 const BURN = '0x000000000000000000000000000000000000dEaD';
 const DEPOSIT = '10000000000000000'; // 0.01 ether, the commit deposit used for the new bonds
@@ -197,6 +199,23 @@ test('popper-cli live E2E: every printed claimant and hunter command works on a 
       assert.ok(BigInt(s.principalAssets) >= 4_999n * ONE, 'principal is booked at the realised deposit value');
     });
 
+    await t.test('claimant create: a verifier with EIP-7702 delegated code is refused, and the forced createBond reverts after its approve was mined', () => {
+      cast('send', KEEPER_ADDR, '--auth', seed.honestVerifier, '--private-key', PK_DELEGATED);
+      assert.equal(cast('code', DELEGATED_ADDR), '0xef0100' + seed.honestVerifier.slice(2).toLowerCase(), 'a real delegation');
+      const before = bondCount();
+      const args = [
+        'claimant', 'create', ...NET, '--vault', seed.vaultA, '--verifier', DELEGATED_ADDR,
+        '--spec-hash', keccak256Hex(utf8ToBytes('delegated spec')), '--claim-params', claimParams,
+        '--unbonding-days', '14', '--commit-deposit-wei', DEPOSIT, '--assets', String(100n * ONE),
+      ];
+      assert.match(refused(args).body.error.message, new RegExp(`delegates its code to ${seed.honestVerifier} .*DelegatedVerifier`));
+      const forced = ok([...args, '--force']);
+      assert.equal(forced.verifierCode.delegate, seed.honestVerifier.toLowerCase());
+      mustRevert(forced, PK_CLAIMANT);
+      assert.equal(bondCount(), before, 'no bond');
+      assert.equal(big(seed.asset, 'allowance(address,address)(uint256)', seed.claimant, REG), 100n * ONE, 'the approve before it did go through: the reason to check first');
+    });
+
     await t.test('claimant topup and skim: printed commands succeed and topup grows the stake', () => {
       const before = BigInt(status(bond).principalAssets);
       mustSucceed(ok(['claimant', 'topup', ...NET, '--bond', String(bond), '--assets', String(1_000n * ONE)]), PK_CLAIMANT);
@@ -336,15 +355,25 @@ test('popper-cli live E2E: every printed claimant and hunter command works on a 
       const latest = BigInt((await rpc(url, 'eth_getBlockByNumber', ['latest', false])).timestamp);
       await warp(Number(ready - latest) + 5); // the next block is now strictly after unbondReadyAt
 
-      const junk = join(workDir, 'refund-junk.bin');
-      writeFileSync(junk, 'a proof that never gets revealed');
       const refundBackup = join(workDir, 'refund-backup.json');
-      mustSucceed(ok(['hunter', 'commit', ...NET, '--bond', String(id), '--hunter', seed.hunter, '--proof-file', junk, '--out', refundBackup]), PK_HUNTER);
+      const reveal = ['hunter', 'reveal', '--backup', refundBackup, '--rpc', url, '--chain', '31337'];
+      const commit = ok(['hunter', 'commit', ...NET, '--bond', String(id), '--hunter', seed.hunter, '--proof-file', proofFile, '--out', refundBackup]);
+      assert.match(commit.warnings.join(), /NO HOLDBACK/, 'said before the deposit is spent');
+      mustSucceed(commit, PK_HUNTER);
       assert.equal(status(id).holdUntil, '0', 'a commit at or after unbondReadyAt does not extend holdUntil');
       refused(['hunter', 'resolve', '--backup', refundBackup, '--rpc', url, '--chain', '31337']); // bond still open, window live
       mustRevert(ok(['hunter', 'resolve', '--backup', refundBackup, '--rpc', url, '--chain', '31337', '--force']), PK_KEEPER);
 
+      const early = refused(reveal); // settle() is open already, and the commit still matures
+      assert.match(early.body.error.message, /commit MATURING.*SETTLE CAN LAND FIRST.*Do not reveal before/);
+      assert.doesNotMatch(early.body.error.message, /at once/);
+      mustRevert(ok([...reveal, '--force']), PK_HUNTER); // CommitNotMature
+
+      await warp(610);
+      assert.match(ok(reveal).warnings.join(), /SETTLE CAN LAND FIRST: .*still publishes the proof and the salt/, 'the mature reveal is printed, with the warning');
       mustSucceed(ok(['claimant', 'settle', ...NET, '--bond', String(id)]), PK_KEEPER); // closes the bond inside the hunter's window
+      refused(reveal);
+      mustRevert(ok([...reveal, '--force']), PK_HUNTER); // a proof the verifier accepts, revealed too late: published for nothing
       const before = ethCredit(seed.hunter);
       const burn = ethCredit(BURN);
       mustSucceed(ok(['hunter', 'resolve', '--backup', refundBackup, '--rpc', url, '--chain', '31337']), PK_KEEPER);

@@ -8,7 +8,7 @@ import { RpcError } from './rpc.js';
 import { keccak256 } from './keccak.js';
 import { hexToBytes, bytesToHex, isHex } from './bytes.js';
 import { validDecimals, sanitizeLine, safeSymbol } from './format.js';
-import { shortAddress } from './address.js';
+import { shortAddress, toChecksumAddress } from './address.js';
 import { computeMetrics } from './metrics.js';
 import { decodeClaim } from './claims.js';
 import { attachYieldReads } from './yield-reads.js';
@@ -19,14 +19,48 @@ const fnOf = (abi, name) => {
   return f;
 };
 
+const URL_RUN = 8;
+
+/** Does `text` hold 8 characters in a row of what follows the scheme in one of `urls`? A key that a length limit cut short is found too. */
+function repeatsUrl(text, urls) {
+  const low = text.toLowerCase();
+  return urls.some((u) => {
+    const at = u.indexOf('://');
+    const rest = at < 0 ? '' : u.slice(at + 3).toLowerCase();
+    for (let i = 0; i + URL_RUN <= rest.length; i++) if (low.includes(rest.slice(i, i + URL_RUN))) return true;
+    return false;
+  });
+}
+
 /**
  * Short, safe, human text for any failure: at most 120 characters, one line, no bidi / zero-width / combining
  * characters. Messages can carry text chosen by a hostile RPC or contract, so EVERY return path is sanitised.
+ * `urls` (any strings; the tools pass their arguments) are the RPC URLs in use: a node may quote its own URL, API key included, and such a
+ * text is not shown.
  */
-export function describeFailure(e) {
-  if (e instanceof RpcError) return e.kind === 'revert' ? describeRevert(e.data, REGISTRY_ERRORS) : sanitizeLine(e.message, 120);
+export function describeFailure(e, urls = []) {
+  if (e instanceof RpcError) {
+    if (e.kind === 'revert') return describeRevert(e.data, REGISTRY_ERRORS);
+    return repeatsUrl(e.message, urls) ? 'the RPC answered with an error that repeats its URL, so the text is not shown: the URL can hold a key' : sanitizeLine(e.message, 120);
+  }
   if (e instanceof AbiError) return sanitizeLine('malformed return data (' + e.code + ')', 120);
   return sanitizeLine(e && e.message ? e.message : String(e), 120);
+}
+
+/**
+ * The reads behind the status of a commit that only one of two endpoints answered: the other one alone would decide when to reveal. Other
+ * gaps do not count: anyone can make the last bond, or the vault of a bond, unreadable (LAST_BOND_UNAVAILABLE).
+ * @param {{caveats?: string[]}|null} agreement of Sources.connect
+ * @param {{unchecked?: string[]}} view of Sources.loadBonds
+ * @returns {string[]} their names, empty when all of them were compared
+ */
+export function uncheckedReads(agreement, view) {
+  const caveats = agreement?.caveats ?? [];
+  return [
+    ...(caveats.includes('CONSTANTS_UNAVAILABLE') ? ['registry constants'] : []),
+    ...(caveats.includes('CODE_UNAVAILABLE') ? ['registry code'] : []),
+    ...(view.unchecked ?? []).filter((k) => k === 'bond' || k === 'verifierCode'),
+  ];
 }
 
 /**
@@ -41,11 +75,25 @@ export function isTransientError(e) {
   return e instanceof RpcError && e.kind !== 'revert';
 }
 
-/** keccak-256 of runtime code returned by eth_getCode, computed here. Returns {hash, size}. */
+/**
+ * The account an EIP-7702 delegation points at, or null for any other code. Exactly the test that makes createBond revert DelegatedVerifier
+ * (PopperRegistry._isDelegated): 23 bytes that start with 0xef0100. The key of such an account can replace the code at any time.
+ */
+const delegateOf = (code) => (code.length === 23 && code[0] === 0xef && code[1] === 0x01 && code[2] === 0x00 ? bytesToHex(code.subarray(3)) : null);
+
+/** keccak-256 of runtime code returned by eth_getCode, computed here. Returns {hash, size}, and `delegate` when the code is an EIP-7702 delegation. */
 export function hashCode(codeHex) {
   if (!isHex(codeHex)) throw new RpcError('shape', 'code is not hex');
   const bytes = hexToBytes(codeHex, 1 << 20);
-  return { hash: bytesToHex(keccak256(bytes)), size: bytes.length };
+  const delegate = delegateOf(bytes);
+  return { hash: bytesToHex(keccak256(bytes)), size: bytes.length, ...(delegate === null ? {} : { delegate }) };
+}
+
+/** Why createBond refuses this verifier code (a hashCode result), or null. The registry checks code and delegation of the verifier, only code of the vault. */
+export function verifierCodeProblem(code) {
+  if (code.size === 0) return 'no contract code at the verifier address on this chain (createBond would revert NotAContract)';
+  if (code.delegate === undefined) return null;
+  return `the verifier is an account that delegates its code to ${toChecksumAddress(code.delegate)} (EIP-7702), which the holder of its key can change at any time (createBond would revert DelegatedVerifier)`;
 }
 
 /** Decode a bytes32-style symbol ("MKR") into text, or null. */

@@ -2,20 +2,19 @@
 // its own RPC session). A reveal publishes the proof and the salt even when it reverts, so a command or a file for one is given only if
 //   * --rpc: the commit exists and is REVEALABLE at the newest block, its window is not over by the local clock either, the bond and its
 //     verifier code were read, that block is recent, and every endpoint the user named answered every read the rule uses. Anything else
-//     is a refusal; --force turns a refusal into a warning.
+//     is a refusal; --force turns a refusal into a warning. A settle() that can land first and a window about to close are warnings: waiting
+//     makes both worse, and a refusal would use up the time that is left.
 //   * --offline: said explicitly, and the output says that nothing was checked (REVEAL_NOT_CHECKED).
 // Pure: the caller reads the chain and passes what it read. Only public data belongs in those reads: hunter, commit hash and bond id,
 // never the proof, the salt or the digest (design D23). Licence: MIT.
 
 import { classifyCommitStatus, REVEAL_RISK } from '../../client/js/commit.js';
 import { BLOCK_SKEW_WARN_SECONDS, blockSkewSeconds } from '../../client/js/commit-lookup.js';
-import { formatDuration, formatTimestamp } from '../../client/js/format.js';
+import { formatDuration } from '../../client/js/format.js';
+import { laterOf, revealWindowLeft, settleRaceWarning } from '../../client/js/holdback.js';
 import { STATE } from '../../client/js/metrics.js';
 
 export const REVEAL_NOT_CHECKED = 'NOT CHECKED (--offline): nothing was read from the chain. It is not known whether the commit exists, has matured or is still inside its reveal window, nor whether the bond is still open';
-
-/** With less than this left the tools say so: a reveal must still be signed, sent and mined. */
-const SHORT_WINDOW_SECONDS = 600n;
 
 /** REVEAL_RISK for a --help text: wrapped, each line behind `indent`. */
 export const revealRiskHelp = (indent) => REVEAL_RISK.match(/\S.{0,110}(?=\s|$)/g).map((l) => indent + l);
@@ -29,15 +28,16 @@ export function revealModeProblem({ rpc = null, offline = false }, command) {
 
 /**
  * Judge one commit at one block.
- * @param {{commit: {bondId: bigint, deposit: bigint, committedAt: bigint}|null, bondId: bigint, bond: {state: bigint, closedAt: bigint}|null,
- *          verifier: 'ok'|'changed'|'unknown', commitMaturity: bigint, revealWindow: bigint, block: {number: bigint, timestamp: bigint},
- *          wallClock: bigint, endpoints: {asked: number, answered: number}, resolveWith?: string}} p
+ * @param {{commit: {bondId: bigint, deposit: bigint, committedAt: bigint}|null, bondId: bigint,
+ *          bond: {state: bigint, closedAt: bigint, unbondReadyAt: bigint, holdUntil: bigint}|null, verifier: 'ok'|'changed'|'unknown',
+ *          commitMaturity: bigint, revealWindow: bigint, block: {number: bigint, timestamp: bigint}, wallClock: bigint,
+ *          endpoints: {asked: number, answered: number}, resolveWith?: string}} p
  *          `commit` is the registry record under (hunter, commitHash); `verifier` compares the code now with the hash pinned in the bond;
  *          `wallClock` is this computer's time in seconds; `endpoints` counts those configured and those whose answers were compared for
  *          ALL of these reads, commitMaturity and revealWindow included; `resolveWith` names the command that settles a dead commit
  * @returns {ReturnType<typeof classifyCommitStatus> & {problems: Array<{code: string, message: string}>, warnings: string[]}} no problem means
  *          that a reveal may be handed over. NOT_LEGAL: the registry would revert it now; WINDOW_OVER: it would revert in the next block;
- *          the other codes: that could not be ruled out.
+ *          the other codes: that could not be ruled out. `warnings` belong next to the reveal, also when nothing is refused.
  */
 export function judgeReveal({ commit, bondId, bond, verifier, commitMaturity, revealWindow, block, wallClock, endpoints, resolveWith = 'popper-cli hunter resolve' }) {
   const known = bond && bond.state !== STATE.NONE ? bond : null;
@@ -47,19 +47,14 @@ export function judgeReveal({ commit, bondId, bond, verifier, commitMaturity, re
   });
   const problems = [];
   const warnings = [];
+  const settleRace = () => known && settleRaceWarning({ bond: known, ...cls, now: laterOf(block.timestamp, wallClock) });
   if (cls.status !== 'REVEALABLE') {
-    problems.push({ code: 'NOT_LEGAL', message: `commit ${cls.status}: ${cls.summary}${cls.canResolve ? ` Use ${resolveWith}.` : ''}` });
+    const race = cls.status === 'MATURING' ? settleRace() : null; // in the reason: a refusal shows no warnings
+    problems.push({ code: 'NOT_LEGAL', message: `commit ${cls.status}: ${cls.summary}${cls.canResolve ? ` Use ${resolveWith}.` : ''}${race ? ` ${race}` : ''}` });
   } else {
-    // A reveal is mined after the block that was read, so the deadline is judged by the later of that block and the clock.
-    const byClock = wallClock > block.timestamp;
-    const left = cls.deadline - (byClock ? wallClock : block.timestamp);
-    const closes = formatTimestamp(cls.deadline);
-    if (left <= 0n) {
-      const by = byClock ? `this computer's clock (the newest block of the endpoint, ${block.number}, is ${formatDuration(wallClock - block.timestamp)} old)` : `the newest block of the endpoint (${block.number})`;
-      problems.push({ code: 'WINDOW_OVER', message: `the reveal window ${left < 0n ? `closed at ${closes}, ${formatDuration(-left)} ago` : `closes at ${closes}, which is now`} by ${by}: a reveal sent now reverts and still publishes the proof. The proof is still secret, so while the bond is open you can commit it again` });
-    } else if (left < SHORT_WINDOW_SECONDS) {
-      warnings.push(`only ${formatDuration(left)} left in the reveal window: a reveal mined after ${closes} reverts and still publishes the proof. If it may not be mined in time, do not send it: while the bond is open you can commit again`);
-    }
+    const { over, short } = revealWindowLeft({ deadline: cls.deadline, block, wallClock });
+    if (over) problems.push({ code: 'WINDOW_OVER', message: over });
+    warnings.push(...[over ? null : settleRace(), short].filter(Boolean));
     if (!known) {
       problems.push({ code: 'UNREAD', message: `bond #${bondId} could not be read, so it is not known whether it is still open (a reveal on a closed bond reverts); retry` });
     } else if (verifier !== 'ok') {

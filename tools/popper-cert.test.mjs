@@ -11,7 +11,12 @@ import { bytesToHex } from '../client/js/bytes.js';
 import { RpcClient } from '../client/js/rpc.js';
 import { certificateId, parseCertificate, survivalAt, MAX_CERTIFICATE_CHARS } from '../client/js/certificate.js';
 import { REGISTRY, VAULT, codeOf, makeBond, makeChain } from '../client/test/helpers/fake-chain.js';
+import { toChecksumAddress } from '../client/js/address.js';
+import { principalNote, standingText } from '../client/js/cert-text.js';
 import { main, parseArgs, USAGE } from './popper-cert.mjs';
+import { main as cliMain } from './popper-cli.mjs';
+import { main as txMain } from './popper-tx.mjs';
+import { main as claimMain } from './popper-claim.mjs';
 
 const RPC = 'https://rpc-one.example.org/v1/SECRETKEY';
 const RPC2 = 'https://rpc-two.example.net/SECRETKEY2';
@@ -223,6 +228,76 @@ test('verify: a falsified bond and a changed verifier are proven facts, shown as
   assert.ok(!/reveal possible/.test(r.out), 'revealAndFalsify reverts with VerifierCodeChanged');
 });
 
+test('verify: the vault is named, and a closed bond is not shown as if its principal were still at stake; the page uses the same words', async () => {
+  const verify = async (id, ...extra) => {
+    const cert = await run(['export', id, '--registry', REGISTRY, '--rpc', RPC], { nodes: { [RPC]: node(chain) } });
+    return (await run(['verify', '-', '--block-hash', HASH, '--registry', REGISTRY, ...extra], { input: cert.out })).out;
+  };
+  const vaultRow = new RegExp(`\\n  vault +${toChecksumAddress(VAULT)}\\n`);
+  const open = await verify('1');
+  assert.match(open, vaultRow);
+  assert.match(open, /\n  principal +1000000000000 base units of asset 0x[0-9a-fA-F]{40}\n/);
+  assert.match(open, /\n  standing +Under challenge/);
+  const closed = await verify('2');
+  assert.match(closed, vaultRow);
+  assert.match(closed, /\n  principal +\d+ base units of asset 0x[0-9a-fA-F]{40}, staked until the bond closed; nothing is at stake any more\n/);
+  assert.match(closed, /\n  standing +Falsified: .*Nothing is at stake on the claim any more\.\n/);
+  for (const state of ['FALSIFIED', 'WITHDRAWN']) {
+    assert.match(standingText({ state, challengePending: false }), /Nothing is at stake on the claim any more/);
+    assert.match(principalNote(state), /nothing is at stake any more/);
+  }
+  for (const state of ['ACTIVE', 'UNBONDING']) assert.equal(principalNote(state), null);
+});
+
+test('verify --json: INVALID is a file that is no certificate, ERROR is a check that could not be made; a usage error is JSON too', async () => {
+  const input = (await exported()).out;
+  const json = async (args, opts) => {
+    const r = await run(['verify', ...args, '--json'], opts);
+    assert.equal(r.out.trim().split('\n').length, 1, 'one JSON object');
+    return { code: r.code, body: JSON.parse(r.out), err: r.err };
+  };
+  const good = await json(['-', '--block-hash', HASH, '--registry', REGISTRY], { input });
+  for (const [bad, code] of [['not json', 'INPUT'], ['', 'INPUT'], [input.replace('{', '{"a":1,'), 'CANONICAL'], ['"' + 'a'.repeat(MAX_CERTIFICATE_CHARS) + '"', 'SIZE'], ['{}', 'SCHEMA'], ['null', 'CANONICAL']]) {
+    const r = await json(['-', '--block-hash', HASH, '--registry', REGISTRY], { input: bad });
+    assert.deepEqual([r.code, r.body.status, r.body.verified, r.body.proven, r.body.claimed, r.body.failure.code], [1, 'INVALID', false, null, null, code], bad.slice(0, 20));
+    assert.deepEqual(Object.keys(r.body).sort(), Object.keys(good.body).sort(), 'every verdict has the same fields');
+    assert.deepEqual(r.body.trust, good.body.trust);
+  }
+  assert.equal((await json(['-'], { input: 'not json' })).body.certificateId, null);
+  const down = await json(['-', '--registry', REGISTRY, '--rpc', RPC], { input, nodes: { [RPC]: node(chain, { lie: () => new Error('down') }) } });
+  assert.deepEqual([down.code, down.body.status, down.body.verified], [1, 'ERROR', false]);
+  for (const args of [['-', '--registry', '0x12'], ['-', '--block-hash', HASH, '--rpc', RPC], [], ['-', '--private-key', 'SECRETKEY']]) {
+    const r = await json(args, { input });
+    assert.deepEqual([r.code, r.body.status, r.body.verified, r.body.failure.code], [2, 'ERROR', false, 'USAGE'], args.join(' '));
+    assert.match(r.err, /run with --help/);
+  }
+});
+
+test('an endpoint that quotes its own URL in an error does not get the key printed, on stderr or in --json; any other error text stays', async () => {
+  const input = (await exported()).out;
+  const says = (text) => ({ [RPC]: node(chain, { lie: () => new Error(text) }) });
+  const verify = ['verify', '-', '--registry', REGISTRY, '--rpc', RPC, '--json'];
+  for (const text of ['invalid key SECRETKEY', `no access to ${RPC}`, 'denied: ' + 'x'.repeat(100) + '/v1/SECRETKEY']) {
+    for (const argv of [EXPORT, verify]) {
+      const r = await run(argv, { input, nodes: says(text) }); // run() looks for the key and the host in both streams
+      assert.equal(r.code, 1);
+      assert.match(r.err, /error: the RPC answered with an error that repeats its URL.*not shown/, text);
+      if (argv === verify) assert.match(JSON.parse(r.out).failure.message, /repeats its URL/);
+    }
+    // the other tools print through the same helper
+    for (const [tool, argv] of [[cliMain, ['status', '1', '--registry', REGISTRY, '--rpc', RPC, '--json']], [txMain, ['status', HASH, '--registry', REGISTRY, '--chain', '31337', `--rpc=${RPC}`]],
+      [txMain, ['status', HASH, '--registry', REGISTRY, '--chain', '31337', '--rpc', RPC, '--json']],
+      [claimMain, ['claim', 'canary', '--hash', HASH, '--rpc', RPC, '--verifier', VAULT, '--json']]]) {
+      const lines = [];
+      const add = (l) => lines.push(l);
+      assert.equal(await tool(argv, { writeOut: add, writeErr: add, mkClient: (u) => new RpcClient(u, { fetch: says(text)[RPC] }) }), 1);
+      assert.match(lines.join(), /repeats its URL/, argv.join(' '));
+      assert.doesNotMatch(lines.join(), /secretkey|rpc-one/i, argv.join(' '));
+    }
+  }
+  assert.match((await run(EXPORT, { nodes: says('missing trie node') })).err, /error: missing trie node/);
+});
+
 test('id: prints the id of a consistent file, refuses anything else', async () => {
   const input = (await exported()).out;
   assert.deepEqual(await run(['id', '-'], { input }).then((r) => [r.code, r.out]), [0, certificateId(JSON.parse(input)) + '\n']);
@@ -260,4 +335,8 @@ test('as a process: bounded input, unreadable files, stdin', () => {
   assert.deepEqual([r.status, r.stderr], [1, 'error: cannot read the certificate (ENOENT)\n']);
   r = cli(['verify', '-'], 'not json');
   assert.deepEqual([r.status, r.stderr], [1, 'error: not valid JSON\n']);
+  r = cli(['verify', '-', '--json'], '"' + 'a'.repeat(MAX_CERTIFICATE_CHARS) + '"');
+  assert.deepEqual([r.status, JSON.parse(r.stdout).status, JSON.parse(r.stdout).failure.code], [1, 'INVALID', 'SIZE'], 'cut off while reading: still about the file');
+  r = cli(['verify', '/nonexistent/file.json', '--json']);
+  assert.deepEqual([r.status, JSON.parse(r.stdout).status, JSON.parse(r.stdout).failure.code], [1, 'ERROR', 'FILE'], 'nothing is known about a file that was not read');
 });

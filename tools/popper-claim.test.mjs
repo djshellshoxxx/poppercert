@@ -221,13 +221,18 @@ test('usage errors exit 2, never echo a value, and refuse secrets on the command
 
 const CODEHASHES = Object.fromEntries(JSON.parse(readFileSync(new URL('../client/tiers.json', import.meta.url), 'utf8')).verifiers.map((v) => [v.claimKind, v.codehash]));
 
-function node({ code = '0x6001', valid = true, chain = '0x7a69', log = [] } = {}) {
+function node({ code = '0x6001', codes = {}, valid = true, chain = '0x7a69', head = 16, hash = h('11'), log = [] } = {}) {
   const word = (v) => bytesToHex(encode([{ type: 'bool' }], [v]));
-  const answer = { eth_chainId: () => chain, eth_getBlockByNumber: () => ({ number: '0x10', timestamp: '0x20', hash: h('11') }), eth_getCode: () => code, eth_call: () => word(valid) };
+  const answer = {
+    eth_chainId: () => chain,
+    eth_getBlockByNumber: ([tag]) => ({ number: tag === 'latest' ? '0x' + head.toString(16) : tag, timestamp: '0x20', hash }),
+    eth_getCode: ([address]) => codes[address.toLowerCase()] ?? code,
+    eth_call: () => word(valid),
+  };
   const fetch = async (_url, init) => {
     const q = JSON.parse(init.body);
     log.push(q);
-    return new Response(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: answer[q.method]() }));
+    return new Response(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: answer[q.method](q.params) }));
   };
   return { log, io: { mkClient: (u) => new RpcClient(u, { fetch }) } };
 }
@@ -274,12 +279,64 @@ test('--rpc: a warning never says that something is unchecked, or "below", when 
   assert.ok(has(await run([...solvency, ...NET], { io: node().io }), /Not checked here: that the registry/));
 });
 
+/** Two endpoints with their own answers; `log` collects what each was asked. */
+function pair(one, two) {
+  const nodes = { 'rpc-one.example': node(one), 'rpc-two.example': node(two) };
+  return { logs: Object.values(nodes).map((n) => n.log), io: { mkClient: (u) => nodes[new URL(u).hostname].io.mkClient(u) } };
+}
+const NET2 = ['--rpc', 'https://rpc-one.example/key-SECRET', '--rpc2', 'https://rpc-two.example/key-SECRET', '--verifier', KEY];
+
+test('--rpc2: both endpoints are read at one common block and must agree on the chain, the block, the code and the answer', async () => {
+  const claim = ['claim', 'canary', '--hash', h('ab')];
+  const go = (one, two, extra = []) => {
+    const n = pair(one, two);
+    return run([...claim, ...NET2, ...extra], { io: n.io, hidden: ['key-SECRET'] }).then((r) => ({ ...r, logs: n.logs }));
+  };
+  const ok = await go({ head: 20 }, { head: 17 });
+  assert.equal(ok.code, 0, ok.err);
+  assert.deepEqual([ok.body.check.sources, ok.body.check.block], [2, '17'], 'the lower head: both can serve it');
+  for (const log of ok.logs) {
+    assert.deepEqual([...new Set(log.map((q) => q.method))], ['eth_chainId', 'eth_getBlockByNumber', 'eth_getCode', 'eth_call']);
+    for (const q of log.filter((x) => ['eth_getCode', 'eth_call'].includes(x.method))) assert.equal(q.params[1], '0x11');
+  }
+  const text = await run([...claim, ...NET2], { io: pair({}, {}).io, json: false });
+  assert.match(text.text, /block 16, 2 RPC endpoints agree/);
+
+  for (const [what, two] of [['chain id', { chain: '0x1' }], ['hash of block', { hash: h('22') }], ['verifier code', { code: '0x6002' }], ['validateClaim', { valid: false }]]) {
+    for (const [a, b] of [[{}, two], [two, {}]]) {
+      const out = path('orphan.json');
+      const n = pair(a, b);
+      const r = await run(['claim', 'canary', '--generate-secret', out, ...NET2], { io: n.io });
+      assert.deepEqual([r.code, r.body.error.code, existsSync(out)], [1, 'DISAGREEMENT', false], what);
+      assert.match(r.err, new RegExp(`disagree on the .*${what}`));
+    }
+  }
+  // the pinned target of an invariant claim is read on both as well
+  const pinned = ['claim', 'onChainInvariant', '--target', '0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC', '--codehash', h('cd'), '--call-data', '0x01e1d114', '--op', '>=', '--bound', '1'];
+  const target = await run([...pinned, ...NET2], { io: pair({}, { codes: { '0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc': '0x6002' } }).io });
+  assert.deepEqual([target.code, target.body.error.code], [1, 'DISAGREEMENT']);
+
+  const down = { mkClient: (u) => (u.includes('two') ? new RpcClient(u, { fetch: async () => { throw new Error('down'); } }) : node().io.mkClient(u)) };
+  assert.deepEqual((await run([...claim, ...NET2], { io: down })).body.error.code, 'RPC_ERROR', 'one answer is not the cross-check that was asked for');
+  for (const bad of [
+    ['--rpc2', 'https://rpc-two.example', '--verifier', KEY], ['--rpc', 'https://rpc-one.example/a', '--rpc2', 'https://rpc-one.example/b', '--verifier', KEY],
+    ['--rpc', 'https://rpc-one.example', '--rpc2', 'http://rpc-two.example', '--verifier', KEY], ['--rpc', 'https://rpc-one.example', '--rpc2', 'https://rpc-two.example'],
+  ]) assert.equal((await run([...claim, ...bad])).code, 2, bad.join(' '));
+});
+
+test('--rpc: a verifier with EIP-7702 delegated code is refused, because createBond reverts on it; the known kind is named', async () => {
+  const r = await run(['claim', 'canary', '--hash', h('ab'), ...NET], { io: node({ code: '0xef0100' + '12'.repeat(20) }).io });
+  assert.deepEqual([r.code, r.body.error.code], [1, 'DELEGATED_VERIFIER']);
+  assert.match(r.err, /delegates its code to 0x1212.*DelegatedVerifier/);
+  assert.equal((await run(['claim', 'canary', '--hash', h('ab'), ...NET], { io: node({ code: '0xef0100' + '12'.repeat(21) }).io })).code, 0);
+});
+
 const solvencyArtifact = new URL('../out-extensions/RegistrySolvencyFalsifier.sol/RegistrySolvencyFalsifier.json', import.meta.url);
 const noExtensions = !existsSync(solvencyArtifact) && !process.env.CI_REQUIRE_BUILD && 'run the extensions build first';
 test('--rpc: the known solvency verifier answers true only if the registry has code, so that warning goes away', { skip: noExtensions }, async () => {
   const code = JSON.parse(readFileSync(solvencyArtifact, 'utf8')).deployedBytecode.object;
   const r = await run(['claim', 'registrySolvency', '--registry', KEY, '--vault', '0x' + '00'.repeat(20), ...NET], { io: node({ code }).io });
-  assert.equal(r.body.check.knownKind, 'registrySolvency');
+  assert.deepEqual([r.body.check.knownKind, r.body.check.knownName], ['registrySolvency', 'RegistrySolvencyFalsifier']);
   assert.deepEqual(r.body.warnings, []);
 });
 

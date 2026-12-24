@@ -1,7 +1,7 @@
 // commit-lookup.test.js - focused functional tests of the hunt panel's commit-status lookup: input parsing (EIP-55), the
 // exact reveal / resolve rules at the contract's boundary seconds, the described rows, the printed `cast` commands, and the
 // rendered panel under a fake DOM (no auto-fill, read-only RPC arguments, fail closed).
-import { test } from 'node:test';
+import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
@@ -210,10 +210,21 @@ test('panel: inputs are empty (never auto-filled from the page or URL); only an 
   });
 });
 
+/** Run `fn` while the clock of this computer shows `seconds`. */
+async function atClock(seconds, fn) {
+  mock.timers.enable({ apis: ['Date'], now: Number(seconds) * 1000 });
+  try {
+    return await fn();
+  } finally {
+    mock.timers.reset();
+  }
+}
+
 test('panel: REVEALABLE shows deposit, times, reveal command (gas 500,000, keystore, proof from a file) and no resolve', async () => {
   await withFakeDom(async () => {
     const p = panel({ now: MATURES + 120n });
-    const t = await p.run({ bond: '5' });
+    const t = await atClock(MATURES + 121n, () => p.run({ bond: '5' }));
+    assert.doesNotMatch(t, /SETTLE|SETTLEMENT|left in the reveal window|behind your clock/, 'an ACTIVE bond and a full window: nothing to warn about');
     assert.match(t, /Commit status: REVEALABLE/);
     assert.match(t, /Deposit 0\.01 \(native token\)/);
     assert.match(t, /Reveal deadline \(inclusive\)/);
@@ -226,6 +237,72 @@ test('panel: REVEALABLE shows deposit, times, reveal command (gas 500,000, keyst
     // the only RPC arguments are the hunter and the commit hash (and the bond id read back from the record)
     assert.deepEqual(p.calls[0], { m: 'getCommit', hunter: HUNTER.toLowerCase(), commitHash: HASH });
     assert.deepEqual(p.calls[1], { m: 'loadBonds', id: 5n });
+  });
+});
+
+test('panel: a settle() that can land before the reveal and a window about to close are warned about, in the words of the tools', async () => {
+  await withFakeDom(async () => {
+    const show = async (now, unbondReadyAt, holdUntil, clock = now) => {
+      const p = panel({ now, loadBonds: async () => [{ id: 5n, bond: { state: 2n, closedAt: 0n, unbondReadyAt, holdUntil, verifierCodehash: H1, claimParams: H1 }, verifierCode: { hash: H1, size: 10 } }] });
+      const t = await atClock(clock, () => p.run());
+      return { p, t, banners: (level) => findAll(p.byId('hc-out'), (n) => (n.attrs.class || '') === 'banner banner-' + level).map((n) => textOf(n)) };
+    };
+    // committed one second before unbondReadyAt: the registry held settlement open until the deadline
+    const held = await show(MATURES + 5n, COMMITTED + 1n, DEADLINE);
+    assert.deepEqual([held.banners('amber'), held.banners('red')], [[], []]);
+    assert.match(held.t, /cast send .*revealAndFalsify/);
+    // committed at unbondReadyAt: not held
+    const open_ = await show(MATURES + 5n, COMMITTED, 0n);
+    assert.match(open_.banners('amber').join(), /SETTLE CAN LAND FIRST: .*still publishes the proof and the salt/);
+    assert.match(open_.t, /cast send .*revealAndFalsify/, 'waiting cannot help, so the command stays');
+    const maturing = await show(COMMITTED + 5n, COMMITTED, COMMITTED + 300n);
+    assert.match(maturing.t, /MATURING/);
+    assert.match(maturing.banners('amber').join(), /THIS COMMIT DOES NOT HOLD SETTLEMENT OPEN: .*before it matures/);
+    // settlement is open already and the commit still matures, also when this clock is ahead of the chain: a reveal now would revert CommitNotMature
+    for (const [now, clock] of [[COMMITTED + 5n, COMMITTED + 5n], [MATURES - 1n, MATURES - 1n], [MATURES - 1n, MATURES + 200n]]) {
+      const early = await show(now, COMMITTED - 3600n, 0n, clock);
+      assert.match(early.t, /Commit status: MATURING/);
+      assert.match(early.banners('amber').join(), /SETTLE CAN LAND FIRST: .*Do not reveal before 1970-01-01 02:56:40 UTC/);
+      assert.doesNotMatch(early.t, /reveal at once|cast send/, `block ${now}, clock ${clock}`);
+    }
+    assert.match(open_.t, /reveal at once/, 'only a commit that the registry accepts now');
+  });
+});
+
+test('panel: the end of the reveal window is judged by the later of the block and this clock, as in judgeReveal: at it no command and no export', async () => {
+  await withFakeDom(async () => {
+    const mine = { bondId: 5n, hunter: HUNTER.toLowerCase(), commitHash: HASH, proof: new Uint8Array(3), salt: H2 };
+    const show = async (block, clock) => {
+      const p = panel({ now: block, preset: { local: { secretName: () => null, commitment: () => mine } } });
+      const t = await atClock(clock, () => p.run());
+      const banners = (level) => findAll(p.byId('hc-out'), (n) => (n.attrs.class || '') === 'banner banner-' + level).map((n) => textOf(n)).join();
+      return { t, amber: banners('amber'), red: banners('red') };
+    };
+    for (const [block, clock, by] of [
+      [DEADLINE - 100n, DEADLINE, /by this computer's clock/], [DEADLINE - 100n, DEADLINE + 50n, /by this computer's clock/], [DEADLINE, DEADLINE - 100n, /by the newest block of the endpoint \(42\)/],
+    ]) {
+      const r = await show(block, clock);
+      assert.match(r.t, /REVEALABLE/, 'the registry would accept it in the block that was read');
+      assert.match(r.red, by);
+      assert.match(r.red, /a reveal sent now reverts and still publishes the proof/);
+      assert.doesNotMatch(r.t, /cast send|Unsigned/, `block ${block}, clock ${clock}`);
+      assert.ok(r.t.indexOf('TOO LATE') < r.t.indexOf('Commit status:'), 'before the status, which speaks of the block');
+    }
+    for (const [block, clock] of [[DEADLINE - 1n, DEADLINE - 100n], [DEADLINE - 599n, DEADLINE - 599n], [DEADLINE - 700n, DEADLINE - 599n]]) {
+      const r = await show(block, clock);
+      assert.match(r.amber, /only .* left in the reveal window/);
+      assert.match(r.t, /cast send .*revealAndFalsify.*Unsigned reveal transaction/);
+      assert.doesNotMatch(r.t, /TOO LATE/);
+    }
+    assert.doesNotMatch((await show(DEADLINE - 700n, DEADLINE - 600n)).t, /left in the reveal window/);
+  });
+});
+
+test('panel: the popper-tx command it names is complete and names a check, because export refuses a reveal without one', async () => {
+  await withFakeDom(async () => {
+    const t = await atClock(MATURES + 5n, () => panel({ now: MATURES + 5n }).run());
+    assert.ok(t.includes(`node tools/popper-tx.mjs export revealAndFalsify --registry ${toChecksumAddress(REG)} --chain 31337 --backup <file> --out <new file> --rpc <url>`), t);
+    assert.match(t, /node tools\/popper-cli\.mjs hunter reveal --backup <file> --rpc <url>/);
   });
 });
 
@@ -409,6 +486,26 @@ test('CJ-1: a second endpoint that fails is named, another chain is refused, and
     const other = await q.run();
     assert.match(other, /now reports chain 1/);
     assert.doesNotMatch(other, /REVEALABLE|cast send/);
+  });
+});
+
+test('a read behind the status that only one endpoint answered is named next to it, as popper-cli counts it; other gaps are not', async () => {
+  await withFakeDom(async () => {
+    const chain = chainAt({ commits: commitAt(Math.floor(Date.now() / 1000) - 700) });
+    const alerts = async (second) => {
+      const p = await livePanel({ chain, nodes: [{}, second] });
+      const t = await p.run();
+      assert.match(t, /REVEALABLE/);
+      return findAll(p.byId('hc-out'), (n) => n.attrs.role === 'alert').map((n) => textOf(n)).join();
+    };
+    for (const [second, named] of [
+      [{ failCalls: ['COMMIT_MATURITY'] }, 'registry constants (named above)'], [{ failCalls: ['REVEAL_WINDOW'] }, 'registry constants (named above)'],
+      [{ codeFails: [NODE_REG] }, 'registry code'], [{ failCalls: ['getBond'] }, 'bond, verifierCode'],
+    ]) {
+      assert.ok((await alerts(second)).includes(`NOT FULLY CROSS-CHECKED: ${named} could not be read from one of the two RPC endpoints`), JSON.stringify(second));
+    }
+    assert.equal(await alerts({ failCalls: ['slashableAssets'] }), '', 'the claimant chooses the vault: it does not decide when to reveal');
+    assert.equal(await alerts({}), '');
   });
 });
 
