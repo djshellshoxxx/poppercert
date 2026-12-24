@@ -456,6 +456,22 @@ export const CO_POOL_ABI = Object.freeze([
  },
  {
   "type": "function",
+  "name": "withdrawUnderwriting",
+  "stateMutability": "nonpayable",
+  "inputs": [
+   {
+    "name": "assets",
+    "type": "uint256"
+   },
+   {
+    "name": "to",
+    "type": "address"
+   }
+  ],
+  "outputs": []
+ },
+ {
+  "type": "function",
   "name": "cancelFunding",
   "stateMutability": "nonpayable",
   "inputs": [],
@@ -484,6 +500,10 @@ export const CO_POOL_ABI = Object.freeze([
    },
    {
     "name": "minShares",
+    "type": "uint256"
+   },
+   {
+    "name": "minUnderwritten",
     "type": "uint256"
    }
   ],
@@ -1139,6 +1159,16 @@ export const EXTENSION_ERRORS = Object.freeze([
  {
   "type": "error",
   "name": "InsufficientPremium",
+  "inputs": []
+ },
+ {
+  "type": "error",
+  "name": "InsufficientStake",
+  "inputs": []
+ },
+ {
+  "type": "error",
+  "name": "InsufficientUnderwriting",
   "inputs": []
  },
  {

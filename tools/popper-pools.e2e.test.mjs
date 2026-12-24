@@ -175,7 +175,7 @@ test('popper-pools live E2E: printed hunt, underwrite and gate commands work, an
 
     /* ------------------------------------------------------------ gate */
 
-    await t.test('gate check: the real gate passes a healthy bond, names each failed rule, and its bit constants match', () => {
+    await t.test('gate check: the real gate passes a healthy bond, names each failed rule, and its bit constants match', async () => {
       FAIL_BITS.forEach(([name], i) => assert.equal(big(gateAddr, `${name}()(uint256)`), 1n << BigInt(i), name));
       const pass = ok(gateArgs(1, '--required-vault', VAULT));
       assert.equal(pass.pass, true);
@@ -191,6 +191,16 @@ test('popper-pools live E2E: printed hunt, underwrite and gate commands work, an
       const pins = cli(withRpc(gateArgs(1, '--claim-hash', other, '--spec-hash', other, '--claimant', USD, '--max-commit-deposit-wei', '1')));
       assert.equal(pins.code, 1);
       assert.deepEqual(pins.body.failures.map((f) => f.name), ['FAIL_CLAIM_HASH', 'FAIL_SPEC_HASH', 'FAIL_CLAIMANT_MISMATCH', 'FAIL_COMMIT_DEPOSIT_HIGH']);
+      // GATE-3: a minimum without a pinned vault fails on the real gate, though the bond meets it; pinned, it passes.
+      await warp(60); // survival is 0 in the second the bond was created
+      for (const flag of ['--min-principal', '--min-live', '--min-survival']) {
+        const unpinned = cli(withRpc(gateArgs(1, flag, '1')));
+        assert.equal(unpinned.code, 1, unpinned.stdout);
+        assert.deepEqual(unpinned.body.failures.map((f) => f.name), ['FAIL_VAULT_UNPINNED']);
+        assert.equal(ok(gateArgs(1, flag, '1', '--required-vault', VAULT)).pass, true, flag);
+      }
+      const [{ r: offline }] = runPrinted(cli(gateArgs(1, '--min-principal', '1')).body, PK_SPONSOR);
+      assert.match(offline.stdout, /^false\n65536\b/, offline.stderr);
       // Offline, the policy is printed as a tuple in a `cast call`: it must match the struct of the deployed gate.
       const [{ r }] = runPrinted(cli(gateArgs(1, '--claim-hash', claimHash)).body, PK_SPONSOR);
       assert.match(r.stdout, /^true\n0\b/, r.stderr);
@@ -313,7 +323,7 @@ test('popper-pools live E2E: printed hunt, underwrite and gate commands work, an
     /* ------------------------------------------------------------ underwrite: full life */
 
     await t.test('underwrite life: fund, deposit, launch, unbond, finalize, claim, with exact senior-first payouts', async () => {
-      const launch = ['underwrite', 'launch', '--pool', uw1, '--claim-params', claimParams, '--uri', "ipfs://pool's spec, v1", '--from', SPONSOR];
+      const launch = ['underwrite', 'launch', '--pool', uw1, '--claim-params', claimParams, '--uri', "ipfs://pool's spec, v1", '--from', SPONSOR, '--min-underwritten', String(5_000n * ONE)];
       refused(launch, PK_SPONSOR, /first loss 0 is below|premium 0 is below/);
       const [sp, uw] = [usd(SPONSOR), usd(UW)];
       fundBoth(uw1);
@@ -345,6 +355,52 @@ test('popper-pools live E2E: printed hunt, underwrite and gate commands work, an
       assert.equal(usd(SPONSOR), sp - 1_100n * ONE);
       refused(['underwrite', 'claim', '--pool', uw1, '--to', UW, '--from', UW], PK_UW, /already claimed/);
     });
+    /* ------------------------------------------------------------ underwrite: leave before the launch, minimum total */
+
+    await t.test('underwrite withdraw: part and all of the own stake, also after the deadline until the pool is canceled', async () => {
+      const pool = await coPool(DAY);
+      const uw = usd(UW);
+      fundBoth(pool);
+      const withdraw = (amount, to = UW, from = UW) => ['underwrite', 'withdraw', '--pool', pool, '--amount', String(amount), '--to', to, '--from', from];
+      refused(withdraw(5_000n * ONE + 1n), PK_UW, /InsufficientStake/);
+      refused(withdraw(1, SPONSOR, SPONSOR), PK_SPONSOR, /stake of 0 .*InsufficientStake/); // first loss and premium stay
+      refused(withdraw(1, pool), PK_UW, /InvalidRecipient/);
+      const hunterBefore = usd(HUNTER);
+      run(withdraw(2_000n * ONE, HUNTER), PK_UW);
+      assert.equal(usd(HUNTER), hunterBefore + 2_000n * ONE);
+      assert.equal(big(pool, 'totalUnderwritten()(uint256)'), 3_000n * ONE);
+      run(['underwrite', 'deposit', '--pool', pool, '--amount', String(500n * ONE), '--from', UW], PK_UW); // and back in
+      await warp(DAY + 5);
+      assert.ok(ok(withdraw(1)).warnings.some((w) => /launch is no longer possible/.test(w)));
+      run(withdraw(1_500n * ONE), PK_UW);
+      run(withdraw('all'), PK_UW);
+      assert.equal(usd(UW), uw - 2_000n * ONE);
+      assert.equal(usd(pool), 1_100n * ONE, 'first loss and premium are untouched');
+      run(['underwrite', 'refund', '--pool', pool, '--to', SPONSOR, '--from', SPONSOR], PK_SPONSOR); // cancels
+      refused(withdraw(1), PK_UW, /is CANCELED/);
+      assert.equal(usd(pool), 0n);
+    });
+
+    await t.test('--min-underwritten: a dust launch is refused and reverts, a met minimum launches, and nobody leaves afterwards', async () => {
+      const pool = await coPool(7 * DAY);
+      run(['underwrite', 'fund', '--pool', pool, '--first-loss', String(1_000n * ONE), '--premium', String(100n * ONE), '--from', SPONSOR], PK_SPONSOR);
+      run(['underwrite', 'deposit', '--pool', pool, '--amount', '1', '--from', UW], PK_UW);
+      const launch = (min) => ['underwrite', 'launch', '--pool', pool, '--claim-params', claimParams, '--from', SPONSOR, '--min-underwritten', String(min)];
+      refused(launch(4_000n * ONE), PK_SPONSOR, /only 1 base units are underwritten.*InsufficientUnderwriting/);
+      assert.ok(ok(launch(0)).warnings.some((w) => /--min-underwritten is 0.*whole premium/.test(w)));
+      // The command was printed while the minimum was met, but the stake left before it was mined: the contract refuses.
+      run(['underwrite', 'deposit', '--pool', pool, '--amount', String(4_000n * ONE), '--from', UW], PK_UW);
+      const printed = ok(launch(4_000n * ONE));
+      run(['underwrite', 'withdraw', '--pool', pool, '--amount', String(4_000n * ONE), '--to', UW, '--from', UW], PK_UW);
+      const [{ r }] = runPrinted(printed, PK_SPONSOR);
+      assert.ok(/^status\s+0\b/m.test(r.stdout) || (r.status !== 0 && /revert/i.test(r.stderr)), r.stdout + r.stderr);
+      assert.equal(big(pool, 'state()(uint8)'), 0n, 'still FUNDING');
+      run(['underwrite', 'deposit', '--pool', pool, '--amount', String(4_000n * ONE), '--from', UW], PK_UW);
+      run(launch(4_000n * ONE), PK_SPONSOR);
+      assert.equal(big(pool, 'totalBondedAssets()(uint256)'), 5_000n * ONE + 1n);
+      refused(['underwrite', 'withdraw', '--pool', pool, '--amount', '1', '--to', UW, '--from', UW], PK_UW, /is BONDED/);
+    });
+
     /* ------------------------------------------------------------ underwrite: launch hazards */
 
     await t.test('a vault that cannot take the pooled collateral: deposit warns, launch is refused and really reverts', async () => {
@@ -356,7 +412,7 @@ test('popper-pools live E2E: printed hunt, underwrite and gate commands work, an
       const deposit = ok(['underwrite', 'deposit', '--pool', pool, '--amount', String(5_000n * ONE), '--from', UW]);
       assert.ok(deposit.warnings.some((w) => /launchBond would revert/.test(w)), deposit.warnings.join('; '));
       for (const { r } of runPrinted(deposit, PK_UW)) assert.equal(r.status, 0, r.stderr);
-      refused(['underwrite', 'launch', '--pool', pool, '--claim-params', claimParams, '--from', SPONSOR], PK_SPONSOR, /exceed vault\.maxDeposit\(registry\) = 5000000000/);
+      refused(['underwrite', 'launch', '--pool', pool, '--claim-params', claimParams, '--from', SPONSOR, '--min-underwritten', '0'], PK_SPONSOR, /exceed vault\.maxDeposit\(registry\) = 5000000000/);
     });
 
     await t.test('a claim that is already false is reported from state, before a deposit and at launch', async () => {
@@ -369,7 +425,7 @@ test('popper-pools live E2E: printed hunt, underwrite and gate commands work, an
         fundBoth(pool);
         const bodies = [
           ok(['underwrite', 'deposit', '--pool', pool, '--amount', '1', '--claim-params', params, '--from', UW]),
-          ok(['underwrite', 'launch', '--pool', pool, '--claim-params', params, '--from', SPONSOR]),
+          ok(['underwrite', 'launch', '--pool', pool, '--claim-params', params, '--from', SPONSOR, '--min-underwritten', '0']),
         ];
         for (const body of bodies) assert.equal(body.warnings.some((w) => w.includes('ALREADY FALSE')), isFalse, body.warnings.join('; '));
       }

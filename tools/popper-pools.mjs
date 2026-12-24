@@ -50,7 +50,7 @@ const UINT_RE = /^(?:0|[1-9][0-9]{0,77})$/;
 export const HUNT_BACKUP_SCHEMA = 'popper-hunt-backup/v1';
 
 const SLASH_FEE_BPS = 300n; // PopperRegistry.SLASH_FEE_BPS
-/** A pledge or funding deadline further away than this is called out: there is no early exit. */
+/** A pledge or funding deadline further away than this is called out: pledgers and the sponsor have no early exit. */
 const FAR_DEADLINE = 90n * 86_400n;
 /** Verifiers that ignore the proof, so that one eth_call with an empty proof answers from state alone (by pinned codehash). */
 const STATE_ONLY = Object.keys(PHASE1_BY_CODEHASH).filter((h) => PHASE1_BY_CODEHASH[h].claimKind === 'onChainInvariant');
@@ -75,6 +75,7 @@ export const GAS = Object.freeze({
   UNBOND: GAS_UNBOND,
   FINALIZE: GAS_CREATE_OR_VAULT,
   CLAIM_POOL: GAS_WITHDRAW_SHARES,
+  WITHDRAW_STAKE: GAS_WITHDRAW_SHARES,
   CANCEL: 200_000,
 });
 
@@ -102,6 +103,7 @@ export const FAIL_BITS = Object.freeze([
   ['FAIL_SPEC_HASH', 'the spec hash of the bond is not the one the policy expects'],
   ['FAIL_CLAIMANT_MISMATCH', 'the bond belongs to a different claimant from the one the policy requires'],
   ['FAIL_COMMIT_DEPOSIT_HIGH', 'the deposit a hunter must post is larger than the policy allows'],
+  ['FAIL_VAULT_UNPINNED', 'the policy itself is unusable: it sets a minimum principal, live value or survival without requiredVault'],
 ]);
 
 export function decodeFailMask(mask) {
@@ -178,7 +180,8 @@ const SPECS = {
   'underwrite status': spec(['pool', 'from'], ['pool', 'rpc']),
   'underwrite fund': spec(['pool', 'first-loss', 'premium', 'asset', 'from'], ['pool']),
   'underwrite deposit': spec(['pool', 'amount', 'asset', 'claim-params', 'from'], ['pool', 'amount']),
-  'underwrite launch': spec(['pool', 'claim-params', 'verifier', 'spec-hash', 'uri', 'min-shares', 'from'], ['pool', 'claim-params']),
+  'underwrite withdraw': spec(['pool', 'amount', 'to', 'from'], ['pool', 'amount', 'to']),
+  'underwrite launch': spec(['pool', 'claim-params', 'verifier', 'spec-hash', 'uri', 'min-shares', 'min-underwritten', 'from'], ['pool', 'claim-params', 'min-underwritten']),
   'underwrite unbond': spec(['pool', 'from'], ['pool']),
   'underwrite finalize': spec(['pool'], ['pool']),
   'underwrite claim': spec(['pool', 'to', 'from', 'role'], ['pool', 'to']),
@@ -208,7 +211,9 @@ export const USAGE = [
   '  underwrite status --pool <p> --rpc <url> [--from <a>]',
   '  underwrite fund --pool <p> [--first-loss <n>] [--premium <n>]     (sponsor)',
   '  underwrite deposit --pool <p> --amount <n> [--claim-params 0x..]   (checks a state-only claim before you deposit)',
-  '  underwrite launch --pool <p> --claim-params 0x.. [--verifier <a>] [--spec-hash 0x..] [--uri s] [--min-shares n]',
+  '  underwrite withdraw --pool <p> --amount <n|all> --to <a> [--from <a>]   (underwriter, only before the launch)',
+  '  underwrite launch --pool <p> --claim-params 0x.. --min-underwritten <n> [--verifier <a>] [--spec-hash 0x..] [--uri s] [--min-shares n]',
+  '              (sponsor; --min-underwritten: revert if less is underwritten when the launch is mined, 0 accepts any amount)',
   '  underwrite unbond | finalize --pool <p>',
   '  underwrite claim | refund --pool <p> --to <a> [--from <a>] [--role underwriter|sponsor]',
   '  gate check --gate <a> --registry <a> --bond <id> [--policy <file.json> | policy flags]',
@@ -522,17 +527,30 @@ async function breakEven(ctx, info, b, pledged) {
   return `${head}; the side bounty is ${pledged}: ${pledged > cost ? 'ABOVE it, a self-slash by an insider pays' : 'not above it'}`;
 }
 
-function farDeadline(ctx, res, deadline, what) {
-  if (deadline - ctx.now > FAR_DEADLINE) {
-    res.warnings.push(`the ${what} is ${formatDuration(deadline - ctx.now)} away (${formatTimestamp(deadline)}): there is no upper bound and no early exit, the money stays locked until then`);
-  }
+function farDeadline(ctx, res, deadline, what, meaning) {
+  if (deadline - ctx.now > FAR_DEADLINE) res.warnings.push(`the ${what} is ${formatDuration(deadline - ctx.now)} away (${formatTimestamp(deadline)}): ${meaning}`);
 }
 
 /** POOL-1: the premium is a lump sum split over whatever was underwritten. */
 function smallTotal(res, premium, total) {
   if (premium > 0n && total < premium) {
     res.warnings.push(`only ${total} base units are underwritten against a premium of ${premium}: the premium is split over whatever is underwritten at launch, so a dust deposit can collect all of it`
-      + ' when nobody else is in. Defence: the sponsor underwrites too (`underwrite deposit`) before launching, or fills MAX_UNDERWRITER_ASSETS; a contract sponsor can check totalUnderwritten in the launch transaction');
+      + ' when nobody else is in. Defence: launch with --min-underwritten, or the sponsor underwrites too (`underwrite deposit`) before launching, or fills MAX_UNDERWRITER_ASSETS');
+  }
+}
+
+/** POOL-1: what --min-underwritten still lets through. Underwriters can leave until the launch is mined, so the total seen now is no promise. */
+function lowMinimum(res, min, premium) {
+  if (min === 0n && premium === 0n) {
+    res.warnings.push('--min-underwritten is 0: there is no premium to lose, but a lone dust deposit can still take up to one whole vault share from the sponsor.'
+      + ' That matters only when one share is worth a lot (check the vault totalSupply)');
+  } else if (min === 0n) {
+    res.warnings.push(`--min-underwritten is 0: ${premium === null ? 'if the pool holds a premium, ' : `the premium of ${premium} is exposed: `}`
+      + 'one base unit deposited just before the launch, or left behind when a larger stake withdraws just before it, can collect the whole premium'
+      + ' and up to one whole vault share of the sponsor. Set it to the total the premium is meant to buy');
+  } else if (premium !== null && min < premium) {
+    res.warnings.push(`--min-underwritten ${min} is below the premium of ${premium}: underwriters can withdraw until the launch is mined,`
+      + ` and the launch still goes through with only ${min} left to share the premium`);
   }
 }
 
@@ -552,7 +570,7 @@ async function alreadyFalse(ctx, env, res, verifier, claimParams) {
   const out = await tryCall(ctx, verifier, VERIFIER_ABI, 'isFalsified', [claimParams, '0x']);
   if (!out || !out[0]) return false;
   res.warnings.push(`the claim is ALREADY FALSE at block ${ctx.block} (the pinned verifier returns true with an empty proof): once launched, whoever holds a mature commit takes the collateral,`
-    + ' and underwriters cannot leave during FUNDING. Do not underwrite or launch it');
+    + ' and underwriters can leave (`underwrite withdraw`) only until the launch is mined. Do not underwrite or launch it');
   return true;
 }
 
@@ -665,7 +683,7 @@ async function huntPledge(cfg, env) {
     if (token !== null && token !== info.token) throw new CliError(`--token ${token} is not the pool BOUNTY_TOKEN (${info.token})`, 'TOKEN_MISMATCH');
     token = info.token;
     const b = await assertCanEnter(cfg, ctx, res, info, 'the pledge');
-    farDeadline(ctx, res, info.DEADLINE, 'pool deadline');
+    farDeadline(ctx, res, info.DEADLINE, 'pool deadline', 'there is no upper bound and no early exit, the money stays locked until then');
     if (openBond(b)) numbers = await breakEven(ctx, info, b, info.totalPledged + cfg.amount);
     gate(cfg, res.warnings, info.totalPledged + cfg.amount <= MAX_UINT128, 'the pool total would exceed MAX_AMOUNT (AmountTooLarge)');
     await assertBalance(cfg, ctx, res, token, cfg.from, cfg.amount);
@@ -944,8 +962,9 @@ async function underwriteStatus(cfg, env) {
   if (cfg.from) {
     const stake = await ctx.one(cfg.pool, CO_POOL_ABI, 'underwrites', [cfg.from]);
     const [shares, assets] = await ctx.call(cfg.pool, CO_POOL_ABI, 'previewUnderwriterClaim', [cfg.from]);
-    status.you = { address: cfg.from, stake, claimShares: shares, claimAssets: assets };
-    L.push(`  your stake   ${stake}; claimable now as underwriter: ${shares} vault shares, ${assets} asset units`);
+    const withdrawable = p.state === FUNDING ? stake : 0n;
+    status.you = { address: cfg.from, stake, withdrawable, claimShares: shares, claimAssets: assets };
+    L.push(`  your stake   ${stake}; ${withdrawable > 0n ? 'you can take it back now with `underwrite withdraw`' : `claimable now as underwriter: ${shares} vault shares, ${assets} asset units`}`);
     if (same(cfg.from, p.SPONSOR)) {
       const [s, a] = await ctx.call(cfg.pool, CO_POOL_ABI, 'previewSponsorClaim');
       L.push(`  as sponsor   claimable now: ${s} vault shares, ${a} asset units`);
@@ -962,8 +981,14 @@ async function underwriteStatus(cfg, env) {
 
 /** When the money comes back, for the state the pool is in. */
 function fundsRule(p) {
-  if (p.canCancel) return 'the funding deadline passed without a launch: anyone can cancel (cancelFunding), then each depositor uses `underwrite refund`';
-  if (p.state === FUNDING) return 'funds stay locked until the pool is finalized (after a launch) or canceled (no launch by the funding deadline)';
+  if (p.canCancel) {
+    return 'the funding deadline passed without a launch: anyone can cancel (cancelFunding), then each depositor uses `underwrite refund`;'
+      + ' an underwriter can also use `underwrite withdraw` without canceling';
+  }
+  if (p.state === FUNDING) {
+    return 'underwriters can take their stake back (`underwrite withdraw`) until the launch is mined, not after it;'
+      + ' first loss and premium stay locked until the pool is finalized (after a launch) or canceled (no launch by the funding deadline)';
+  }
   if (p.state === CANCELED) return 'this pool was canceled unlaunched: deposits are returned by `underwrite refund`';
   if (TERMINAL.includes(p.state)) return 'this pool is settled: payouts not yet taken are pulled with `underwrite claim`';
   return 'funds stay locked until finalize()';
@@ -1002,12 +1027,13 @@ async function underwriteFund(cfg, env) {
     requireSponsor(cfg, res, p, cfg.from);
     gate(cfg, res.warnings, p.sponsorFirstLoss + first + p.totalUnderwritten <= MAX_UINT128 && p.premiumAssets + premium <= MAX_UINT128, 'the totals would exceed MAX_AMOUNT (AmountTooLarge)');
     await assertBalance(cfg, ctx, res, asset, cfg.from, first + premium);
-    farDeadline(ctx, res, p.FUNDING_DEADLINE, 'funding deadline');
+    farDeadline(ctx, res, p.FUNDING_DEADLINE, 'funding deadline', 'there is no early exit for the sponsor, without a launch first loss and premium stay locked until then');
     const room = await vaultRoom(ctx, res, p);
     const total = p.sponsorFirstLoss + first + p.totalUnderwritten;
     if (room !== null && total > room) res.warnings.push(overRoom(total, room));
   }
-  res.warnings.push('first loss and premium are locked: they come back only through cancel (after the deadline without launch) or settlement; the premium goes to underwriters on settlement');
+  res.warnings.push('first loss and premium are locked: they come back only through cancel (after the deadline without launch) or settlement; the premium goes to underwriters on settlement.'
+    + ' Underwriters can leave before the launch, the sponsor cannot');
   add(res, 'Sponsor: fund first loss and premium (approve, then fundSponsor)', `${approveLine(asset, cfg.pool, first + premium)}\n${send(cfg.pool, CO_POOL_ABI, 'fundSponsor', [first, premium], GAS.FUND)}`);
   return res;
 }
@@ -1021,7 +1047,7 @@ async function underwriteDeposit(cfg, env) {
     requireFunding(cfg, ctx, res, p);
     gate(cfg, res.warnings, p.totalUnderwritten + cfg.amount <= p.MAX_UNDERWRITER_ASSETS, `only ${p.MAX_UNDERWRITER_ASSETS - p.totalUnderwritten} base units of room are left (CapExceeded)`);
     await assertBalance(cfg, ctx, res, asset, cfg.from, cfg.amount);
-    farDeadline(ctx, res, p.FUNDING_DEADLINE, 'funding deadline');
+    farDeadline(ctx, res, p.FUNDING_DEADLINE, 'funding deadline', 'the sponsor may launch at any time until then; you can leave with `underwrite withdraw` only before that');
     smallTotal(res, p.premiumAssets, p.totalUnderwritten + cfg.amount);
     const room = await vaultRoom(ctx, res, p);
     const total = p.sponsorFirstLoss + p.totalUnderwritten + cfg.amount;
@@ -1033,9 +1059,38 @@ async function underwriteDeposit(cfg, env) {
       res.warnings.push('the verifier answers from chain state alone: pass --claim-params to check that the claim is not already false before you deposit');
     }
   }
-  res.warnings.push('underwriters risk 100% of this deposit if the bond is falsified, and it stays locked until the pool is finalized or canceled', DRAWDOWN, INSIDER_POOL);
-  res.warnings.push('the sponsor alone picks minShares at launch: a stake worth less than one vault share pays out nothing (check the vault totalSupply before depositing)');
+  res.warnings.push('underwriters risk 100% of this deposit if the bond is falsified. You can take it back with `underwrite withdraw` until the sponsor launches;'
+    + ' from then on it stays locked until the pool is finalized. A sponsor who learns first that the claim is false can still launch', DRAWDOWN, INSIDER_POOL);
+  res.warnings.push('the sponsor alone picks minShares at launch: a stake worth less than one vault share can pay out nothing (check the vault totalSupply before depositing)');
   add(res, 'Underwrite: deposit senior collateral (approve, then underwrite)', `${approveLine(asset, cfg.pool, cfg.amount)}\n${send(cfg.pool, CO_POOL_ABI, 'underwrite', [cfg.amount], GAS.FUND)}`);
+  return res;
+}
+
+async function underwriteWithdraw(cfg, env) {
+  const res = makeResult('underwrite withdraw', cfg, null);
+  let amount = cfg.amount;
+  if (amount === 'all' && (!cfg.rpc || cfg.from === null)) throw new UsageError('--amount all needs both --from <underwriter> and --rpc');
+  gate(cfg, res.warnings, !same(cfg.to, cfg.pool), '--to must not be the pool itself (InvalidRecipient)');
+  const ctx = await maybeSession(cfg, env, res, 'the pool state and your stake');
+  let tooLateToLaunch = false;
+  if (ctx) {
+    const p = await poolInfo(ctx, cfg.pool);
+    tooLateToLaunch = p.state === FUNDING && ctx.now > p.FUNDING_DEADLINE;
+    // Unlike the other funding steps this one has no deadline: it works until somebody cancels the pool.
+    const instead = p.state === CANCELED ? 'use `underwrite refund`' : 'a launched stake comes back only through settlement (`underwrite claim`)';
+    gate(cfg, res.warnings, p.state === FUNDING, `the pool is ${p.stateName}, but this needs FUNDING (WrongState); ${instead}`);
+    if (cfg.from === null) res.warnings.push('no --from: your stake was not checked');
+    else {
+      const stake = await ctx.one(cfg.pool, CO_POOL_ABI, 'underwrites', [cfg.from]);
+      if (amount === 'all') amount = stake;
+      gate(cfg, res.warnings, amount > 0n && amount <= stake, `${cfg.from} has a stake of ${stake} base units but ${amount} was asked (InsufficientStake)`);
+      res.lines.push(`your stake ${stake} base units${amount <= stake ? `; ${stake - amount} stay in the pool` : ''}`);
+    }
+  }
+  res.warnings.push(tooLateToLaunch
+    ? 'the funding deadline has passed, so a launch is no longer possible: this reverts (WrongState) only if somebody cancels the pool first, then use `underwrite refund`'
+    : 'this works only if it is mined before the launch: a sponsor who sees it pending can launch first, then it reverts (WrongState) and the stake is at risk until settlement');
+  add(res, 'Underwriter: take back part or all of your own stake', send(cfg.pool, CO_POOL_ABI, 'withdrawUnderwriting', [amount, cfg.to], GAS.WITHDRAW_STAKE));
   return res;
 }
 
@@ -1043,8 +1098,13 @@ async function underwriteLaunch(cfg, env) {
   const res = makeResult('underwrite launch', cfg, null);
   const ctx = await maybeSession(cfg, env, res, 'the sponsor, minimums and pinned claim');
   let { verifier, specHash } = cfg;
+  const min = cfg.minUnderwritten;
+  let premium = null;
+  let smallest = ''; // the least this launch would bond (unknown offline), or null when nobody can leave without missing the minimum
   if (ctx) {
     const p = await poolInfo(ctx, cfg.pool);
+    premium = p.premiumAssets;
+    smallest = p.totalUnderwritten > min ? ` = ${p.sponsorFirstLoss + min} base units` : null;
     verifier ??= p.VERIFIER;
     specHash ??= p.SPEC_HASH;
     requireFunding(cfg, ctx, res, p);
@@ -1054,6 +1114,8 @@ async function underwriteLaunch(cfg, env) {
     gate(cfg, res.warnings, specHash === p.SPEC_HASH, '--spec-hash differs from the pinned SPEC_HASH (SpecHashMismatch)');
     gate(cfg, res.warnings, p.sponsorFirstLoss >= p.MIN_FIRST_LOSS, `first loss ${p.sponsorFirstLoss} is below the minimum ${p.MIN_FIRST_LOSS} (InsufficientFirstLoss)`);
     gate(cfg, res.warnings, p.premiumAssets >= p.MIN_PREMIUM, `premium ${p.premiumAssets} is below the minimum ${p.MIN_PREMIUM} (InsufficientPremium)`);
+    const never = min > p.MAX_UNDERWRITER_ASSETS ? `; it can never be met, MAX_UNDERWRITER_ASSETS is ${p.MAX_UNDERWRITER_ASSETS}` : '';
+    gate(cfg, res.warnings, p.totalUnderwritten >= min, `only ${p.totalUnderwritten} base units are underwritten but --min-underwritten is ${min} (InsufficientUnderwriting)${never}`);
     gate(cfg, res.warnings, (await ctx.code(verifier)).size > 0, 'the verifier has no code (createBond would revert NotAContract)');
     const total = p.sponsorFirstLoss + p.totalUnderwritten;
     smallTotal(res, p.premiumAssets, p.totalUnderwritten);
@@ -1061,13 +1123,21 @@ async function underwriteLaunch(cfg, env) {
     gate(cfg, res.warnings, room === null || total <= room, overRoom(total, room));
     // Only meaningful for the pinned claim: a mismatch is refused above.
     await alreadyFalse(ctx, env, res, verifier, cfg.claimParams);
+    res.lines.push(`underwritten now: ${p.totalUnderwritten} of ${p.MAX_UNDERWRITER_ASSETS} base units; --min-underwritten ${min}`);
     res.lines.push(`bonds ${total} base units of ${p.ASSET}`);
   } else if (verifier === null || specHash === null) {
     throw new UsageError('underwrite launch needs --verifier and --spec-hash without --rpc');
   }
-  if (cfg.minShares === 0n) res.warnings.push('--min-shares is 0: the registry deposit-loss bound is the only protection against a bad vault entry price; if one share is worth more than a stake, that claim rounds to nothing (check the vault totalSupply)');
+  lowMinimum(res, min, premium);
+  if (cfg.minShares === 0n) {
+    res.warnings.push('--min-shares is 0: the registry deposit-loss bound is the only protection against a bad vault entry price; a stake worth less than one share can round to nothing beside'
+      + ' other stakes and gets a whole share, at your expense, when it is the only one (check the vault totalSupply)');
+  } else if (smallest !== null) {
+    res.warnings.push(`--min-shares ${cfg.minShares} counts shares for the whole deposit. Quote it for the first loss plus --min-underwritten${smallest}:`
+      + ' quoted for a larger total, a small withdrawal before the launch makes it revert (SlippageExceeded). It is then a loose price bound if more is underwritten');
+  }
   res.warnings.push('launching bonds all pooled collateral; --uri is published in an event log, never stored and never checked');
-  add(res, 'Sponsor: launch the bond with the pooled collateral', send(cfg.pool, CO_POOL_ABI, 'launchBond', [verifier, cfg.claimParams, specHash, shellQuote(cfg.uri), cfg.minShares], GAS.LAUNCH));
+  add(res, 'Sponsor: launch the bond with the pooled collateral', send(cfg.pool, CO_POOL_ABI, 'launchBond', [verifier, cfg.claimParams, specHash, shellQuote(cfg.uri), cfg.minShares, min], GAS.LAUNCH));
   return res;
 }
 
@@ -1117,7 +1187,8 @@ async function underwriteClaimOrRefund(cfg, env, refund) {
     const p = await poolInfo(ctx, cfg.pool);
     if (refund) {
       cancel = p.state === FUNDING && ctx.now > p.FUNDING_DEADLINE;
-      const why = p.state === FUNDING ? `funding is open until ${formatTimestamp(p.FUNDING_DEADLINE)}` : `the pool is ${p.stateName}; after a launch use \`underwrite claim\``;
+      const open = `funding is open until ${formatTimestamp(p.FUNDING_DEADLINE)}; an underwriter can leave with \`underwrite withdraw\``;
+      const why = p.state === FUNDING ? open : `the pool is ${p.stateName}; after a launch use \`underwrite claim\``;
       gate(cfg, res.warnings, cancel || p.state === CANCELED, `no refund: ${why} (refunds need a canceled or expired unlaunched pool)`);
     } else {
       gate(cfg, res.warnings, TERMINAL.includes(p.state), `the pool is ${p.stateName}: nothing can be claimed before it is finalized or canceled (WrongState)`);
@@ -1198,11 +1269,13 @@ async function gateCheck(cfg, env) {
   }
   const policy = parsePolicy(raw, res.warnings);
   res.policy = policy;
-  if (policy.requiredVault === ZERO_ADDRESS) {
+  const unpinned = policy.requiredVault === ZERO_ADDRESS;
+  const unusable = unpinned && (policy.minPrincipalAssets > 0n || policy.minLiveSlashableAssets > 0n || policy.minSurvivalCapitalSeconds > 0n);
+  if (unusable) {
+    res.warnings.push('the gate will FAIL this policy for every bond (FAIL_VAULT_UNPINNED): a minimum principal, live value or survival counts units'
+      + ' of whatever token the claimant chose, so it needs --required-vault (requiredVault)');
+  } else if (unpinned) {
     res.warnings.push('requiredVault is unset: ANY vault passes, including a worthless or hostile one');
-    if (policy.minPrincipalAssets || policy.minLiveSlashableAssets || policy.minSurvivalCapitalSeconds) {
-      res.warnings.push('the minimum principal, live value and survival thresholds prove NOTHING without requiredVault: they count units of whatever token the claimant chose');
-    }
   }
   if (policy.expectedVerifierCodehash === ZERO_HASH) res.warnings.push('expectedVerifierCodehash is unset: ANY verifier passes, including one that can never return true');
   if (policy.expectedClaimHash === ZERO_HASH) res.warnings.push('expectedClaimHash is unset: ANY claim passes, including one that nobody can ever falsify; pin it unless you have read the claim of this bond');
@@ -1222,6 +1295,9 @@ async function gateCheck(cfg, env) {
   await ctx.requireCode(cfg.registry, '--registry');
   const [ok, mask] = await ctx.call(cfg.gate, TRUST_GATE_ABI, 'evaluate', [cfg.registry, cfg.bondId, policy]);
   if (ok !== (mask === 0n)) throw new CliError('the gate returned an inconsistent answer (ok does not match failMask): is this a PopperTrustGate?', 'BAD_RETURN');
+  if (unusable && !decodeFailMask(mask).some((f) => f.name === 'FAIL_VAULT_UNPINNED')) {
+    throw new CliError('the gate did not set FAIL_VAULT_UNPINNED for a policy with a minimum and no requiredVault: this is not the current PopperTrustGate', 'BAD_RETURN');
+  }
   res.pass = ok;
   res.failMask = mask;
   res.failures = decodeFailMask(mask);
@@ -1293,12 +1369,13 @@ const HANDLERS = {
     (r) => ({ amount: r.uint('amount', { positive: true, max: MAX_UINT128 }), asset: r.address('asset'), claimParams: r.raw('claim-params') === null ? null : claimParamsValue(r.raw('claim-params')), from: r.address('from') }),
     underwriteDeposit,
   ],
+  'underwrite withdraw': [(r) => ({ amount: r.amountOrAll('amount'), to: r.address('to'), from: r.address('from') }), underwriteWithdraw],
   'underwrite launch': [
     (r) => {
       const claimParams = claimParamsValue(r.raw('claim-params'));
       const uri = r.raw('uri') ?? '';
       if (utf8ToBytes(uri).length > 512 || uri.startsWith('-') || CONTROL_CHARS.test(uri)) throw new UsageError('--uri must be at most 512 bytes, without control characters or a leading "-"');
-      return { claimParams, uri, verifier: r.address('verifier'), specHash: r.hex32('spec-hash'), minShares: r.uint('min-shares') ?? 0n, from: r.address('from') };
+      return { claimParams, uri, verifier: r.address('verifier'), specHash: r.hex32('spec-hash'), minShares: r.uint('min-shares') ?? 0n, minUnderwritten: r.uint('min-underwritten'), from: r.address('from') };
     },
     underwriteLaunch,
   ],

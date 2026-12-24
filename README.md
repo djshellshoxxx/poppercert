@@ -91,6 +91,11 @@ Behaviour worth knowing:
   gives the count) and alerts when they enter the warning window. It reports `BLOCK_DATA_OMITTED`, reorg and capping alerts.
 - `popper-keeper` retries transient RPC failures after one good scan; watch for repeated `error` records. It still exits 1
   on endpoint disagreement, a chain id mismatch, other HTTP 4xx and oversized replies.
+- `popper-pools underwrite launch` needs `--min-underwritten <n>`: the launch reverts if less is underwritten when it is
+  mined. `0` accepts any amount and lets a dust deposit take the whole premium. `popper-pools underwrite withdraw` takes
+  an underwriter's own stake back, only before the launch.
+- `popper-pools gate check` with a minimum principal, live value or survival needs `--required-vault`; the gate fails
+  such a policy otherwise.
 - `deploy-plan` also prints `unset DEPLOY_SALT` and `export ALLOW_CONTRACT_SINK=0` when the config does not set them, see
   [deploy/README.md](deploy/README.md).
 

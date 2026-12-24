@@ -285,9 +285,9 @@ test('underwrite: state, sponsor, cap, claim-param and role rules', async () => 
   await refused(['underwrite', 'fund', '--pool', CO, '--premium', '5', '--from', ME], {}, /NotSponsor/);
   await refused(['underwrite', 'deposit', '--pool', CO, '--amount', '501'], {}, /CapExceeded/);
   await refused(['underwrite', 'deposit', '--pool', CO, '--amount', '1'], { state: 1n }, /needs FUNDING/);
-  const launch = ['underwrite', 'launch', '--pool', CO, '--claim-params', '0x1234', '--from', SPONSOR];
+  const launch = ['underwrite', 'launch', '--pool', CO, '--claim-params', '0x1234', '--from', SPONSOR, '--min-underwritten', '0'];
   await refused(launch, {}, /InsufficientFirstLoss/);
-  await refused([...launch.slice(0, 5), '0x99', '--from', SPONSOR], { sponsorFirstLoss: 10n, premiumAssets: 5n }, /ClaimParamsMismatch/);
+  await refused([...launch.slice(0, 5), '0x99', ...launch.slice(6)], { sponsorFirstLoss: 10n, premiumAssets: 5n }, /ClaimParamsMismatch/);
   await refused(['underwrite', 'unbond', '--pool', CO], { state: 1n, bondId: 1n, launchedAt: NOW }, /only the sponsor/);
   await refused(['underwrite', 'finalize', '--pool', CO], { state: 1n, bondId: 1n }, /NotFinalizable/);
   await refused(['underwrite', 'claim', '--pool', CO, '--to', ME], {}, /before it is finalized/);
@@ -295,7 +295,7 @@ test('underwrite: state, sponsor, cap, claim-param and role rules', async () => 
 
   const ok = await json(launch, mockNode({ co: coState({ sponsorFirstLoss: 10n, premiumAssets: 5n }) }));
   assert.equal(ok.code, 0, ok.err);
-  assert.ok(ok.body.commands[0].command.includes(`"launchBond(address,bytes,bytes32,string,uint256)" ${VERIFIER} 0x1234 0x${'ab'.repeat(32)} '' 0 --gas-limit 3000000 `));
+  assert.ok(ok.body.commands[0].command.includes(`"launchBond(address,bytes,bytes32,string,uint256,uint256)" ${VERIFIER} 0x1234 0x${'ab'.repeat(32)} '' 0 0 --gas-limit 3000000 `));
 
   const expired = coState({ FUNDING_DEADLINE: NOW - 1n, underwrites: 9n });
   const refund = await json(['underwrite', 'refund', '--pool', CO, '--to', ME, '--from', ME], mockNode({ co: expired }));
@@ -336,7 +336,8 @@ test('gate: fail masks decode to names, a failing policy exits 1, and policy inp
   const zero32 = '0x' + '00'.repeat(32);
   const zero20 = '0x' + '00'.repeat(20);
   assert.ok(off.out.includes(`'(${zero20},${zero32},5,0,0,0,10000,true,false,true,${zero32},${zero32},${zero20},0)'`));
-  assert.ok(/prove NOTHING without requiredVault/.test(off.out + off.err), 'economic minimums without a pinned vault are called out');
+  assert.match(off.out, /WARNING: .*the gate will FAIL this policy for every bond \(FAIL_VAULT_UNPINNED\)/, 'economic minimums without a pinned vault are called out');
+  assert.ok(!/prove NOTHING|ANY vault passes/.test(off.out), 'no longer true for such a policy');
   assert.equal((await run([...args, '--policy', file, '--min-live', '1'])).code, 2, 'file and flags together');
   writeFileSync(file, 'x'.repeat(70_000));
   assert.equal((await run([...args, '--policy', file])).code, 1, 'oversized policy file');
@@ -394,7 +395,7 @@ test('underwrite refund offline says cancelFunding comes first; status text foll
 });
 
 test('underwrite launch: claim params above the registry limit of 2048 bytes are refused', async () => {
-  const launch = (bytes) => run(['underwrite', 'launch', '--pool', CO, '--claim-params', '0x' + 'ab'.repeat(bytes), '--verifier', VERIFIER, '--spec-hash', '0x' + 'ab'.repeat(32)]);
+  const launch = (bytes) => run(['underwrite', 'launch', '--pool', CO, '--claim-params', '0x' + 'ab'.repeat(bytes), '--verifier', VERIFIER, '--spec-hash', '0x' + 'ab'.repeat(32), '--min-underwritten', '0']);
   const ok = await launch(2048);
   assert.equal(ok.code, 0, ok.err);
   assert.match(ok.out, /event log, never stored/);
@@ -437,7 +438,7 @@ test('--json carries the limit statements and the claim preview; a missing bond 
 
 const warned = (r, re) => r.body.warnings.some((w) => re.test(w));
 const funded = (over = {}) => coState({ sponsorFirstLoss: 10n, premiumAssets: 100n, totalUnderwritten: 1n, ...over });
-const launchArgs = ['underwrite', 'launch', '--pool', CO, '--claim-params', '0x1234', '--from', SPONSOR];
+const launchArgs = ['underwrite', 'launch', '--pool', CO, '--claim-params', '0x1234', '--from', SPONSOR, '--min-underwritten', '0'];
 const depositArgs = ['underwrite', 'deposit', '--pool', CO, '--amount', '1', '--from', ME];
 
 test('underwrite: a total small against the premium is called out with the defence, at launch and on deposit', async () => {
@@ -452,11 +453,24 @@ test('underwrite: a total small against the premium is called out with the defen
   assert.ok(warned(zero, /only 0 base units/));
 });
 
-test('underwrite: rounding to zero shares is called out without --min-shares and on deposit', async () => {
-  const at = async (extra) => warned(await json([...launchArgs, ...extra], mockNode({ co: funded() })), /--min-shares is 0.*rounds to nothing/);
+test('underwrite: coarse share rounding is called out without --min-shares and on deposit', async () => {
+  const at = async (extra) => warned(await json([...launchArgs, ...extra], mockNode({ co: funded() })), /--min-shares is 0.*can round to nothing beside other stakes.*a whole share.*when it is the only one/);
   assert.ok(await at([]));
   assert.ok(!(await at(['--min-shares', '1'])));
-  assert.ok(warned(await json(depositArgs, mockNode({ co: funded() })), /sponsor alone picks minShares.*less than one vault share pays out nothing/));
+  assert.ok(warned(await json(depositArgs, mockNode({ co: funded() })), /sponsor alone picks minShares.*less than one vault share can pay out nothing/));
+});
+
+test('underwrite launch: --min-shares must fit the smallest total the launch accepts, not the one on display', async () => {
+  const at = (min, ...extra) => json([...launchArgs.slice(0, -1), min, ...extra], mockNode({ co: funded({ totalUnderwritten: 300n }) }));
+  const text = /--min-shares 7 .*first loss plus --min-underwritten = 210 base units.*SlippageExceeded.*loose/;
+  const low = await at('200', '--min-shares', '7');
+  assert.equal(low.code, 0, low.err);
+  assert.ok(warned(low, text), low.out);
+  // Nobody can leave without missing the minimum, or there is no share floor: nothing to say.
+  assert.ok(!warned(await at('300', '--min-shares', '7'), /SlippageExceeded/));
+  assert.ok(!warned(await at('200'), /SlippageExceeded/));
+  const offline = await json(['underwrite', 'launch', '--pool', CO, '--claim-params', '0x1234', '--verifier', VERIFIER, '--spec-hash', '0x' + 'ab'.repeat(32), '--min-underwritten', '200', '--min-shares', '7']);
+  assert.ok(warned(offline, /--min-shares 7 .*first loss plus --min-underwritten: .*SlippageExceeded/), offline.out);
 });
 
 test('underwrite: a total above vault.maxDeposit is refused at launch and warned on deposit and fund', async () => {
@@ -505,14 +519,18 @@ test('underwrite: an already false claim is reported only for proof-ignoring ver
 
 test('a far deadline is called out on pledge, deposit and fund, a near one is not', async () => {
   const far = NOW + 91n * 86_400n;
+  const co = (d) => ({ co: coState({ FUNDING_DEADLINE: d }) });
   const cases = [
-    [['hunt', 'pledge', '--pool', POOL, '--amount', '1', '--from', ME], (d) => ({ hunt: huntState({ DEADLINE: d }) })],
-    [depositArgs, (d) => ({ co: coState({ FUNDING_DEADLINE: d }) })],
-    [['underwrite', 'fund', '--pool', CO, '--premium', '1', '--from', SPONSOR], (d) => ({ co: coState({ FUNDING_DEADLINE: d }) })],
+    [['hunt', 'pledge', '--pool', POOL, '--amount', '1', '--from', ME], (d) => ({ hunt: huntState({ DEADLINE: d }) }), /deadline is .* away.*no upper bound and no early exit/],
+    // An underwriter can leave before the launch; the sponsor cannot. The contract caps the funding period for both.
+    [depositArgs, co, /funding deadline is .* away.*sponsor may launch at any time until then.*underwrite withdraw/],
+    [['underwrite', 'fund', '--pool', CO, '--premium', '1', '--from', SPONSOR], co, /funding deadline is .* away.*no early exit for the sponsor/],
   ];
-  for (const [argv, state] of cases) {
-    assert.ok(warned(await json(argv, mockNode(state(far))), /no early exit/), argv.join(' '));
-    assert.ok(!warned(await json(argv, mockNode(state(NOW + 89n * 86_400n))), /no early exit/), argv.join(' '));
+  for (const [argv, state, why] of cases) {
+    const r = await json(argv, mockNode(state(far)));
+    assert.ok(warned(r, why), r.out);
+    if (argv[0] === 'underwrite') assert.ok(!warned(r, /no upper bound/), r.out);
+    assert.ok(!warned(await json(argv, mockNode(state(NOW + 89n * 86_400n))), /deadline is .* away/), argv.join(' '));
   }
 });
 
@@ -533,4 +551,121 @@ test('hunt pools state the self-slash break-even beside the insider warning, wit
   assert.match(status.body.limits.join('\n'), /insider-provable[\s\S]*self-slash costs 3%[\s\S]*= 1800 /);
   const offline = await json(['hunt', 'pledge', '--pool', POOL, '--amount', '5', '--token', TOKEN]);
   assert.ok(warned(offline, /3% plus the burned tranche/) && !warned(offline, /break-even now/));
+});
+
+test('underwrite launch: --min-underwritten is required, printed as the last argument and checked against the current total', async () => {
+  const bare = launchArgs.slice(0, -2);
+  for (const argv of [bare, [...bare, '--min-underwritten', '-1'], [...bare, '--min-underwritten', '1.5'], [...bare, '--min-underwritten', 'all']]) {
+    const r = await run(argv, mockNode({ co: funded() }));
+    assert.equal(r.code, 2, argv.join(' '));
+    assert.match(r.err, /--min-underwritten/);
+  }
+  const at = (min, over, ...extra) => json([...bare, '--min-underwritten', min, ...extra], mockNode({ co: funded(over) }));
+  const exact = await at('200', { totalUnderwritten: 200n });
+  assert.equal(exact.code, 0, exact.err);
+  assert.match(exact.body.commands[0].command, / '' 0 200 --gas-limit /);
+  assert.match((await run([...bare, '--min-underwritten', '200'], mockNode({ co: funded({ totalUnderwritten: 200n }) }))).out, /# underwritten now: 200 of 500 base units; --min-underwritten 200/);
+  const above = await at('201', { totalUnderwritten: 200n });
+  assert.equal(above.body.error.code, 'NOT_LEGAL', above.out);
+  assert.match(above.body.error.message, /only 200 base units are underwritten.*201.*InsufficientUnderwriting/);
+  assert.match((await at('501', {})).body.error.message, /MAX_UNDERWRITER_ASSETS is 500/);
+  const forced = await at('201', { totalUnderwritten: 200n }, '--force');
+  assert.equal(forced.code, 0, forced.err);
+  assert.ok(warned(forced, /InsufficientUnderwriting.*--force/));
+  assert.match(forced.body.commands[0].command, / '' 0 201 --gas-limit /);
+});
+
+test('underwrite launch: a zero or low minimum says what it exposes, with and without a premium', async () => {
+  const at = (min, over) => json([...launchArgs.slice(0, -1), min], mockNode({ co: funded({ totalUnderwritten: 300n, ...over }) }));
+  const zero = /--min-underwritten is 0.*premium of 100.*one base unit.*whole premium/;
+  assert.ok(warned(await at('0', {}), zero));
+  const noPremium = await at('0', { premiumAssets: 0n, MIN_PREMIUM: 0n });
+  assert.ok(warned(noPremium, /--min-underwritten is 0: .*no premium.*up to one whole vault share/), noPremium.out);
+  assert.ok(!warned(noPremium, /whole premium/), 'there is none to lose');
+  assert.ok(!warned(await at('1', { premiumAssets: 0n, MIN_PREMIUM: 0n }), /--min-underwritten/));
+  assert.ok(warned(await at('99', {}), /--min-underwritten 99 is below the premium of 100/));
+  const enough = await at('100', {});
+  assert.ok(!warned(enough, /--min-underwritten/), enough.out);
+  // Offline the premium is unknown: say so instead of staying silent.
+  const offline = await json(['underwrite', 'launch', '--pool', CO, '--claim-params', '0x1234', '--verifier', VERIFIER, '--spec-hash', '0x' + 'ab'.repeat(32), '--min-underwritten', '0']);
+  assert.equal(offline.code, 0, offline.err);
+  assert.ok(warned(offline, /--min-underwritten is 0.*if the pool holds a premium.*whole premium/), offline.out);
+});
+
+test('underwrite withdraw: prints the exact command offline, and with --rpc refuses what the contract would revert', async () => {
+  const base = ['underwrite', 'withdraw', '--pool', CO, '--to', ME];
+  const offline = await run([...base, '--amount', '7']);
+  assert.equal(offline.code, 0, offline.err);
+  assert.ok(offline.out.includes(`cast send ${CO} "withdrawUnderwriting(uint256,address)" 7 ${ME} --gas-limit 1000000 --rpc-url https://rpc.example.org --account <keystore>`), offline.out);
+  assert.match(offline.out, /WARNING: offline: the pool state and your stake/);
+  assert.match(offline.out, /mined before the launch/);
+  for (const bad of [base, [...base, '--amount', '0'], [...base, '--amount', 'all'], ['underwrite', 'withdraw', '--pool', CO, '--amount', '1']]) {
+    assert.equal((await run(bad)).code, 2, bad.join(' '));
+  }
+  assert.equal((await run([...base, '--amount', 'all'], mockNode({ co: coState({ underwrites: 9n }) }))).code, 2, '"all" needs --from');
+
+  const refused = async (argv, over, why) => {
+    const r = await json(argv, mockNode({ co: coState(over) }));
+    assert.equal(r.code, 1, r.out);
+    assert.equal(r.body.error.code, 'NOT_LEGAL');
+    assert.match(r.body.error.message, why);
+  };
+  const mine = [...base, '--from', ME, '--amount'];
+  await refused([...mine, '10'], { underwrites: 9n }, /stake of 9 .*10 was asked \(InsufficientStake\)/);
+  await refused([...mine, 'all'], {}, /stake of 0 /);
+  await refused([...mine, '1'], { state: 1n, bondId: 1n, underwrites: 9n }, /is BONDED, but this needs FUNDING \(WrongState\)/);
+  await refused([...mine, '1'], { state: 5n, underwrites: 9n }, /is CANCELED.*underwrite refund/);
+  await refused(['underwrite', 'withdraw', '--pool', CO, '--to', CO, '--from', ME, '--amount', '1'], { underwrites: 9n }, /InvalidRecipient/);
+
+  const all = await json([...mine, 'all'], mockNode({ co: coState({ underwrites: 9n }) }));
+  assert.equal(all.code, 0, all.err);
+  assert.match(all.body.commands[0].command, /"withdrawUnderwriting\(uint256,address\)" 9 0x/);
+  const part = await run([...mine, '4'], mockNode({ co: coState({ underwrites: 9n, FUNDING_DEADLINE: NOW - 1n, canCancel: true }) }));
+  assert.equal(part.code, 0, 'still open after the deadline until somebody cancels: ' + part.err);
+  assert.match(part.out, /your stake 9 base units; 5 stay in the pool/);
+  // By then no launch can overtake it, only a cancellation. At the deadline itself a launch still can.
+  assert.match(part.out, /launch is no longer possible.*WrongState.*cancels.*`underwrite refund`/);
+  assert.ok(!part.out.includes('mined before the launch'), part.out);
+  const last = await run([...mine, '4'], mockNode({ co: coState({ underwrites: 9n, FUNDING_DEADLINE: NOW }) }));
+  assert.match(last.out, /mined before the launch/);
+  assert.ok(!last.out.includes('no longer possible'), last.out);
+  const anon = await json([...base, '--amount', '4'], mockNode());
+  assert.equal(anon.code, 0, anon.err);
+  assert.ok(warned(anon, /no --from: your stake was not checked/));
+});
+
+test('underwrite status and the deposit warning describe the exit that exists before a launch', async () => {
+  const s = await run(['underwrite', 'status', '--pool', CO, '--from', ME], mockNode({ co: coState({ underwrites: 9n }) }));
+  assert.match(s.out, /your stake +9; you can take it back now with `underwrite withdraw`/);
+  assert.match(s.out, /until the launch is mined/);
+  const bonded = await run(['underwrite', 'status', '--pool', CO, '--from', ME], mockNode({ co: coState({ state: 1n, bondId: 1n, underwrites: 9n }) }));
+  assert.ok(!bonded.out.includes('underwrite withdraw'), bonded.out);
+  const d = await json(depositArgs, mockNode({ co: funded() }));
+  assert.ok(warned(d, /underwrite withdraw.*until the sponsor launches/), d.out);
+  const stateOnly = { stateOnlyCodehashes: [HASH] };
+  const bad = await run([...depositArgs, '--claim-params', '0x1234'], mockNode({ co: funded(), falsified: true }), stateOnly);
+  assert.match(bad.out, /ALREADY FALSE.*leave.*only until the launch is mined/);
+  assert.ok(!bad.out.includes('cannot leave'));
+});
+
+test('gate: economic minimums without a pinned vault are a policy the gate fails, with and without --rpc', async () => {
+  assert.equal(decodeFailMask(1n << 16n)[0].name, 'FAIL_VAULT_UNPINNED');
+  const args = ['gate', 'check', '--gate', GATE, '--registry', REG, '--bond', '3'];
+  const statement = /the gate will FAIL this policy for every bond \(FAIL_VAULT_UNPINNED\).*--required-vault/;
+  const node = () => mockNode({ gateResult: [false, 1n << 16n] });
+  for (const flag of ['--min-principal', '--min-live', '--min-survival']) {
+    for (const n of [null, node()]) {
+      const r = await json([...args, flag, '1'], n);
+      assert.ok(warned(r, statement), r.out);
+      assert.equal(r.code, n ? 1 : 0, 'offline only the call is printed');
+    }
+    assert.ok(!warned(await json([...args, flag, '1', '--required-vault', VAULT]), /FAIL_VAULT_UNPINNED/));
+  }
+  const online = await json([...args, '--min-live', '1'], node());
+  assert.deepEqual(online.body.failures.map((f) => f.name), ['FAIL_VAULT_UNPINNED']);
+  assert.ok(!warned(await json(args), /FAIL_VAULT_UNPINNED/), 'no minimum, no pin needed');
+  // A gate that passes such a policy is not the current PopperTrustGate: never report its PASS.
+  const old = await json([...args, '--min-live', '1'], mockNode());
+  assert.equal(old.body.error.code, 'BAD_RETURN', old.out);
+  assert.match(old.body.error.message, /FAIL_VAULT_UNPINNED/);
 });

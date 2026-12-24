@@ -399,7 +399,8 @@ functions are covered by a deploy-script dry run, and sanctions screening of `FE
 
 ## 12. Owner decisions and remaining pre-mainnet gates
 
-Decisions below were confirmed by the owner (2026-12-17) so core bytecode can freeze for external audits. Items marked
+Decisions below were confirmed by the owner (items 1 to 14 on 2026-12-17, items 15 to 19 on 2026-12-24) so core
+bytecode can freeze for external audits. Items 15 to 19 change `extensions/` and the audit scope only. Items marked
 **Deferred (pre-mainnet)** are not needed for code freeze, testnet soak, or external audits, and must be completed before
 deploying with real value.
 
@@ -435,12 +436,36 @@ deploying with real value.
     OECD CARF notes are not required to block engineering or audits.
 12. **External audits & scope — DECIDED; EXECUTION OPEN (pre-mainnet):** All in-repo reviews are AI-assisted prep
     ([`docs/review-2.md`](../../review-2.md), [`docs/audit-prep.md`](../../audit-prep.md)), not independent human audits.
-    - **Audit Wave 1:** `src/` (1,212 LOC) + `extensions/PopperTrustGate.sol` (233 LOC) + `script/Deploy.s.sol` +
+    - **Audit Wave 1:** `src/` (1,212 LOC) + `extensions/PopperTrustGate.sol` (245 LOC) + `script/Deploy.s.sol` +
       `tools/verify-deployment.mjs` + `client/`.
     - **Audit Wave 2:** `extensions/HuntPool.sol` + `extensions/HuntCommitEscrow.sol` (518 LOC) +
-      `extensions/RegistrySolvencyFalsifier.sol` (544 LOC) + `extensions/CoUnderwritingPool.sol` before promoting those
-      extensions for real value.
+      `extensions/RegistrySolvencyFalsifier.sol` (544 LOC) + `extensions/CoUnderwritingPool.sol` (722 LOC) before
+      promoting those extensions for real value; and, since 2026-12-24 (item 19), `tools/popper-cli.mjs` (1,207 LOC),
+      `tools/popper-keeper.mjs` (698 LOC), `tools/deploy-plan.mjs` (258 LOC) and `tools/lib/cli-builders.mjs` (302 LOC).
 13. **Q12 skim constants — DECIDED:** Keep `MAX_SKIM_ELAPSED = 90 days` and `MAX_YIELD_BPS_PER_YEAR = 10_000` (zero
     core bytecode change; matches blue-chip ERC-4626 vaults with ~90-day keeper cadence).
 14. **Research-note fidelity — UNVERIFIED (non-blocking):** Notes in `docs/research/` remain paraphrased summaries with
     explicit caveats until page-by-page verification against original PDFs before any external whitepaper release.
+15. **POOL-1 premium for dust (2026-12-24, DECIDED):** `CoUnderwritingPool.launchBond` takes `minUnderwritten` as its
+    last parameter and reverts with `InsufficientUnderwriting` below it, before any external call. `0` accepts any
+    amount. The premium stays a lump sum. What remains: a sponsor who passes `0` is exposed as before, the value is a
+    floor that cannot exclude other underwriters, and underwriters have no matching minimum for their part of the
+    premium, which anyone can dilute until the launch.
+16. **POOL-2 open-ended funding (2026-12-24, DECIDED):** `CoUnderwritingPool.MAX_FUNDING_PERIOD = 180 days`; the
+    constructor rejects a later `FUNDING_DEADLINE`. Not adopted: a cap for `HuntPool`, whose `DEADLINE` keeps no
+    practical upper bound (`tools/popper-pools.mjs` warns above 90 days). What remains: the cap does not limit the time
+    after a launch.
+17. **POOL-3 launch of an already false claim (2026-12-24, DECIDED):** underwriters can take back part or all of their
+    stake while the pool is `FUNDING` (`withdrawUnderwriting`), also after the deadline until it is canceled. The
+    sponsor's first loss and premium stay locked. Not adopted: a claim check at launch, so an already false claim can
+    still be launched. What remains: the exit helps only if it is mined before the launch, a sponsor that passes the
+    stake it targets as `minUnderwritten` loses only gas when it loses that race, and a stake is no commitment before
+    the launch.
+18. **GATE-3 minimums without a pinned vault (2026-12-24, DECIDED):** `PopperTrustGate` fails every bond with
+    `FAIL_VAULT_UNPINNED` (`1 << 16`) when `requiredVault` is zero and a minimum principal, live value or survival is
+    set. Bits 0 to 15 and the policy tuple are unchanged, and a policy without economic minimums may still leave the
+    vault open. What remains: the gate does not judge the vault a policy pins.
+19. **Audit scope of the operator tools (2026-12-24, DECIDED):** Audit Wave 2 also covers `tools/popper-cli.mjs`,
+    `tools/popper-keeper.mjs`, `tools/deploy-plan.mjs` and `tools/lib/cli-builders.mjs` (item 12). Not covered by this
+    decision: the operator tools and extension deploy scripts added on 2026-12-24, listed in `docs/audit-prep.md`
+    section 7.
