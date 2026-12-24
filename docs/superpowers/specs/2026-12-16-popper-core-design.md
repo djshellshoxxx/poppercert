@@ -445,7 +445,7 @@ deploying with real value.
       `tools/popper-claim.mjs` (417 LOC), `tools/popper-cert.mjs` (420 LOC), `tools/popper-tx.mjs` (224 LOC),
       `tools/popper-pools.mjs` (1,491 LOC), `tools/solvency-witness.mjs` (843 LOC), `tools/target-probe.mjs` (839 LOC),
       `tools/rehearse-local.mjs` (586 LOC), `script/DeployExtensions.s.sol` (87 LOC) and
-      `script/DeployTestVault.s.sol` (230 LOC).
+      `script/DeployTestVault.s.sol` (230 LOC), and `tools/watch-bonds.mjs` (2,404 LOC).
 13. **Q12 skim constants — DECIDED:** Keep `MAX_SKIM_ELAPSED = 90 days` and `MAX_YIELD_BPS_PER_YEAR = 10_000` (zero
     core bytecode change; matches blue-chip ERC-4626 vaults with ~90-day keeper cadence).
 14. **Research-note fidelity — UNVERIFIED (non-blocking):** Notes in `docs/research/` remain paraphrased summaries with
@@ -470,6 +470,6 @@ deploying with real value.
     set. Bits 0 to 15 and the policy tuple are unchanged, and a policy without economic minimums may still leave the
     vault open. What remains: the gate does not judge the vault a policy pins.
 19. **Audit scope of the operator tools (2026-12-24, DECIDED):** Audit Wave 2 also covers `tools/popper-cli.mjs`,
-    `tools/popper-keeper.mjs`, `tools/deploy-plan.mjs` and `tools/lib/cli-builders.mjs`, and by a second decision of the
-    same day the seven operator tools and two extension deploy scripts added on 2026-12-24 (item 12 has the full list).
-    Not covered by either decision: `tools/watch-bonds.mjs`.
+    `tools/popper-keeper.mjs`, `tools/deploy-plan.mjs` and `tools/lib/cli-builders.mjs`, and by later decisions of the
+    same day the seven operator tools and two extension deploy scripts added on 2026-12-24, and `tools/watch-bonds.mjs`
+    (item 12 has the full list).
