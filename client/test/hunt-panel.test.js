@@ -356,7 +356,7 @@ test('CJ-5: every bond state is shown with the block it was read at; an old one 
     assert.equal(fresh.amber, '');
     const old = await run(bondView(), 4000);
     assert.match(old.amber, /Bond #3 is ACTIVE as of block 29 \([^)]* old\)\. That is old: a bond that closed since then makes the commit revert/);
-    assert.match(old.amber, /"Refresh from chain" reads it again and clears this form, so download the backup below first/);
+    assert.match(old.amber, /"Refresh from chain" reads it again: what you typed stays, but this result is cleared, so compute again/);
     assert.match(old.t, /cast send/);
     assert.match((await run(bondView({ state: 3n }), 10)).t, /Bond #3 is FALSIFIED as of block 29 /);
     assert.match((await run(bondView({ code: { hash: HASH_A, size: 10 } }), 10)).t, /has changed since the bond was made.* Read as of block 29 /);

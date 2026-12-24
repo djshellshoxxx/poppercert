@@ -2,6 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { toChecksumAddress } from '../js/address.js';
 import { decodeClaim, OP_SYMBOLS, claimCaveat, foreignRegistryWarning, MAX_INVARIANT_CALLDATA } from '../js/claims.js';
 import { encode } from '../js/abi.js';
 import { bytesToHex, utf8ToBytes } from '../js/bytes.js';
@@ -341,4 +342,37 @@ test('SOLV-4 and refused claims on the page: amber chip for a foreign registry, 
     const garbage = await render('keyCompromise', '0x12', false);
     assert.ok(garbage.chips.some(([t]) => t === 'NOT DECODED'));
   });
+});
+
+test('a foreign registry and a refused claim are assessment flags, and the detail page has one banner for the registry', async () => {
+  const { assessBond } = await import('../js/assess.js');
+  const { renderDetail, decorate } = await import('../js/views.js');
+  const { RegistryReader } = await import('../js/registry.js');
+  const { parseTiers } = await import('../js/tiers.js');
+  const { fakeNode, strWord, word, REG } = await import('./helpers/fake-node.js');
+  const { withFakeDom, textOf, findAll } = await import('./helpers/fake-dom.js');
+  const tiers = parseTiers({ version: 1, registries: [], verifiers: [], vaults: [] });
+  const rd = new RegistryReader(fakeNode({ decimals: word(6), symbol: strWord('mUSD') }), REG);
+  const info = await rd.connect();
+  const [v] = await rd.loadBonds([1n]);
+  const decoded = decodeClaim('registrySolvency', enc(['address', 'address'], [KEY.toLowerCase(), '0x' + '00'.repeat(20)]));
+  v.claim = { kind: 'registrySolvency', validated: true, validateError: null, decoded, targetCodeMatches: null };
+  const ctx = { reader: rd, info, settings: { chainId: 31337n, registry: REG }, tiers, regAssess: { known: true, entry: null, flags: [] } };
+  decorate(ctx, [v]);
+  const found = v.assess.flags.find((f) => f.code === 'CLAIM_OTHER_REGISTRY');
+  assert.equal(found.level, 'amber');
+  assert.equal(found.text, foreignRegistryWarning(decoded, REG));
+  await withFakeDom(async () => {
+    const page = renderDetail(ctx, v);
+    assert.equal(textOf(page).split(found.text).length, 2, 'said in full exactly once');
+    assert.equal(findAll(page, (n) => /^banner /.test(n.attrs.class || '') && textOf(n).includes('names registry')).length, 1);
+    const link = findAll(page, (n) => n.tag === 'a' && n.attrs.href === '#/certificate');
+    assert.equal(link.length, 1);
+    assert.match(textOf(page), new RegExp('node tools/popper-cert\\.mjs export 1 --registry ' + toChecksumAddress(REG) + ' --rpc <rpc-url> --rpc2 <second-rpc-url> --chain 31337 --out bond-1\\.json'));
+  });
+  const refused = decodeClaim('keyCompromise', enc(['address', 'bytes32'], ['0x' + '00'.repeat(20), H]));
+  const text = assessBond(tiers, 31337n, { ...v, claim: { kind: 'keyCompromise', validated: false, decoded: refused, targetCodeMatches: null } }, { registry: REG })
+    .flags.find((f) => f.code === 'CLAIM_UNDECODED').text;
+  assert.match(text, /the key is the zero address: the verifier refuses this claim/);
+  assert.doesNotMatch(text, /could not be decoded/);
 });

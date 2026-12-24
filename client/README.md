@@ -137,7 +137,7 @@ Rendering the status stays a pure function of the connection state and `Date.now
 * the badge has **no severity table of its own**: `js/assess.js` exports `FLAGS`, the single table of every flag
   (severity and badge wording), and both the full client and the badge read it. Every flag the client shows is written
   into the badge text at the client's severity (red is `bad`, amber is `warn`, info is `ok`), including `CLAIM TARGET
-  CHANGED (bond can no longer be falsified)`, `CLAIM NOT DECODED` and `CLAIM NOT VALIDATED`; only `info` flags (audit
+  CHANGED (bond can no longer be falsified)`, `CLAIM NOT DECODED OR REFUSED` and `CLAIM NOT VALIDATED`; only `info` flags (audit
   pending) are silent. The **chips** of the full client read the same table through the same function (`severityOf` in
   `js/assess.js`; `views.js` has no severity literal for a flag chip, e.g. `CHALLENGED` is `info` in the page and in the
   badge, and the 10% drawdown threshold lives in `assess.js` only). `test/badge.test.js` enumerates the table and scans
@@ -193,11 +193,19 @@ Safe batch is made for a reveal, because a proposal would publish the proof.
 
 ## Certificate page
 
-<!-- reconcile with branch w3/shell: route, wording of the verdicts, file map entry js/views-cert.js -->
-`#/certificate` verifies a portable bond certificate file (made with `node tools/popper-cert.mjs export`) in the browser.
-The trusted block hash and the registry address are given by the reader and **never come from the file**. Without both, the
-result is not verified. A verified certificate proves what the registry stored about one bond at one block. It says
-nothing about later blocks, and it never means that the claim is true.
+`#/certificate` (`js/views-cert.js`) checks a portable bond certificate file, made with `node tools/popper-cert.mjs export`,
+in the browser. The file is chosen or pasted and is not uploaded. It needs no connection. The expected registry address and
+the trusted block hash are typed by the reader or taken from the connection (the registry saved by you; a hash that two
+saved or allow-listed endpoints on different hosts agree on), and **never come from the file**. The verdict reads
+`PROVEN: CHAIN STATE`, `NOT PROVEN` (no registry address or no block hash given) or `INVALID`. A proven certificate shows
+what the registry stored about one bond at one block. It says nothing about later blocks, and it never means that the claim
+is true. The bond detail page prints the export command for that bond next to a link here.
+
+"Refresh from chain" keeps what you typed on the same page (hunt form, commit lookup, claimant form and claim builder, list
+filters, certificate inputs) as long as the registry and chain are the same. It is held in memory only; going to another
+page drops it. Every result and command that depends on chain data is cleared, so compute or generate it again. The claim
+builder uses no chain data and stays as it was, including a generated secret and its last build. The transaction status
+page is not covered.
 
 ## Trust model
 
@@ -245,7 +253,8 @@ nothing about later blocks, and it never means that the claim is true.
 * A `KNOWN` entry with `audited: false` is shown as KNOWN with "independent audit: pending", never as AUDITED.
   Nothing in this repository is audited yet.
 * Other flags: live slashable value below principal (`DRAWDOWN`, amber, red from 10%), vault view reverting, token
-  `decimals()` / `symbol()` problems (amounts fall back to raw units; decimals above 77 are refused), `CHALLENGED`.
+  `decimals()` / `symbol()` problems (amounts fall back to raw units; decimals above 77 are refused), `CHALLENGED`, and
+  amber `CLAIM NAMES ANOTHER REGISTRY` (a solvency claim about a registry other than the one read; list, detail and badge).
 * All error text that comes from the RPC or from a revert (revert strings, custom-error names) is passed through the
   same sanitiser as every other external string: control and line-break characters, bidi and zero-width characters,
   invisible fillers (Hangul, Braille blank), exotic spaces, combining marks and tag characters are removed or
@@ -264,12 +273,12 @@ amounts are `BigInt` with exact decimal string math; `Number` is never used for 
   tranche recipient and no admin who can redirect anything. The Bond struct has 22 fields, including `lastSkimAt` and
   `asset`; `trancheRecipient` no longer exists.
 * A hunter commit must send exactly `commitDepositWei`. A reveal needs about 315,000 gas left at the verifier call
-  and a verifier that burns its whole 300,000 gas cap about 465,000 to 477,000 in total for short `claimParams`, so the panel says to set the gas limit
-  explicitly to **500,000** and the printed `cast` command carries `--gas-limit 500000` (one constant, `REVEAL_GAS` in
-  `js/views.js`, builds both the text and the command; an automatic estimate can fall short and the reveal then fails
-  with no state change). A longer claim needs more: against a verifier
-  that spends its whole cap the measured minimum was 477k, 545k and 615k at 32, 1,024 and 2,048 bytes
-  ([threat model T9](../docs/threat-model.md)). For a long claim raise the limit in the printed command.
+  and a verifier that burns its whole 300,000 gas cap about 465,000 to 477,000 in total for short `claimParams`, so the
+  gas limit must be set explicitly: an automatic estimate can fall short and the reveal then fails with no state change.
+  **500,000 is the minimum.** Longer claims and proofs need more (against a verifier that spends its whole cap the measured
+  minimum was 477k, 545k and 615k at 32, 1,024 and 2,048 bytes of `claimParams`;
+  [threat model T9](../docs/threat-model.md)). `revealGasLimit` in `js/claimant.js` computes the limit from the bond's
+  claim and the proof length, and every printed reveal command and exported transaction uses it.
 * `settle` needs `now > unbondReadyAt` **and** `now > holdUntil`, both strict: at exactly `unbondReadyAt` or at exactly
   `holdUntil` it is **not** ready yet (`metrics.js` `settleReady`; `test/registry.test.js` pins the boundary at `==` and
   at `+1`). A bond is slashable until its unbonding time T **and until `settle()` is actually called**: once T has
@@ -284,12 +293,15 @@ amounts are `BigInt` with exact decimal string math; `Number` is never used for 
 
 ## The hunt panel: what the commit scheme stops, and what it does not
 
-<!-- reconcile with branch w3/ui: the three changes below and their wording -->
-Before it prints commands the panel checks the proof **locally** against the bond's claim (`js/proof-check.js`, the same
-check `popper-cli hunter commit` runs). A local pass is not a promise: signatures are checked for shape, not recovered,
-and an on-chain predicate is not evaluated. Printed `cast send` commands sign with `--account <keystore>`, never a raw
-private key, and the reveal command reads the proof and salt from your commitment backup file with `jq`, so they do not
-appear in the printed command or in shell history (they are still visible in the process list while `cast` runs).
+Before it prints commands the panel (`js/views.js`) checks the proof **locally** against the bond's claim
+(`js/proof-check.js`, the same check `popper-cli hunter commit` runs). A local pass is not a promise: signatures are checked
+for shape, not recovered, and an on-chain predicate is not evaluated. A proof that the check finds bad gets no commands
+unless you tick the box that says you expect the reveal to fail, and a bond that cannot be revealed against at the block
+read gets none at all. Printed `cast send` commands sign with `--account <keystore>`, never a raw private key. The reveal
+command reads the proof and salt from your commitment backup file with `jq`: that keeps them out of the printed command and
+out of shell history, but not out of the process list while `cast` runs. The commit lookup on the same panel
+(`js/views-commit.js`) refuses a value it knows to be your salt, proof or proofDigest, so a secret pasted into the commit
+hash field is not sent.
 
 The panel computes `proofDigest = keccak256(salt ++ proof)` (the 32 salt bytes first, then the raw proof bytes) and
 `commitHash = keccak256(abi.encode(keccak256("POPPER/Commit/v1"), chainid, registry, bondId, hunter, proofDigest, salt))`
@@ -501,6 +513,7 @@ js/display.js                 RPC URL redaction, amounts that always name their 
 js/claim-build.js             pure encoders for claimParams, raw signing digests and proofs (also tools/popper-claim.mjs)
 js/release-manifest.js        popper-release-manifest/v1 parser, canonical bytes, Merkle root and path
 js/proof-check.js             local, advisory check that a proof can falsify a claim
+js/views-cert.js              the #/certificate page
 js/certificate.js             build and verify popper-certificate/v1 files (pure; also tools/popper-cert.mjs)
 js/rlp.js, mpt.js             RLP and Merkle-Patricia proof verification (EIP-1186) for certificates
 js/storage-layout.js          GENERATED registry storage layout (tools/gen-storage-layout.mjs)

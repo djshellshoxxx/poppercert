@@ -15,9 +15,9 @@ import { toChecksumAddress } from './address.js';
 import { formatTimestamp, formatDuration, formatNative, formatPercent, rawUnits, parseBondId, shortHex } from './format.js';
 import { BPS } from './metrics.js';
 import { redactRpcUrl } from './display.js';
-import { renderList, renderListSkeleton, renderDetail, renderHunt, renderClaimant, decorate, PAGE_SIZE } from './views.js';
+import { renderList, renderListSkeleton, renderDetail, renderHunt, renderClaimant, decorate, inputCarry, PAGE_SIZE } from './views.js';
 import { renderTx, stopTxViews } from './views-tx.js';
-import { renderCertificate, certConnection } from './views-cert.js';
+import { renderCertificate, certConnection, resetCertDraft } from './views-cert.js';
 import { isCompact, settingsOpen, detailsOpen, settingsBrief } from './layout.js';
 
 const $ = (id) => document.getElementById(id);
@@ -46,6 +46,10 @@ const state = {
 
 /** The user's own open/close choices (undefined = no choice: layout.js decides). Reset on every (re)connect. */
 const ui = { settingsOverride: undefined, detailsOverride: undefined };
+
+/** What the user typed, across "Refresh from chain" (views.js inputCarry). Nothing goes to another registry, chain or route. */
+const carry = inputCarry();
+const scopeOf = (settings) => settings.registry.toLowerCase() + ' ' + settings.chainId;
 
 /* ------------------------------------------------------------------ settings form */
 
@@ -136,6 +140,8 @@ async function startConnect(settings, source) {
   const conn = ++state.connSeq;
   state.renderSeq++; // anything still rendering for the previous connection is now stale
   stopTxViews();
+  carry.hold(scopeOf(settings));
+  if (state.settings && scopeOf(state.settings) !== scopeOf(settings)) resetCertDraft();
   state.settings = settings;
   state.source = source;
   state.sources = null;
@@ -391,7 +397,11 @@ async function renderRoute() {
     return;
   }
   const route = parseRoute();
+  // the transaction page keeps its own state (views-tx.js)
+  const place = route.name === 'tx' ? null : [scopeOf(state.settings), location.hash];
+  const builder = place ? carry.open(...place) : undefined;
   const ctx = {
+    claimBuilder: builder,
     reader: state.sources,
     info: state.info,
     settings: state.settings,
@@ -431,6 +441,7 @@ async function renderRoute() {
   // This view reads the block pinned at connect (never "latest"): say so, and say it loudly once that block is no longer fresh.
   const age = connectionVerdict().age;
   if (age.level !== 'ok' && route.name !== 'tx') page.prepend(el('div', { class: 'banner banner-amber', role: 'note' }, el('strong', { text: 'WARNING: ' }), `This view shows chain data as of block ${state.info.block.number} (${age.text}). It does not update by itself: press "Refresh from chain" before relying on it.`));
+  if (place) carry.shown(...place, page, builder);
   setChildren(main, nav, page);
   const t = $('view-title');
   if (t) t.focus();
@@ -491,7 +502,7 @@ async function main() {
   setChildren($('settings-host'), form);
   $('settings-panel').querySelector('summary').addEventListener('click', () => { ui.settingsOverride = !$('settings-panel').open; });
   $('refresh').addEventListener('click', () => state.settings && startConnect(state.settings, state.source));
-  window.addEventListener('hashchange', () => renderRoute());
+  window.addEventListener('hashchange', () => { carry.clear(); resetCertDraft(); renderRoute(); });
   document.querySelector('a.skip').addEventListener('click', (e) => skipToMain(e, $('main')));
 
   const t = await loadTiers('tiers.json');

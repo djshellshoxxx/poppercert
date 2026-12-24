@@ -26,6 +26,7 @@ import { bytesToHex, hexToBytes, isHex, isHexN } from './bytes.js';
 import { keccak256Hex } from './keccak.js';
 import { amountText, capitalDaysText, tierName } from './display.js';
 import { claimCaveat, foreignRegistryWarning } from './claims.js';
+import { exportCommand } from './views-cert.js';
 import { appendTimeline } from './views-timeline.js';
 import { appendActions } from './views-actions.js';
 import { STATE_FILTERS, FLAG_FILTERS, LIST_SORTS, filterAndSortViews } from './list-controls.js';
@@ -54,7 +55,8 @@ const LIST_FLAG_CHIPS = [
   ['CLAIM_INVALID', 'CLAIM INVALID'],
   ['CLAIM_TARGET_CHANGED', 'CLAIM TARGET CHANGED'],
   ['CLAIM_UNVALIDATED', 'CLAIM UNVALIDATED'],
-  ['CLAIM_UNDECODED', 'CLAIM NOT DECODED'],
+  ['CLAIM_UNDECODED', 'CLAIM NOT DECODED OR REFUSED'],
+  ['CLAIM_OTHER_REGISTRY', 'OTHER REGISTRY'],
   ['TOKEN_METADATA', 'TOKEN META'],
   ['PARTIAL_CROSS_CHECK', 'NOT CROSS-CHECKED'],
 ];
@@ -153,7 +155,7 @@ export function decorate(ctx, views) {
   const opts = forced ? { forcedInclusionSeconds: forced } : {};
   for (const v of views) {
     if (!v.bond || v.bond.state === STATE.NONE) continue;
-    v.assess = assessBond(ctx.tiers, ctx.info.chainId, v, opts);
+    v.assess = assessBond(ctx.tiers, ctx.info.chainId, v, { ...opts, registry: ctx.settings.registry });
   }
   return views;
 }
@@ -379,8 +381,8 @@ function claimBlock(claim, registry) {
   const decoded = claim.decoded;
   if (decoded && decoded.rows) {
     if (!decoded.ok) out.append(el('p', {}, flagChip('CLAIM_INVALID', 'REFUSED CLAIM'), ' ' + decoded.error));
-    const foreign = foreignRegistryWarning(decoded, registry);
-    if (foreign) out.append(el('div', { class: 'banner banner-amber', role: 'note' }, flagChip('CLAIM_OTHER_REGISTRY', 'OTHER REGISTRY'), ' ' + foreign));
+    // the full warning is the CLAIM_OTHER_REGISTRY banner at the top of the page (assess.js)
+    if (foreignRegistryWarning(decoded, registry)) out.append(el('p', {}, flagChip('CLAIM_OTHER_REGISTRY', 'OTHER REGISTRY'), ' This claim names registry ' + decoded.registry + ': see the warning at the top of the page.'));
     out.append(el('table', { class: 'fields' }, el('caption', { text: 'Decoded claim (' + claim.kind + ')' }), el('tbody', {}, decoded.rows.map(([k, val]) => el('tr', {}, el('th', { scope: 'row', text: k }), el('td', { class: 'mono wrap', text: val }))))));
     const caveat = claimCaveat(claim.kind);
     if (caveat) out.append(el('p', { class: 'muted', text: caveat }));
@@ -485,6 +487,7 @@ export function renderDetail(ctx, view) {
     el('div', { class: 'table-wrap', tabindex: '0', role: 'region', 'aria-label': 'Bond fields' }, el('table', { class: 'fields' }, el('caption', { text: 'Bond struct' }), el('tbody', {}, rows))),
   );
   if (view.errors.length) root.append(el('p', { class: 'muted', text: 'Partial read errors: ' + view.errors.join('; ') }));
+  root.append(renderCertificateExport(ctx, view.id));
   root.append(renderClaimantActions(ctx, view));
   root.append(renderBadgeEmbed(ctx, view.id));
   root.append(renderHunt(ctx, { bondId: view.id, deposit: b.commitDepositWei, verifier: b.verifier, claimParams: b.claimParams, view }));
@@ -762,7 +765,7 @@ export function renderHunt(ctx, preset = {}) {
       else if (at) {
         const seen = `Bond #${p.bondId} is ${stateName(bond.state)}${at}.`;
         lines.push(age > BLOCK_SKEW_WARN_SECONDS
-          ? alertBanner('amber', seen + ' That is old: a bond that closed since then makes the commit revert. "Refresh from chain" reads it again and clears this form, so download the backup below first.')
+          ? alertBanner('amber', seen + ' That is old: a bond that closed since then makes the commit revert. "Refresh from chain" reads it again: what you typed stays, but this result is cleared, so compute again.')
           : el('p', { class: 'muted', text: seen }));
       }
       if (agreement && agreement.level === 'amber') lines.push(alertBanner('amber', 'NOT FULLY CROSS-CHECKED: ' + agreement.text + '.'));
@@ -853,6 +856,72 @@ export function renderHunt(ctx, preset = {}) {
   );
 }
 
+/* ------------------------------------------------------------------ inputs across a refresh */
+
+/** The fields a user types or chooses in, below `node`. File pickers and checkboxes are not among them. */
+function formFields(node, out = []) {
+  for (const c of node.children || []) {
+    const tag = String(c.tagName || c.tag || '').toLowerCase();
+    if ((tag === 'input' || tag === 'textarea' || tag === 'select') && c.getAttribute('id') && !['file', 'checkbox'].includes(c.getAttribute('type'))) out.push(c);
+    else formFields(c, out);
+  }
+  return out;
+}
+
+/** A claim builder that stays the same element (and keeps the secret it generated) however often its page is redrawn. */
+function claimBuilderSlot() {
+  let node = null;
+  let built = null;
+  return ({ onBuilt }) => {
+    built = onBuilt;
+    node ||= renderClaimBuilder({ onBuilt: (...a) => built(...a) });
+    return node;
+  };
+}
+
+/**
+ * "Refresh from chain" rebuilds the page: what the user typed (a lost salt loses the commit deposit) is put into the new one. In memory
+ * only. Only for the same `scope` (registry and chain) and `route`, and only values that differ from the field's own default, so no
+ * computed output and no old default survives. A redraw that fails keeps them for the next one.
+ */
+export function inputCarry() {
+  let page = null; // what is on screen: {scope, route, node, builder}
+  let kept = null; // taken from the page that a reconnect replaced: {scope, route, values, builder}
+  return {
+    /** A navigation: nothing is carried. */
+    clear() {
+      page = kept = null;
+    },
+    /** Before a reconnect that leads to `scope`. */
+    hold(scope) {
+      if (page) {
+        const values = formFields(page.node).filter((f) => f.value !== (f.getAttribute('value') ?? '')).map((f) => [f.getAttribute('id'), f.value]);
+        kept = { scope: page.scope, route: page.route, builder: page.builder, values };
+      }
+      page = null;
+      if (kept && kept.scope !== scope) kept = null;
+    },
+    /** Before a page is built. Returns the claim builder to build it with. */
+    open(scope, route) {
+      if (kept && (kept.scope !== scope || kept.route !== route)) kept = null;
+      return kept?.builder ?? claimBuilderSlot();
+    },
+    /** The built page `node` is about to be shown: fill it. */
+    shown(scope, route, node, builder) {
+      const fields = formFields(node);
+      if (!fields.length) return;
+      for (const [id, value] of kept?.values ?? []) {
+        const f = fields.find((x) => x.getAttribute('id') === id);
+        if (!f || f.value === value) continue;
+        f.value = value;
+        for (const type of ['input', 'change']) f.dispatchEvent?.(new Event(type, { bubbles: true })); // list filters act on these
+      }
+      kept = null;
+      page = { scope, route, node, builder };
+    },
+  };
+}
+
 /* ------------------------------------------------------------------ claimant CLI (read-only) */
 
 function cmdBlock(title, note, command) {
@@ -873,6 +942,15 @@ const chainOf = (ctx) => {
   const id = (ctx && ctx.info && ctx.info.chainId) ?? (ctx && ctx.settings && ctx.settings.chainId) ?? null;
   return id !== null && id > 0n ? id : null;
 };
+
+/** The export command of this bond's certificate, next to the link to the page that checks the file. */
+function renderCertificateExport(ctx, bondId) {
+  const a = el('a', { text: 'Check a certificate file' });
+  a.setAttribute('href', '#/certificate');
+  return el('div', { class: 'cert-export' },
+    cmdBlock('Export a certificate of this bond', 'Run this in the repository. It only reads. The endpoint must serve eth_getProof.', exportCommand(bondId, ctx.settings.registry, chainOf(ctx))),
+    el('p', {}, a));
+}
 
 function renderClaimantActions(ctx, view) {
   const details = el('details', { class: 'claimant-actions' }, el('summary', { text: 'Claimant & keeper CLI commands (read-only)' }));
@@ -978,7 +1056,7 @@ export function renderClaimant(ctx) {
     el('p', { text: 'Build copyable Foundry cast commands locally in your browser. This page never signs, never connects a wallet, and never broadcasts transactions.' }),
     boundsLine ? el('p', { class: 'muted mono', text: 'Active registry bounds: ' + boundsLine }) : null,
     el('p', { class: 'banner banner-amber', role: 'note', text: 'Immutable risk disclosure: once deployed, a bond\'s vault, verifier, claimParams, unbondingPeriod, trancheBps, and commitDepositWei cannot be changed. Always verify verifier bytecode and run a dry-run simulation first.' }),
-    renderClaimBuilder({ onBuilt: (claimParams) => {
+    (ctx.claimBuilder || renderClaimBuilder)({ onBuilt: (claimParams) => {
       inputs.claimParams.value = claimParams;
       // Commands that are already on screen carry the earlier claim: never leave them there to be copied.
       area.stale('The claim changed: generate the commands again.');

@@ -1346,13 +1346,6 @@ async function main() {
       check(createCmds.length === 2 && createCmds.every((c) => runPrinted(c, rpcUrl, CLAIMANT_KEY, tmp).ok) && (await bondCountNow()) === bondId, 'J1: the printed approve and createBond commands execute and create the bond', String(await bondCountNow()));
       await pj.fill('#c-assets', '1000000001');
       check(/The inputs changed: generate the commands again\./.test(await textJ('#c-out')) && (await pj.locator('#c-out pre').count()) === 0, 'J3: editing the bond form clears the printed commands', await textJ('#c-out'));
-      await mine();
-      await refresh('#c-vault');
-      await goRoute(`#/bond/${bondId}`, 'section.verifier');
-      let t = await textJ('#main');
-      check(t.includes(`Bond #${bondId}`) && /ACTIVE/.test(t) && t.includes(canaryHash) && /validateClaim\(claimParams\) on the verifier: VALID/.test(t), 'J1: after a refresh the new bond has its page, with the claim hash, validated by the verifier', t.slice(0, 260));
-
-      // journey 2: the hunter, on that page
       const computeHunt = async (bond, proof) => {
         await pj.fill('#h-bond', String(bond));
         await pj.fill('#h-hunter', seed.hunter);
@@ -1361,6 +1354,22 @@ async function main() {
         await press('Compute and cross-check with registry');
         await waitText('#h-out', /MATCH|MISMATCH|CHECK FAILED|Local proof check/);
       };
+      await mine();
+      // the page is still pinned to the block before this bond
+      await goRoute('#/hunt', '#h-bond');
+      await press('Generate random salt');
+      await computeHunt(bondId, secretHex);
+      check((await preTexts('#h-out pre')).some((c) => c.includes(`commitChallenge(uint256,bytes32)" ${bondId} `)), 'J2: a bond made after connecting gets its commands without a refresh', (await textJ('#h-out')).slice(0, 320));
+
+      // "Refresh from chain" keeps what was typed and drops what was computed
+      const typedSalt = await pj.inputValue('#h-salt');
+      await refresh('#h-salt');
+      check((await pj.inputValue('#h-salt')) === typedSalt && (await pj.inputValue('#h-proof')) === secretHex && (await pj.inputValue('#h-fmt')) === 'hex' && (await textJ('#h-out')) === '', 'J2: a refresh keeps the typed salt and proof and clears the output', await textJ('#h-out'));
+      await goRoute(`#/bond/${bondId}`, 'section.verifier');
+      let t = await textJ('#main');
+      check(t.includes(`Bond #${bondId}`) && /ACTIVE/.test(t) && t.includes(canaryHash) && /validateClaim\(claimParams\) on the verifier: VALID/.test(t), 'J1: after a refresh the new bond has its page, with the claim hash, validated by the verifier', t.slice(0, 260));
+
+      // journey 2: the hunter, on that page
       await press('Generate random salt');
       const salt = await pj.inputValue('#h-salt');
       await computeHunt(bondId, secretHex);
@@ -1384,6 +1393,12 @@ async function main() {
         await waitText('#hc-out', /Commit status:|RPC DISAGREE|CHECK FAILED/);
         return textJ('#hc-out');
       };
+      const sentBeforePaste = sentByPage.length;
+      await pj.fill('#hc-hunter', seed.hunter);
+      await pj.fill('#hc-hash', salt);
+      await press('Check commit status');
+      await waitText('#hc-out', /Nothing was sent/);
+      check(/That is your salt, not the commit hash/.test(await textJ('#hc-out')) && sentByPage.length === sentBeforePaste, 'J2 (D23): a salt pasted into the commit hash field is refused and no request is sent', `${sentBeforePaste} -> ${sentByPage.length}`);
       t = await lookup();
       const asOf = BigInt(/As of (?:about )?block (\d+)/.exec(t)?.[1] ?? 0);
       check(pinned < commitBlock && asOf >= commitBlock && (await pageBlock()) === pinned && /Commit status: MATURING/.test(t) && t.includes(`Bond #${bondId}`), 'J2 (CJ-1): "Check commit status" finds the new commit on the same page without a refresh', `pinned ${pinned}, commit ${commitBlock}, ${t.slice(0, 260)}`);
@@ -1392,6 +1407,9 @@ async function main() {
       const revealCmd = (await preTexts('#hc-out .commit-cmd pre')).find((c) => c.includes('revealAndFalsify'));
       check(/Commit status: REVEALABLE/.test(t) && !!revealCmd, 'J2: after the maturity delay the same page offers the reveal', t.slice(0, 260));
       await noOverflow('the new bond page with the hunt and commit-status results');
+      await pj.fill('#hc-hash', '0x' + '00'.repeat(32));
+      check(/The fields changed: check again\./.test(await textJ('#hc-out')) && (await pj.locator('#hc-out pre').count()) === 0, 'J3: editing the commit hash clears the lookup result and its commands', await textJ('#hc-out'));
+      await pj.fill('#hc-hash', commitHash);
 
       // D23: nothing secret has left these pages, and the recording did see their requests
       const before = sentByPage.join('\n');
@@ -1462,6 +1480,22 @@ async function main() {
       await pj.waitForSelector('#cert-out .cert-verdict', { timeout: 25000 });
       t = await textJ('#cert-out');
       check(/INVALID|NOT PROVEN/.test(t) && /No facts from the file are shown/.test(t) && !/1\. Proven chain state/.test(t), 'J4: a wrong expected registry gives no proven facts', t.slice(0, 320));
+
+      // the certificate inputs stay across a refresh only: another route or registry starts empty
+      const certFields = () => pj.evaluate(() => ['#cert-paste', '#cert-registry', '#cert-hash', '#cert-bond'].map((s) => document.querySelector(s).value));
+      const typeCert = async () => {
+        for (const [sel, v] of [['#cert-paste', '{}'], ['#cert-registry', seed.registry], ['#cert-hash', certHash], ['#cert-bond', '5']]) await pj.fill(sel, v);
+      };
+      await typeCert();
+      await goRoute('#/', '#view-title');
+      await goRoute('#/certificate', '#cert-file');
+      check((await certFields()).every((v) => v === ''), 'J4: a route change drops the certificate inputs', (await certFields()).join(' | '));
+      await typeCert();
+      await pj.evaluate(() => { document.querySelector('#settings-panel').open = true; document.querySelector('#main').replaceChildren(); });
+      await pj.fill('#in-registry', seed.vaultA);
+      await press('Connect and save');
+      await pj.waitForSelector('#cert-file', { timeout: 25000 });
+      check((await certFields()).every((v) => v === ''), 'J4: another registry drops the certificate inputs', (await certFields()).join(' | '));
 
       check(jProblems.length === 0, 'J: no page errors / CSP violations in the journeys', jProblems.join(' | '));
       await ctxJ.close();

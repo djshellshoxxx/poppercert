@@ -162,10 +162,10 @@ export function renderVerdict(verdict, used) {
 
 /* ------------------------------------------------------------------ page */
 
-// Survives a redraw of the page (reconnect, refresh); only what the user typed or chose, never a verdict or a connected value.
-const draft = { text: '', file: '', registry: '', hash: '' };
+// Survives a redraw of the page (reconnect, refresh; app.js resets it on a route, registry or chain change); only what the user typed or chose, never a verdict or a connected value.
+const draft = { text: '', file: '', registry: '', hash: '', bond: '' };
 export function resetCertDraft() {
-  Object.assign(draft, { text: '', file: '', registry: '', hash: '' });
+  Object.assign(draft, { text: '', file: '', registry: '', hash: '', bond: '' });
 }
 
 /** The export command for a bond id. Only a validated id, address and chain id are interpolated; URLs are placeholders. */
@@ -333,8 +333,10 @@ export function renderCertificate(conn, opts = {}) {
   };
 
   const bondIn = el('input', { id: 'cert-bond', type: 'text', inputmode: 'numeric', autocomplete: 'off', placeholder: 'bond id' });
-  const command = el('pre', { class: 'mono wrap', tabindex: '0', 'aria-label': 'Export command', text: exportCommand(null, conn.registry, conn.chainId) });
+  const command = el('pre', { class: 'mono wrap', tabindex: '0', 'aria-label': 'Export command', text: exportCommand(parseBondId(draft.bond.trim()), conn.registry, conn.chainId) });
+  bondIn.value = draft.bond;
   bondIn.addEventListener('input', () => {
+    draft.bond = bondIn.value;
     command.textContent = exportCommand(parseBondId(bondIn.value.trim()), conn.registry, conn.chainId);
   });
 
