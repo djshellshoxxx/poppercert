@@ -129,6 +129,7 @@ test('popper-cli live E2E: every printed claimant and hunter command works on a 
         const script = c.command.replaceAll(PLACEHOLDER_RPC, url).replaceAll('--account <keystore>', `--private-key ${pk}`);
         assert.ok(!script.includes('<keystore>'), 'no unresolved placeholder may remain');
         const sends = (script.match(/\bcast send\b/g) || []).length;
+        assert.equal((script.match(/^cast send .* --chain 31337$/gm) || []).length, sends, `every printed send must pin the chain id:\n${script}`);
         const r = spawnSync('bash', ['-c', `set -euo pipefail\n${script}`], { encoding: 'utf8', env: ENV, cwd: workDir });
         return { r, sends, script };
       });
@@ -228,6 +229,10 @@ test('popper-cli live E2E: every printed claimant and hunter command works on a 
       await warp(601);
       const body = ok(['hunter', 'reveal', '--backup', backup, '--rpc', url, '--chain', '31337']);
       mustSucceed(body, PK_HUNTER);
+      // The printed `next:` commands are run as written (only <url> filled in): they find the credits the reveal created.
+      const steps = body.next.map((l) => /node tools\/popper-cli\.mjs (.*)$/.exec(l)?.[1]).filter(Boolean).map((a) => a.replace('<url>', url).split(' '));
+      assert.deepEqual(steps.map((a) => a.slice(0, 2).join(' ')), [`status ${bond}`, 'claimant withdraw-shares', 'claimant withdraw-eth']);
+      for (const args of steps) ok(args);
       assert.equal(status(bond).state, 'FALSIFIED');
       assert.ok(shareCredit(seed.vaultA, seed.hunter) > 0n);
       assert.equal(ethCredit(seed.hunter), BigInt(DEPOSIT), 'the winning commit deposit is credited back');
@@ -261,7 +266,7 @@ test('popper-cli live E2E: every printed claimant and hunter command works on a 
       const junk = join(workDir, 'junk.bin');
       writeFileSync(junk, 'a proof that does not falsify anything');
       const junkBackup = join(workDir, 'junk-backup.json');
-      mustSucceed(ok(['hunter', 'commit', ...NET, '--bond', '8', '--hunter', seed.hunter, '--proof-file', junk, '--out', junkBackup]), PK_HUNTER);
+      mustSucceed(ok(['hunter', 'commit', ...NET, '--bond', '8', '--hunter', seed.hunter, '--proof-file', junk, '--out', junkBackup, '--force']), PK_HUNTER); // the CLI refuses this proof otherwise
 
       refused(['hunter', 'resolve', '--backup', junkBackup, '--rpc', url, '--chain', '31337']);
       mustRevert(ok(['hunter', 'resolve', '--backup', junkBackup, '--rpc', url, '--chain', '31337', '--force']), PK_KEEPER);
@@ -278,7 +283,9 @@ test('popper-cli live E2E: every printed claimant and hunter command works on a 
     /* ------------------------------------------------------------ claimant: harvest, unbond, settle */
 
     await t.test('claimant harvest: after yield is recognized, the real one-argument harvestYield(uint256) works', async () => {
-      assert.notEqual(action(1, 'harvestYield').status, 'ready', 'nothing is recognized yet');
+      // harvestYield skims first, so unrecognised yield above the mark counts: the status must say what the registry would do.
+      const accepted = spawnSync('cast', ['call', REG, 'harvestYield(uint256)(uint256)', '1', '--from', seed.claimant, '--rpc-url', url], { encoding: 'utf8', env: ENV }).status === 0;
+      assert.equal(action(1, 'harvestYield').status, accepted ? 'ready' : 'blocked');
       await warp(10 * 86_400);
       mustSucceed(ok(['claimant', 'skim', ...NET, '--bond', '1']), PK_KEEPER);
       assert.equal(action(1, 'harvestYield').status, 'ready');
@@ -345,6 +352,45 @@ test('popper-cli live E2E: every printed claimant and hunter command works on a 
       assert.equal(ethCredit(BURN), burn, 'nothing is burned on a refund');
       mustSucceed(ok(['claimant', 'withdraw-eth', ...NET, '--to', seed.hunter, '--amount', 'all', '--from', seed.hunter]), PK_HUNTER);
       assert.equal(ethCredit(seed.hunter), 0n);
+    });
+
+    /* ------------------------------------------------------------ real canary verifier: claim and proof checks, chain pin */
+
+    await t.test('canary bond: an unfalsifiable claim and a newline proof are refused, and the commit cannot be sent on another chain', async () => {
+      const created = execFileSync('forge', ['create', 'src/falsifiers/CanaryPreimageFalsifier.sol:CanaryPreimageFalsifier', '--broadcast', '--rpc-url', url, '--private-key', PK_CLAIMANT], { cwd: REPO_ROOT, encoding: 'utf8', env: ENV });
+      const canary = /Deployed to: (0x[0-9a-fA-F]{40})/.exec(created)[1];
+      const create = (claim) => ['claimant', 'create', ...NET, '--vault', seed.vaultA, '--verifier', canary, '--spec-hash', keccak256Hex(utf8ToBytes('canary')),
+        '--unbonding-days', '14', '--commit-deposit-wei', DEPOSIT, '--assets', String(100n * ONE), ...claim];
+      const empty = cli(create([]));
+      assert.equal(empty.body.error.code, 'UNFALSIFIABLE', empty.stdout);
+      mustSucceed(ok(create(['--claim-params', keccak256Hex(utf8ToBytes('s3cret'))])), PK_CLAIMANT);
+      const id = String(bondCount());
+
+      const file = join(workDir, 'canary.txt');
+      const commit = (name) => ['hunter', 'commit', ...NET, '--bond', id, '--hunter', seed.hunter, '--proof-file', file, '--out', join(workDir, name)];
+      writeFileSync(file, 's3cret\n');
+      const bad = cli(commit('canary-bad.json'));
+      assert.equal(bad.body.error.code, 'BAD_PROOF', bad.stdout);
+      writeFileSync(file, 's3cret');
+      const body = ok(commit('canary.json'));
+      assert.equal(body.proofCheck.status, 'ok');
+
+      const otherPort = await freePort();
+      const otherUrl = `http://127.0.0.1:${otherPort}`;
+      const other = spawn('anvil', ['--port', String(otherPort), '--chain-id', '999', '--silent'], { stdio: 'ignore', env: ENV });
+      try {
+        await waitFor(() => rpc(otherUrl, 'eth_chainId'), 'second anvil');
+        const script = body.commands[0].command.replaceAll(PLACEHOLDER_RPC, otherUrl).replaceAll('--account <keystore>', `--private-key ${PK_HUNTER}`);
+        const r = spawnSync('bash', ['-c', script], { encoding: 'utf8', env: ENV, cwd: workDir });
+        assert.notEqual(r.status, 0, `cast must refuse to sign for chain 999:\n${r.stdout}`);
+        assert.equal(await rpc(otherUrl, 'eth_getBalance', [REG, 'latest']), '0x0');
+      } finally {
+        other.kill('SIGTERM');
+      }
+      mustSucceed(body, PK_HUNTER);
+      await warp(601);
+      mustSucceed(ok(['hunter', 'reveal', '--backup', join(workDir, 'canary.json'), '--rpc', url]), PK_HUNTER);
+      assert.equal(status(id).state, 'FALSIFIED');
     });
 
     /* ------------------------------------------------------------ keeper scanner */
