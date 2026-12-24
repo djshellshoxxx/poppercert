@@ -15,6 +15,7 @@ import { RegistryReader, describeFailure } from '../client/js/registry.js';
 import { Sources, SourceDisagreement, hostKey } from '../client/js/sources.js';
 import { encodeCall, decodeOutputs, AbiError } from '../client/js/abi.js';
 import { sanitizeLine, formatDuration, formatTimestamp } from '../client/js/format.js';
+import { shellQuote } from '../client/js/claimant.js';
 import { parseChainId } from '../client/js/config.js';
 import { STATE, stateName } from '../client/js/metrics.js';
 import { BLOCK_SKEW_WARN_SECONDS } from '../client/js/commit-lookup.js';
@@ -184,7 +185,6 @@ async function agreedUint(ctx, fn, args) {
   }
 }
 
-const shellQuote = (s) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : "'" + s.replace(/'/g, "'\\''") + "'");
 /** A path we can print back faithfully goes into the command; one with control or non-ASCII characters stays a placeholder. */
 const printablePath = (p) => (sanitizeLine(p, 4096) === p ? shellQuote(p) : '<backup.json>');
 

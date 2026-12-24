@@ -215,6 +215,31 @@ test('the default runner reports missing programs, timeouts and exit codes', asy
   assert.equal((await runChild(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { ...opts, timeoutMs: 300 })).error, 'timeout');
 });
 
+test('a child that outgrows the output buffer is "too large", not "timed out", and still fails the check', async () => {
+  const opts = { cwd: ROOT, env: childEnv(process.env), timeoutMs: 60_000 };
+  for (const stream of ['stdout', 'stderr']) {
+    const r = await runChild(process.execPath, ['-e', `process.${stream}.write('x'.repeat(5_000_000)); setTimeout(() => {}, 30_000)`], opts);
+    assert.deepEqual(r, { code: null, stdout: '', error: 'too large' }, stream);
+  }
+  const out = [];
+  const healthy = fakeRunner();
+  const code = await main(['--json'], {
+    root: ROOT, env: process.env, writeOut: (l) => out.push(l), writeErr: () => {},
+    run: (cmd, args, o) => (cmd === 'anvil' ? { code: null, stdout: '', error: 'too large' } : healthy.run(cmd, args, o)),
+  });
+  const anvil = JSON.parse(out[0]).checks.find((c) => c.id === 'anvil');
+  assert.equal(code, 1);
+  assert.equal(anvil.status, 'FAIL');
+  assert.match(anvil.reason, /too much output/);
+  assert.doesNotMatch(anvil.reason, /timed out/);
+});
+
+test('the report that the deploy plan\'s verify command writes into the checkout is ignored by git', () => {
+  const ignored = (path) => spawnSync('git', ['check-ignore', '--no-index', '-q', path], { cwd: ROOT }).status;
+  assert.equal(ignored('deployment-report.json'), 0);
+  assert.equal(ignored('docs/schemas/deployment-report.schema.json'), 1);
+});
+
 test('--help and the header carry the audit note', () => {
   const r = spawnSync(process.execPath, [CLI, '--help'], { encoding: 'utf8' });
   assert.equal(r.status, 0);

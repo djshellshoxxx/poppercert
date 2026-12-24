@@ -348,13 +348,14 @@ test('hunt-list: popper-hunt list --json and its error line', async () => {
 /* ------------------------------------------------------------------ preflight */
 
 const sel = (name, ...inputs) => selector({ type: 'function', name, inputs: inputs.map((type) => ({ type })) });
-function bondNode() {
+function bondNode(cap = (1n << 256n) - 1n) {
   const rpc = fakeNode({ bondOverrides: { verifierCodehash: hashCode('0x60016000').hash } });
   const answers = {
     [sel('balanceOf', 'address')]: 10n ** 30n,
     [sel('allowance', 'address', 'address')]: 0n,
     [sel('previewDeposit', 'uint256')]: 1000n,
     [sel('convertToAssets', 'uint256')]: 1000n,
+    [sel('maxDeposit', 'address')]: cap,
   };
   const inner = rpc.fetch;
   rpc.fetch = async (url, init) => {
@@ -382,9 +383,14 @@ test('preflight-report: create and topup with and without blockers, and the erro
   const topup = (await lines(bondMain, ['preflight', 'topup', ...net, '--bond', '1', '--assets', '1000', '--min-shares-out', '1'], io)).json[0];
   const error = (await lines(bondMain, ['preflight', 'create', '--json'], io)).json[0];
   for (const r of [clean, blocked, topup, error]) valid('preflight-report', r, r.command ?? 'error');
+  assert.equal(clean.facts.maxDeposit, String((1n << 256n) - 1n));
+  const capped = (await lines(bondMain, create('1000'), { ...io, mkClient: () => bondNode(999n) })).json[0];
+  assert.deepEqual(capped.blockers.map((b) => b.code), ['DepositCapExceeded']);
+  valid('preflight-report', capped, 'capped');
   negatives('preflight-report', clean, { drop: 'blockers', mistype: 'forced', closed: (r) => r.facts });
   invalid('preflight-report', { ...clean, transactions: [buildUnsignedTx({ action: 'settle', chainId: 31337n, registry: REG, params: { bondId: '1' } }), { to: REG }] }, 'half a transaction');
   invalid('preflight-report', { ...clean, command: 'preflight withdraw' }, 'unknown command');
+  invalid('preflight-report', { ...clean, facts: { ...clean.facts, maxDeposit: 5 } }, 'maxDeposit as a number');
 });
 
 /* ------------------------------------------------------------------ extension report */

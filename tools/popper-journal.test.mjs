@@ -2,7 +2,7 @@
 // all of them: the proof, the salt and the proof digest never appear on stdout, stderr or in any RPC request.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, chmodSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, chmodSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { main, USAGE } from './popper-journal.mjs';
 import { MAX_BACKUP_BYTES, MAX_PROOF_BYTES } from '../client/js/commit-backup.js';
 import { buildCommitBackup } from '../client/js/commit.js';
+import { shellQuote } from '../client/js/claimant.js';
 import { STATE } from '../client/js/metrics.js';
 import { hashCode } from '../client/js/registry.js';
 import { selector } from '../client/js/abi.js';
@@ -341,6 +342,16 @@ test('a path that cannot be printed faithfully stays a placeholder; one with spa
   assert.ok(spaced.body.next.command.includes(`'${dir}/it'\\''s here.json'`), spaced.body.next.command);
   const odd = await status(save(dir, 'a\nb.json', b), { records: [[b]] });
   assert.ok(odd.body.next.command.includes('--backup <backup.json>'));
+});
+
+test('the path is quoted by claimant.js shellQuote, not by a local copy', async () => {
+  const b = backupFor();
+  const path = save(tmp(), 'a $(b).json', b);
+  const r = await status(path, { records: [[b]] });
+  assert.ok(r.body.next.command.includes(`--backup ${shellQuote(path)}`), r.body.next.command);
+  const src = readFileSync(new URL('./popper-journal.mjs', import.meta.url), 'utf8');
+  assert.match(src, /import \{ shellQuote \} from '\.\.\/client\/js\/claimant\.js'/);
+  assert.doesNotMatch(src, /(?:const|function) shellQuote\b/);
 });
 
 test('the real process stops cleanly on SIGINT', async () => {

@@ -13,6 +13,7 @@ import { parseArgs as nodeParseArgs } from 'node:util';
 import { decodeOutputs, encodeCall, encode } from '../client/js/abi.js';
 import { parseAddress, toChecksumAddress } from '../client/js/address.js';
 import { bytesToHex, hexToBytes, isHex, isHexN } from '../client/js/bytes.js';
+import { MAX_CLAIM_PARAMS } from '../client/js/claimant.js';
 import { claimCaveat, decodeClaim } from '../client/js/claims.js';
 import { parseChainId } from '../client/js/config.js';
 import { formatTimestamp, sanitizeLine } from '../client/js/format.js';
@@ -30,8 +31,8 @@ import {
 } from './lib/ext-attest.mjs';
 import { isMain } from './lib/is-main.mjs';
 
-/** PopperRegistry.MAX_CLAIM_PARAMS: createBond refuses anything longer, so a pool pinned to it could never launch. */
-export const MAX_CLAIM_PARAMS = 2048;
+/** PopperRegistry.MAX_CLAIM_PARAMS (claimant.js): createBond refuses anything longer, so a pool pinned to it could never launch. */
+export { MAX_CLAIM_PARAMS };
 /** Longest --claim-params this tool reads at all; between the two limits the report says why the claim cannot be used. */
 const MAX_CLAIM_ARG_BYTES = 1 << 16;
 

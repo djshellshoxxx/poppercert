@@ -10,6 +10,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { signature, selector, topic0 } from '../js/abi.js';
 import { WRITE_ABI } from '../js/tx-export.js';
+import * as gen from '../tools/gen-interface.mjs';
 import { main, CONTRACTS, USAGE } from '../tools/gen-interface.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -212,4 +213,82 @@ test('an artifact built from another source file is refused', needsBuild, () => 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+/**
+ * A throwaway tree with its own copy of the generator and stand-in artifacts (view functions only), so no forge build is needed.
+ * `stale` files are planted in docs/reference/abi/ after a first clean --write.
+ */
+function tree(stale = []) {
+  const dir = mkdtempSync(join(tmpdir(), 'popper-iface-'));
+  cpSync(join(root, 'client', 'js'), join(dir, 'client', 'js'), { recursive: true });
+  cpSync(tool, join(dir, 'client', 'tools', 'gen-interface.mjs'));
+  cpSync(join(root, 'client', 'package.json'), join(dir, 'client', 'package.json'));
+  for (const c of CONTRACTS) {
+    const artifact = { ...fake([view('bondCount')]), metadata: { settings: { compilationTarget: { [c.source]: c.name } } } };
+    mkdirSync(join(dir, 'out', `${c.name}.sol`), { recursive: true });
+    writeFileSync(join(dir, 'out', `${c.name}.sol`, `${c.name}.json`), JSON.stringify(artifact));
+  }
+  const abiDir = join(dir, 'docs', 'reference', 'abi');
+  const exec = (...argv) => spawnSync(process.execPath, [join(dir, 'client', 'tools', 'gen-interface.mjs'), ...argv], { encoding: 'utf8' });
+  const first = exec('--write');
+  assert.equal(first.status, 0, first.stderr);
+  for (const name of stale) writeFileSync(join(abiDir, name), 'old\n');
+  return { dir, abiDir, exec, done: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+test('--check fails on an ABI file the generator no longer writes, and names it', () => {
+  const t = tree(['Removed.abi.json']);
+  try {
+    const r = t.exec('--check');
+    assert.equal(r.status, 1, r.stdout);
+    assert.match(r.stderr, /docs\/reference\/abi\/Removed\.abi\.json/);
+    assert.match(r.stderr, /--write --prune/);
+    assert.doesNotMatch(r.stdout, /up to date/);
+    assert.ok(existsSync(join(t.abiDir, 'Removed.abi.json')), '--check removes nothing');
+  } finally {
+    t.done();
+  }
+});
+
+test('--write refuses to finish over an orphan and changes nothing; --prune removes only orphaned *.abi.json there', () => {
+  const t = tree(['Removed.abi.json', 'Older.abi.json', 'notes.txt', 'other.json']);
+  try {
+    const outside = join(t.dir, 'docs', 'reference', 'Keep.abi.json');
+    writeFileSync(outside, 'keep\n');
+    mkdirSync(join(t.abiDir, 'folder.abi.json'));
+    const kept = join(t.abiDir, 'PopperRegistry.abi.json');
+    writeFileSync(kept, 'edited\n');
+    const refused = t.exec('--write');
+    assert.equal(refused.status, 1, refused.stdout);
+    for (const name of ['Removed.abi.json', 'Older.abi.json']) assert.ok(refused.stderr.includes(name) && existsSync(join(t.abiDir, name)), name);
+    assert.equal(readFileSync(kept, 'utf8'), 'edited\n');
+
+    const pruned = t.exec('--write', '--prune');
+    assert.equal(pruned.status, 0, pruned.stderr);
+    assert.match(pruned.stdout, /removed .*Removed\.abi\.json/);
+    for (const name of ['Removed.abi.json', 'Older.abi.json']) assert.ok(!existsSync(join(t.abiDir, name)), name);
+    for (const name of ['notes.txt', 'other.json', 'folder.abi.json', 'PopperRegistry.abi.json']) assert.ok(existsSync(join(t.abiDir, name)), name);
+    assert.ok(existsSync(outside));
+    assert.notEqual(readFileSync(kept, 'utf8'), 'edited\n');
+    assert.equal(t.exec('--check').status, 0);
+  } finally {
+    t.done();
+  }
+});
+
+test('--prune only goes with --write', () => {
+  for (const argv of [['--prune'], ['--check', '--prune'], ['--help', '--prune'], ['--write', '--prune', '--prune']]) {
+    const r = run(argv);
+    assert.equal(r.code, 2, argv.join(' '));
+    assert.equal(r.writes.length, 0);
+  }
+  assert.match(USAGE, /--write --prune/);
+});
+
+test('the entry check says no when neither path resolves', () => {
+  const gone = join(tmpdir(), 'popper-iface-no-such-a');
+  assert.equal(gen.isEntry(gone, gone + '-b'), false);
+  assert.equal(gen.isEntry(undefined, tool), false);
+  assert.equal(gen.isEntry(tool, tool), true);
 });

@@ -7,6 +7,10 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { main, USAGE } from './popper-bond.mjs';
+import { prepareCreate } from '../client/js/create-tx.js';
+import { Sources } from '../client/js/sources.js';
+import { RegistryReader } from '../client/js/registry.js';
+import { parseTiers } from '../client/js/tiers.js';
 import { fakeNode, word, strWord, REG, VAULT, ASSET, VERIFIER, EMPTY } from '../client/test/helpers/fake-node.js';
 import { encodeCall, selector } from '../client/js/abi.js';
 import { hashCode } from '../client/js/registry.js';
@@ -21,12 +25,12 @@ const sel = (sig, ...inputs) => selector({ type: 'function', name: sig, inputs: 
 const S = {
   balanceOf: sel('balanceOf', 'address'), allowance: sel('allowance', 'address', 'address'), previewDeposit: sel('previewDeposit', 'uint256'),
   convertToAssets: sel('convertToAssets', 'uint256'), previewRedeem: sel('previewRedeem', 'uint256'), maxRedeem: sel('maxRedeem', 'address'),
-  asset: sel('asset'),
+  asset: sel('asset'), maxDeposit: sel('maxDeposit', 'address'),
 };
 
 /** fake node plus the token / vault reads. `v` values: bigint, 'revert', 'fail' (transient). `codes` overrides eth_getCode. */
 function node(v = {}, codes = {}, opts = {}) {
-  const values = { assetBalance: 5_000_000n, allowance: 5_000_000n, previewDeposit: 1_000_000n, convertToAssets: 1_000_000n, shareBalance: 500n, maxRedeem: 500n, previewRedeem: 480n, ...v };
+  const values = { assetBalance: 5_000_000n, allowance: 5_000_000n, previewDeposit: 1_000_000n, convertToAssets: 1_000_000n, shareBalance: 500n, maxRedeem: 500n, previewRedeem: 480n, maxDeposit: (1n << 256n) - 1n, ...v };
   const rpc = fakeNode({ decimals: word(6), symbol: strWord('mUSD'), ...opts });
   const inner = rpc.fetch;
   const own = (r) => {
@@ -364,4 +368,62 @@ test('--help says what it is not', async () => {
 
 test('EMPTY address has no code in the fake node (guard for the helper this relies on)', async () => {
   assert.equal(await node().getCode(EMPTY), '0x');
+});
+
+test('a stake above the vault deposit cap blocks create and topup, with the cap in the message and no transaction', async () => {
+  const create = await run([...CREATE(), '--unsigned', '--json'], { nodes: [node({ maxDeposit: 999_999n })] });
+  const topup = await run([...TOPUP('--unsigned'), '--json'], { nodes: [bondNode({ maxDeposit: 999n })] });
+  for (const [r, cap] of [[create, '999999'], [topup, '999']]) {
+    assert.equal(r.code, 1);
+    assert.deepEqual(codes(r), ['DepositCapExceeded']);
+    assert.ok(r.json.blockers[0].message.includes(cap), r.json.blockers[0].message);
+    assert.equal(r.json.facts.maxDeposit, cap);
+    assert.equal(r.json.transactions, undefined);
+  }
+  const at = await run([...CREATE(), '--json'], { nodes: [node({ maxDeposit: 1_000_000n })] });
+  assert.equal(at.code, 0, at.err);
+  assert.deepEqual(at.json.facts.notChecked, []);
+});
+
+test('an unreadable deposit cap is "not checked"; two different caps are an error', async () => {
+  for (const maxDeposit of ['revert', 'fail']) {
+    const r = await run([...CREATE(), '--json'], { nodes: [node({ maxDeposit })] });
+    assert.equal(r.code, 0, r.err);
+    assert.equal(r.json.facts.maxDeposit, undefined);
+    assert.ok(r.json.warnings.some((w) => w.code === 'NotChecked' && /deposit cap/.test(w.message)), maxDeposit);
+  }
+  const split = await run([...CREATE(), '--rpc2', 'https://b.example', '--unsigned', '--json'], { nodes: [node(), node({ maxDeposit: 7n })] });
+  assert.equal(split.code, 1);
+  assert.match(split.json.error, /different answers/);
+  assert.doesNotMatch(split.out, /"data"/);
+});
+
+// readForCreate (the #/create page) and depositReads (this tool) are two gatherers with different error handling, so they
+// stay two functions. For the same chain state they must ask the same things and arrive at the same facts.
+test('the page and the command line gather the same createBond reads for the same chain state', async () => {
+  for (const state of [{}, { allowance: 10n }, { maxDeposit: 999_999n }, { maxDeposit: 'revert' }]) {
+    const record = (rpc, into) => {
+      const inner = rpc.fetch;
+      rpc.fetch = async (url, init) => {
+        for (const q of [JSON.parse(init.body)].flat()) {
+          const to = q.method === 'eth_call' ? q.params[0].to.toLowerCase() : null;
+          if (to === VAULT || to === ASSET || to === VERIFIER) into.add(to + ' ' + q.params[0].data + ' ' + q.params[1]);
+        }
+        return inner(url, init);
+      };
+      return rpc;
+    };
+    const cliCalls = new Set();
+    const pageCalls = new Set();
+    const cli = await run([...CREATE(), '--json'], { nodes: [record(node(state), cliCalls)] });
+    const reader = new Sources([new RegistryReader(record(node(state), pageCalls), REG)]);
+    const info = await reader.connect();
+    pageCalls.clear();
+    const f = { vault: VAULT, verifier: VERIFIER, claimParams: '0x' + '22'.repeat(32), specHash: '0x' + '33'.repeat(32), metadataRef: '', unbondingDays: '30', trancheBps: '0', commitDepositWei: '10000000000000000', assets: '1000000', minSharesOut: '990000' };
+    const page = await prepareCreate({ reader, info, registry: REG, tiers: parseTiers(JSON.parse(TIERS)), from: ME, input: f });
+    assert.deepEqual([...pageCalls].sort(), [...cliCalls].sort());
+    const facts = JSON.parse(JSON.stringify(page.facts, (_k, v) => (typeof v === 'bigint' ? v.toString() : v)));
+    assert.deepEqual(facts, cli.json.facts);
+    assert.deepEqual(page.blockers.map((b) => b.code), codes(cli));
+  }
 });

@@ -4,6 +4,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { preflightCreate, preflightTopUp, isDelegationDesignator, MAX_AMOUNT } from '../js/preflight.js';
+import * as claimant from '../js/claimant.js';
+import * as preflight from '../js/preflight.js';
 import { validateCreateBondInput } from '../js/claimant.js';
 import { decodeClaim, claimCaveat } from '../js/claims.js';
 import { claimKindForCodehash, EMPTY_TIERS } from '../js/tiers.js';
@@ -17,7 +19,7 @@ const ME = '0x' + '12'.repeat(20);
 const CODE = '0x60016000';
 const tiers = { ...EMPTY_TIERS, verifiers: [{ codehash: hashCode(CODE).hash, claimKind: 'canary' }] };
 const input = (over = {}) => ({ vault: V, verifier: F, claimParams: '0x' + '22'.repeat(32), specHash: '0x' + '33'.repeat(32), unbondingDays: '30', trancheBps: '500', commitDepositWei: '10000000000000000', assets: '1000000', minSharesOut: '990000', ...over });
-const reads = (over = {}) => ({ vaultCode: CODE, verifierCode: CODE, vaultAsset: A, balance: 2_000_000n, allowance: 2_000_000n, previewShares: 1_000_000n, previewValue: 999_999n, claimValid: true, ...over });
+const reads = (over = {}) => ({ vaultCode: CODE, verifierCode: CODE, vaultAsset: A, balance: 2_000_000n, allowance: 2_000_000n, previewShares: 1_000_000n, previewValue: 999_999n, maxDeposit: (1n << 256n) - 1n, claimValid: true, ...over });
 const constants = { minCommitDeposit: 10n ** 15n, maxCommitDeposit: 10n ** 18n, maxTrancheBps: 1500n };
 const run = (i = {}, r = {}, c = constants, t = tiers) => preflightCreate({ input: input(i), reads: reads(r), constants: c, tiers: t });
 const codes = (x) => x.blockers.map((b) => b.code);
@@ -168,4 +170,54 @@ test('the sibling-owned exports this module depends on still exist, and it says 
   assert.equal(validateCreateBondInput(input(), {}).ok, true);
   const src = readFileSync(new URL('../js/preflight.js', import.meta.url), 'utf8');
   assert.doesNotMatch(src, /will succeed|risk-free|production-ready|\baudited\b/i);
+});
+
+/* ------------------------------------------------------------------ vault deposit cap and shared limits */
+
+test('the limits in use are the ones claimant.js owns: no local copy', () => {
+  assert.equal(preflight.MAX_AMOUNT, claimant.MAX_AMOUNT);
+  assert.equal(preflight.MAX_CLAIM_PARAMS, claimant.MAX_CLAIM_PARAMS);
+  const src = readFileSync(new URL('../js/preflight.js', import.meta.url), 'utf8');
+  assert.match(src, /import \{[^}]*\bMAX_AMOUNT\b[^}]*\bMAX_CLAIM_PARAMS\b[^}]*\} from '\.\/claimant\.js'/);
+  assert.doesNotMatch(src, /const (?:MAX_AMOUNT|MAX_CLAIM_PARAMS)\b/);
+});
+
+test('maxDeposit: an amount above the vault cap is a blocker naming the cap, on create and topUp; the cap itself passes', () => {
+  for (const r of [run({}, { maxDeposit: 999_999n }), top({ reads: { maxDeposit: 999_999n } }), run({}, { maxDeposit: 0n })]) {
+    assert.deepEqual(codes(r), ['DepositCapExceeded']);
+    assert.match(r.blockers[0].message, /vault\.maxDeposit/);
+    assert.ok(r.blockers[0].message.includes(String(r.facts.maxDeposit)), r.blockers[0].message);
+  }
+  for (const r of [run({}, { maxDeposit: 1_000_000n }), top({ reads: { maxDeposit: 1_000_000n } })]) {
+    assert.deepEqual(codes(r), []);
+    assert.equal(r.facts.maxDeposit, 1_000_000n);
+    assert.deepEqual(r.facts.notChecked, []);
+  }
+});
+
+test('maxDeposit reverted or not supplied: a "cap was not checked" warning, never a pass or a crash', () => {
+  for (const maxDeposit of ['revert', null, undefined]) {
+    for (const r of [run({}, { maxDeposit }), top({ reads: { maxDeposit } })]) {
+      assert.deepEqual(codes(r), []);
+      assert.equal(r.facts.maxDeposit, undefined);
+      assert.equal(r.facts.notChecked.filter((n) => /deposit cap/.test(n)).length, 1);
+      assert.ok(r.warnings.some((w) => w.code === 'NotChecked' && /deposit cap/.test(w.message)));
+    }
+  }
+  // a caller written before the read existed (no key at all)
+  const { maxDeposit, ...old } = reads();
+  const r = preflightCreate({ input: input(), reads: old, constants, tiers });
+  assert.deepEqual(codes(r), []);
+  assert.ok(r.facts.notChecked.some((n) => /deposit cap/.test(n)));
+});
+
+test('maxDeposit that is not an unsigned integer is not checked, never a silent pass', () => {
+  for (const maxDeposit of ['garbage', '', NaN, true, {}, -1n, '0x01']) {
+    for (const r of [run({}, { maxDeposit }), top({ reads: { maxDeposit } })]) {
+      assert.deepEqual(codes(r), [], String(maxDeposit));
+      assert.equal(r.facts.maxDeposit, undefined, String(maxDeposit));
+      assert.ok(r.facts.notChecked.some((n) => /deposit cap/.test(n)), String(maxDeposit));
+    }
+  }
+  assert.deepEqual(codes(run({}, { maxDeposit: '999999' })), ['DepositCapExceeded']); // a cap that went through JSON still counts
 });

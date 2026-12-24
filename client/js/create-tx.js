@@ -40,6 +40,7 @@ const BALANCE_OF = view('balanceOf', ['address'], 'uint256');
 const ALLOWANCE = view('allowance', ['address', 'address'], 'uint256');
 const PREVIEW_DEPOSIT = view('previewDeposit', ['uint256'], 'uint256');
 const CONVERT_TO_ASSETS = view('convertToAssets', ['uint256'], 'uint256');
+const MAX_DEPOSIT = view('maxDeposit', ['address'], 'uint256');
 const abiFn = (abi, name) => abi.find((f) => f.type === 'function' && f.name === name);
 const CONSTANTS = [
   ['minCommitDeposit', 'MIN_COMMIT_DEPOSIT'],
@@ -102,6 +103,8 @@ export async function readForCreate(reader, { registry, from, vault, verifier, c
   // Calling an address with no code says nothing: preflight blocks on the empty code itself.
   if (reads.vaultCode !== '0x') {
     reads.vaultAsset = await read(reader, 'the vault asset (vault.asset())', call(vault, abiFn(VAULT_ABI, 'asset'), []), true);
+    // The registry is the receiver of the deposit (src/PopperRegistry.sol:535). A revert is "not checked", not a failure.
+    reads.maxDeposit = await read(reader, 'the vault deposit cap (maxDeposit)', call(vault, MAX_DEPOSIT, [registry]), true);
     if (reads.vaultAsset !== 'revert' && BigInt(reads.vaultAsset) !== 0n) {
       const token = reads.vaultAsset;
       reads.balance = await read(reader, 'the sender asset balance (balanceOf)', call(token, BALANCE_OF, [from]));

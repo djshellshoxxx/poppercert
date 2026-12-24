@@ -24,14 +24,14 @@ const INPUT = Object.freeze({
 const sel = (signature) => bytesToHex(keccak256(utf8ToBytes(signature))).slice(0, 10);
 const SEL = {
   asset: sel('asset()'), balance: sel('balanceOf(address)'), allowance: sel('allowance(address,address)'),
-  previewShares: sel('previewDeposit(uint256)'), previewValue: sel('convertToAssets(uint256)'),
+  previewShares: sel('previewDeposit(uint256)'), previewValue: sel('convertToAssets(uint256)'), maxDeposit: sel('maxDeposit(address)'),
 };
 
 /** A fake node that also answers the token and vault reads of createBond. `chain` = values, plus `fail` / `revert` lists. */
 function node(url, chain, opts, requests) {
   const rpc = fakeNode({ url, ...opts });
   const real = rpc.request.bind(rpc);
-  const values = { balance: 2_000_000n, allowance: 0n, previewShares: 1_000_000n, previewValue: 1_000_000n, ...chain };
+  const values = { balance: 2_000_000n, allowance: 0n, previewShares: 1_000_000n, previewValue: 1_000_000n, maxDeposit: (1n << 256n) - 1n, ...chain };
   rpc.request = async (method, params, extra) => {
     if (method === 'eth_call' || method === 'eth_getCode') requests.push({ method, params });
     if (method === 'eth_call') {
@@ -194,6 +194,7 @@ test('the balance and allowance are asked of the asset for the sender, the share
     [ASSET, SEL.allowance + arg(FROM) + arg(REG)],
     [VAULT, SEL.previewShares + arg(1_000_000)],
     [VAULT, SEL.previewValue + arg(995_000)],
+    [VAULT, SEL.maxDeposit + arg(REG)],
   ]) assert.ok(calls.some((c) => c[0] === expected[0] && c[1] === expected[1]), expected[1]);
 });
 
@@ -202,4 +203,20 @@ test('every read is tagged with the pinned block', async () => {
   await run(ctx);
   assert.ok(ctx.requests.length > 0);
   for (const q of ctx.requests) assert.equal(q.params[1], ctx.info.block.numberHex, q.method);
+});
+
+test('the vault deposit cap is read for the registry and blocks above it, with no transaction', async () => {
+  const r = await run(await context({ chain: { maxDeposit: 999_999n } }));
+  assert.deepEqual(r.blockers.map((b) => b.code), ['DepositCapExceeded']);
+  assert.match(r.blockers[0].message, /999999/);
+  assert.deepEqual([r.txs, r.batch], [[], null]);
+  assert.equal((await run(await context({ chain: { maxDeposit: 1_000_000n } }))).txs.length, 2);
+});
+
+test('a reverting maxDeposit is "not checked"; a failed or disagreeing one gives no output', async () => {
+  const r = await run(await context({ chain: { revert: ['maxDeposit'] } }));
+  assert.equal(r.txs.length, 2);
+  assert.ok(r.warnings.some((w) => w.code === 'NotChecked' && /deposit cap/.test(w.message)));
+  await assert.rejects(run(await context({ chain: { fail: ['maxDeposit'] } })), (e) => e instanceof CreateError && e.kind === 'read' && /maxDeposit/.test(e.message));
+  await assert.rejects(run(await context({ chain2: { maxDeposit: 5n } })), SourceDisagreement);
 });

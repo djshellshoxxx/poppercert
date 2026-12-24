@@ -125,6 +125,11 @@
           "pattern": "^(?:0|[1-9][0-9]{0,77})$",
           "maxLength": 78
         },
+        "maxDeposit": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        },
         "verifierCodehash": {
           "type": "string",
           "pattern": "^0x[0-9a-f]{64}$"

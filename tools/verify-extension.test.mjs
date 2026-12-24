@@ -3,12 +3,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { encode, selector } from '../client/js/abi.js';
 import { bytesToHex, hexToBytes } from '../client/js/bytes.js';
+import * as claimant from '../client/js/claimant.js';
 import * as claims from '../client/js/claims.js';
 import { keccak256Hex } from '../client/js/keccak.js';
 import { PHASE1_BY_CODEHASH } from '../client/js/phase1.js';
@@ -22,7 +23,7 @@ import {
   AttestError, BUILD_COMMAND, KINDS, LIMITS, REPO_ROOT, attestCode, attestImmutables, checkArtifactSources, checkShape, expectedWord,
   immutableOfType, listImmutables, loadExtensionArtifact,
 } from './lib/ext-attest.mjs';
-import { USAGE, main } from './verify-extension.mjs';
+import { MAX_CLAIM_PARAMS, USAGE, main } from './verify-extension.mjs';
 
 const A = (b) => '0x' + b.repeat(20);
 const ADDR = A('a1');
@@ -675,4 +676,11 @@ test('real Phase-1 code is recognised as the insider-provable class', { skip: !e
   assert.equal(r.code, 0, r.out);
   assert.match(fact(r, 'Insider class'), /^insider-provable/);
   assert.equal(fact(r, 'Claim: Canary hash'), '0x' + 'ab'.repeat(32));
+});
+
+test('the claim params limit in use is the one claimant.js owns, not a local copy', () => {
+  assert.equal(MAX_CLAIM_PARAMS, claimant.MAX_CLAIM_PARAMS);
+  const src = readFileSync(new URL('./verify-extension.mjs', import.meta.url), 'utf8');
+  assert.match(src, /import \{ MAX_CLAIM_PARAMS \} from '\.\.\/client\/js\/claimant\.js'/);
+  assert.doesNotMatch(src, /const MAX_CLAIM_PARAMS\b/);
 });

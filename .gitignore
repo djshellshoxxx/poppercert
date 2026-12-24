@@ -16,3 +16,5 @@ coverage/
 lcov.info
 .DS_Store
 .claude/
+# written into the current directory by the verify command that tools/deploy-plan.mjs prints
+deployment-report.json

@@ -85,12 +85,14 @@ export function childEnv(source, extra = {}) {
   return { ...env, LANG: 'C', NO_COLOR: '1', FOUNDRY_OFFLINE: 'true', GIT_OPTIONAL_LOCKS: '0', ...extra };
 }
 
-/** Default runner: {code, stdout, error: null | 'missing' | 'timeout' | 'failed'}. */
+/** Default runner: {code, stdout, error: null | 'missing' | 'too large' | 'timeout' | 'failed'}. */
 export function runChild(cmd, args, { cwd, env, timeoutMs }) {
   return new Promise((done) => {
     execFile(cmd, args, { cwd, env, timeout: timeoutMs, maxBuffer: 1 << 22, encoding: 'utf8', shell: false }, (err, stdout) => {
       if (!err) return done({ code: 0, stdout, error: null });
       if (err.code === 'ENOENT') return done({ code: null, stdout: '', error: 'missing' });
+      // Before `killed`: Node kills the child when its output outgrows maxBuffer, which is not a timeout.
+      if (err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return done({ code: null, stdout: '', error: 'too large' });
       if (err.killed) return done({ code: null, stdout: '', error: 'timeout' });
       return done({ code: typeof err.code === 'number' ? err.code : null, stdout: stdout || '', error: typeof err.code === 'number' ? null : 'failed' });
     });
@@ -101,7 +103,8 @@ const pass = (id, reason) => ({ id, status: 'PASS', reason, fix: null });
 const fail = (id, reason, fix) => ({ id, status: 'FAIL', reason, fix });
 const skip = (id, reason, fix = null) => ({ id, status: 'SKIPPED', reason, fix });
 
-const why = (r) => (r.error === 'timeout' ? 'timed out' : r.error === 'missing' ? 'not found' : r.code === null ? 'did not run' : `exited ${r.code}`);
+const why = (r) => (r.error === 'timeout' ? 'timed out' : r.error === 'too large' ? 'printed too much output to check' : r.error === 'missing' ? 'not found'
+  : r.code === null ? 'did not run' : `exited ${r.code}`);
 
 /** The single FOUNDRY_VERSION in the CI workflow as "x.y.z", or null. */
 export function readPin(text) {

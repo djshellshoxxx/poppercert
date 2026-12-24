@@ -1,18 +1,20 @@
 #!/usr/bin/env node
 // gen-interface.mjs - write the interface reference for the frozen core from the Foundry build artifacts in out/:
 // docs/reference/abi/<Contract>.abi.json and docs/reference/interface.md. Reads artifacts and writes only those files;
-// it never touches a network, a key or a transaction.
+// it never touches a network, a key or a transaction. An *.abi.json in that abi/ directory that it no longer writes fails
+// --check and stops --write; --write --prune removes such files, and nothing else.
 // Exit codes: 0 = ok, 1 = stale or failed, 2 = usage.
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { signature, selector, topic0 } from '../js/abi.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const DOC = resolve(root, 'docs', 'reference', 'interface.md');
-const abiFile = (name) => resolve(root, 'docs', 'reference', 'abi', `${name}.abi.json`);
+const ABI_DIR = resolve(root, 'docs', 'reference', 'abi');
+const abiFile = (name) => resolve(ABI_DIR, `${name}.abi.json`);
 
 /** The frozen core. Extensions are deliberately absent for now. */
 export const CONTRACTS = Object.freeze([
@@ -28,7 +30,9 @@ export const USAGE = [
   'gen-interface: write or check docs/reference/interface.md and docs/reference/abi/*.abi.json from out/.',
   '',
   '  node client/tools/gen-interface.mjs --write    rewrite the generated files (run forge build first)',
-  '  node client/tools/gen-interface.mjs --check    exit 1 if a committed file is stale',
+  '  node client/tools/gen-interface.mjs --write --prune',
+  '                                                 also remove *.abi.json files in docs/reference/abi/ that are no longer generated',
+  '  node client/tools/gen-interface.mjs --check    exit 1 if a committed file is stale or an *.abi.json there is not generated',
   '  node client/tools/gen-interface.mjs --help',
   '',
   'In no audit wave: needs an owner decision before real use.',
@@ -169,6 +173,21 @@ function build(readArtifact) {
 
 /* ---- command line */
 
+/** *.abi.json entries (not directories) in the abi directory that this run does not write. Any other read error is thrown. */
+function orphans(files) {
+  let entries;
+  try {
+    entries = readdirSync(ABI_DIR, { withFileTypes: true });
+  } catch (e) {
+    if (e.code === 'ENOENT') return [];
+    throw new Error('cannot list docs/reference/abi');
+  }
+  const written = new Set(files.map(([f]) => f));
+  return entries.filter((e) => !e.isDirectory() && e.name.endsWith('.abi.json')).map((e) => resolve(ABI_DIR, e.name)).filter((f) => !written.has(f)).sort();
+}
+
+const shown = (f) => f.slice(root.length + 1).replace(/[^\x20-\x7e]/g, '?');
+
 function loadArtifact({ name, source }) {
   let artifact;
   try {
@@ -188,18 +207,31 @@ export function main(argv, io = {}) {
     mkdirSync(dirname(f), { recursive: true });
     writeFileSync(f, text);
   });
-  if (argv.length !== 1 || !['--write', '--check', '--help'].includes(argv[0])) {
-    err('Error: give exactly one of --write, --check or --help');
+  const prune = argv.length === 2 && argv.includes('--prune') && argv.includes('--write');
+  const mode = prune ? '--write' : argv.length === 1 ? argv[0] : null;
+  if (!['--write', '--check', '--help'].includes(mode)) {
+    err('Error: give exactly one of --write, --check or --help (--prune goes only with --write)');
     return 2;
   }
-  if (argv[0] === '--help') {
+  if (mode === '--help') {
     out(USAGE);
     return 0;
   }
   try {
     const files = build(io.readArtifact ?? loadArtifact);
-    if (argv[0] === '--write') {
+    const extra = orphans(files);
+    if (mode === '--write') {
+      // Refused before anything is written, so a run that cannot finish changes nothing.
+      if (extra.length && !prune) {
+        for (const f of extra) err(`${shown(f)} is not generated any more`);
+        err('Error: nothing was written; run: node client/tools/gen-interface.mjs --write --prune');
+        return 1;
+      }
       for (const [f, text] of files) writeFile(f, text);
+      for (const f of extra) {
+        unlinkSync(f);
+        out(`removed ${shown(f)}`);
+      }
       out(`wrote ${files.length} files`);
       return 0;
     }
@@ -211,7 +243,8 @@ export function main(argv, io = {}) {
       }
     });
     for (const [f] of stale) err(`${f.slice(root.length + 1)} is stale; run: node client/tools/gen-interface.mjs --write`);
-    if (stale.length) return 1;
+    for (const f of extra) err(`${shown(f)} is not generated any more; run: node client/tools/gen-interface.mjs --write --prune`);
+    if (stale.length || extra.length) return 1;
     out('interface reference is up to date');
     return 0;
   } catch (e) {
@@ -221,7 +254,12 @@ export function main(argv, io = {}) {
 }
 
 // Real paths, so a symlinked start still runs: the check in tools/lib/is-main.mjs, inline because a test runs a copy of this file without tools/.
-const real = (p) => { try { return realpathSync(p); } catch { return null; } };
-if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
+// A path that does not resolve matches nothing, not even another path that does not resolve.
+export function isEntry(started, self) {
+  const real = (p) => { try { return realpathSync(p); } catch { return null; } };
+  const mine = started ? real(started) : null;
+  return mine !== null && mine === real(self);
+}
+if (isEntry(process.argv[1], fileURLToPath(import.meta.url))) {
   process.exitCode = main(process.argv.slice(2));
 }

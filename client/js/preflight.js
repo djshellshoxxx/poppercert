@@ -7,15 +7,14 @@
 
 import { parseAddress, ZERO_ADDRESS } from './address.js';
 import { isHex, isHexN } from './bytes.js';
-import { validateCreateBondInput } from './claimant.js';
+import { validateCreateBondInput, MAX_AMOUNT, MAX_CLAIM_PARAMS } from './claimant.js';
 import { decodeClaim, claimCaveat } from './claims.js';
 import { claimKindForCodehash, EMPTY_TIERS } from './tiers.js';
 import { hashCode } from './registry.js';
 import { STATE, stateName, DEFAULT_MAX_TRANCHE_BPS, BPS } from './metrics.js';
 
-/* Constants baked into the frozen bytecode (src/PopperRegistry.sol). */
-export const MAX_AMOUNT = (1n << 128n) - 1n; // :61
-export const MAX_CLAIM_PARAMS = 2048; // :55
+/* Constants baked into the frozen bytecode (src/PopperRegistry.sol). MAX_AMOUNT (:61) and MAX_CLAIM_PARAMS (:55) are claimant.js's. */
+export { MAX_AMOUNT, MAX_CLAIM_PARAMS };
 export const MIN_UNBONDING_SECONDS = 14n * 86_400n; // :51
 export const MAX_UNBONDING_SECONDS = 365n * 86_400n; // :52
 export const MAX_DEPOSIT_LOSS_BPS = 100n; // :50
@@ -101,6 +100,18 @@ function depositChecks(c, facts, { vault, assets, minShares, pinnedAsset, reads,
     }
   }
 
+  // :535 vault.deposit(assets, address(this)): the receiver is the registry, so its cap is the one that counts. A vault may
+  // refuse a deposit above maxDeposit (ERC-4626); the preview below does not show that.
+  const cap = toUint(reads.maxDeposit); // null for a revert, a missing read or anything that is not an unsigned integer
+  if (cap === null) {
+    c.skip(reads.maxDeposit === 'revert' ? 'the vault deposit cap (vault.maxDeposit reverted)' : 'the vault deposit cap (vault.maxDeposit)');
+  } else {
+    facts.maxDeposit = cap;
+    if (assets !== null && assets > cap) {
+      c.block('DepositCapExceeded', `the vault accepts at most ${cap} raw asset units from the registry right now (vault.maxDeposit), the stake is ${assets}`);
+    }
+  }
+
   // :535-540 shares received must be > 0 and >= minShares (previewed, not measured)
   const shares = reads.previewShares;
   let suggested = null;
@@ -156,7 +167,8 @@ function finish(c, facts, suggestedMinShares) {
  * @param {{input: object, reads?: object, constants?: object, tiers?: object}} req
  *   input: the createBond fields as claimant.js takes them (vault, verifier, claimParams, specHash, metadataRef, unbondingDays,
  *     trancheBps, commitDepositWei, assets, minSharesOut) plus an optional stated `kind`.
- *   reads: vaultCode, verifierCode (hex), vaultAsset, balance, allowance, previewShares, previewValue, claimValid.
+ *   reads: vaultCode, verifierCode (hex), vaultAsset, balance, allowance, previewShares, previewValue, maxDeposit (the vault's
+ *     maxDeposit(registry)), claimValid.
  *   constants: minCommitDeposit, maxCommitDeposit, maxTrancheBps as read from the registry (null = not read).
  */
 export function preflightCreate({ input = {}, reads = {}, constants = {}, tiers = EMPTY_TIERS }) {
@@ -261,7 +273,7 @@ export function preflightCreate({ input = {}, reads = {}, constants = {}, tiers 
 /**
  * topUp checks (src/PopperRegistry.sol:147-160).
  * @param {{bond: object, assets: bigint|string, minShares?: bigint|string, reads?: object, constants?: object}} req
- *   reads: from (sender address), vaultAsset, balance, allowance, previewShares, previewValue, vaultViewOk (the registry's
+ *   reads: from (sender address), vaultAsset, balance, allowance, previewShares, previewValue, maxDeposit, vaultViewOk (the registry's
  *   slashableAssets ok flag: false means the skim that topUp runs first would fail), verifierCode (hex).
  */
 export function preflightTopUp({ bond, assets, minShares = 0n, reads = {} }) {

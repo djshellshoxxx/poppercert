@@ -20,6 +20,23 @@ const PK = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
 const CLAIMANT = '0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266';
 const BROKE = '0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC';
 const DELEGATED = '0x000000000000000000000000000000000000de1e';
+const VAULT_IMPL = '0x000000000000000000000000000000000000ca9d';
+
+/**
+ * Test-only runtime code for `anvil_setCode`: maxDeposit(address) answers `cap`, every other call is delegatecalled to
+ * `impl` (the seeded mock vault's own code, so its storage stays where it is). The seeded vaults report no cap.
+ */
+function cappedVault(impl, cap) {
+  const word = cap.toString(16).padStart(64, '0');
+  const code = (capAt, okAt) => '5f3560e01c63402d267d1460' + capAt + '57' // selector == maxDeposit(address)
+    + '365f5f375f5f365f73' + impl.slice(2) + '5af4' + '3d5f5f3e60' + okAt + '57' + '3d5ffd' // delegate, bubble a revert
+    + '5b3d5ff3' // ok: return
+    + '5b7f' + word + '5f5260205ff3'; // cap
+  const draft = code('00', '00');
+  const capAt = draft.indexOf('5b7f' + word) / 2;
+  const okAt = draft.indexOf('5b3d5ff3') / 2;
+  return '0x' + code(capAt.toString(16).padStart(2, '0'), okAt.toString(16).padStart(2, '0'));
+}
 const built = existsSync(resolve(ROOT, 'out/PopperRegistry.sol/PopperRegistry.json')) && spawnSync('anvil', ['--version'], { env: ENV }).status === 0;
 
 const freePort = () => new Promise((res, rej) => {
@@ -107,6 +124,20 @@ test('live: preflight, send the unsigned plan, hit the blockers, redeem', { skip
     assert.equal(top.status, 0, top.stderr);
     assert.deepEqual(top.json.transactions.map((t) => t.action), ['topUp']);
     top.json.transactions.forEach(send);
+
+    // the vault deposit cap, read live for the registry. The mock does not enforce it on deposit; a real capped vault would.
+    const original = cast('code', seed.vaultA);
+    cast('rpc', 'anvil_setCode', VAULT_IMPL, original);
+    cast('rpc', 'anvil_setCode', seed.vaultA, cappedVault(VAULT_IMPL, 999_999n));
+    assert.equal(uint(seed.vaultA, 'maxDeposit(address)(uint256)', seed.registry), 999_999n);
+    assert.equal(uint(seed.vaultA, 'balanceOf(address)(uint256)', seed.registry) > 0n, true); // delegated reads still work
+    for (const capped of [create(), bond('preflight', 'topup', '--registry', seed.registry, '--from', CLAIMANT, '--bond', newId, '--assets', '1000000', '--unsigned')]) {
+      assert.equal(capped.status, 1, capped.stderr);
+      assert.deepEqual(capped.json.blockers.map((b) => b.code), ['DepositCapExceeded']);
+      assert.equal(capped.json.facts.maxDeposit, '999999');
+      assert.equal(capped.json.transactions, undefined);
+    }
+    cast('rpc', 'anvil_setCode', seed.vaultA, original);
 
     const terms = bond('terms', newId, '--registry', seed.registry);
     assert.equal(terms.status, 0, terms.stderr);

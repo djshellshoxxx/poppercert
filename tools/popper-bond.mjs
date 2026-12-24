@@ -189,6 +189,7 @@ const BALANCE_OF = view('balanceOf', ['address']);
 const ALLOWANCE = view('allowance', ['address', 'address']);
 const PREVIEW_DEPOSIT = view('previewDeposit', ['uint256']);
 const CONVERT_TO_ASSETS = view('convertToAssets', ['uint256']);
+const MAX_DEPOSIT = view('maxDeposit', ['address']);
 const PREVIEW_REDEEM = view('previewRedeem', ['uint256']);
 const MAX_REDEEM = view('maxRedeem', ['address']);
 const ASSET = VAULT_ABI.find((f) => f.name === 'asset');
@@ -209,13 +210,14 @@ const answered = (v) => v !== null && v !== 'revert';
 async function depositReads(net, { vault, from, assets }) {
   const { at, registry } = net;
   const vaultAsset = await wordCall(at, vault, ASSET);
-  const [balance, allowance, previewShares] = await Promise.all([
+  const [balance, allowance, previewShares, maxDeposit] = await Promise.all([
     answered(vaultAsset) ? call(at, vaultAsset, BALANCE_OF, [from]) : null,
     answered(vaultAsset) ? call(at, vaultAsset, ALLOWANCE, [from, registry]) : null,
     call(at, vault, PREVIEW_DEPOSIT, [assets]),
+    call(at, vault, MAX_DEPOSIT, [registry]), // the registry is the receiver of the deposit (src/PopperRegistry.sol:535)
   ]);
   const previewValue = answered(previewShares) ? await wordCall(at, vault, CONVERT_TO_ASSETS, [previewShares]) : null;
-  return { from, vaultAsset, balance, allowance, previewShares, previewValue };
+  return { from, vaultAsset, balance, allowance, previewShares, previewValue, maxDeposit };
 }
 
 function loadTiers(env, warnings) {
