@@ -4,7 +4,7 @@
 // the manifest id are what the person typed, never taken from a file or from the page address. A changed input drops the
 // report on screen. Everything from a file reaches the DOM as text only.
 //
-// Not wired into the router: `route` below is what a route registry needs. render() includes its own h2#view-title.
+// Registered in routes.js through `route` below. render() includes its own h2#view-title.
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
 import { el, setChildren, chip } from './dom.js';

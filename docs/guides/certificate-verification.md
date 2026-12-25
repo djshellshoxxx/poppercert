@@ -188,7 +188,7 @@ No connection is needed if you type both values. The answer is `PROVEN: CHAIN ST
 
 The chain id in the file is only compared when the hash came from the endpoints, or the registry from your connection. If you type both, nothing checks it.
 
-What the page leaves to the command line:
+What this page leaves to the command line, or to the report page below:
 
 - whether the registry code is the frozen build (`--registry-code`); the page shows the code hash and compares it with nothing
 - a newer block you trust instead of the block's own hash (`popper-anchor.mjs`, `--anchor`)
@@ -197,6 +197,19 @@ What the page leaves to the command line:
 - the verifier label (`PINNED`, `LISTED_BY_HOST`, `UNKNOWN`), the expected chain id as an input of its own, and the JSON report
 
 Like `popper-cert`, the page shows `principalAssets` for a closed bond too, although nothing is at stake then. The form at the bottom of the page only prints the `export` command for a bond id. It runs nothing.
+
+### The four-part report as a page
+
+A second page, `#/verify` (the nav link is "Verify", the code is [views-verify.js](../../client/js/views-verify.js)), makes the same report as `popper-verify report`, from files. It uses no connection and uploads nothing, and a link cannot fill in what you trust: the page ignores everything after the `?` in its address.
+
+1. Choose the file under "Certificate file", or paste it under "Or paste the certificate".
+2. Type "Expected registry address" and "Trusted block hash" yourself. With an anchor file, the hash is the one of the newer block the anchor starts at.
+3. Optional evidence, one file each: "Registry code file", "Block anchor file", "Current state file", "Manifest file" with "Expected manifest id (with a manifest file)". The files come from the same tools as on the command line (`cast code`, `popper-anchor.mjs collect`, `popper-verify-current.mjs --json`, `popper-cert-manifest.mjs build`). The page reads them; it does not make them.
+4. Press "Check certificate".
+
+The page shows the four parts and the failure class, and "Download report JSON" saves the same bytes `popper-verify report --json` prints. Without a registry address or a block hash it says `NOT PROVEN` and keeps the block hash and registry address that only the file vouches for off the screen. The downloaded report still contains them, as the command line's does. When a manifest does not have the id you typed, the page does not show the file's own id either. The verifier label and an expected chain id are not inputs here: the report says the chain id is only declared by the file. Changing any input removes the report.
+
+This page is newer than the audit scope and is in no audit wave: whether one covers it is an open owner decision.
 
 ## A second verifier, in Python
 

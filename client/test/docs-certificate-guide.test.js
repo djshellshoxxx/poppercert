@@ -24,6 +24,7 @@ import { main as reportExampleMain } from '../../examples/verify-with-report.mjs
 import { REGISTRY, VERIFIER, makeChain } from './helpers/fake-chain.js';
 import { withFakeDom, textOf, findAll, fire } from './helpers/fake-dom.js';
 import { certConnection, renderCertificate, resetCertDraft } from '../js/views-cert.js';
+import { renderVerify, stopVerify, route as verifyRoute } from '../js/views-verify.js';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const DOC_URL = new URL('../../docs/guides/certificate-verification.md', import.meta.url);
@@ -234,6 +235,50 @@ test('the browser steps use the labels, headlines and limits of views-cert.js', 
   assert.ok(imports.includes('certificate'));
   for (const name of ['cert-report', 'code-check', 'block-anchor', 'cert-compare', 'cert-manifest', 'tiers']) assert.ok(!imports.includes(name), 'the page imports ' + name + ' now: update the guide');
   assert.ok(existsSync(join(ROOT, 'client/index.html')));
+});
+
+test('the report page section uses the labels of views-verify.js, and the page does what the section says', async () => {
+  const view = source('client/js/views-verify.js');
+  const part = doc.slice(doc.indexOf('### The four-part report as a page'), doc.indexOf('## A second verifier'));
+  assert.ok(part.length > 500);
+  for (const label of [
+    'Certificate file', 'Or paste the certificate', 'Expected registry address', 'Trusted block hash', 'Registry code file', 'Block anchor file',
+    'Current state file', 'Manifest file', 'Expected manifest id (with a manifest file)', 'Check certificate', 'Download report JSON', 'NOT PROVEN',
+  ]) {
+    assert.ok(part.includes(label), `guide: ${label}`);
+    assert.ok(view.includes(label), `views-verify.js: ${label}`);
+  }
+  assert.deepEqual([verifyRoute.path, verifyRoute.navLabel], ['/verify', 'Verify']);
+  assert.match(part, /`#\/verify` \(the nav link is "Verify"/);
+  // "uses no connection": the page imports nothing that could ask an endpoint or read saved settings
+  const imports = [...view.matchAll(/from '\.\/([a-z-]+)\.js'/g)].map((m) => m[1]);
+  assert.ok(imports.includes('cert-evidence'));
+  for (const name of ['rpc', 'sources', 'registry', 'tiers', 'config']) assert.ok(!imports.includes(name), 'the page imports ' + name + ' now: update the guide');
+  await withFakeDom(async () => {
+    const page = renderVerify();
+    const byId = (id) => findAll(page, (n) => n.attrs.id === id)[0];
+    const type = (id, value) => {
+      byId(id).value = value;
+      fire(byId(id), 'input');
+    };
+    const check = async () => {
+      await fire(findAll(page, (n) => n.tag === 'form')[0], 'submit');
+      for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    };
+    type('verify-paste', canonicalJson(fixture.certificate));
+    type('verify-registry', fixture.registry);
+    await check();
+    // no block hash typed: not proven, and the hash that only the file vouches for stays off the screen
+    assert.match(textOf(page), /NOT PROVEN/);
+    assert.ok(!textOf(page).includes(fixture.blockHash));
+    type('verify-hash', fixture.blockHash);
+    assert.doesNotMatch(textOf(page), /PROVEN/); // changing an input removed the report
+    await check();
+    assert.match(textOf(page), /PROVEN/);
+    assert.doesNotMatch(textOf(page), /NOT PROVEN/);
+    assert.equal(findAll(page, (n) => n.tag === 'button' && n.text === 'Download report JSON').length, 1);
+    stopVerify();
+  });
 });
 
 test('the page, driven as the guide says: typed values prove the demo file, and a changed input removes the answer', async () => {

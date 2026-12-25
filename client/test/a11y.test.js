@@ -14,6 +14,8 @@ import { route as createRoute, stopCreateViews } from '../js/views-create.js';
 import { keccak256 } from '../js/keccak.js';
 import { bytesToHex, utf8ToBytes } from '../js/bytes.js';
 import { route as prepareRoute, stopPrepareViews } from '../js/views-prepare.js';
+import { renderExtensions, stopExtensions } from '../js/views-extensions.js';
+import { renderVerify, stopVerify } from '../js/views-verify.js';
 import { renderTx, renderStatusResult, txExportPanel, stopTxViews } from '../js/views-tx.js';
 import { renderClaimBuilder, CLAIM_FORMS } from '../js/views-claim-builder.js';
 import { CREDIT_ABI } from '../js/account.js';
@@ -552,5 +554,29 @@ test('the states behind the known gap still meet the rest of the contract', asyn
     check(panel, 'secret panel, hidden');
     await fire(button(panel, 'Show secret reveal data'), 'click');
     check(panel, 'secret panel, shown');
+  });
+});
+
+test('extensions and verify: the empty page, a read that failed and a check with nothing to check', async () => {
+  await withDom(async () => {
+    const ctx = await context();
+    const ext = renderExtensions(ctx, { query: new URLSearchParams() });
+    checkTitle(ext, 'extensions');
+    check(ext, 'extensions, empty');
+    failWith(ctx, new Error('boom'));
+    byId(ext, 'ext-address').value = '0x' + '12'.repeat(20);
+    await fire(byId(ext, 'ext-address'), 'input');
+    await submit(ext, 0, 'extensions, read failed');
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    assert.match(textOf(ext), /Not read\./);
+    check(ext, 'extensions, after the failed read');
+    stopExtensions();
+
+    const ver = renderVerify(); // offline page: no ctx
+    checkTitle(ver, 'verify');
+    check(ver, 'verify, empty');
+    await submit(ver, 0, 'verify, nothing to check');
+    assert.match(textOf(ver), /Choose a certificate file or paste its contents first/);
+    stopVerify();
   });
 });

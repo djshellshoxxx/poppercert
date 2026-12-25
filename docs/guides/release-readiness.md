@@ -160,7 +160,7 @@ Decisions already taken are numbered 1 to 19 in
 - [ ] Where the canonical registry address is published once one exists (client/tiers.json "registries" is empty).
 - [ ] Every tool, module and page added by this work stream is "in no audit wave": which of them, if any, join a wave. Wave 2
       tools gained features since the wave was drawn up (for example popper-keeper --unsigned): re-confirm the scope.
-- [ ] Publishing the six newer pages (#/account, #/deadlines, #/discover, #/prepare, #/create, #/extensions) on Pages. They
+- [ ] Publishing the seven newer pages (#/account, #/deadlines, #/discover, #/prepare, #/create, #/extensions, #/verify) on Pages. They
       are linked from the section menu in this tree, so a merge to main publishes them. To hold them back, revert the one
       commit that makes `client/js/app.js` use `client/js/routes.js`; the modules and their tests stay.
 
@@ -218,12 +218,16 @@ Decisions already taken are numbered 1 to 19 in
 
 Each was checked against the files named.
 
-- **Six pages are new.** [routes.js](../../client/js/routes.js) registers `#/account`, `#/deadlines`, `#/discover`,
-  `#/prepare`, `#/create` and `#/extensions`, and [app.js](../../client/js/app.js) links them.
-  [routes-e2e.mjs](../../client/e2e/routes-e2e.mjs) opens them in Chrome against a local chain. For `#/extensions` it has
-  only the general checks (title, keyboard, narrow screen, nothing sent), no check of the values shown. It prints two
+- **Seven pages are new.** [routes.js](../../client/js/routes.js) registers `#/account`, `#/deadlines`, `#/discover`,
+  `#/prepare`, `#/create`, `#/extensions` and `#/verify`, and [app.js](../../client/js/app.js) links them.
+  [routes-e2e.mjs](../../client/e2e/routes-e2e.mjs) opens them in Chrome against a local chain. For `#/extensions` and
+  `#/verify` it has only the general checks (title, keyboard, narrow screen, nothing sent), no check of the values shown. It prints two
   `KNOWN GAP` lines: the exports on `#/account` and `#/prepare` warn that the registry has no checksum even when you gave
   one.
+- **There are two certificate pages.** `#/certificate` gives one verdict and can read the block hash from two endpoints.
+  `#/verify` makes the four-part report from files, offline, with the JSON download. Whether to merge them is the
+  owner's call. The app prints its "This view shows chain data as of block N" warning above `#/verify` too, although that
+  page shows no chain data.
 - **The extensions page reads and prints commands, nothing more.** `#/extensions` shows a `HuntPool`, a
   `HuntCommitEscrow`, a `CoUnderwritingPool` or a `PopperTrustGate` verdict, and the `cast` commands for the calls that
   are open. It does not check the code at the address (run `tools/verify-extension.mjs`), and it exports no unsigned

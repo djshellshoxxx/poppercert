@@ -23,6 +23,7 @@ import { route as discoverRoute } from './views-discover.js';
 import { route as prepareRoute } from './views-prepare.js';
 import { route as createRoute } from './views-create.js';
 import { route as extensionsRoute } from './views-extensions.js';
+import { route as verifyRoute } from './views-verify.js';
 
 /** First path segments app.js owns itself. */
 export const RESERVED = Object.freeze(['', 'bond', 'hunt', 'claimant', 'tx', 'certificate']);
@@ -149,3 +150,4 @@ registerRoute(discoverRoute);
 registerRoute(prepareRoute);
 registerRoute(createRoute);
 registerRoute(extensionsRoute);
+registerRoute(verifyRoute);
