@@ -37,6 +37,7 @@
 // Licence: MIT.
 
 import { isMain } from './lib/is-main.mjs';
+import { ignoreClosedOutput, stopOnClosedOutput } from './lib/closed-output.mjs';
 import { RpcClient, RpcError, validateRpcUrl, parseQuantity } from '../client/js/rpc.js';
 import { REGISTRY_ABI } from '../client/js/registry-abi.js';
 import { encodeCall, decodeOutputs, decode, topic0, AbiError } from '../client/js/abi.js';
@@ -2612,6 +2613,8 @@ export async function main(argv, io = {}) {
 }
 
 if (isMain(import.meta.url)) {
+  if (/^(?:--help|-h)$/.test(process.argv[2])) ignoreClosedOutput();
+  else stopOnClosedOutput();
   main(process.argv.slice(2)).then(
     (code) => void (process.exitCode = code),
     (e) => {

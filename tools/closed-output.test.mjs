@@ -42,6 +42,16 @@ test('a closed stderr does not change the exit code of a refusal either', async 
   await Promise.all(TOOLS.map(async (tool) => assert.deepEqual(await run(tool, ['nonsense'], 'stderr'), { code: 2, signal: null, text: '' }, tool)));
 });
 
+test('the watcher stops with one line when nobody reads its alerts any more', async () => {
+  const args = ['--registry', REGISTRY, '--rpc', 'http://127.0.0.1:1', '--json'];
+  const out = await run('watch-bonds', args);
+  assert.deepEqual([out.code, out.signal], [1, null]);
+  assert.match(out.text, /^error: stopped, because the program that read the output has gone[^\n]*$/m);
+  assert.doesNotMatch(out.text, /EPIPE|^ +at /m);
+  assert.equal((await run('watch-bonds', args, 'stderr')).code, 1);
+  assert.deepEqual(await run('watch-bonds', ['--help']), { code: 0, signal: null, text: '' });
+});
+
 test('any other failure to write is still an error: a full disk does not read as success', { skip: !existsSync('/dev/full') && 'needs /dev/full' }, async () => {
   const full = openSync('/dev/full', 'w');
   try {
