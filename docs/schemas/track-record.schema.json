@@ -239,6 +239,16 @@
         "unconfirmed": {
           "type": "boolean"
         },
+        "unconfirmedReason": {
+          "description": "Why unconfirmed is true, null when it is false. Not required: records written before this member was added do not have it.",
+          "enum": [
+            null,
+            "no-event",
+            "safe-silent",
+            "transaction-not-returned",
+            "chain-mismatch"
+          ]
+        },
         "lastMined": {
           "anyOf": [
             {

@@ -10,6 +10,7 @@ import { createServer } from 'node:net';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildUnsignedTx } from '../client/js/tx-export.js';
+import { buildExtensionTx } from '../client/js/ext-tx-export.js';
 import { foundryTestEnv } from './lib/test-env.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -111,6 +112,9 @@ test('live: settle tracked to final, a revert exits 1, and pending becomes mined
     };
     const commit = { bondId: '1', commitHash: '0x' + '33'.repeat(32), depositWei: '10000000000000000' };
     const nowhere = [send('commitChallenge', commit, EMPTY), send('settle', { bondId: '4' }, EMPTY)];
+    // the same for a pool call: no pool there, so no Pledged event
+    const pledge = buildExtensionTx({ action: 'hunt.pledge', chainId: 31337n, contract: EMPTY, params: { amount: '5' } });
+    const noPool = cast('send', EMPTY, pledge.data, '--gas-limit', '200000', '--private-key', PK, '--async');
     const real = [send('commitChallenge', commit), send('approve', { token: seed.asset, amount: '5' })];
     // a token that answers false without reverting, and emits nothing
     const DUD = '0x00000000000000000000000000000000000decaf';
@@ -119,7 +123,7 @@ test('live: settle tracked to final, a revert exits 1, and pending becomes mined
     // nothing to charge on a fresh bond: the real registry emits nothing
     const quiet = send('skimYield', { bondId: '7' });
     cast('rpc', 'anvil_mine', '11');
-    for (const [registry, hash] of [...nowhere.map((h) => [EMPTY, h]), [seed.registry, dud]]) {
+    for (const [registry, hash] of [...nowhere.map((h) => [EMPTY, h]), [seed.registry, dud], [seed.registry, noPool]]) {
       const r = runAt(registry, hash);
       assert.equal(r.code, 1, r.text);
       assert.match(r.text, /RESULT: mined and final, but what it did is not confirmed by any event \(exit 1\)/);

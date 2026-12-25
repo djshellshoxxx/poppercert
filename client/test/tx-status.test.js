@@ -375,3 +375,104 @@ test('an undecodable call claims nothing; createBond shows the claim parameters,
   const b = decodeTransaction({ to: REG, input: long.data, value: 0n }, REG).calls[0].args;
   assert.deepEqual([b.claimParamsBytes, b.claimParams.endsWith('(truncated)')], ['200', true]);
 });
+
+/* ------------------------------------------------------------------ what was not read is never reported as good */
+
+/** The same endpoint, but it does not return the transaction itself. */
+const withoutBody = (n) => ({ ...n, request: async (m, p) => (m === 'eth_getTransactionByHash' ? null : n.request(m, p)) });
+const oneAndTwo = (make) => [[make()], [make(), make()]];
+
+test('a mined transaction whose body no endpoint returned is unconfirmed, and nothing is said to be done', async () => {
+  for (const clients of oneAndTwo(() => withoutBody(node()))) {
+    const r = await check(clients);
+    assert.deepEqual([r.state, r.final, r.unconfirmed, r.unconfirmedReason, r.via, r.calls, r.meaning, r.bondId], ['succeeded', true, true, 'transaction-not-returned', null, [], [], null]);
+    assert.match(r.summary, /status success, 12 of 12 confirmations, but .*what it did could not be read/);
+    assert.match(r.next, /Do not rely on it: try another RPC endpoint, or check the bond itself/);
+    assert.ok(!/Nothing else to do|ExecutionFailure/.test(JSON.stringify(r)));
+  }
+  const early = await check([withoutBody(node({ head: 101 }))]);
+  assert.deepEqual([early.final, early.unconfirmed], [false, true]);
+  assert.match(early.next, /Wait for more confirmations/);
+  const reverted = await check([withoutBody(node({ mined: { status: '0x0' } }))]);
+  assert.deepEqual([reverted.state, reverted.unconfirmed, reverted.unconfirmedReason], ['reverted', false, null]);
+});
+
+test('without the body, a Safe ExecutionFailure counts only when the target of the receipt emitted it', async () => {
+  const run = (logs) => oneAndTwo(() => withoutBody(node({ tx: { to: SAFE }, mined: { logs } })));
+  for (const clients of run(safeEvent('ExecutionFailure'))) {
+    const r = await check(clients);
+    assert.deepEqual([r.state, r.final, r.unconfirmed], ['succeeded', true, true]);
+    assert.match(r.summary, /emitted ExecutionFailure: if it is a Safe, the call inside failed/);
+  }
+  for (const logs of [safeEvent('ExecutionSuccess'), [{ ...safeEvent('ExecutionFailure')[0], address: ME }], [{ address: SAFE, topics: [] }]]) {
+    for (const clients of run(logs)) {
+      const r = await check(clients);
+      assert.equal(r.unconfirmed, true);
+      assert.ok(!/ExecutionFailure/.test(JSON.stringify(r)));
+    }
+  }
+});
+
+test('a reveal seen before whose body is gone now still says that the proof is public', async () => {
+  const reveal = unsigned('revealAndFalsify', { bondId: '1', proof: '0x1234', salt: '0x' + 'ef'.repeat(32) });
+  const full = node({ tx: { input: reveal.data }, mined: { logs: [emitted('BondFalsified', [1, ME])] } });
+  const later = await check([withoutBody(full)], { previous: await check([full]) });
+  assert.equal(later.unconfirmed, true);
+  assert.match(later.notes.join(), /now public/);
+});
+
+test('a transaction the endpoint reports for another chain contradicts the configured chain: unconfirmed, no meaning', async () => {
+  const wrong = (over = {}) => node({ tx: { chainId: '0x1' }, ...over });
+  for (const clients of [...oneAndTwo(wrong), [node(), wrong()], [wrong(), node()]]) {
+    const r = await check(clients);
+    assert.deepEqual([r.state, r.final, r.unconfirmed, r.unconfirmedReason, r.meaning, r.bondId], ['succeeded', true, true, 'chain-mismatch', [], null]);
+    assert.equal(r.calls[0].name, 'settle');
+    assert.match(r.summary, /contradicts the configured chain/);
+    assert.match(r.notes.join(), /reports this transaction for chain 1, not 31337/);
+    assert.match(r.next, /another RPC endpoint.*chain id/);
+    assert.ok(!/Nothing else to do/.test(r.next));
+  }
+  const create = unsigned('createBond', { input: { vault: ME, verifier: SAFE, specHash: HASH, unbondingDays: '30', commitDepositWei: '1', assets: '9' } });
+  const made = await check([node({ tx: { input: create.data, chainId: '0x1' }, mined: { logs: [emitted('BondCreated', [12, ME, ME])] } })]);
+  assert.deepEqual([made.unconfirmed, made.bondId], [true, null]);
+  // waiting does not cure it, and neither does fixing a revert
+  for (const over of [{ mined: null }, { head: 101 }, { mined: { status: '0x0' } }]) {
+    const r = await check([wrong(over)]);
+    assert.equal(r.unconfirmed, true);
+    assert.match(r.summary, /contradicts the configured chain/);
+    assert.match(r.next, /Do not rely on this answer/);
+  }
+  // a transaction without a chain id (before EIP-155) contradicts nothing
+  assert.equal((await check([node({ tx: { chainId: null } })])).unconfirmed, false);
+});
+
+test('a call this client does not recognise: the advice sends nobody to a bond, and `unconfirmed` stays as it was', async () => {
+  const cases = [{ input: '0x12345678' }, { input: '0x' }, { to: SAFE }, { to: SAFE, input: '0x095ea7b3' }, { to: null, input: '0x6000' }];
+  for (const tx of cases) {
+    for (const clients of oneAndTwo(() => node({ tx, mined: { logs: [] } }))) {
+      const r = await check(clients);
+      assert.deepEqual([r.state, r.final, r.unconfirmed, r.unconfirmedReason, r.summary], ['succeeded', true, false, null, 'Succeeded, 12 of 12 confirmations.'], JSON.stringify(tx));
+      assert.match(r.notes.join(), /Do not read its status as anything about a bond/);
+      assert.match(r.next, /not recognise.*only that it did not revert.*says nothing about a bond/);
+      assert.ok(!/Nothing else to do|Reload the bond/.test(r.next));
+    }
+  }
+  const created = await check([node({ tx: { to: null, input: '0x6000' }, mined: { logs: [] } })]);
+  assert.match(created.next, /Check the contract it created/);
+  assert.ok(!/sent to/.test(created.next), 'a contract creation was not sent to any contract');
+  assert.equal((await check([node()])).next, 'Nothing else to do for this transaction. Reload the bond to see its current state.');
+});
+
+test('a batch with one unrecognised call beside a confirmed one does not say that nothing is left', async () => {
+  const pack = (to, data) => '00' + to.slice(2) + '0'.repeat(64) + ((data.length - 2) / 2).toString(16).padStart(64, '0') + data.slice(2);
+  const batch = encodeCall({ name: 'multiSend', inputs: [{ type: 'bytes' }] }, ['0x' + pack(REG, settle.data) + pack(ME, '0x12345678')]);
+  const r = await check([safeNode(exec(ME, batch, 1), [WITHDRAWN, ...safeEvent('ExecutionSuccess')])]);
+  assert.deepEqual([r.calls.length, r.unconfirmed, r.meaning.length], [2, false, 1]);
+  assert.match(r.next, /does not recognise 1 of its calls: check the contract/);
+});
+
+test('unconfirmedReason names why: no event, or a silent Safe', async () => {
+  assert.equal((await direct('settle', [])).unconfirmedReason, 'no-event');
+  assert.equal((await check([safeNode(exec(REG, settle.data), [])])).unconfirmedReason, 'safe-silent');
+  assert.equal((await check([node({ mined: null })])).unconfirmedReason, null);
+});

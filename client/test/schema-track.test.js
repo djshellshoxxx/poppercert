@@ -1,5 +1,5 @@
 // schema-track.test.js - docs/schemas/track-record.schema.json against what popper-track wait --json really prints for a call
-// that its event confirms and for one that no event confirms. Offline: scripted JSON-RPC answers, no anvil, no build output.
+// that its event confirms, for one that no event confirms, and for a transaction that was not returned or belongs elsewhere. Offline: scripted JSON-RPC answers, no anvil, no build output.
 // Licence: MIT.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -20,7 +20,7 @@ const word = (n) => '0x' + BigInt(n).toString(16).padStart(64, '0');
 const log = (name, topics, address = REG) => ({ address, topics: [topic0(EFFECT_EVENTS[name]), ...topics.map(word)], data: '0x' });
 
 /** popper-track over a node that has no answer, then the transaction pending, then mined with `logs`. */
-async function track(action, params, logs) {
+async function track(action, params, logs, body = (tx) => tx) {
   const t = buildUnsignedTx({ action, chainId: 31337n, registry: REG, params });
   const to = t.to.toLowerCase();
   const tx = { hash: HASH, from: ME, to, value: '0x' + BigInt(t.value).toString(16), gas: '0x2dc6c0', input: t.data, chainId: '0x7a69' };
@@ -34,7 +34,7 @@ async function track(action, params, logs) {
     },
     request: async (method, p) => {
       if (method === 'eth_getTransactionReceipt') return poll < 2 ? null : receipt;
-      if (method === 'eth_getTransactionByHash') return tx;
+      if (method === 'eth_getTransactionByHash') return body(tx);
       return p[0] === 'latest' ? { number: '0x200' } : { hash: BLOCK };
     },
   };
@@ -63,6 +63,19 @@ test('every line of a confirmed and of an unconfirmed call fits the schema', asy
       assert.deepEqual([last.ok, last.exit, last.status.unconfirmed, last.status.meaning.length], [exit === 0, exit, exit === 1, exit === 0 ? 1 : 0]);
       assert.equal(last.status.bondId, action === 'createBond' && exit === 0 ? '12' : null);
     }
+  }
+});
+
+test('a transaction that was not returned, or is reported for another chain, fits the schema with its reason', async () => {
+  const [action, params, event] = CASES[0];
+  for (const [body, reason] of [[() => null, 'transaction-not-returned'], [(tx) => ({ ...tx, chainId: '0x1' }), 'chain-mismatch']]) {
+    const r = await track(action, params, [event], body);
+    for (const l of r.lines) assert.deepEqual(validate(schema, l).errors, [], `${reason} ${l.event}`);
+    const last = r.lines.at(-1);
+    assert.deepEqual([r.code, last.state, last.status.unconfirmed, last.status.unconfirmedReason], [1, 'final', true, reason]);
+    assert.equal(validate(schema, { ...last, status: { ...last.status, unconfirmedReason: 'because' } }).ok, false);
+    const { unconfirmedReason, ...older } = last.status;
+    assert.equal(validate(schema, { ...last, status: older }).ok, true, `a record from before the member was added (${unconfirmedReason})`);
   }
 });
 

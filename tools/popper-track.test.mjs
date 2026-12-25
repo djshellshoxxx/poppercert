@@ -14,7 +14,9 @@ import { main, stateOf, verdict, USAGE, SCHEMA } from './popper-track.mjs';
 import { buildUnsignedTx } from '../client/js/tx-export.js';
 import { RpcError } from '../client/js/rpc.js';
 import { topic0, encodeCall } from '../client/js/abi.js';
-import { EFFECT_EVENTS, DEFAULT_CONFIRMATIONS } from '../client/js/tx-status.js';
+import { EFFECT_EVENTS, EXTENSION_EVENTS, DEFAULT_CONFIRMATIONS } from '../client/js/tx-status.js';
+import { extFunction, HUNT_ESCROW_ABI } from '../client/js/ext-tx-export.js';
+import { HUNT_POOL_ABI } from '../client/js/extensions-abi.js';
 
 const CLI = fileURLToPath(new URL('./popper-track.mjs', import.meta.url));
 const REG = '0x5fbdb2315678afecb367f032d93f642f64180aa3';
@@ -318,6 +320,53 @@ test('a final success without the transaction itself is not a pass: a failed Saf
   // it keeps looking, and judges the transaction once the endpoint returns it
   const later = await json([[{ ...bare, receipt: receipt() }, mined(111)]]);
   assert.deepEqual([later.code, later.lines.filter((l) => l.event === 'state').length, later.last.status.calls[0].name], [0, 2, 'settle']);
+});
+
+test('a transaction the endpoint reports for another chain is final but exits 1, with one endpoint and with two', async () => {
+  const other = { ...mined(111), tx: transaction({ chainId: '0x1' }) };
+  for (const scripts of [[[other]], [[other], [other]], [[mined(111)], [other]]]) {
+    const r = await json(scripts);
+    assert.deepEqual([r.code, r.last.state, r.last.timedOut, r.last.status.unconfirmedReason, r.last.status.meaning], [1, 'final', false, 'chain-mismatch', []]);
+    assert.match(r.last.reason, /reports the transaction for another chain/);
+  }
+  assert.match((await run([[other]])).text, /next: Do not rely on this answer/);
+});
+
+test('a call this client does not recognise keeps exit 0 on its status alone (open owner decision), and 1 when it reverted', async () => {
+  const cases = [
+    { input: '0x12345678' }, { input: '0x' }, { to: SAFE }, { to: SAFE, input: '0x095ea7b3' },
+    { to: SAFE, input: unsigned('approve', { token: SAFE, amount: '5' }).data.replace(REG.slice(2), ME.slice(2)) }, // an approve for another spender
+  ];
+  for (const over of cases) {
+    const step = (mine = {}) => ({ ...mined(111, { to: over.to ?? REG, logs: [], ...mine }), tx: transaction(over) });
+    for (const scripts of [[[step()]], [[step()], [step()]]]) {
+      const r = await json(scripts);
+      assert.deepEqual([r.code, r.last.ok, r.last.state, r.last.reason, r.last.status.unconfirmed], [0, true, 'final', 'succeeded and final', false], JSON.stringify(over));
+      assert.equal(r.last.status.calls[0].name, null);
+      assert.match(r.last.status.next, /says nothing about a bond/);
+    }
+    assert.equal((await json([[step({ status: '0x0' })]])).code, 1);
+  }
+});
+
+test('a pool call exits 0 only with its event from the called address; an escrow call has no event and keeps exit 0', async () => {
+  const pledge = encodeCall(extFunction(HUNT_POOL_ABI, 'pledge'), [5n]);
+  const pledged = (address) => ({ address, topics: [topic0(EXTENSION_EVENTS.HuntPool.Pledged), word(ME)] });
+  const step = (input, logs) => ({ ...mined(111, { to: SAFE, logs }), tx: transaction({ to: SAFE, input }) });
+  for (const [logs, exit] of [[[pledged(SAFE)], 0], [[], 1], [[pledged(REG)], 1]]) {
+    for (const scripts of [[[step(pledge, logs)]], [[step(pledge, logs)], [step(pledge, logs)]]]) {
+      const r = await json(scripts);
+      assert.deepEqual([r.code, r.last.state, r.last.timedOut, r.last.status.calls[0].name], [exit, 'final', false, 'HuntPool.pledge']);
+      if (exit) assert.match(r.last.reason, /not confirmed by any event/);
+    }
+  }
+  // the help must not let "that event" read as the event an escrow call does not have
+  const at = (re) => USAGE.split('\n').findIndex((l) => re.test(l));
+  assert.equal(at(/^Without that event the result is final but unconfirmed, and exits 1/), at(/^So does a HuntPool or CoUnderwritingPool call/) + 1);
+  assert.ok(at(/^An escrow call emits no event/) > at(/^So does a success whose transaction/));
+  const escrow = await run([[step(encodeCall(extFunction(HUNT_ESCROW_ABI, 'withdrawEth'), [ME, 1n]), [])]]);
+  assert.equal(escrow.code, 0);
+  assert.match(escrow.text, /there is no event to check/);
 });
 
 test('moved to another block between two looks: the reorganisation is said out loud', async () => {

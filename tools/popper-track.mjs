@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 // popper-track.mjs - READ-ONLY. Waits for one transaction and returns an exit code a script can rely on. All the reading
 // and judging is client/js/tx-status.js (checkTransaction); this file only loops it, prints each change once and picks the
-// exit code. A recognised registry call or token approve passes only with its event in the receipt; a call this client does
-// not recognise passes on its status alone, even at an address without code. It never holds a key, and never signs, sends,
-// resends, speeds up, cancels or replaces a transaction.
+// exit code. A recognised registry call, token approve or pool call passes only with its event in the receipt; an escrow call
+// (which emits none) and a call this client does not recognise pass on their status alone, even at an address without code.
+// It never holds a key, and never signs, sends, resends, speeds up, cancels or replaces a transaction.
 // A transaction that succeeded says nothing about whether any claim is true: a bond that has not been falsified is never
 // proof of its claim.
 // Exit codes: 0 = succeeded AND final by tx-status's rule; 1 = anything else (reverted, reorganised out, not found or not
-// final at the timeout, no event for the call, sources disagreeing, wrong chain, unreadable RPC, output closed before the
-// answer); 2 = usage.
+// final at the timeout, no event for the call, sources disagreeing, wrong chain or a transaction reported for another chain,
+// unreadable RPC, output closed before the answer); 2 = usage.
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
 import { parseArgs } from 'node:util';
@@ -49,8 +49,11 @@ export const USAGE = [
   'A disagreement, a missing transaction or an unreadable endpoint is polled again until the timeout; wrong chain stops at once.',
   'Exit codes: 0 succeeded and final. 1 everything else, including reverted and timed out. 2 usage.',
   'A registry call or token approve counts only when the receipt holds the event it emits, sent directly or through a Safe.',
+  'So does a HuntPool or CoUnderwritingPool call: its event must come from the called address, whose code is not verified here.',
   'Without that event the result is final but unconfirmed, and exits 1. A skimYield with no fee to charge emits nothing, so it exits 1 too.',
   'So does a success whose transaction the endpoint does not return: it is polled again until the timeout.',
+  'And a transaction that an endpoint reports for another chain id than the expected one.',
+  'An escrow call emits no event, and a call that is not recognised has none to look for: both exit 0 on their status alone.',
   'If the reader closes the output before the answer is known, the tool stops quietly and exits 1.',
   'Exit 0 says the transaction went through, not that any claim is true. Read the "call:" line: it may not be a registry call.',
   '',
@@ -122,7 +125,7 @@ export function stateOf(r) {
 }
 
 /** A success whose transaction no endpoint returned: what was called, and whether a Safe's inner call failed, is unknown. */
-const unread = (r) => r.state === 'succeeded' && r.via === null;
+const unread = (r) => r.state === 'succeeded' && r.unconfirmedReason === 'transaction-not-returned';
 
 /** Nothing more to wait for. */
 const done = (r) => r.state === 'wrong-chain' || (r.final && !unread(r));
@@ -130,6 +133,7 @@ const done = (r) => r.state === 'wrong-chain' || (r.final && !unread(r));
 /** 0 only for a success that tx-status calls final and whose effect it could stand behind. */
 export function verdict(r) {
   if (unread(r) && r.final) return { exit: 1, reason: 'mined and final, but the endpoint did not return the transaction, so what it did could not be read' };
+  if (r.state === 'succeeded' && r.final && r.unconfirmedReason === 'chain-mismatch') return { exit: 1, reason: 'mined and final, but an endpoint reports the transaction for another chain' };
   if (r.state === 'succeeded' && r.final && !r.unconfirmed) return { exit: 0, reason: 'succeeded and final' };
   if (r.state === 'succeeded' && r.final) return { exit: 1, reason: 'mined and final, but what it did is not confirmed by any event' };
   const words = {
@@ -210,9 +214,7 @@ async function wait(flags, hashArg, env) {
   const status = current ?? last;
   const state = current ? stateOf(current) : 'not-checked';
   const lines = [];
-  // tx-status has nothing left to ask of a final success; when its transaction was never read, that advice is wrong.
-  const next = status && unread(status) && status.final ? 'Do not rely on it: try another --rpc endpoint, or check the bond itself.' : status?.next;
-  if (next && exit !== 0) lines.push('next: ' + next);
+  if (status?.next && exit !== 0) lines.push('next: ' + status.next);
   if (timedOut) {
     const inBlock = ['succeeded', 'reverted'].includes(status?.state);
     lines.push('Nothing was resent, sped up or signed: this tool only reads. '
