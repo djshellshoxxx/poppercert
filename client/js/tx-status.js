@@ -4,7 +4,10 @@
 // execTransaction / MultiSend batch) and names calls that look like a HuntPool or HuntCommitEscrow call, without ever taking
 // the contract behind them for genuine. Read-only: eth_chainId, eth_getTransactionReceipt, eth_getTransactionByHash,
 // eth_getBlockByNumber and, only for a mined revert, an eth_call replay. It reads the logs inside a receipt and never
-// scans for logs. The endpoints are untrusted: every field is shape-checked and nothing they say is markup. Licence: MIT.
+// scans for logs. A registry call or token approve counts as confirmed only when the
+// receipt holds the event it emits: a status of success is also what an address without any code returns. A call that is not
+// recognised has no event to look for: a note says so, and `unconfirmed` stays false. The endpoints are untrusted: every
+// field is shape-checked and nothing they say is markup. Licence: MIT.
 
 import { decode, selector, describeRevert, topic0 } from './abi.js';
 import { RpcError, parseQuantity } from './rpc.js';
@@ -154,11 +157,11 @@ const TOPIC = Object.fromEntries(Object.entries(EFFECT_EVENTS).map(([k, v]) => [
 const uintWord = (v) => '0x' + BigInt(v).toString(16).padStart(64, '0');
 const addressWord = (a) => '0x' + '0'.repeat(24) + a.slice(2).toLowerCase();
 
-/** action -> [event names, indexed topics 1.. it must carry (null = any)]; `me` is the Safe, the sender the registry saw. */
+/** action -> [event names, indexed topics 1.. it must carry (null = any)]; `me` is the sender the registry saw: the Safe, or the signer of a direct call. */
 const EFFECTS = {
   createBond: (a, me) => [['BondCreated'], [null, addressWord(me), addressWord(a.vault)]],
   approve: (a, me, registry) => [['Approval'], [addressWord(me), addressWord(registry)]],
-  topUp: (a) => [['ToppedUp'], [uintWord(a.bondId)]],
+  topUp: (a, me) => [['ToppedUp'], [uintWord(a.bondId), addressWord(me)]],
   harvestYield: (a) => [['YieldHarvested'], [uintWord(a.bondId)]],
   skimYield: (a) => [['YieldSkimmed'], [uintWord(a.bondId)]],
   initiateUnbond: (a) => [['UnbondingStarted'], [uintWord(a.bondId)]],
@@ -177,12 +180,12 @@ const onExtension = (c) => c.kind === EXTENSION_KIND;
 /** Does this call put a proof and salt into public calldata? Decided by the selector: unreadable arguments are public too. */
 const isReveal = (c) => c.name === 'revealAndFalsify' || c.name === 'HuntPool.revealAndFalsify' || c.name === 'HuntCommitEscrow.revealAndFalsify';
 
-/** For each call inside a wrapper, the receipt log that proves it (or null). One log proves one call. */
-function matchEffects(calls, logs, safe, registry) {
+/** For each call, the receipt log that proves it (or null). `sender` is who made the calls. One log proves one call. */
+function matchEffects(calls, logs, sender, registry) {
   const used = new Set();
   return calls.map((c) => {
     if (!onRegistry(c)) return null;
-    const [events, topics] = EFFECTS[c.name](c.args, safe, registry);
+    const [events, topics] = EFFECTS[c.name](c.args, sender, registry);
     const emitter = c.name === 'approve' ? c.to.toLowerCase() : registry;
     const log = logs.find((l) => !used.has(l) && l.address === emitter && events.some((e) => TOPIC[e] === l.topics[0])
       && topics.every((t, i) => t === null || l.topics[i + 1] === t));
@@ -346,6 +349,14 @@ const NEXT = {
 
 /* ------------------------------------------------------------------ classification */
 
+/** Why a call without its event is not taken as done. `wrapped`: it was sent through a Safe. */
+function unprovenNote(name, wrapped, registry) {
+  if (name === 'skimYield') return 'skimYield emits nothing when there is no fee to charge, so a successful skim can be silent: its effect is unconfirmed.';
+  if (name === 'approve') return `${wrapped ? 'The wrapper reports success' : 'The transaction succeeded'} but the token emitted no matching Approval: do not treat this as an allowance.`;
+  if (wrapped) return `The wrapper reports success but the registry emitted nothing matching ${name}: do not treat this as a registry action.`;
+  return `The transaction succeeded but the configured registry ${show(registry)} emitted nothing matching ${name}: do not treat this as a registry action. A call to an address without code succeeds too, so check the registry address and the chain.`;
+}
+
 /** What two endpoints must agree on. */
 function fingerprint(o) {
   const t = o.tx;
@@ -489,26 +500,19 @@ export async function checkTransaction({ clients, hash, registry, chainId, confi
   const depth = `${res.confirmations} of ${target} confirmations`;
   if (res.state === 'succeeded') {
     let missing = 0;
-    let proven = res.calls;
+    let proven = [];
     let created = null;
     let matched = [];
-    if (safeUnknown) {
-      proven = [];
-    } else if (res.safe) {
-      // A wrapper's own word is not enough: any contract can accept this calldata and report success.
-      const logs = matchEffects(res.calls, o.receipt.logs, o.tx.to, reg);
-      matched = logs;
-      proven = res.calls.filter((c, i) => logs[i]);
+    if (!safeUnknown) {
+      // Status success is not enough, direct or wrapped: any contract can accept this calldata, and an address without code always does.
+      matched = matchEffects(res.calls, o.receipt.logs, res.safe ? o.tx.to : o.receipt.from, reg);
+      proven = res.calls.filter((c, i) => matched[i]);
       res.calls.forEach((c, i) => {
-        if (!onRegistry(c) || logs[i]) return;
+        if (!onRegistry(c) || matched[i]) return;
         missing++;
-        if (c.name === 'skimYield') res.notes.push('skimYield emits nothing when there is no fee to charge: its effect is unconfirmed.');
-        else if (c.name === 'approve') res.notes.push('The wrapper reports success but the token emitted no matching Approval: do not treat this as an allowance.');
-        else res.notes.push(`The wrapper reports success but the registry emitted nothing matching ${c.name}: do not treat this as a registry action.`);
+        res.notes.push(unprovenNote(c.name, !!res.safe, reg));
       });
-      created = logs[res.calls.findIndex((c, i) => c.name === 'createBond' && logs[i])] ?? null;
-    } else {
-      created = o.receipt.logs.find((l) => l.address === reg && l.topics[0] === TOPIC.BondMetadata && l.topics.length === 2) ?? null;
+      created = matched[res.calls.findIndex((c, i) => c.name === 'createBond' && matched[i])] ?? null;
     }
     // A contract that is not verified can accept a reveal and do nothing. Only the configured registry's own event shows a
     // falsification, and one event answers for one reveal.
@@ -527,8 +531,8 @@ export async function checkTransaction({ clients, hash, registry, chainId, confi
     if (safeUnknown) res.summary = `Mined with status success, ${depth}, but the Safe did not report the result of its inner call.`;
     else if (missing) res.summary = `Mined with status success, ${depth}, but the effect of ${missing} of its calls is not shown by any event.`;
     else res.summary = `Succeeded, ${depth}.`;
-    res.meaning = o.oneSided ? [] : proven.filter(onRegistry).map((c) => MEANING[c.name]);
-    if (created && !o.oneSided && proven.some((c) => c.name === 'createBond') && created.topics[1]) res.bondId = BigInt(created.topics[1]).toString();
+    res.meaning = o.oneSided ? [] : proven.map((c) => MEANING[c.name]);
+    if (created && !o.oneSided) res.bondId = BigInt(created.topics[1]).toString();
     if (res.unconfirmed) exposed();
   } else {
     res.summary = `Reverted, ${depth}. Nothing it tried to change on chain happened; gas was still spent.`;

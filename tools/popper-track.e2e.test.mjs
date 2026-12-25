@@ -1,4 +1,5 @@
-// popper-track.e2e.test.mjs - live Anvil: a real settle is tracked to final, a reverting call exits 1, and with automine off
+// popper-track.e2e.test.mjs - live Anvil: a real settle is tracked to final, a reverting call exits 1, a call that succeeds at
+// an address without code (or on a token that only returns false) exits 1, and with automine off
 // the tool reports pending and then mined while it is running. Sends use Anvil's public test key through `cast`; the tool
 // itself only reads. Run: node --test tools/popper-track.e2e.test.mjs (needs anvil, forge, cast on PATH). Licence: MIT.
 
@@ -77,8 +78,8 @@ test('live: settle tracked to final, a revert exits 1, and pending becomes mined
     const seedOut = execFileSync('forge', ['script', 'script/SeedLocal.s.sol', '--rpc-url', url, '--broadcast'], { cwd: ROOT, encoding: 'utf8', env: ENV, maxBuffer: 1 << 26 });
     const seed = JSON.parse(/SEED_JSON=(\{.*\})/.exec(seedOut)[1]);
     const net = ['--registry', seed.registry, '--chain', '31337', '--rpc', url, '--poll-ms', '100'];
-    const send = (action, params) => {
-      const tx = buildUnsignedTx({ action, chainId: 31337n, registry: seed.registry, params });
+    const send = (action, params, registry = seed.registry) => {
+      const tx = buildUnsignedTx({ action, chainId: 31337n, registry, params });
       return cast('send', tx.to, tx.data, '--value', tx.value, '--gas-limit', tx.gas, '--private-key', PK, '--async');
     };
     const run = (...a) => {
@@ -101,6 +102,37 @@ test('live: settle tracked to final, a revert exits 1, and pending becomes mined
     cast('rpc', 'anvil_mine', '11');
     const reverted = run(bad, '--timeout-s', '30');
     assert.deepEqual([reverted.code, reverted.last.state, reverted.last.status.final, reverted.last.status.revertReason], [1, 'reverted', true, 'WrongState']);
+
+    // status 1 and no log: nothing lives at that address. The same call on the real registry is confirmed by its event.
+    const EMPTY = '0x00000000000000000000000000000000000abcde';
+    const runAt = (registry, hash) => {
+      const r = spawnSync(process.execPath, [CLI, 'wait', hash, '--registry', registry, '--chain', '31337', '--rpc', url, '--timeout-s', '30'], { encoding: 'utf8', env: ENV, timeout: 60_000 });
+      return { code: r.status, text: r.stdout };
+    };
+    const commit = { bondId: '1', commitHash: '0x' + '33'.repeat(32), depositWei: '10000000000000000' };
+    const nowhere = [send('commitChallenge', commit, EMPTY), send('settle', { bondId: '4' }, EMPTY)];
+    const real = [send('commitChallenge', commit), send('approve', { token: seed.asset, amount: '5' })];
+    // a token that answers false without reverting, and emits nothing
+    const DUD = '0x00000000000000000000000000000000000decaf';
+    cast('rpc', 'anvil_setCode', DUD, '0x600060005260206000f3');
+    const dud = send('approve', { token: DUD, amount: '5' });
+    // nothing to charge on a fresh bond: the real registry emits nothing
+    const quiet = send('skimYield', { bondId: '7' });
+    cast('rpc', 'anvil_mine', '11');
+    for (const [registry, hash] of [...nowhere.map((h) => [EMPTY, h]), [seed.registry, dud]]) {
+      const r = runAt(registry, hash);
+      assert.equal(r.code, 1, r.text);
+      assert.match(r.text, /RESULT: mined and final, but what it did is not confirmed by any event \(exit 1\)/);
+      assert.doesNotMatch(r.text, /commitment was posted|bond is closed|may now pull/);
+    }
+    for (const hash of real) {
+      const r = runAt(seed.registry, hash);
+      assert.equal(r.code, 0, r.text);
+      assert.match(r.text, /commitment was posted|may now pull/);
+    }
+    const skim = run(quiet, '--timeout-s', '30');
+    assert.deepEqual([skim.code, skim.last.state, skim.last.status.unconfirmed], [1, 'final', true]);
+    assert.match(skim.last.status.notes.join(), /successful skim can be silent/);
 
     const missing = run('0x' + '44'.repeat(32), '--timeout-s', '1');
     assert.deepEqual([missing.code, missing.last.state], [1, 'not-found']);

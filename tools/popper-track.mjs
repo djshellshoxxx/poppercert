@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 // popper-track.mjs - READ-ONLY. Waits for one transaction and returns an exit code a script can rely on. All the reading
 // and judging is client/js/tx-status.js (checkTransaction); this file only loops it, prints each change once and picks the
-// exit code. It never holds a key, and never signs, sends, resends, speeds up, cancels or replaces a transaction.
+// exit code. A recognised registry call or token approve passes only with its event in the receipt; a call this client does
+// not recognise passes on its status alone, even at an address without code. It never holds a key, and never signs, sends,
+// resends, speeds up, cancels or replaces a transaction.
 // A transaction that succeeded says nothing about whether any claim is true: a bond that has not been falsified is never
 // proof of its claim.
 // Exit codes: 0 = succeeded AND final by tx-status's rule; 1 = anything else (reverted, reorganised out, not found or not
-// final at the timeout, sources disagreeing, wrong chain, unreadable RPC); 2 = usage.
+// final at the timeout, no event for the call, sources disagreeing, wrong chain, unreadable RPC, output closed before the
+// answer); 2 = usage.
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
 import { parseArgs } from 'node:util';
@@ -17,6 +20,7 @@ import { sanitizeLine } from '../client/js/format.js';
 import { checkTransaction, parseTxHash, DEFAULT_CONFIRMATIONS } from '../client/js/tx-status.js';
 import { PLACEHOLDER_RPC } from './lib/cli-builders.mjs';
 import { isMain } from './lib/is-main.mjs';
+import { quietPipe } from './lib/quiet-pipe.mjs';
 
 export const SCHEMA = 'popper-track/v1';
 export const DEFAULT_TIMEOUT_S = 600;
@@ -44,8 +48,10 @@ export const USAGE = [
   'States: not-found, pending, mined, final, reverted, reorged, disagree, wrong-chain, not-checked.',
   'A disagreement, a missing transaction or an unreadable endpoint is polled again until the timeout; wrong chain stops at once.',
   'Exit codes: 0 succeeded and final. 1 everything else, including reverted and timed out. 2 usage.',
-  'A final success through a Safe whose inner effect is not shown by any event exits 1.',
+  'A registry call or token approve counts only when the receipt holds the event it emits, sent directly or through a Safe.',
+  'Without that event the result is final but unconfirmed, and exits 1. A skimYield with no fee to charge emits nothing, so it exits 1 too.',
   'So does a success whose transaction the endpoint does not return: it is polled again until the timeout.',
+  'If the reader closes the output before the answer is known, the tool stops quietly and exits 1.',
   'Exit 0 says the transaction went through, not that any claim is true. Read the "call:" line: it may not be a registry call.',
   '',
   'In no audit wave: needs an owner decision before real use.',
@@ -169,6 +175,7 @@ async function wait(flags, hashArg, env) {
   let failure = '';
   let printed = '';
   for (;;) {
+    if (env.signal?.aborted) return 1; // nobody reads the output any more, and nothing was confirmed
     current = null;
     try {
       if (chainId === null) chainId = await chainFromRpc(clients);
@@ -181,6 +188,7 @@ async function wait(flags, hashArg, env) {
     } catch (e) {
       failure = sanitizeLine(String(e?.message || 'failed'), 200);
     }
+    if (env.signal?.aborted) return 1;
     const state = current ? stateOf(current) : 'not-checked';
     const key = current ? [state, current.blockHash, current.final, current.unconfirmed, current.via].join('|') : state;
     if (key !== printed) {
@@ -215,7 +223,7 @@ async function wait(flags, hashArg, env) {
   return exit;
 }
 
-/** Run the CLI; returns the exit code. `io` overrides (clients, clock, sleep, output) are for tests. */
+/** Run the CLI; returns the exit code. `io.signal` stops the polling; the other `io` members (clients, clock, sleep, output) are for tests. */
 export async function main(argv, io = {}) {
   const env = {
     out: io.writeOut || ((l) => process.stdout.write(l + '\n')),
@@ -223,6 +231,7 @@ export async function main(argv, io = {}) {
     mkClient: io.mkClient || ((u) => new RpcClient(u)),
     now: io.now || (() => performance.now()),
     sleep: io.sleep || ((ms) => new Promise((r) => setTimeout(r, ms))),
+    signal: io.signal,
   };
   let json = argv.includes('--json');
   try {
@@ -246,5 +255,7 @@ export async function main(argv, io = {}) {
 }
 
 if (isMain(import.meta.url)) {
-  process.exitCode = await main(process.argv.slice(2));
+  // 1 and not the default 0: here 0 means succeeded and final, and that was not established.
+  const signal = quietPipe({ exitCode: 1 });
+  process.exitCode = await main(process.argv.slice(2), { signal });
 }

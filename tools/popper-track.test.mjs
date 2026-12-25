@@ -4,7 +4,8 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -26,7 +27,12 @@ const unsigned = (action, params) => buildUnsignedTx({ action, chainId: 31337n, 
 const settle = unsigned('settle', { bondId: '4' });
 const READS = new Set(['eth_chainId', 'eth_getTransactionReceipt', 'eth_getTransactionByHash', 'eth_getBlockByNumber', 'eth_call']);
 
-const receipt = (over = {}) => ({ transactionHash: HASH, status: '0x1', blockNumber: q(100), blockHash: BLOCK, from: ME, to: REG, gasUsed: '0x5208', logs: [], ...over });
+const word = (n) => '0x' + BigInt(n).toString(16).padStart(64, '0');
+const log = (name, topics, address = REG) => ({ address, topics: [topic0(EFFECT_EVENTS[name]), ...topics.map(word)] });
+/** What the registry emits when bond 4 is settled. */
+const WITHDRAWN = log('BondWithdrawn', [4]);
+
+const receipt = (over = {}) => ({ transactionHash: HASH, status: '0x1', blockNumber: q(100), blockHash: BLOCK, from: ME, to: REG, gasUsed: '0x5208', logs: [WITHDRAWN], ...over });
 const transaction = (over = {}) => ({ hash: HASH, from: ME, to: REG, value: '0x0', gas: '0x2dc6c0', input: settle.data, chainId: q(31337), ...over });
 
 // One step = what the node says during one poll.
@@ -212,8 +218,32 @@ test('a Safe success that no event backs is final but exits 1', async () => {
   assert.match(silent.last.reason, /not confirmed by any event/);
   const failed = await json([[safe([event('ExecutionFailure')])]]);
   assert.deepEqual([failed.code, failed.last.state], [1, 'reverted']);
-  const withdrawn = { address: REG, topics: [topic0(EFFECT_EVENTS.BondWithdrawn), '0x' + (4n).toString(16).padStart(64, '0')] };
-  assert.equal((await run([[safe([withdrawn, event('ExecutionSuccess')])]])).code, 0);
+  assert.equal((await run([[safe([WITHDRAWN, event('ExecutionSuccess')])]])).code, 0);
+});
+
+test('a direct call whose event is missing is final but exits 1, and claims nothing', async () => {
+  const cases = [
+    ['settle', { bondId: '4' }, [WITHDRAWN]],
+    ['commitChallenge', { bondId: '4', commitHash: HASH, depositWei: '5' }, [log('ChallengeCommitted', [4, ME])]],
+    ['revealAndFalsify', { bondId: '4', proof: '0x' + 'de'.repeat(9), salt: '0x' + 'ef'.repeat(32) }, [log('BondFalsified', [4, ME])]],
+    ['approve', { token: SAFE, amount: '5' }, [log('Approval', [ME, REG], SAFE)]],
+    ['skimYield', { bondId: '4' }, [log('YieldSkimmed', [4])]],
+  ];
+  for (const [action, params, logs] of cases) {
+    const t = unsigned(action, params);
+    const step = (l) => ({ ...mined(111, { to: t.to.toLowerCase(), logs: l }), tx: transaction({ to: t.to.toLowerCase(), input: t.data, value: q(t.value) }) });
+    const ok = await json([[step(logs)]]);
+    assert.deepEqual([ok.code, ok.last.reason, ok.last.status.meaning.length], [0, 'succeeded and final', 1], action);
+    const elsewhere = logs.map((l) => ({ ...l, topics: [l.topics[0], word(5), ...l.topics.slice(2)] }));
+    for (const l of [[], elsewhere, logs.map((x) => ({ ...x, address: ME }))]) {
+      const r = await json([[step(l)]]);
+      assert.deepEqual([r.code, r.last.ok, r.last.state, r.last.timedOut, r.last.status.meaning], [1, false, 'final', false, []], action);
+      assert.match(r.last.reason, /not confirmed by any event/);
+      const { text } = await run([[step(l)]]);
+      assert.ok(!/FALSIFIED|commitment was posted|bond is closed|may now pull|dededede|efefefef/.test(text), text);
+      assert.match(text, /RESULT: mined and final, but what it did is not confirmed by any event \(exit 1\)$/);
+    }
+  }
 });
 
 test('stateOf and verdict: 0 for exactly one combination', () => {
@@ -305,4 +335,61 @@ test('a timeout on a mined transaction does not say it may still be mined', asyn
     assert.doesNotMatch(r.text, /may still be mined/);
   }
   assert.match((await run([[PENDING]])).text, /may still be mined later/);
+});
+
+test('an aborted signal stops the polling at once, without another line and without a pass', async () => {
+  const stop = new AbortController();
+  const { t, clients } = rig([[PENDING, mined(111)]]);
+  const out = [];
+  const code = await main(['wait', HASH, '--registry', REG, '--chain', '31337', '--rpc', 'http://127.0.0.1:1', '--json'], {
+    writeOut: (l) => out.push(l), writeErr: () => {}, mkClient: () => clients[0], now: () => t.ms, signal: stop.signal,
+    sleep: async () => { t.poll++; stop.abort(); },
+  });
+  assert.deepEqual([code, out.length, JSON.parse(out[0]).state], [1, 1, 'pending']);
+});
+
+/** The real program against a fake node over HTTP. Its stdout is closed after the first line; then the node moves on to `next`. */
+async function closedAfterFirstLine(next) {
+  let step = PENDING;
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (d) => { body += d; }).on('end', () => {
+      const { id, method, params } = JSON.parse(body);
+      const block = params[0] === 'latest' ? { number: q(step.head) } : { hash: BLOCK };
+      const result = { eth_chainId: q(31337), eth_getTransactionReceipt: step.receipt ?? null, eth_getTransactionByHash: step.tx, eth_getBlockByNumber: block }[method];
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const child = spawn(process.execPath, [CLI, 'wait', HASH, '--registry', REG, '--chain', '31337', '--rpc', `http://127.0.0.1:${server.address().port}`,
+    '--poll-ms', '100', '--timeout-s', '60', '--json'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  try {
+    let stderr = '';
+    child.stderr.on('data', (d) => { stderr += d; });
+    const closed = new Promise((r) => child.on('close', (code, signal) => r({ code, signal, stderr })));
+    const first = await new Promise((r, no) => {
+      child.stdout.once('data', (d) => r(String(d)));
+      child.once('exit', () => no(new Error('ended before the first line: ' + stderr)));
+    });
+    assert.equal(JSON.parse(first.split('\n')[0]).state, 'pending');
+    child.stdout.destroy();
+    step = next; // the next poll has something to print, into a pipe nobody reads
+    const started = performance.now();
+    const end = await closed;
+    assert.ok(performance.now() - started < 30_000, 'the polling stopped long before its own timeout');
+    return end;
+  } finally {
+    child.kill('SIGKILL');
+    server.closeAllConnections();
+    server.close();
+  }
+}
+
+test('the reader closes the output after the first line: no EPIPE text, the polling ends, and never a pass without an answer', async () => {
+  // not final yet: nothing was established, so not 0
+  assert.deepEqual(await closedAfterFirstLine(mined(101)), { code: 1, signal: null, stderr: '' });
+  // the poll that meets the closed pipe is also the one that settles it: the tool keeps its own answer
+  assert.deepEqual(await closedAfterFirstLine(mined(111)), { code: 0, signal: null, stderr: '' });
+  assert.deepEqual(await closedAfterFirstLine(mined(111, { logs: [] })), { code: 1, signal: null, stderr: '' });
 });

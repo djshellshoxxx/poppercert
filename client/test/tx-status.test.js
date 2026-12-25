@@ -1,8 +1,9 @@
 // tx-status.test.js - every transaction state over a mocked RPC: single and dual endpoint, reorg, Safe wrappers, reverts.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
 import { checkTransaction, EFFECT_EVENTS, parseConfirmations, parseTxHash, decodeTransaction, MAX_CONFIRMATIONS, DEFAULT_CONFIRMATIONS, TxStatusError } from '../js/tx-status.js';
-import { buildUnsignedTx } from '../js/tx-export.js';
+import { buildUnsignedTx, WRITE_ABI } from '../js/tx-export.js';
 import { RpcError } from '../js/rpc.js';
 import { encodeCall, topic0, selector } from '../js/abi.js';
 
@@ -17,12 +18,16 @@ const TOPIC = (name) => topic0(EFFECT_EVENTS[name]);
 const unsigned = (action, params) => buildUnsignedTx({ action, chainId: 31337n, registry: REG, params });
 const settle = unsigned('settle', { bondId: '4' });
 
-/** A mocked endpoint. `mined` null = no receipt; `tx` null = unknown hash. */
+/** The log a real registry emits for `name`: numbers and addresses become the indexed topics. */
+const emitted = (name, topics, address = REG) => ({ address, topics: [TOPIC(name), ...topics.map(word)] });
+const WITHDRAWN = emitted('BondWithdrawn', [4]);
+
+/** A mocked endpoint. `mined` null = no receipt; `tx` null = unknown hash. The default is a settle of bond 4 with its event. */
 function node({ chain = 31337n, tx = {}, mined = {}, head = 111, canonical = BLOCK, callError = null, fail = null } = {}) {
   const calls = [];
   const t = tx && { hash: HASH, from: ME, to: REG, value: '0x0', gas: '0x2dc6c0', input: settle.data, chainId: q(chain), ...tx };
   const r = mined && t && {
-    transactionHash: HASH, status: '0x1', blockNumber: q(100), blockHash: BLOCK, from: t.from, to: t.to, gasUsed: '0x5208', logs: [], ...mined,
+    transactionHash: HASH, status: '0x1', blockNumber: q(100), blockHash: BLOCK, from: t.from, to: t.to, gasUsed: '0x5208', logs: [WITHDRAWN], ...mined,
   };
   return {
     calls,
@@ -84,11 +89,10 @@ test('succeeded: confirmations against the target, final only when reached, lowe
 
 test('meaning: a commit is not a falsification, a created bond is not a true claim', async () => {
   const commit = unsigned('commitChallenge', { bondId: '1', commitHash: '0x' + 'cc'.repeat(32), depositWei: '5' });
-  const c = await check([node({ tx: { input: commit.data, value: '0x5' } })]);
+  const c = await check([node({ tx: { input: commit.data, value: '0x5' }, mined: { logs: [emitted('ChallengeCommitted', [1, ME])] } })]);
   assert.match(c.meaning[0], /NOT a falsification/);
   const create = unsigned('createBond', { input: { vault: ME, verifier: SAFE, specHash: HASH, unbondingDays: '30', commitDepositWei: '1', assets: '9' } });
-  const meta = topic0({ name: 'BondMetadata', inputs: [{ type: 'uint256' }, { type: 'bytes' }, { type: 'string' }] });
-  const logs = [{ address: REG, topics: [meta, '0x' + (12n).toString(16).padStart(64, '0')] }];
+  const logs = [emitted('BondCreated', [12, ME, ME]), emitted('BondMetadata', [12])];
   const b = await check([node({ tx: { input: create.data }, mined: { logs } })]);
   assert.match(b.meaning[0], /bond exists.*does not mean its claim is true/);
   assert.equal(b.bondId, '12');
@@ -172,7 +176,7 @@ test('other targets are not described as registry actions', async () => {
   assert.deepEqual(r.meaning, []);
   assert.match(r.notes.join(), /configured registry/);
   const approve = unsigned('approve', { token: SAFE, amount: '5' });
-  const a = await check([node({ tx: { to: SAFE, input: approve.data } })]);
+  const a = await check([node({ tx: { to: SAFE, input: approve.data }, mined: { logs: [emitted('Approval', [ME, REG], SAFE)] } })]);
   assert.equal(a.calls[0].name, 'approve');
   assert.match(a.meaning[0], /may now pull/);
 });
@@ -185,8 +189,7 @@ const safeNode = (input, logs) => node({ tx: { to: SAFE, input }, mined: { logs 
 
 test('Safe: outer success with a failed inner call is reverted; success needs the Safe event', async () => {
   const input = exec(REG, settle.data);
-  const withdrawn = { address: REG, topics: [TOPIC('BondWithdrawn'), word(4)] };
-  const ok = await check([safeNode(input, [withdrawn, ...safeEvent('ExecutionSuccess')])]);
+  const ok = await check([safeNode(input, [WITHDRAWN, ...safeEvent('ExecutionSuccess')])]);
   assert.deepEqual([ok.state, ok.via, ok.calls[0].name], ['succeeded', 'safe', 'settle']);
   assert.equal(ok.meaning.length, 1);
   const failed = await check([safeNode(input, safeEvent('ExecutionFailure'))]);
@@ -212,11 +215,10 @@ test('Safe MultiSend batch is unpacked; delegatecalls are never read as registry
 
 test('two endpoints: receipt logs are compared, so neither can rewrite the outcome or the bond id', async () => {
   const input = exec(REG, settle.data);
-  const withdrawn = { address: REG, topics: [TOPIC('BondWithdrawn'), word(4)] };
-  const good = safeNode(input, [withdrawn, ...safeEvent('ExecutionSuccess')]);
+  const good = safeNode(input, [WITHDRAWN, ...safeEvent('ExecutionSuccess')]);
   const bad = safeNode(input, safeEvent('ExecutionFailure'));
   const create = unsigned('createBond', { input: { vault: ME, verifier: SAFE, specHash: HASH, unbondingDays: '30', commitDepositWei: '1', assets: '9' } });
-  const made = (id) => node({ tx: { input: create.data }, mined: { logs: [{ address: REG, topics: [TOPIC('BondMetadata'), word(id)] }] } });
+  const made = (id) => node({ tx: { input: create.data }, mined: { logs: [emitted('BondCreated', [id, ME, ME]), emitted('BondMetadata', [id])] } });
   for (const pair of [[good, bad], [bad, good], [made(999), made(12)]]) {
     const r = await check(pair);
     assert.deepEqual([r.state, r.final, r.crossChecked, r.bondId, r.meaning.length], ['disagree', false, false, null, 0]);
@@ -225,9 +227,10 @@ test('two endpoints: receipt logs are compared, so neither can rewrite the outco
 
 test('a transaction body returned by one endpoint only is not cross-checked and not final', async () => {
   const reveal = unsigned('revealAndFalsify', { bondId: '1', proof: '0x1234', salt: '0x' + 'ef'.repeat(32) });
+  const mined = { logs: [emitted('BondFalsified', [1, ME])] };
   const r = await check([node({ tx: { input: reveal.data } }), node({ tx: null, mined: {} , head: 111 })]);
-  const lone = node({ tx: { input: reveal.data } });
-  const bare = node({ tx: { input: reveal.data } });
+  const lone = node({ tx: { input: reveal.data }, mined });
+  const bare = node({ tx: { input: reveal.data }, mined });
   const request = bare.request;
   bare.request = async (m, p) => (m === 'eth_getTransactionByHash' ? null : request(m, p));
   for (const pair of [[lone, bare], [bare, lone]]) {
@@ -255,6 +258,88 @@ test('a wrapper that reports success without the registry event is not called a 
   const skim = await run([], unsigned('skimYield', { bondId: '1' }).data);
   assert.match(skim.notes.join(), /effect is unconfirmed/);
   assert.deepEqual(skim.meaning, []);
+});
+
+test('one event proves one call: two equal calls in a batch need two events', async () => {
+  const topUp = unsigned('topUp', { bondId: '4', assets: '10' }).data;
+  const part = '00' + REG.slice(2) + '0'.repeat(64) + ((topUp.length - 2) / 2).toString(16).padStart(64, '0') + topUp.slice(2);
+  const batch = encodeCall({ name: 'multiSend', inputs: [{ type: 'bytes' }] }, ['0x' + part + part]);
+  const event = () => emitted('ToppedUp', [4, SAFE]);
+  const send = (logs) => check([safeNode(exec(ME, batch, 1), [...logs, ...safeEvent('ExecutionSuccess')])]);
+  const one = await send([event()]);
+  assert.deepEqual([one.via, one.calls.length, one.unconfirmed, one.meaning.length], ['safe-multisend', 2, true, 1]);
+  assert.match(one.summary, /effect of 1 of its calls is not shown/);
+  const two = await send([event(), event()]);
+  assert.deepEqual([two.unconfirmed, two.meaning.length], [false, 2]);
+});
+
+/** Every registry call and the token approve: parameters, and the indexed topics of the event the contract emits for it. */
+const DIRECT = {
+  createBond: [{ input: { vault: SAFE, verifier: ME, specHash: HASH, unbondingDays: '30', commitDepositWei: '1', assets: '9' } }, 'BondCreated', [12, ME, SAFE]],
+  approve: [{ token: SAFE, amount: '5' }, 'Approval', [ME, REG]],
+  topUp: [{ bondId: '4', assets: '10' }, 'ToppedUp', [4, ME]],
+  harvestYield: [{ bondId: '4' }, 'YieldHarvested', [4]],
+  skimYield: [{ bondId: '4' }, 'YieldSkimmed', [4]],
+  initiateUnbond: [{ bondId: '4' }, 'UnbondingStarted', [4]],
+  settle: [{ bondId: '4' }, 'BondWithdrawn', [4]],
+  withdrawShares: [{ vault: SAFE, to: ME, amount: '3' }, 'SharesWithdrawn', [SAFE, ME]],
+  withdrawEth: [{ to: SAFE, amount: '3' }, 'EthWithdrawn', [ME]],
+  sweepFees: [{ vault: SAFE }, 'SharesWithdrawn', [SAFE, '0x' + '77'.repeat(20)]],
+  commitChallenge: [{ bondId: '4', commitHash: HASH, depositWei: '5' }, 'ChallengeCommitted', [4, ME]],
+  resolveCommit: [{ bondId: '4', hunter: SAFE, commitHash: HASH }, 'CommitRefunded', [4, SAFE]],
+  revealAndFalsify: [{ bondId: '4', proof: '0x' + 'de'.repeat(9), salt: '0x' + 'ef'.repeat(32) }, 'BondFalsified', [4, ME]],
+};
+const direct = (action, logs) => {
+  const t = unsigned(action, DIRECT[action][0]);
+  return check([node({ tx: { to: t.to.toLowerCase(), input: t.data, value: q(t.value) }, mined: { logs } })]);
+};
+
+test('a direct call is confirmed by its own event only: no log, another emitter, event or indexed argument does not count', async () => {
+  assert.deepEqual(Object.keys(DIRECT).sort(), Object.keys(WRITE_ABI).sort());
+  for (const [action, [, name, topics]] of Object.entries(DIRECT)) {
+    const emitter = action === 'approve' ? SAFE : REG;
+    const good = emitted(name, topics, emitter);
+    const ok = await direct(action, [emitted('BondMetadata', [99]), good]);
+    assert.deepEqual([ok.unconfirmed, ok.summary, ok.meaning.length, ok.bondId], [false, 'Succeeded, 12 of 12 confirmations.', 1, action === 'createBond' ? '12' : null], action);
+    // the free topics: the new bond id, and the fee sink a sweep pays (no read of FEE_SINK is made here)
+    const free = action === 'createBond' ? 0 : action === 'sweepFees' ? 1 : -1;
+    const wrong = [
+      [], [{ ...good, address: ME }], [{ ...good, topics: [] }], [{ ...good, topics: good.topics.slice(0, 1) }], [{ ...good, topics: [TOPIC('BondMetadata'), ...good.topics.slice(1)] }],
+      ...topics.map((_, i) => i).filter((i) => i !== free).map((i) => [{ ...good, topics: good.topics.map((t, j) => (j === i + 1 ? word(0xbad) : t)) }]),
+    ];
+    for (const logs of wrong) {
+      const r = await direct(action, logs);
+      assert.deepEqual([r.state, r.final, r.unconfirmed, r.meaning, r.bondId], ['succeeded', true, true, [], null], `${action} ${JSON.stringify(logs)}`);
+      assert.match(r.summary, /not shown by any event/);
+      assert.ok(!/wrapper/.test(r.notes.join()), 'a direct call has no wrapper');
+      assert.ok(!/dededede|efefefef/.test(JSON.stringify(r)));
+    }
+  }
+  assert.equal((await direct('resolveCommit', [emitted('CommitForfeited', [4, SAFE])])).unconfirmed, false);
+});
+
+test('an unconfirmed direct call says what is missing; a silent skim is not called a failure', async () => {
+  const reveal = await direct('revealAndFalsify', []);
+  assert.match(reveal.notes.join(), /registry .* emitted nothing matching revealAndFalsify.*do not treat this as a registry action/i);
+  assert.match(reveal.notes.join(), /now public/);
+  assert.ok(!/FALSIFIED/.test(JSON.stringify(reveal)));
+  assert.match(reveal.next, /Check the bond/);
+  assert.match((await direct('approve', [])).notes.join(), /token emitted no matching Approval.*do not treat this as an allowance/);
+  const skim = await direct('skimYield', []);
+  assert.match(skim.notes.join(), /successful skim can be silent.*effect is unconfirmed/);
+  assert.ok(!/do not treat/.test(skim.notes.join()));
+});
+
+const artifact = (path) => new URL(`../../out/${path}`, import.meta.url);
+const REGISTRY_JSON = artifact('PopperRegistry.sol/PopperRegistry.json');
+const TOKEN_JSON = artifact('IERC20.sol/IERC20.json');
+test('the topics asked for are the indexed arguments of the compiled events', { skip: !(existsSync(REGISTRY_JSON) && existsSync(TOKEN_JSON)) && !process.env.CI_REQUIRE_BUILD && 'run forge build first' }, () => {
+  const abi = [REGISTRY_JSON, TOKEN_JSON].flatMap((f) => JSON.parse(readFileSync(f, 'utf8')).abi).filter((i) => i.type === 'event');
+  for (const [action, [, name, topics]] of Object.entries(DIRECT)) {
+    const e = abi.find((x) => x.name === name);
+    assert.equal(topic0(e), TOPIC(name), action);
+    assert.equal(e.inputs.filter((i) => i.indexed).length, topics.length, `${action}: ${name} has another number of indexed arguments`);
+  }
 });
 
 test('a mined reveal that did not succeed says the proof and salt are public', async () => {
