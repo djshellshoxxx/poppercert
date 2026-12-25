@@ -14,7 +14,7 @@ const INDEX = 'docs/README.md';
 const READY = 'docs/guides/release-readiness.md';
 
 /** Owner-decision bullets at the time of writing. The source list is a working note outside the repository. */
-const OWNER_DECISIONS = 35;
+const OWNER_DECISIONS = 36;
 
 const SKIP = new Set(['node_modules', 'broadcast', 'rehearsal-out']);
 

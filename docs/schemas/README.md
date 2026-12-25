@@ -34,7 +34,10 @@ Shapes for the files PopperCert tools write and read, so you can check a file wi
 | `bond-watch.schema.json` | one JSON line: the bond list, or a watch status, event, warning or error | `popper-bond mine --json` | you, your scripts |
 | `extension-report.schema.json` | extension check report | `verify-extension --json` | you, your CI, `deploy-evidence` |
 | `track-record.schema.json` | `popper-track/v1`, one NDJSON line | `popper-track wait --json` | your scripts |
-| `deadlines-export.schema.json` | `popper-deadlines/v1` download | `buildDeadlinesExport` (`client/js/deadlines.js`) | you |
+| `deadlines-export.schema.json` | `popper-deadlines/v1` download; it says which bonds it covers and which were not checked | `buildDeadlinesExport` (`client/js/deadlines.js`) | you |
+| `bond-terms.schema.json` | one JSON line: the terms of one bond (`terms` only, not `preflight`, `mine` or `redeem`) | `popper-bond terms --json` | you, your scripts |
+| `tiers.schema.json` | `client/tiers.json`, the client trust lists, non-authoritative | you, `verifier-codehashes --write` | the client (`client/js/tiers.js`), `popper-config-check tiers` |
+| `deploy-extensions.schema.json` | extension deployment config | you (see `deploy/extensions.example.json`) | `deploy-plan-extensions --config`, `popper-config-check deploy-extensions` |
 | `verify-current-report.schema.json` | certificate against the bond as it is now | `popper-verify-current --json` | you, your scripts, `popper-verify report --current` |
 | `verification-report.schema.json` | `popper-verification-report/v1` | `popper-verify report --json`, `popper-verify inspect --json` | you, your scripts |
 
@@ -77,6 +80,7 @@ Most objects refuse unknown members. Exceptions, on purpose:
 
 - `deployment-report`: top level, `summary` and each check may carry more members, because the report is still growing.
 - `target-probe-report`: each item carries its own evidence members.
+- `tiers`: every object is open, because `parseTiers` ignores members it does not know.
 - `watcher-record` and `keeper-record`: `args`, `enrichment`, `verifierInfo`, `constants` and `details` are only loosely checked.
 - `track-record`: the `args` of a call are a free map of strings. `preflight-report`: the decoded `claim` under `facts` is only loosely checked. `extension-report`: `immutables` is a free map of strings.
 
@@ -88,6 +92,6 @@ For the backups, the schema describes what the producer writes. Readers differ o
 
 These schemas and the validator are in no audit wave: they need an owner decision before real use.
 
-**Open owner question:** should these schemas become a versioned compatibility promise (for example additive changes only)? Until that is decided they describe the current code and may change with it. The watcher, keeper, verify-deployment and target-probe outputs carry no version field today, and neither do the journal, hunt, preflight, extension and verify-current outputs.
+**Open owner question:** should these schemas become a versioned compatibility promise (for example additive changes only)? Until that is decided they describe the current code and may change with it. The watcher, keeper, verify-deployment and target-probe outputs carry no version field today, and neither do the journal, hunt, preflight, bond terms, extension and verify-current outputs.
 
 The tests `client/test/schemas.test.js`, `client/test/schemas-new.test.js` and the `client/test/schema-*.test.js` files (one per later schema or group of schemas) check the schemas against output from the producers, so a shape change shows up as a failing test. The build manifest check uses the committed `deploy/build-manifest.json`, and the extension report check uses a stand-in build of `PopperTrustGate`, so neither needs forge.

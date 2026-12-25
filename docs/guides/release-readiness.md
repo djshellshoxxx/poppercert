@@ -174,6 +174,8 @@ Decisions already taken are numbered 1 to 19 in
 - [ ] Whether the browser may ever show ready-to-sign reveal calldata; whether popper-cli prints a reveal at all without a node.
 - [ ] Whether the browser may offer unsigned extension calldata (today only the command line does).
 - [ ] Discovery cap (200 bonds per pass).
+- [ ] Deadlines download: `covered`, `notChecked` and `noRows` were added to `popper-deadlines/v1` as optional members. A
+      reader that holds the old closed schema rejects new files: keep v1, or call it v2?
 - [ ] popper-journal watch: an "urgent" event.
 - [ ] popper-journal list and watch: a valid hunt pool backup in the watched directory is named as NOT CHECKED and makes
       the exit code 1, even when every commit backup is fine. Keep that, or name it and still exit 0?
