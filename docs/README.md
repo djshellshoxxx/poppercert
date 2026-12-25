@@ -74,6 +74,7 @@ not been falsified is only not falsified so far. That is never proof that its cl
 
 - [Project README](../README.md): layout, build, test and what the protocol does and doesn't promise.
 - [Browser client](../client/README.md): the static read-only client and its trust model.
+- [Browser test runs](../client/e2e/README.md): the two scripts that open the client in Chrome against a local chain.
 - [Operator tools](../tools/README.md): one row per command, with its audit wave.
 - [Command line reference](reference/cli.md): every tool's `--help`, generated.
 - [Original brief](SPEC.md): the owner's product intent. Where the design differs, the design wins.

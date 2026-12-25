@@ -374,3 +374,16 @@ jobs:
           CHROME_BIN="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
           test -n "$CHROME_BIN"
           CHROME_EXECUTABLE_PATH="$CHROME_BIN" node client/e2e/e2e.mjs /tmp/popper-client-e2e.png
+
+      # The pages registered in client/js/routes.js (account, deadlines, discover, prepare, create, extensions): values
+      # against the node, unsigned exports against the tools, a lying second endpoint, keyboard and a 390 px screen, and
+      # a check that nothing was sent. About one minute.
+      - name: Run the registered pages in Chrome against local Anvil
+        env:
+          PLAYWRIGHT_MODULE: /tmp/pw-e2e/node_modules/playwright-core
+          E2E_NO_SANDBOX: "1"
+        run: |
+          set -euo pipefail
+          CHROME_BIN="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
+          test -n "$CHROME_BIN"
+          CHROME_EXECUTABLE_PATH="$CHROME_BIN" node client/e2e/routes-e2e.mjs /tmp/popper-routes-e2e.png

@@ -76,7 +76,7 @@ The first treats any argument other than `--check` as "write the file", the seco
 | `contracts` | format check, build and size gate, extension build and tests, fork profile compile and skip check, four drift checks, client tests with the build, all tool tests, `forge test` (the deep `ci` profile and the real-vault suite on main, nightly and manual runs) | skipped for prose-only pull requests |
 | `static-analysis` | Slither on `src/` and `extensions/`, failing on medium or worse | skipped for prose-only pull requests |
 | `client` | client tests without a forge build, so build-dependent tests skip | every run |
-| `client-e2e` | Chrome against a local anvil, `client/e2e/e2e.mjs` | skipped for prose-only pull requests |
+| `client-e2e` | Chrome against a local anvil, `client/e2e/e2e.mjs` and `client/e2e/routes-e2e.mjs` | skipped for prose-only pull requests |
 | `audit-freeze-invariants` | 5,000 runs by 200 calls per invariant property | manual `audit-freeze` dispatch only |
 
 The workflow's comments name `contracts`, `static-analysis` and `client` as required checks. Some prose counts as code,
@@ -91,8 +91,9 @@ copy runs with the tool tests on main, nightly and manual runs, not on pull requ
       checked for this page.
 - [ ] Static analysis is clean. Shown by: the `static-analysis` job in [ci.yml](../../.github/workflows/ci.yml), triage in
       [audit-prep.md](../audit-prep.md). State: not run for this page.
-- [ ] The browser end-to-end run passes. Shown by: `node client/e2e/e2e.mjs`, which needs Chrome and playwright-core as
-      set up in the `client-e2e` job. State: not run for this page.
+- [ ] The browser end-to-end runs pass. Shown by: `node client/e2e/e2e.mjs` and `node client/e2e/routes-e2e.mjs`, which
+      need Chrome and playwright-core as set up in the `client-e2e` job. State: both passed on one machine with the
+      pages linked (251 checks, and 198 checks with 2 known gaps printed). Not yet seen passing in CI on this commit.
 
 ## 2. Audit state
 
@@ -217,9 +218,12 @@ Decisions already taken are numbered 1 to 19 in
 
 Each was checked against the files named.
 
-- **Six pages are new and untested in a real browser.** [routes.js](../../client/js/routes.js) registers `#/account`,
-  `#/deadlines`, `#/discover`, `#/prepare`, `#/create` and `#/extensions`, and [app.js](../../client/js/app.js) links them.
-  Their tests run against a small stand-in for the page, not Chrome: `client/e2e/e2e.mjs` does not open them yet.
+- **Six pages are new.** [routes.js](../../client/js/routes.js) registers `#/account`, `#/deadlines`, `#/discover`,
+  `#/prepare`, `#/create` and `#/extensions`, and [app.js](../../client/js/app.js) links them.
+  [routes-e2e.mjs](../../client/e2e/routes-e2e.mjs) opens them in Chrome against a local chain. For `#/extensions` it has
+  only the general checks (title, keyboard, narrow screen, nothing sent), no check of the values shown. It prints two
+  `KNOWN GAP` lines: the exports on `#/account` and `#/prepare` warn that the registry has no checksum even when you gave
+  one.
 - **The extensions page reads and prints commands, nothing more.** `#/extensions` shows a `HuntPool`, a
   `HuntCommitEscrow`, a `CoUnderwritingPool` or a `PopperTrustGate` verdict, and the `cast` commands for the calls that
   are open. It does not check the code at the address (run `tools/verify-extension.mjs`), and it exports no unsigned
