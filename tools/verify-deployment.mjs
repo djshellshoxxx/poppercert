@@ -29,6 +29,12 @@
 //   8. With --deploy-tx: the creation transaction used the pinned creation code and the expected constructor arguments,
 //      through one of the two paths script/Deploy.s.sol has, and created this registry (tools/lib/deploy-tx-check.mjs).
 //
+// WITHOUT --deploy-tx, a pass says nothing about storage written by the constructor, also under --strict. Equal runtime
+// code does not cover it: anyone can deploy the same runtime code from another constructor that first writes storage, such
+// as a withdrawable credit for themselves. The deploy_tx check is then listed with ok null and state "not_checked",
+// summary.creationChecked is false, and the text output says so next to the result. ok, strictOk and the exit code do not
+// depend on it, so read creationChecked before you rely on a pass.
+//
 // Exit codes: 0 = all checks passed (and no warnings under --strict), 1 = verification failed or a runtime error,
 // 2 = CLI usage error. Under --json an error is printed as {ok:false, strictOk:false, exitCode, error}.
 // Licence: MIT.
@@ -139,13 +145,15 @@ function sanitizeStderr(raw, maxLen = 300) {
   return sanitizeLine(String(raw ?? '').replace(ANSI_ESCAPE_RE, ''), maxLen);
 }
 
-function redactUnknownToken(token) {
-  const s = typeof token === 'string' ? token : String(token ?? '');
-  const eq = s.indexOf('=');
-  const head = eq >= 0 ? s.slice(0, eq) : s;
-  if (head.includes('://')) return '<redacted-url>';
-  if (head.includes('/') && head.length > 20) return '<redacted>';
-  return sanitizeStderr(head, 80);
+/**
+ * How an error names the argument at `index`. A key typed as an option name must not be repeated, so only a short name
+ * shaped like an option (lower-case words joined by hyphens, value cut off at "=") is quoted; the rest is a position.
+ */
+export function redactUnknownToken(token, index) {
+  const head = String(token ?? '').split('=', 1)[0];
+  const optionShaped = head.length <= 40 && /^--[a-z][a-z0-9]{0,15}(?:-[a-z0-9]{1,16})*$/.test(head);
+  const hexDigits = (head.match(/[0-9a-f]/g) ?? []).length;
+  return optionShaped && hexDigits < 32 ? head : `at position ${index + 1}`;
 }
 
 /** Canonical host key of an RPC URL for same-host detection (delegates to client/js/sources.js hostKey). */
@@ -234,8 +242,8 @@ export function parseArgs(argv) {
       out[key] = true;
       continue;
     }
-    if (!valueFlags.has(key)) throw new Error('unknown argument: ' + redactUnknownToken(a));
-    if (i + 1 >= argv.length) throw new Error('missing value for ' + redactUnknownToken(a));
+    if (!valueFlags.has(key)) throw new Error('unknown argument: ' + redactUnknownToken(a, i));
+    if (i + 1 >= argv.length) throw new Error('missing value for ' + redactUnknownToken(a, i));
     const val = argv[++i];
     if (key === 'verifiers') {
       for (const entry of parseVerifiersArg(val)) {
@@ -884,9 +892,13 @@ export function verifyRuntimeBytecode(artifact, onchainCodeHex, expectedImmutabl
 
 /* ------------------------------------------------------------------ full deployment verifier */
 
+/** `ok` is true, false, or null for a check that was not made. null is not a pass: a reader has to test for `=== true`. */
 function addCheck(checks, id, name, ok, detail, extra = {}) {
-  checks.push({ id, name, ok, detail, ...extra });
+  checks.push({ id, name, ok, state: ok === null ? 'not_checked' : ok ? 'passed' : 'failed', detail, ...extra });
 }
+
+const DEPLOY_TX_NAME = 'Deployment transaction';
+const CREATION_NOT_CHECKED = 'the creation transaction, the constructor that ran and the initial storage were NOT checked';
 
 function serializeBigInt(value) {
   return JSON.stringify(value, (_, v) => (typeof v === 'bigint' ? v.toString() : v), 2);
@@ -1067,11 +1079,17 @@ export async function verifyDeployment(options) {
     artifacts: { pinned, manifest: MANIFEST_NAME, manifestSha256 },
     feeSink: null,
     deployment: null,
+    creationChecked: false,
   };
 
   const finish = () => {
-    const passed = checks.filter((c) => c.ok).length;
-    const failed = checks.filter((c) => !c.ok).length;
+    if (!checks.some((c) => c.id === 'deploy_tx')) {
+      addCheck(checks, 'deploy_tx', DEPLOY_TX_NAME, null, `${CREATION_NOT_CHECKED}: ${deployTx === null
+        ? '--deploy-tx was not supplied. Equal runtime code does not show what another constructor wrote to storage'
+        : 'the run stopped before this check'}`);
+    }
+    const passed = checks.filter((c) => c.ok === true).length;
+    const failed = checks.filter((c) => c.ok === false).length;
     const ok = failed === 0;
     const strictOk = ok && warnings.length === 0;
     return {
@@ -1080,6 +1098,7 @@ export async function verifyDeployment(options) {
       exitCode: (strict ? strictOk : ok) ? 0 : 1,
       passed,
       failed,
+      notChecked: checks.length - passed - failed,
       warnings,
       summary,
       checks,
@@ -1555,10 +1574,10 @@ export async function verifyDeployment(options) {
   }
 
   // =========================================================================
-  // Check 8 (only with --deploy-tx): the transaction that created the registry
+  // Check 8: the transaction that created the registry. Without --deploy-tx, finish() lists it as not checked.
   // =========================================================================
   if (deployTx !== null) {
-    const name = 'Deployment transaction';
+    const name = DEPLOY_TX_NAME;
     let creation = null;
     if (allowUnpinnedArtifacts && registryArtifact) {
       try {
@@ -1587,7 +1606,10 @@ export async function verifyDeployment(options) {
         pinnedBlock: commonBlock,
       });
       // recorded only once it is confirmed: a failed check must not leave a deployer and block that look like evidence
-      if (res.ok) summary.deployment = res.deployment;
+      if (res.ok) {
+        summary.deployment = res.deployment;
+        summary.creationChecked = true;
+      }
       addCheck(checks, 'deploy_tx', name, res.ok, res.ok
         ? `${res.deployment.mode} by ${res.deployment.deployer} in block ${res.deployment.block}; input is the ${allowUnpinnedArtifacts ? 'LOCAL, UNPINNED' : 'pinned'} creation code plus the expected constructor arguments`
         : res.reasons.join('; '));
@@ -1612,7 +1634,7 @@ export function formatReport(report) {
   if (s.deployment) lines.push(`  Deployed : ${s.deployment.mode} by ${s.deployment.deployer} in block ${s.deployment.block}`);
   lines.push('');
   for (const c of report.checks) {
-    lines.push(`[${c.ok ? 'PASS' : 'FAIL'}] ${c.name}: ${c.detail}`);
+    lines.push(`[${c.ok === true ? 'PASS' : c.ok === null ? 'NOT CHECKED' : 'FAIL'}] ${c.name}: ${c.detail}`);
   }
   if (report.warnings.length) {
     lines.push('');
@@ -1623,6 +1645,8 @@ export function formatReport(report) {
     ? (report.warnings.length ? 'PASS (with warnings)' : 'PASS')
     : 'FAIL';
   lines.push(`Result: ${verdict} (${report.passed} passed, ${report.failed} failed, ${report.warnings.length} warning(s))`);
+  const unchecked = report.checks.find((c) => c.id === 'deploy_tx' && c.ok === null);
+  if (unchecked) lines.push(`CREATION NOT CHECKED: ${unchecked.detail}. This result does not cover the creation.`);
   return lines.join('\n');
 }
 
@@ -1636,6 +1660,9 @@ const USAGE = [
   '                                        --allow-unpinned-artifacts lifts that, and such a run is never strictOk.',
   '                                        --deploy-tx is the transaction whose receipt created the registry. forge without',
   '                                        --slow can file it under another contract in its broadcast file: check the receipt.',
+  '                                        A pass without --deploy-tx, also under --strict, says nothing about storage written',
+  '                                        by the constructor, and equal runtime code does not cover it. The report then has',
+  '                                        summary.creationChecked false and the deploy_tx check in state "not_checked".',
 ].join('\n');
 
 /** Prints an error: one JSON object on stdout under --json, and always a line on stderr. */

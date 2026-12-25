@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:deployment-report",
   "title": "verify-deployment --json report",
-  "description": "The report printed by verify-deployment --json (tools/verify-deployment.mjs: verifyDeployment at line 893, finish() at line 994). Big integers are decimal strings. Extra members are allowed at the top level, in summary and in each check, because checks already attach their own evidence members and the report is still growing; a consumer must not read an unknown member as a pass. summary.immutables is closed because it mirrors the three constructor immutables of the frozen registry. A usage error prints no report at all. Passing this schema means the file is well formed, it is NOT verification; the checks themselves are what verify-deployment did against your RPC endpoints and local build artifacts, so rerun it instead of trusting a report file. A passing report is not an audit.",
+  "description": "The report printed by verify-deployment --json (tools/verify-deployment.mjs, function verifyDeployment). Big integers are decimal strings. Extra members are allowed at the top level, in summary and in each check, because checks already attach their own evidence members and the report is still growing; a consumer must not read an unknown member as a pass. A check that was not made has ok null and state not_checked, which is not a pass: without --deploy-tx that is deploy_tx, and summary.creationChecked is then false. ok, strictOk and exitCode do not reflect it. Reports written by older versions have no state, notChecked or creationChecked. summary.immutables is closed because it mirrors the three constructor immutables of the frozen registry. A usage error prints no report at all. Passing this schema means the file is well formed, it is NOT verification; the checks themselves are what verify-deployment did against your RPC endpoints and local build artifacts, so rerun it instead of trusting a report file. A passing report is not an audit.",
   "$defs": {
     "address": {
       "type": "string",
@@ -49,6 +49,9 @@
       "type": "integer"
     },
     "failed": {
+      "type": "integer"
+    },
+    "notChecked": {
       "type": "integer"
     },
     "warnings": {
@@ -170,6 +173,9 @@
               "$ref": "#/$defs/dec"
             }
           ]
+        },
+        "creationChecked": {
+          "type": "boolean"
         }
       },
       "additionalProperties": true
@@ -191,13 +197,45 @@
           "name": {
             "type": "string"
           },
-          "ok": {
-            "type": "boolean"
-          },
           "detail": {
             "type": "string"
           }
         },
+        "anyOf": [
+          {
+            "properties": {
+              "ok": {
+                "const": true
+              },
+              "state": {
+                "const": "passed"
+              }
+            }
+          },
+          {
+            "properties": {
+              "ok": {
+                "const": false
+              },
+              "state": {
+                "const": "failed"
+              }
+            }
+          },
+          {
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "ok": {
+                "type": "null"
+              },
+              "state": {
+                "const": "not_checked"
+              }
+            }
+          }
+        ],
         "additionalProperties": true
       }
     }

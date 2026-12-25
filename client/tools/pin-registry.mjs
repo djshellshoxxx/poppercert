@@ -1,23 +1,29 @@
 #!/usr/bin/env node
 // pin-registry.mjs - print the tiers.json "registries" entry for a deployed PopperRegistry, from an RPC.
 //
-//   node tools/pin-registry.mjs --rpc https://... --registry 0x... [--chain 8453] [--rpc2 https://...]
-//                               [--name "PopperRegistry v1 (Base)"] [--source https://...] [--report deployment.json]
+//   node client/tools/pin-registry.mjs --rpc https://... --registry 0x... [--chain 8453] [--rpc2 https://...]
+//                                      [--name "PopperRegistry v1 (Base)"] [--source https://...] [--report deployment.json]
+//                                      [--json]
 //
 // What it does (all with the client's own code, the same RpcClient / keccak / registry reader the browser uses):
 //   1. reads eth_chainId and the registry's runtime code from the endpoint(s), pinned to one block;
 //   2. hashes the code with js/keccak.js (it never trusts a hash from the RPC);
 //   3. refuses an address with no code, a chain that differs from --chain, or two endpoints that disagree;
-//   4. prints a JSON entry pinned to chainId + address + codehash, ready to paste into tiers.json "registries".
+//   4. refuses code that is not the frozen registry build (js/code-check.js), such as a proxy that forwards every getter.
+//      A match is about the runtime code only: it says nothing about storage that another constructor wrote;
+//   5. prints a JSON entry pinned to chainId + address + codehash, ready to paste into tiers.json "registries".
 // A registry's runtime code embeds its constructor immutables (fee sink, commit-deposit bounds), so every deployment
 // has its own codehash: pin the one you deployed and AUDITED. Two independent endpoints (or your own node) are strongly
 // recommended: a single RPC could answer with whatever bytecode it likes. Cross-check with
 //   cast keccak $(cast code <registry> --rpc-url <rpc>)
 // --report <file> takes what `tools/verify-deployment.mjs --strict --json` wrote and refuses to print the entry unless
-// that report is clean (strictOk, exit code 0, the six core checks present, every listed check passed, no warning, two
-// sources) AND names the same registry address, chain id and registry code hash as the entry being prepared. The report
-// is an unsigned file on your disk and its checks are not re-run here, so only pass one you produced yourself. Without
-// --report the entry is printed as before, with a warning. This tool never writes tiers.json or any other file.
+// that report is complete and clean (js/deploy-report.js: strictOk, no warning, every required check passed, pinned
+// artifacts, all four Phase-1 verifiers, two sources, and the creation transaction checked with --deploy-tx) AND names the
+// same registry address, chain id and registry code hash as the entry being prepared. The report is an unsigned file on your
+// disk and its checks are not re-run here, so only pass one you produced yourself. Without --report the entry is still
+// printed, but its source text, a warning on stderr and reportChecked false under --json say that no deployment report was
+// checked. This tool never writes tiers.json or any other file.
+// --json prints {ok, reportChecked, warnings, entry} instead of the bare entry, or {ok: false, error} on a failure.
 // Licence: MIT.
 
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
@@ -25,10 +31,14 @@ import { RpcClient } from '../js/rpc.js';
 import { RegistryReader, describeFailure } from '../js/registry.js';
 import { validateSettings } from '../js/config.js';
 import { toChecksumAddress, ZERO_ADDRESS } from '../js/address.js';
-import { isHexN } from '../js/bytes.js';
+import { hexToBytes, isHexN } from '../js/bytes.js';
+import { keccak256Hex } from '../js/keccak.js';
 import { sanitizeLine } from '../js/format.js';
 import { MAX_BLOCK_SKEW, hostKey } from '../js/sources.js';
+import { verifyRegistryCode } from '../js/code-check.js';
+import { deploymentReportProblem } from '../js/deploy-report.js';
 import { isMain } from '../../tools/lib/is-main.mjs';
+import { redactUnknownToken } from '../../tools/verify-deployment.mjs';
 
 const MAX_SAFE_CHAIN_ID = BigInt(Number.MAX_SAFE_INTEGER);
 const MAX_UINT96 = (1n << 96n) - 1n;
@@ -37,21 +47,13 @@ const EXPECTED_REVEAL_WINDOW = 86400n;
 const MAX_NAME_LEN = 80;
 const MAX_SOURCE_LEN = 200;
 const MAX_REPORT_BYTES = 1 << 20;
-const REPORT_CHECK_IDS = Object.freeze(['rpc_agreement', 'registry_bytecode', 'verifier_bytecodes', 'proxy_and_delegation', 'forbidden_opcodes', 'constants_and_immutables']);
+const NO_REPORT = 'no deployment report checked';
+const DEFAULT_SOURCE = 'deployment pinned with client/tools/pin-registry.mjs';
 
 const ANSI_ESCAPE_RE = /\x1b\][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|\x1b[PX^_][^\x1b\x9c]*(?:\x1b\\|\x9c)|[\x90\x98\x9d\x9e\x9f][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
 
 function sanitizeStderr(raw, maxLen = 300) {
   return sanitizeLine(String(raw ?? '').replace(ANSI_ESCAPE_RE, ''), maxLen);
-}
-
-function redactUnknownToken(token) {
-  const s = typeof token === 'string' ? token : String(token ?? '');
-  const eq = s.indexOf('=');
-  const head = eq >= 0 ? s.slice(0, eq) : s;
-  if (head.includes('://')) return '<redacted-url>';
-  if (head.includes('/') && head.length > 20) return '<redacted>';
-  return sanitizeStderr(head, 80);
 }
 
 /** Canonical host key of an RPC URL for same-host detection (delegates to sources.js hostKey). */
@@ -71,7 +73,7 @@ export function buildRegistryEntry({ chainId, address, codehash, name, source })
   if (typeof finalName !== 'string' || finalName.trim().length === 0 || finalName.length > MAX_NAME_LEN) {
     throw new Error(`name must be a non-empty string of at most ${MAX_NAME_LEN} characters`);
   }
-  const finalSource = source === undefined ? 'deployment pinned with client/tools/pin-registry.mjs' : source;
+  const finalSource = source === undefined ? DEFAULT_SOURCE : source;
   if (typeof finalSource !== 'string' || finalSource.trim().length === 0 || finalSource.length > MAX_SOURCE_LEN) {
     throw new Error(`source must be a non-empty string of at most ${MAX_SOURCE_LEN} characters`);
   }
@@ -85,17 +87,18 @@ export function buildRegistryEntry({ chainId, address, codehash, name, source })
   };
 }
 
-/** Parse "--key value" arguments. Throws on unknown, duplicate, or incomplete flags. */
+/** Parse "--key value" arguments and the --json switch. Throws on unknown, duplicate, or incomplete flags. */
 export function parseArgs(argv) {
-  const known = new Set(['rpc', 'rpc2', 'registry', 'chain', 'name', 'source', 'report']);
+  const known = new Set(['rpc', 'rpc2', 'registry', 'chain', 'name', 'source', 'report', 'json']);
   const out = {};
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (!a.startsWith('--') || !known.has(a.slice(2))) throw new Error('unknown argument: ' + redactUnknownToken(a));
-    if (i + 1 >= argv.length) throw new Error('missing value for ' + redactUnknownToken(a));
+    if (!a.startsWith('--') || !known.has(a.slice(2))) throw new Error('unknown argument: ' + redactUnknownToken(a, i));
     const key = a.slice(2);
-    if (Object.prototype.hasOwnProperty.call(out, key)) throw new Error('duplicate argument: ' + redactUnknownToken(a));
-    out[key] = argv[++i];
+    if (key !== 'json' && i + 1 >= argv.length) throw new Error('missing value for ' + redactUnknownToken(a, i));
+    if (Object.prototype.hasOwnProperty.call(out, key)) throw new Error('duplicate argument: ' + redactUnknownToken(a, i));
+    if (key === 'json') out.json = true;
+    else out[key] = argv[++i];
   }
   return out;
 }
@@ -124,7 +127,8 @@ function readReportFile(path) {
 }
 
 /**
- * Parse the JSON of `verify-deployment.mjs --strict --json` and require a clean two-source result. Throws otherwise.
+ * Parse the JSON of `verify-deployment.mjs --strict --json` and require a complete, clean two-source result. Throws otherwise.
+ * Which deployment it is about is returned, not judged: reportMatches compares that with what the endpoints say.
  * @returns {{address: string, chainId: bigint, codehash: string}} what the report is about, address and hash lower-case
  */
 export function parseDeploymentReport(text) {
@@ -138,24 +142,9 @@ export function parseDeploymentReport(text) {
   // differs from a re-serialisation by more than whitespace is refused.
   const bare = (s) => s.replace(/[ \t\r\n]+/g, '');
   if (bare(text) !== bare(JSON.stringify(r))) throw refuse('it has duplicate keys or is not as the verifier wrote it');
-  if (r?.strictOk !== true || r.ok !== true) throw refuse('strictOk is not true');
-  if (r.exitCode !== 0) throw refuse('exit code is not 0');
-  if (!Array.isArray(r.warnings) || r.warnings.length !== 0) throw refuse('it has warnings');
-  const checks = Array.isArray(r.checks) ? r.checks : [];
-  if (r.failed !== 0 || checks.some((c) => c?.ok !== true)) throw refuse('it has a failed check');
-  // A newer verifier may list more checks (all of them passed, see above); the six core ones must be there.
-  const ids = checks.map((c) => c.id);
-  if (ids.some((id) => typeof id !== 'string') || new Set(ids).size !== ids.length || REPORT_CHECK_IDS.some((id) => !ids.includes(id))) {
-    throw refuse('it does not list each of the six core verifier checks once');
-  }
-  const s = r.summary;
-  const hosts = s?.rpcHosts;
-  if (s?.sources !== 2 || !Array.isArray(hosts) || hosts.length !== 2 || hosts.some((h) => typeof h !== 'string' || h === '') || hosts[0] === hosts[1]) {
-    throw refuse('it does not have two independent sources');
-  }
-  if (!isHexN(s.registry, 20)) throw refuse('it has no registry address');
-  if (typeof s.chainId !== 'string' || !/^[1-9][0-9]{0,19}$/.test(s.chainId)) throw refuse('it has no chain id');
-  if (!isHexN(s.registryCodehash, 32)) throw refuse('it has no registry code hash');
+  const s = r?.summary;
+  const problem = deploymentReportProblem(r, { chainId: s?.chainId, registry: s?.registry });
+  if (problem) throw refuse(problem);
   return { address: s.registry.toLowerCase(), chainId: BigInt(s.chainId), codehash: s.registryCodehash.toLowerCase() };
 }
 
@@ -171,8 +160,9 @@ export function reportMatches(report, { chainId, address, codehash }) {
 /**
  * Read chain id + code hash at one common block from one or two independent endpoints, verifying block agreement
  * and PopperRegistry liveness & protocol invariants (bondCount, FEE_SINK, COMMIT_MATURITY, REVEAL_WINDOW,
- * MIN_COMMIT_DEPOSIT, MAX_COMMIT_DEPOSIT).
- * @returns {Promise<{chainId: bigint, block: bigint, blockHash: string|null, blockTimestamp: bigint, codehash: string, size: number, bondCount: bigint, feeSink: string, commitMaturity: bigint, revealWindow: bigint, minCommitDeposit: bigint, maxCommitDeposit: bigint, sources: number, warnings: string[]}>}
+ * MIN_COMMIT_DEPOSIT, MAX_COMMIT_DEPOSIT). `code` is the agreed runtime code itself; whether it is the frozen build is
+ * registryBuildProblem's question.
+ * @returns {Promise<{code: string, chainId: bigint, block: bigint, blockHash: string|null, blockTimestamp: bigint, codehash: string, size: number, bondCount: bigint, feeSink: string, commitMaturity: bigint, revealWindow: bigint, minCommitDeposit: bigint, maxCommitDeposit: bigint, sources: number, warnings: string[]}>}
  */
 export async function readRegistryCode(urls, registry, mkClient = (u) => new RpcClient(u)) {
   if (!Array.isArray(urls) || urls.length === 0) throw new Error('at least one RPC URL is required');
@@ -183,7 +173,8 @@ export async function readRegistryCode(urls, registry, mkClient = (u) => new Rpc
       throw new Error(`RPC endpoints share the same host (${hosts[0]}): two URLs on the same host are one source, not two independent endpoints`);
     }
   }
-  const readers = urls.map((u) => new RegistryReader(mkClient(u), registry));
+  const clients = urls.map((u) => mkClient(u));
+  const readers = clients.map((c) => new RegistryReader(c, registry));
   const probes = await Promise.all(readers.map((r) => r.probe()));
   const chainId = probes[0].chainId;
   if (probes.some((p) => p.chainId !== chainId)) throw new Error('the two RPC endpoints report different chain ids: ' + probes.map((p) => p.chainId).join(' vs '));
@@ -273,7 +264,11 @@ export async function readRegistryCode(urls, registry, mkClient = (u) => new Rpc
     throw new Error(`contract at ${registry} reports invalid MAX_COMMIT_DEPOSIT=${infos[0].maxCommitDeposit} (must be in [MIN_COMMIT_DEPOSIT, 2^96-1])`);
   }
 
+  const texts = await Promise.all(clients.map((c, i) => c.getCode(registry, infos[i].tag)));
+  if (texts.some((t) => keccak256Hex(hexToBytes(t)) !== codes[0].hash)) throw new Error('an RPC endpoint changed its answer for the registry code between two reads');
+
   return {
+    code: texts[0],
     chainId,
     block,
     blockHash: hashes.every((h) => h !== null) ? hashes[0] : null,
@@ -291,48 +286,73 @@ export async function readRegistryCode(urls, registry, mkClient = (u) => new Rpc
   };
 }
 
-export const USAGE = 'usage: node tools/pin-registry.mjs --rpc <url> --registry <0x..> [--chain <id>] [--rpc2 <url>] [--name <text>] [--source <url>] [--report <deployment.json>]';
+/**
+ * Why what readRegistryCode returned is not the frozen registry build with the immutables its getters report, or null.
+ * `checkCode` is only replaced by tests that have no build output to take real code from.
+ */
+export function registryBuildProblem(r, checkCode = verifyRegistryCode) {
+  const found = checkCode(r.code, r.codehash);
+  if (found.ok !== true) return `the runtime code (${r.size} bytes) is not the frozen PopperRegistry build (${found.code}): a proxy, an imitation or another version`;
+  const { feeSink, minCommitDeposit, maxCommitDeposit } = found.immutables;
+  if (feeSink !== r.feeSink.toLowerCase() || minCommitDeposit !== r.minCommitDeposit || maxCommitDeposit !== r.maxCommitDeposit) {
+    return 'the immutables in the runtime code differ from what its getters returned';
+  }
+  return null;
+}
 
-export async function main(argv, mkClient = (u) => new RpcClient(u)) {
+export const USAGE = 'usage: node client/tools/pin-registry.mjs --rpc <url> --registry <0x..> [--chain <id>] [--rpc2 <url>] [--name <text>] [--source <url>] [--report <deployment.json>] [--json]';
+
+const HELP = [
+  USAGE,
+  'Prints the tiers.json "registries" entry for a deployed registry. Reads only; writes no file. Exit 0 entry printed, 1 refused or failed, 2 usage.',
+  'Refuses code that is not the frozen registry build. Matching code says nothing about storage that another constructor wrote.',
+  '--report takes the output of tools/verify-deployment.mjs --strict --json made with --deploy-tx. Without --report the entry is',
+  'still printed, and its source text says that no deployment report was checked.',
+  '--json prints {ok, reportChecked, warnings, entry}, or {ok: false, error} on a failure.',
+].join('\n');
+
+/** `deps.checkCode` replaces the frozen-build check in tests that run without build output. */
+export async function main(argv, mkClient = (u) => new RpcClient(u), deps = {}) {
   // help only when it is the whole command line: next to other arguments it stays an error, so a typo cannot read as success
   if (argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h')) {
-    console.log(USAGE + '\nPrints the tiers.json "registries" entry for a deployed registry. Reads only; writes no file. Exit 0 entry printed, 1 refused or failed, 2 usage.');
+    console.log(HELP);
     return 0;
   }
+  const json = argv.includes('--json');
+  const fail = (message, code = 1, more = '') => {
+    if (json) console.log(JSON.stringify({ ok: false, error: sanitizeStderr(message, 300) }));
+    console.error('error: ' + message + more);
+    return code;
+  };
+  const textOf = (e) => sanitizeStderr(e && e.message ? e.message : String(e), 300);
   let args;
   try {
     args = parseArgs(argv);
   } catch (e) {
-    console.error('error: ' + sanitizeStderr(e && e.message ? e.message : String(e)) + '\n' + USAGE);
-    return 2;
+    return fail(textOf(e), 2, '\n' + USAGE);
   }
   const v = validateSettings({ rpc: args.rpc, rpc2: args.rpc2, registry: args.registry, chain: args.chain ?? '1' });
-  if (!v.value) {
-    console.error('error: ' + v.errors.join('\n       '));
-    return 2;
-  }
+  if (!v.value) return fail(v.errors.join('\n       '), 2);
   const name = args.name !== undefined ? args.name.trim() : undefined;
-  const source = args.source !== undefined ? args.source.trim() : undefined;
+  let source = args.source !== undefined ? args.source.trim() : undefined;
   if (name !== undefined && (name.length === 0 || name.length > MAX_NAME_LEN)) {
-    console.error(`error: --name must be a non-empty string of at most ${MAX_NAME_LEN} characters`);
-    return 2;
+    return fail(`--name must be a non-empty string of at most ${MAX_NAME_LEN} characters`, 2);
   }
-  if (source !== undefined && (source.length === 0 || source.length > MAX_SOURCE_LEN)) {
-    console.error(`error: --source must be a non-empty string of at most ${MAX_SOURCE_LEN} characters`);
-    return 2;
+  // Without a report the entry itself says so, because stderr does not travel with it.
+  const suffix = args.report === undefined ? ` (${NO_REPORT})` : '';
+  const sourceLimit = MAX_SOURCE_LEN - suffix.length;
+  if (source !== undefined && (source.length === 0 || source.length > sourceLimit)) {
+    return fail(`--source must be a non-empty string of at most ${sourceLimit} characters${suffix && ' when there is no --report'}`, 2);
   }
+  source = (source ?? DEFAULT_SOURCE) + suffix;
   // Judge the report before touching the network: a bad one is refused whatever the RPC would say.
   let report = null;
   if (args.report !== undefined) {
-    if (args.report === '') {
-      console.error('error: --report needs a file path');
-      return 2;
-    }
+    if (args.report === '') return fail('--report needs a file path', 2);
     try {
       report = parseDeploymentReport(readReportFile(args.report));
     } catch (e) {
-      console.error('error: ' + (e instanceof ReportError ? e.message : 'deployment report refused'));
-      return 1;
+      return fail(e instanceof ReportError ? e.message : 'deployment report refused');
     }
   }
   const rpcs = [v.value.rpc, ...(v.value.rpc2 ? [v.value.rpc2] : [])];
@@ -340,34 +360,30 @@ export async function main(argv, mkClient = (u) => new RpcClient(u)) {
   try {
     r = await readRegistryCode(rpcs, v.value.registry, mkClient);
   } catch (e) {
-    console.error('error: ' + (e && e.message && !/^RpcError/.test(e.name) ? sanitizeStderr(e.message, 300) : describeFailure(e)));
-    return 1;
+    return fail(e && e.message && !/^RpcError/.test(e.name) ? textOf(e) : describeFailure(e));
   }
-  if (args.chain !== undefined && v.value.chainId !== r.chainId) {
-    console.error(`error: --chain ${v.value.chainId} but the RPC reports chain ${r.chainId}`);
-    return 1;
-  }
+  if (args.chain !== undefined && v.value.chainId !== r.chainId) return fail(`--chain ${v.value.chainId} but the RPC reports chain ${r.chainId}`);
+  const wrongCode = registryBuildProblem(r, deps.checkCode);
+  if (wrongCode) return fail(wrongCode);
   let entry;
   try {
     entry = buildRegistryEntry({ chainId: r.chainId, address: v.value.registry, codehash: r.codehash, name, source });
   } catch (e) {
-    console.error('error: ' + sanitizeStderr(e && e.message ? e.message : String(e), 300));
-    return 2;
+    return fail(textOf(e), 2);
   }
   if (report) {
     const differs = reportMatches(report, { chainId: r.chainId, address: entry.address, codehash: entry.codehash });
-    if (differs.length) {
-      console.error('error: deployment report refused: it is for a different deployment (' + differs.join(', ') + ' mismatch)');
-      return 1;
-    }
+    if (differs.length) return fail('deployment report refused: it is for a different deployment (' + differs.join(', ') + ' mismatch)');
   }
+  const warnings = [];
+  if (r.sources === 1) warnings.push('single RPC source. Re-run with --rpc2 <independent endpoint> or cross-check: cast keccak $(cast code ' + entry.address + ' --rpc-url <your node>)');
+  warnings.push(...r.warnings);
+  if (!report) warnings.push(`this entry was not checked against a strict deployment report (${NO_REPORT}). Run tools/verify-deployment.mjs --strict --json with --deploy-tx and pass the file with --report.`);
   console.error(`chain ${r.chainId}, block ${r.block}, runtime code ${r.size} bytes, ${r.sources} RPC source${r.sources === 1 ? '' : 's'}`);
-  if (r.sources === 1) console.error('WARNING: single RPC source. Re-run with --rpc2 <independent endpoint> or cross-check: cast keccak $(cast code ' + entry.address + ' --rpc-url <your node>)');
-  for (const w of r.warnings) console.error('WARNING: ' + w);
+  for (const w of warnings) console.error('WARNING: ' + w);
   if (report) console.error('The entry matches the strict deployment report (registry address, chain id, code hash). The report is an unsigned local file and its checks were not re-run here.');
-  else console.error('WARNING: this entry was not checked against a strict deployment report. Run tools/verify-deployment.mjs --strict --json and pass the file with --report.');
   console.error('Paste into the "registries" array of client/tiers.json (an entry without chainId and address is ignored by the client):');
-  console.log(JSON.stringify(entry, null, 2));
+  console.log(JSON.stringify(json ? { ok: true, reportChecked: report !== null, warnings, entry } : entry, null, json ? 0 : 2));
   return 0;
 }
 

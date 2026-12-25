@@ -1,7 +1,8 @@
 // pin-registry.test.js - the deployer tool that prints a pinned registry entry (README "Pin your registry").
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildRegistryEntry, parseArgs, readRegistryCode, normalizedHostKey, parseDeploymentReport, reportMatches, main } from '../tools/pin-registry.mjs';
+import { buildRegistryEntry, parseArgs, readRegistryCode, normalizedHostKey, parseDeploymentReport, registryBuildProblem, reportMatches, main as realMain, USAGE } from '../tools/pin-registry.mjs';
+import { REQUIRED_DEPLOYMENT_CHECKS } from '../js/deploy-report.js';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createServer as createHttpServer } from 'node:http';
@@ -19,6 +20,12 @@ import { foundryTestEnv } from '../../tools/lib/test-env.mjs';
 
 const CODE = '0x6001600101';
 const mk = (opts) => () => fakeNode({ registryCode: CODE, ...opts });
+/**
+ * The scripted node has no real registry code (this file also runs without a forge build), so most tests of main() stand in
+ * for a passed frozen-build check. The check itself is tested below with realMain, offline and on anvil.
+ */
+const FAKE_BUILD = { checkCode: () => ({ ok: true, code: null, immutables: { feeSink: '0x' + '7'.padStart(40, '0'), minCommitDeposit: 10n ** 15n, maxCommitDeposit: 10n ** 18n } }) };
+const main = (argv, client, deps = FAKE_BUILD) => realMain(argv, client, deps);
 
 /** Wrap a fakeNode so specific eth_call selectors return overridden 32-byte uint words. */
 function fakeNodeWithCallOverrides(opts, overridesByFn) {
@@ -283,9 +290,10 @@ test('buildRegistryEntry & main (L3): validates codehash/name/source and accepts
 /* ------------------------------------------------------------------ --report: a strict verify-deployment report gates the entry */
 
 const CODEHASH = keccak256Hex(hexToBytes(CODE));
-const CHECK_IDS = ['rpc_agreement', 'registry_bytecode', 'verifier_bytecodes', 'proxy_and_delegation', 'forbidden_opcodes', 'constants_and_immutables'];
+const CHECK_IDS = REQUIRED_DEPLOYMENT_CHECKS;
+const SOURCE = 'deployment pinned with client/tools/pin-registry.mjs';
 
-/** The shape `tools/verify-deployment.mjs --strict --json` prints (pin-registry.anvil.test.js checks it against the real tool). */
+/** The shape `tools/verify-deployment.mjs --strict --json` prints (the live test below checks it against the real tool). */
 function report(over = {}, summaryOver = {}) {
   return {
     ok: true,
@@ -294,15 +302,17 @@ function report(over = {}, summaryOver = {}) {
     passed: CHECK_IDS.length,
     failed: 0,
     warnings: [],
-    summary: { registry: REG, sources: 2, rpcHosts: ['a.example', 'b.example'], chainId: '31337', registryCodehash: CODEHASH, ...summaryOver },
-    checks: CHECK_IDS.map((id) => ({ id, name: id, ok: true, detail: 'fine' })),
+    summary: { registry: REG, sources: 2, rpcHosts: ['a.example', 'b.example'], chainId: '31337', registryCodehash: CODEHASH, artifacts: { pinned: true }, creationChecked: true, ...summaryOver },
+    checks: CHECK_IDS.map((id) => ({
+      id, name: id, ok: true, state: 'passed', detail: 'fine', ...(id === 'verifier_bytecodes' ? { verifiers: PHASE1_VERIFIERS.map(({ name }) => ({ name })) } : {}),
+    })),
     ...over,
   };
 }
 const pretty = (o) => JSON.stringify(o, null, 2) + '\n';
 
 /** Run main() with console captured and the report written to a temp file (string = raw file text, object = pretty JSON). */
-async function pinWith(content, { args = [], client = mk({}) } = {}) {
+async function pinWith(content, { args = [], client = mk({}), deps } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'pin-report-'));
   const path = join(dir, 'SECRETPATH-deployment.json');
   if (content !== null) writeFileSync(path, typeof content === 'string' || Buffer.isBuffer(content) ? content : pretty(content));
@@ -313,7 +323,7 @@ async function pinWith(content, { args = [], client = mk({}) } = {}) {
   console.log = (s) => out.push(String(s));
   console.error = (s) => err.push(String(s));
   try {
-    const code = await main(['--rpc', 'https://a.example', '--rpc2', 'https://b.example', '--registry', REG, '--report', path, ...args], client);
+    const code = await main(['--rpc', 'https://a.example', '--rpc2', 'https://b.example', '--registry', REG, '--report', path, ...args], client, deps);
     return { code, out: out.join('\n'), err: err.join('\n'), path, dir };
   } finally {
     console.log = origLog;
@@ -330,6 +340,7 @@ test('--report: a matching strict report lets the same entry through, with no "n
   assert.equal(e.address.toLowerCase(), REG);
   assert.equal(e.chainId, 31337);
   assert.equal(e.audited, false);
+  assert.equal(e.source, SOURCE);
   assert.match(r.err, /matches the strict deployment report/);
   assert.doesNotMatch(r.err, /not checked against a strict deployment report/);
   // address and code hash compare case-insensitively; a compact report is the same report
@@ -338,27 +349,111 @@ test('--report: a matching strict report lets the same entry through, with no "n
 });
 
 test('--report: a newer verifier that lists more checks, all passing, is still accepted', async () => {
-  const extra = ['artifact_pin', 'fee_sink_code', 'deploy_tx'].map((id) => ({ id, name: id, ok: true, detail: 'fine' }));
-  const r = await pinWith(report({ checks: [...report().checks, ...extra], passed: 9 }));
+  const r = await pinWith(report({ checks: [...report().checks, { id: 'future_check', name: 'f', ok: true, detail: 'fine' }], passed: 10 }));
   assert.equal(r.code, 0, r.err);
   assert.equal(JSON.parse(r.out).codehash, CODEHASH);
 });
 
-test('without --report the entry is still printed, with a clear warning on stderr only', async () => {
+/** main() without --report, console captured. */
+async function pinPlain(args = [], { client = mk({}), deps } = {}) {
   const out = [];
   const err = [];
   const origLog = console.log;
   const origErr = console.error;
-  console.log = (s) => out.push(String(s));
-  console.error = (s) => err.push(String(s));
+  console.log = (l) => out.push(String(l));
+  console.error = (l) => err.push(String(l));
   try {
-    assert.equal(await main(['--rpc', 'https://a.example', '--registry', REG], mk({})), 0);
+    const code = await main(['--rpc', 'https://a.example', '--registry', REG, ...args], client, deps);
+    return { code, out: out.join('\n'), err: err.join('\n') };
   } finally {
     console.log = origLog;
     console.error = origErr;
   }
-  assert.match(err.join('\n'), /WARNING: this entry was not checked against a strict deployment report/);
-  assert.equal(JSON.parse(out.join('\n')).codehash, CODEHASH);
+}
+
+test('without --report the entry is still printed, and it says itself that no report was checked', async () => {
+  const r = await pinPlain();
+  assert.equal(r.code, 0);
+  assert.match(r.err, /WARNING: this entry was not checked against a strict deployment report/);
+  const e = JSON.parse(r.out);
+  assert.equal(e.codehash, CODEHASH);
+  assert.equal(e.source, SOURCE + ' (no deployment report checked)');
+  // a caller's own --source carries the same words, and the length limit counts them
+  assert.equal(JSON.parse((await pinPlain(['--source', 'https://example.com/v1'])).out).source, 'https://example.com/v1 (no deployment report checked)');
+  const longest = 200 - ' (no deployment report checked)'.length;
+  assert.equal(JSON.parse((await pinPlain(['--source', 'x'.repeat(longest)])).out).source.length, 200);
+  const tooLong = await pinPlain(['--source', 'x'.repeat(longest + 1)]);
+  assert.equal(tooLong.code, 2);
+  assert.equal(tooLong.out, '');
+  assert.equal(JSON.parse((await pinWith(report(), { args: ['--source', 'https://example.com/v1'] })).out).source, 'https://example.com/v1');
+});
+
+test('--json: reportChecked tells the two cases apart, and a failure is one JSON object', async () => {
+  const plain = JSON.parse((await pinPlain(['--json'])).out);
+  assert.equal(plain.ok, true);
+  assert.equal(plain.reportChecked, false);
+  assert.ok(plain.warnings.some((w) => /not checked against a strict deployment report/.test(w)));
+  assert.match(plain.entry.source, /no deployment report checked/);
+  const checked = JSON.parse((await pinWith(report(), { args: ['--json'] })).out);
+  assert.equal(checked.reportChecked, true);
+  assert.deepEqual(checked.warnings, []);
+  assert.equal(checked.entry.codehash, CODEHASH);
+  const refused = await pinWith(report({ strictOk: false }), { args: ['--json'] });
+  assert.equal(refused.code, 1);
+  assert.deepEqual(JSON.parse(refused.out), { ok: false, error: 'deployment report refused: strictOk is not true' });
+  const usage = await pinPlain(['--json', '--json']);
+  assert.equal(usage.code, 2);
+  assert.match(JSON.parse(usage.out).error, /duplicate argument: --json/);
+});
+
+test('code that is not the frozen build is refused with and without --report, however well its getters answer', async () => {
+  // an EIP-1167 clone: every getter is forwarded to a real registry, only the code gives it away
+  const clone = '0x363d3d373d3d3d363d73' + 'ab'.repeat(20) + '5af43d82803e903d91602b57fd5bf3';
+  const client = mk({ registryCode: clone });
+  const forClone = report({}, { registryCodehash: keccak256Hex(hexToBytes(clone)) });
+  for (const [name, r] of [
+    ['plain', await pinPlain([], { client, deps: {} })],
+    ['report', await pinWith(forClone, { client, deps: {} })],
+  ]) {
+    assert.equal(r.code, 1, name);
+    assert.equal(r.out, '', name);
+    assert.match(r.err, /\(45 bytes\) is not the frozen PopperRegistry build \(LENGTH\)/, name);
+  }
+  assert.deepEqual(Object.keys(JSON.parse((await pinPlain(['--json'], { client, deps: {} })).out)), ['ok', 'error']);
+});
+
+test('registryBuildProblem: fails closed on a check that does not say ok, and on getters that differ from the code', async () => {
+  const r = await readRegistryCode(['https://a.example'], REG, mk({}));
+  assert.equal(r.code, CODE);
+  assert.equal(registryBuildProblem(r, FAKE_BUILD.checkCode), null);
+  assert.match(registryBuildProblem(r), /not the frozen/);
+  assert.match(registryBuildProblem(r, () => ({ code: 'X' })), /not the frozen/);
+  for (const over of [{ feeSink: '0x' + '08'.repeat(20) }, { minCommitDeposit: 1n }, { maxCommitDeposit: 1n }]) {
+    assert.match(registryBuildProblem({ ...r, ...over }, FAKE_BUILD.checkCode), /immutables in the runtime code differ/);
+  }
+});
+
+test('readRegistryCode: an endpoint that changes the code between two reads is refused', async () => {
+  await assert.rejects(readRegistryCode(['https://a.example'], REG, () => {
+    const c = fakeNode({ registryCode: CODE });
+    c.getCode = async () => '0x6002600201';
+    return c;
+  }), /changed its answer for the registry code/);
+});
+
+test('an argument that could be a secret is named by position, never by its text', async () => {
+  const key = 'ac'.repeat(32);
+  const secrets = ['--0x' + key, '--' + key, '0x' + key, '--key-' + key, '--' + 'ab-'.repeat(16) + 'ab', '--https://rpc.example/' + key, '--Zx9kQ2mV7pLs', '--' + 'q'.repeat(41), '--' + 'ac'.repeat(8) + '-' + 'ac'.repeat(8), '--a1b2c3d4-e5f6-4a7b-8c9d-a0b1c2d3e4f5'];
+  for (const secret of secrets) {
+    for (const argv of [[secret], ['--rpc', 'https://a.example', secret, 'x'], [secret + '=1', '--json']]) {
+      const at = argv.findIndex((a) => a.startsWith(secret)) + 1;
+      assert.throws(() => parseArgs(argv), (e) => e.message === `unknown argument: at position ${at}`, secret);
+    }
+  }
+  const r = await pinPlain(['--json', '--0x' + key]);
+  assert.equal(r.code, 2);
+  assert.ok(!(r.out + r.err).includes(key));
+  assert.throws(() => parseArgs(['--fee-sink', 'x']), /unknown argument: --fee-sink$/);
 });
 
 test('--report: anything short of a clean strict two-source report for this exact deployment is refused (exit 1, nothing printed)', async () => {
@@ -373,6 +468,13 @@ test('--report: anything short of a clean strict two-source report for this exac
     noChecks: report({ checks: [], passed: 0 }),
     missingCheck: report({ checks: report().checks.slice(1), passed: 5 }),
     repeatedCheck: report({ checks: [...report().checks, report().checks[0]], passed: 7 }),
+    noArtifactPin: report({ checks: report().checks.filter((c) => c.id !== 'artifact_pin') }),
+    unpinnedArtifacts: report({}, { artifacts: { pinned: false } }),
+    noArtifactsMember: report({}, { artifacts: undefined }),
+    noFeeSinkCode: report({ checks: report().checks.filter((c) => c.id !== 'fee_sink_code') }),
+    noDeployTx: report({ checks: report().checks.filter((c) => c.id !== 'deploy_tx') }),
+    deployTxNotChecked: report({ checks: report().checks.map((c) => (c.id === 'deploy_tx' ? { ...c, ok: null, state: 'not_checked' } : c)) }, { creationChecked: false }),
+    threeVerifiers: report({ checks: report().checks.map((c) => (c.verifiers ? { ...c, verifiers: c.verifiers.slice(1) } : c)) }),
     repeatedExtraCheck: report({ checks: [...report().checks, { id: 'artifact_pin', ok: true }, { id: 'artifact_pin', ok: true }], passed: 8 }),
     failedExtraCheck: report({ checks: [...report().checks, { id: 'fee_sink_code', ok: false }] }),
     extraCheckWithoutId: report({ checks: [...report().checks, { ok: true }], passed: 7 }),
@@ -477,10 +579,11 @@ test('--help alone prints the usage and exits 0; next to another argument it sta
   for (const flag of ['--help', '-h']) {
     const r = await run([flag]);
     assert.equal(r.code, 0);
-    assert.match(r.out, /^usage: node tools\/pin-registry\.mjs --rpc <url> --registry/);
+    assert.match(r.out, /^usage: node client\/tools\/pin-registry\.mjs --rpc <url> --registry/);
     assert.match(r.out, /writes no file/);
     assert.equal(r.err, '');
   }
+  assert.ok(existsSync(join(import.meta.dirname, '..', '..', /^usage: node (\S+)/.exec(USAGE)[1])), 'the usage names a file that exists');
   const mixed = await run(['--help', '--registry', REG]);
   assert.equal(mixed.code, 2);
   assert.equal(mixed.out, '');
@@ -534,21 +637,23 @@ test('--report accepts what verify-deployment --strict --json really writes, and
     }
     const deploy = (name, args = '') => {
       const code = JSON.parse(readFileSync(artifactPath(name), 'utf8')).bytecode.object + args;
-      return JSON.parse(cast('send', '--json', '--private-key', PK, '--rpc-url', url, '--create', code)).contractAddress;
+      return JSON.parse(cast('send', '--json', '--private-key', PK, '--rpc-url', url, '--create', code));
     };
     const sink = '0x' + '11'.repeat(20);
     const ctor = cast('abi-encode', 'c(address,uint256,uint256)', sink, '1000', '1000000').slice(2);
-    const registry = deploy('PopperRegistry', ctor);
-    const other = deploy('PopperRegistry', ctor);
-    const verifiers = PHASE1_VERIFIERS.map((v) => `${v.name}=${deploy(v.name)}`).join(',');
+    const { contractAddress: registry, transactionHash } = deploy('PopperRegistry', ctor);
+    const other = deploy('PopperRegistry', ctor).contractAddress;
+    const verifiers = PHASE1_VERIFIERS.map((v) => `${v.name}=${deploy(v.name).contractAddress}`).join(',');
 
-    const verified = await node('../../tools/verify-deployment.mjs', ['--rpc', url, '--rpc2', url2, '--registry', registry, '--chain', '31337',
-      '--fee-sink', sink, '--min-deposit', '1000', '--max-deposit', '1000000', '--verifiers', verifiers, '--strict', '--json']);
+    const verify = (...more) => node('../../tools/verify-deployment.mjs', ['--rpc', url, '--rpc2', url2, '--registry', registry, '--chain', '31337',
+      '--fee-sink', sink, '--min-deposit', '1000', '--max-deposit', '1000000', '--verifiers', verifiers, '--strict', '--json', ...more]);
+    const verified = await verify('--deploy-tx', transactionHash);
     assert.equal(verified.code, 0, verified.stdout + verified.stderr);
     const file = join(dir, 'deployment.json');
     writeFileSync(file, verified.stdout);
 
-    const pin = (address) => node('../tools/pin-registry.mjs', ['--rpc', url, '--rpc2', url2, '--registry', address, '--chain', '31337', '--report', file]);
+    const pin = (address, reportFile = file) => node('../tools/pin-registry.mjs', ['--rpc', url, '--rpc2', url2, '--registry', address, '--chain', '31337',
+      ...(reportFile ? ['--report', reportFile] : [])]);
     const ok = await pin(registry);
     assert.equal(ok.code, 0, ok.stderr);
     assert.equal(JSON.parse(ok.stdout).address.toLowerCase(), registry.toLowerCase());
@@ -556,6 +661,29 @@ test('--report accepts what verify-deployment --strict --json really writes, and
     assert.equal(wrong.code, 1);
     assert.equal(wrong.stdout, '');
     assert.match(wrong.stderr, /different deployment \(registry address mismatch/);
+
+    // strictOk without --deploy-tx is not enough for a pin
+    const partial = await verify();
+    assert.equal(partial.code, 0, partial.stdout + partial.stderr);
+    const partialFile = join(dir, 'no-deploy-tx.json');
+    writeFileSync(partialFile, partial.stdout);
+    const noTx = await pin(registry, partialFile);
+    assert.equal(noTx.code, 1);
+    assert.equal(noTx.stdout, '');
+    assert.match(noTx.stderr, /the creation transaction was not checked/);
+
+    // real code passes the frozen-build check without a report too, and an EIP-1167 clone of it does not
+    const plain = await pin(registry, null);
+    assert.equal(plain.code, 0, plain.stderr);
+    assert.match(JSON.parse(plain.stdout).source, /no deployment report checked/);
+    const runtime = '363d3d373d3d3d363d73' + registry.slice(2).toLowerCase() + '5af43d82803e903d91602b57fd5bf3';
+    const clone = JSON.parse(cast('send', '--json', '--private-key', PK, '--rpc-url', url, '--create', '0x3d602d80600a3d3981f3' + runtime)).contractAddress;
+    for (const reportFile of [null, file]) {
+      const r = await pin(clone, reportFile);
+      assert.equal(r.code, 1);
+      assert.equal(r.stdout, '');
+      assert.match(r.stderr, /not the frozen PopperRegistry build \(LENGTH\)/);
+    }
   } finally {
     anvil.kill('SIGTERM');
     proxy.closeAllConnections();

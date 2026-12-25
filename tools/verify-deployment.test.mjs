@@ -513,7 +513,13 @@ test('parseArgs & parseVerifiersArg: validates flags, verifiers, and rejects mal
 
   assert.throws(() => parseArgs(['--unknown', '1']), /unknown argument/);
   assert.throws(() => parseArgs(['--rpc=https://provider.example/SUPER_SECRET_KEY']), (e) => /unknown argument: --rpc/.test(e.message) && !e.message.includes('SUPER_SECRET_KEY'));
-  assert.throws(() => parseArgs(['--rpc']), /missing value/);
+  assert.throws(() => parseArgs(['--rpc']), /missing value for --rpc$/);
+  const key = 'ac'.repeat(32);
+  for (const secret of ['--0x' + key, '--' + key, '--key-' + key, '--' + 'ab-'.repeat(16) + 'ab', '--https://rpc.example/' + key, '--Zx9kQ2mV7pLs', '--' + 'q'.repeat(41), '--' + 'ac'.repeat(8) + '-' + 'ac'.repeat(8), '--a1b2c3d4-e5f6-4a7b-8c9d-a0b1c2d3e4f5']) {
+    for (const argv of [[secret], [secret + '=1']]) {
+      assert.throws(() => parseArgs(['--json', ...argv]), (e) => e.message === 'unknown argument: at position 2', 'a possible secret is named by position');
+    }
+  }
   assert.throws(() => parseVerifiersArg('../Evil=' + addr1), /invalid verifier contract name/);
   assert.throws(() => parseVerifiersArg('CanaryPreimageFalsifier=0xnotanaddr'), /40 hex/);
   assert.throws(() => parseVerifiersArg(`CanaryPreimageFalsifier=${addr1},CanaryPreimageFalsifier=${addr2}`), /duplicate verifier/);
@@ -546,7 +552,7 @@ test('CLI errors: usage exits 2, a runtime error exits 1, both print one JSON ob
   assert.equal(await run([...base, '--verifiers', 'hunter2secret'], crash), 2);
   assert.doesNotMatch(err.join(), /hunter2secret/);
   const key = 'ac'.repeat(32);
-  for (const argv of [['0x' + key], [key], ['--private-key', '0x' + key], ['--verifiers', `0x${key}=0x12`], ['--verifiers', `${key}=0x12`]]) {
+  for (const argv of [['--0x' + key], ['--' + key], ['0x' + key], [key], ['--private-key', '0x' + key], ['--verifiers', `0x${key}=0x12`], ['--verifiers', `${key}=0x12`]]) {
     assert.equal(await run([...base, '--json', ...argv], crash), 2);
     assert.ok(!(out.join() + err.join()).includes(key), `a pasted key is never printed (${argv.length} argument(s))`);
   }
@@ -556,6 +562,16 @@ test('CLI errors: usage exits 2, a runtime error exits 1, both print one JSON ob
 });
 
 /* ------------------------------------------------------------------ 5. Live Anvil integration tests */
+
+test('formatReport: a run that stopped early does not ask for a --deploy-tx it was given', async () => {
+  const stopped = (over) => verifyDeployment({
+    rpc: 'https://rpc-one.example', registry: '0x' + '12'.repeat(20), mkClient: (u) => new RpcClient(u, { fetch: async () => { throw new Error('offline'); } }), ...over,
+  }).then((r) => formatReport(r).split('\n').at(-1));
+  const given = await stopped({ deployTx: '0x' + 'a1'.repeat(32) });
+  assert.match(given, /^CREATION NOT CHECKED: .*initial storage were NOT checked: the run stopped before this check/);
+  assert.doesNotMatch(given, /--deploy-tx/);
+  assert.match(await stopped({}), /^CREATION NOT CHECKED: .*--deploy-tx was not supplied/);
+});
 
 test('live Anvil: SeedLocal deployment passes with 2 proxies + all 4 Phase-1 verifiers, and every adversarial proxy mutation fails cleanly', async () => {
   const anvilPort = await freePort();
@@ -609,8 +625,18 @@ test('live Anvil: SeedLocal deployment passes with 2 proxies + all 4 Phase-1 ver
     assert.equal(good.summary.chainId, 31337n);
     assert.equal(good.summary.bondCount, 11n);
     assert.deepEqual(good.checks.map((c) => c.id), [
-      'rpc_agreement', 'artifact_pin', 'registry_bytecode', 'verifier_bytecodes', 'proxy_and_delegation', 'forbidden_opcodes', 'constants_and_immutables', 'fee_sink_code',
+      'rpc_agreement', 'artifact_pin', 'registry_bytecode', 'verifier_bytecodes', 'proxy_and_delegation', 'forbidden_opcodes', 'constants_and_immutables', 'fee_sink_code', 'deploy_tx',
     ]);
+    // no --deploy-tx: strictOk is unchanged, but nothing about the creation reads as a pass
+    const creation = good.checks.at(-1);
+    assert.deepEqual([creation.ok, creation.state], [null, 'not_checked']);
+    assert.match(creation.detail, /constructor that ran and the initial storage were NOT checked/);
+    assert.ok(good.checks.slice(0, -1).every((c) => c.ok === true && c.state === 'passed'));
+    assert.deepEqual([good.passed, good.notChecked, good.summary.creationChecked], [8, 1, false]);
+    const [result, notice] = formatReport(good).split('\n').slice(-2);
+    assert.match(result, /^Result: PASS \(8 passed, 0 failed, 0 warning/);
+    assert.match(notice, /^CREATION NOT CHECKED: /);
+    assert.match(formatReport(good), /^\[NOT CHECKED\] Deployment transaction: /m);
     const manifestSha256 = createHash('sha256').update(readFileSync(resolve(REPO_ROOT, 'deploy', 'build-manifest.json'))).digest('hex');
     assert.deepEqual(good.summary.artifacts, { pinned: true, manifest: 'deploy/build-manifest.json', manifestSha256 });
     assert.equal(good.summary.feeSink.kind, 'eoa');
@@ -1001,7 +1027,7 @@ test('live Anvil: SeedLocal deployment passes with 2 proxies + all 4 Phase-1 ver
 
     const unpinned = await strictRun();
     assert.equal(unpinned.checks.find((c) => c.id === 'registry_bytecode').ok, true, 'the tampered pair agrees with itself');
-    assert.deepEqual(unpinned.checks.filter((c) => !c.ok).map((c) => c.id), ['artifact_pin']);
+    assert.deepEqual(unpinned.checks.filter((c) => c.ok === false).map((c) => c.id), ['artifact_pin']);
     assert.match(unpinned.checks.find((c) => c.id === 'artifact_pin').detail, /artifact not pinned: PopperRegistry: runtimeSha256/);
     assert.equal(unpinned.strictOk, false);
     assert.equal(unpinned.exitCode, 1);
