@@ -134,7 +134,7 @@ text badge for one bond. [pages.yml](../../.github/workflows/pages.yml) publishe
 | Module group | Modules |
 |---|---|
 | Encoding and hashing | [abi.js](../../client/js/abi.js), [bytes.js](../../client/js/bytes.js), [keccak.js](../../client/js/keccak.js), [address.js](../../client/js/address.js), [format.js](../../client/js/format.js), [rlp.js](../../client/js/rlp.js), [mpt.js](../../client/js/mpt.js) |
-| Reading the chain | [rpc.js](../../client/js/rpc.js), [registry.js](../../client/js/registry.js), [sources.js](../../client/js/sources.js), [yield-reads.js](../../client/js/yield-reads.js), [tx-status.js](../../client/js/tx-status.js), [ext-read.js](../../client/js/ext-read.js) |
+| Reading the chain | [rpc.js](../../client/js/rpc.js), [registry.js](../../client/js/registry.js), [sources.js](../../client/js/sources.js), [yield-reads.js](../../client/js/yield-reads.js), [tx-status.js](../../client/js/tx-status.js), [ext-read.js](../../client/js/ext-read.js), [cert-export.js](../../client/js/cert-export.js) |
 | Trust labels and warnings | [tiers.js](../../client/js/tiers.js), [phase1.js](../../client/js/phase1.js), [assess.js](../../client/js/assess.js), [claims.js](../../client/js/claims.js) |
 | Lifecycle logic | [actions.js](../../client/js/actions.js), [timeline.js](../../client/js/timeline.js), [metrics.js](../../client/js/metrics.js), [preflight.js](../../client/js/preflight.js), [conditions.js](../../client/js/conditions.js), [deadlines.js](../../client/js/deadlines.js), [account.js](../../client/js/account.js), [discover.js](../../client/js/discover.js), [prepare.js](../../client/js/prepare.js) |
 | Claim and hunt | [claim-build.js](../../client/js/claim-build.js), [claim-doc.js](../../client/js/claim-doc.js), [release-manifest.js](../../client/js/release-manifest.js), [proof-check.js](../../client/js/proof-check.js), [commit.js](../../client/js/commit.js), [commit-backup.js](../../client/js/commit-backup.js), [commit-lookup.js](../../client/js/commit-lookup.js), [hunt-journal.js](../../client/js/hunt-journal.js) |
@@ -143,14 +143,14 @@ text badge for one bond. [pages.yml](../../.github/workflows/pages.yml) publishe
 
 The pages you can reach today, from [app.js](../../client/js/app.js): the bond list, a bond's detail, the claimant command
 builder, the hunt page, the certificate check ([views-cert.js](../../client/js/views-cert.js)) and transaction status.
-Seven more pages are registered in [routes.js](../../client/js/routes.js) and linked from the section menu:
+Eight more pages are registered in [routes.js](../../client/js/routes.js) and linked from the section menu:
 [views-account.js](../../client/js/views-account.js), [views-deadlines.js](../../client/js/views-deadlines.js),
 [views-discover.js](../../client/js/views-discover.js), [views-prepare.js](../../client/js/views-prepare.js),
-[views-create.js](../../client/js/views-create.js), [views-extensions.js](../../client/js/views-extensions.js) and
-[views-verify.js](../../client/js/views-verify.js).
+[views-create.js](../../client/js/views-create.js), [views-extensions.js](../../client/js/views-extensions.js),
+[views-verify.js](../../client/js/views-verify.js) and [views-export.js](../../client/js/views-export.js).
 `routes.js` is the registry for such pages: a new one is a single `registerRoute()` call there, and `app.js` asks the
 registry for the page, its menu link and its stop function. An address that matches no page shows "No such page". These
-seven were added after the audit scope was drawn up: whether an audit wave covers them is an open owner decision.
+eight were added after the audit scope was drawn up: whether an audit wave covers them is an open owner decision.
 
 **The two-source read rule** ([sources.js](../../client/js/sources.js)). With two endpoints the client pins both to one block
 and compares what it decoded. Different answers are shown as an error and no data. A read that failed on either side is "could

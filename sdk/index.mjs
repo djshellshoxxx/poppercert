@@ -11,6 +11,7 @@ export * as bondWatch from '../client/js/bond-watch.js';
 export * as bytes from '../client/js/bytes.js';
 export * as certCompare from '../client/js/cert-compare.js';
 export * as certEvidence from '../client/js/cert-evidence.js';
+export * as certExport from '../client/js/cert-export.js';
 export * as certFormats from '../client/js/cert-formats.js';
 export * as certManifest from '../client/js/cert-manifest.js';
 export * as certReport from '../client/js/cert-report.js';

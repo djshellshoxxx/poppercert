@@ -160,7 +160,8 @@ Decisions already taken are numbered 1 to 19 in
 - [ ] Where the canonical registry address is published once one exists (client/tiers.json "registries" is empty).
 - [ ] Every tool, module and page added by this work stream is "in no audit wave": which of them, if any, join a wave. Wave 2
       tools gained features since the wave was drawn up (for example popper-keeper --unsigned): re-confirm the scope.
-- [ ] Publishing the seven newer pages (#/account, #/deadlines, #/discover, #/prepare, #/create, #/extensions, #/verify) on Pages. They
+- [ ] Publishing the eight newer pages (#/account, #/deadlines, #/discover, #/prepare, #/create, #/extensions, #/verify, #/export) on
+      Pages. They
       are linked from the section menu in this tree, so a merge to main publishes them. To hold them back, set
       `PUBLISH_EXTRA_PAGES` to `false` in [routes.js](../../client/js/routes.js). They then get no menu link and their
       addresses show "No such page"; the modules and their tests stay, and their files are still part of the published
@@ -174,7 +175,7 @@ Decisions already taken are numbered 1 to 19 in
 - [ ] Whether the browser may read commit backup files.
 - [ ] Local-fork simulation of a reveal with the real proof.
 - [ ] Reveal calldata in the browser. The commit lookup already offers the unsigned reveal transaction, inside a fold, for
-      a commitment the hunt form on the same page computed (the proof and salt are in the page's memory then). The seven
+      a commitment the hunt form on the same page computed (the proof and salt are in the page's memory then). The eight
       newer pages never show one. Keep that, extend it or remove it; and whether popper-cli prints a reveal at all without
       a node.
 - [ ] Whether the browser may offer unsigned extension calldata (today only the command line does).
@@ -232,15 +233,18 @@ Decisions already taken are numbered 1 to 19 in
 
 Each was checked against the files named.
 
-- **Seven pages are new.** [routes.js](../../client/js/routes.js) registers `#/account`, `#/deadlines`, `#/discover`,
-  `#/prepare`, `#/create`, `#/extensions` and `#/verify`, and [app.js](../../client/js/app.js) links them.
-  [routes-e2e.mjs](../../client/e2e/routes-e2e.mjs) opens them in Chrome against a local chain. For `#/extensions` it
+- **Eight pages are new.** [routes.js](../../client/js/routes.js) registers `#/account`, `#/deadlines`, `#/discover`,
+  `#/prepare`, `#/create`, `#/extensions`, `#/verify` and `#/export`, and [app.js](../../client/js/app.js) links them.
+  [routes-e2e.mjs](../../client/e2e/routes-e2e.mjs) opens the first seven in Chrome against a local chain. `#/export`
+  is not in that browser run yet: [cert-export-browser.e2e.test.mjs](../../tools/cert-export-browser.e2e.test.mjs) runs
+  its module and its page code on a local chain, outside a browser, and compares the certificate with the one
+  `popper-cert export` writes. For `#/extensions` it
   compares every value row, deadline and printed command with real pool, escrow, co-pool and gate contracts, and for
   `#/verify` the report with a real certificate; text such as reasons and limits is not compared. It also gives
   `#/extensions` a pool with one byte more and a co-pool of a second registry, and both are refused.
-- **There are two certificate pages.** `#/certificate` gives one verdict and can read the block hash from two endpoints.
-  `#/verify` makes the four-part report from files, offline, with the JSON download. Whether to merge them is the
-  owner's call. The app prints its "This view shows chain data as of block N" warning above `#/verify` too, although that
+- **There are three certificate pages.** `#/certificate` gives one verdict and can read the block hash from two endpoints.
+  `#/verify` makes the four-part report from files, offline, with the JSON download. `#/export` makes a certificate
+  from the connected endpoints, which need to serve `eth_getProof`. Whether to merge them is the owner's call. The app prints its "This view shows chain data as of block N" warning above `#/verify` too, although that
   page shows no chain data.
 - **The extensions page reads and prints commands, nothing more.** `#/extensions` shows a `HuntPool`, a
   `HuntCommitEscrow`, a `CoUnderwritingPool` or a `PopperTrustGate` verdict, and the `cast` commands for the calls that

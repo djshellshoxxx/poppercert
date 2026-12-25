@@ -8,7 +8,7 @@ Shapes for the files PopperCert tools write and read, so you can check a file wi
 
 | Schema | What it is | Written by | Read by |
 |---|---|---|---|
-| `certificate.schema.json` | `popper-certificate/v1` bond certificate | `popper-cert export` | `popper-cert verify` / `id`, `popper-verify report`, `popper-verify-current`, `popper-cert-manifest`, the Python verifier, the `#/certificate` page |
+| `certificate.schema.json` | `popper-certificate/v1` bond certificate | `popper-cert export`, the `#/export` page | `popper-cert verify` / `id`, `popper-verify report`, `popper-verify-current`, `popper-cert-manifest`, the Python verifier, the `#/certificate` page |
 | `certificate-verdict.schema.json` | `popper-certificate-verdict/v1` | `popper-cert verify --json` | you |
 | `release-manifest.schema.json` | `popper-release-manifest/v1` | `serializeManifest`, or you by hand | `popper-claim manifest root` / `verify`, `popper-release`, `popper-config-check`, the claim builder |
 | `commit-backup.schema.json` | hunter commit backup, **secret** | `popper-cli hunter commit`, the client hunt panel | `popper-cli hunter reveal` / `resolve`, `popper-tx export revealAndFalsify`, `popper-journal`, `popper-config-check` |

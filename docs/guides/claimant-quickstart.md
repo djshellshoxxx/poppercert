@@ -51,7 +51,7 @@ cast send "$ASSET" "mint(address,uint256)" "$ME" 100000000000 --rpc-url https://
 
 ## In the browser
 
-The static client has pages for part of this walk-through. [client/README.md](../../client/README.md#the-seven-newer-pages) says how to run it and what each page reads. They are in no audit wave and need an owner decision before real use. They never sign or send: you take an unsigned transaction to your own wallet or Safe.
+The static client has pages for part of this walk-through. [client/README.md](../../client/README.md#the-newer-pages) says how to run it and what each page reads. They are in no audit wave and need an owner decision before real use. They never sign or send: you take an unsigned transaction to your own wallet or Safe.
 
 | Page | Covers | What it does not do |
 | --- | --- | --- |

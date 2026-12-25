@@ -10,7 +10,7 @@ import { checkSurface, currentSurface, main } from '../sdk/gen-surface.mjs';
 
 const url = (p) => new URL(p, import.meta.url);
 const NAMESPACES = [
-  'abi', 'account', 'actions', 'address', 'blockAnchor', 'bondWatch', 'bytes', 'certCompare', 'certEvidence', 'certFormats',
+  'abi', 'account', 'actions', 'address', 'blockAnchor', 'bondWatch', 'bytes', 'certCompare', 'certEvidence', 'certExport', 'certFormats',
   'certManifest', 'certReport', 'certificate', 'claimBuild', 'claimDoc', 'claims', 'codeCheck', 'commit', 'commitBackup',
   'conditions', 'copoolRead', 'createTx', 'deadlines', 'deployReport', 'discover', 'extCodeCheck', 'extRead', 'extTxExport', 'format',
   'huntJournal', 'jsonSchema', 'keccak', 'mpt', 'preflight', 'prepare', 'proofCheck', 'registry', 'registryCode',

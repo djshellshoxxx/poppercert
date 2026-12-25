@@ -83,6 +83,8 @@ const CODE = [
   'docs/base-sepolia-runbook.md',
   'docs/deployment-checklist.md',
   'docs/guides/integration.md',
+  'docs/guides/claimant-quickstart.md',
+  'docs/guides/hunter-quickstart.md',
   'docs/reference/cli.md',
   'docs/reference/interface.md',
   'docs/reference/abi/PopperRegistry.abi.json',
@@ -147,6 +149,8 @@ const TOOL_TEST_DOCS = {
   '../examples/README.md': 'examples/README.md',
   'base-sepolia-runbook.md': 'docs/base-sepolia-runbook.md',
   'deployment-checklist.md': 'docs/deployment-checklist.md',
+  'claimant-quickstart.md': 'docs/guides/claimant-quickstart.md',
+  'hunter-quickstart.md': 'docs/guides/hunter-quickstart.md',
   'rehearsal.md': null, // written by the rehearsal into a temp directory
 };
 

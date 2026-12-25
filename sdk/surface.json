@@ -111,6 +111,12 @@
     "reportFromFiles",
     "unreadable"
   ],
+  "certExport": [
+    "CertExportError",
+    "EXPORT_ERRORS",
+    "MAX_PROOF_RESPONSE_BYTES",
+    "exportCertificate"
+  ],
   "certFormats": [
     "SUPPORTED",
     "verifyAnyVersion"

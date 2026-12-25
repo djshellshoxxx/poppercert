@@ -16,10 +16,14 @@ import { bytesToHex, utf8ToBytes } from '../js/bytes.js';
 import { route as prepareRoute, stopPrepareViews } from '../js/views-prepare.js';
 import { renderExtensions, stopExtensions } from '../js/views-extensions.js';
 import { renderVerify, stopVerify } from '../js/views-verify.js';
+import { renderExport, stopExport } from '../js/views-export.js';
+import { survivalAt } from '../js/certificate.js';
+import { REGISTRY_ABI } from '../js/registry-abi.js';
+import { REGISTRY as CERT_REGISTRY, makeChain } from './helpers/fake-chain.js';
 import { renderTx, renderStatusResult, txExportPanel, stopTxViews } from '../js/views-tx.js';
 import { renderClaimBuilder, CLAIM_FORMS } from '../js/views-claim-builder.js';
 import { CREDIT_ABI } from '../js/account.js';
-import { selector } from '../js/abi.js';
+import { encode, selector } from '../js/abi.js';
 import { RegistryReader } from '../js/registry.js';
 import { Sources, SourceDisagreement } from '../js/sources.js';
 import { RpcError } from '../js/rpc.js';
@@ -571,5 +575,53 @@ test('extensions and verify: the empty page, a read that failed and a check with
     await submit(ver, 0, 'verify, nothing to check');
     assert.match(textOf(ver), /Choose a certificate file or paste its contents first/);
     stopVerify();
+  });
+});
+
+test('export: empty, bad input, a certificate, the download, no proofs and endpoints that disagree', async () => {
+  await withDom(async () => {
+    const chain = makeChain();
+    const fn = (name) => REGISTRY_ABI.find((i) => i.type === 'function' && i.name === name);
+    let proofs = true;
+    const request = async (method, params) => {
+      if (method === 'eth_chainId') return '0x7a69';
+      if (method === 'eth_getBlockByNumber') return chain.block;
+      if (method === 'eth_getProof') return proofs ? chain.getProof(params[0], params[1]) : null;
+      if (params[0].data.startsWith(selector(fn('getBond')))) return bytesToHex(encode(fn('getBond').outputs, [chain.bonds[1]]));
+      return word(survivalAt(chain.bonds[1], BigInt(chain.block.timestamp)));
+    };
+    const agreement = { level: 'single', text: '' };
+    const ctx = {
+      reader: { active: [{ rpc: { request } }], agreement },
+      info: { chainId: 31337n, bondCount: 1n, block: { number: 100n, hash: chain.block.hash, timestamp: 2000n }, registryCode: { size: 5 }, unreadable: [] },
+      settings: { rpc: 'https://rpc-a.example', rpc2: '', chainId: 31337n, registry: CERT_REGISTRY },
+    };
+    const page = renderExport(ctx, { query: new URLSearchParams() });
+    checkTitle(page, 'export');
+    check(page, 'export, empty');
+    await submit(page, 0, 'export, nothing typed');
+    assert.match(textOf(page), /Bond id: a whole number from 1/);
+
+    byId(page, 'export-bond').value = '1';
+    await fire(byId(page, 'export-bond'), 'input');
+    await submit(page, 0, 'export, a certificate');
+    for (let i = 0; i < 50 && !button(page, 'Download certificate'); i++) await settle();
+    assert.match(textOf(page), /What the file will state/);
+    assert.ok(await keepsFocus(page, button(page, 'Download certificate')), 'export: focus kept after the download');
+    check(page, 'export, after the download');
+
+    proofs = false;
+    await submit(page, 0, 'export, no proofs');
+    for (let i = 0; i < 50 && !/gave no storage proofs/.test(textOf(page)); i++) await settle();
+    assert.match(textOf(page), /gave no storage proofs/);
+    assert.equal(button(page, 'Download certificate'), undefined);
+    check(page, 'export, no proofs');
+
+    agreement.level = 'red';
+    agreement.text = 'The two RPC endpoints disagree.';
+    await submit(page, 0, 'export, endpoints disagree');
+    assert.match(textOf(page), /disagree/);
+    assert.equal(button(page, 'Download certificate'), undefined);
+    stopExport();
   });
 });

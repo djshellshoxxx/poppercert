@@ -23,7 +23,7 @@ function section(title) {
   return README.slice(start, end < 0 ? README.length : end);
 }
 
-const PAGES = section('The seven newer pages');
+const PAGES = section('The newer pages');
 
 /** `### `#/name`...` entries of the section, as {path, text}. */
 const entries = PAGES.split('\n### ').slice(1).map((text) => ({ path: /^`#(\/[a-z-]+)`/.exec(text)?.[1], text }));

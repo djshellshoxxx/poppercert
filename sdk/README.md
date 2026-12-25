@@ -34,6 +34,7 @@ surface is repository-local and unversioned until the owner decides otherwise.
 | `bytes` | hex and byte helpers | reads |
 | `certCompare` | compare the proven facts of two certificates | reads |
 | `certEvidence` | from file contents to a finished verification report, as `popper-verify report` does | reads |
+| `certExport` | read one bond at one block with storage proofs and build its certificate, as `popper-cert export` does (asks `eth_getProof`) | reads |
 | `certFormats` | pick the verifier for a certificate's format version | reads |
 | `certManifest` | build and check a list of certificates | reads |
 | `certReport` | lay a certificate verdict out as the four-part report | reads |

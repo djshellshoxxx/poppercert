@@ -196,7 +196,7 @@ What this page leaves to the command line, or to the report page below:
 - manifests (`popper-cert-manifest.mjs`, `--manifest`)
 - the verifier label (`PINNED`, `LISTED_BY_HOST`, `UNKNOWN`), the expected chain id as an input of its own, and the JSON report
 
-Like `popper-cert`, the page shows `principalAssets` for a closed bond too, although nothing is at stake then. The form at the bottom of the page only prints the `export` command for a bond id. It runs nothing.
+Like `popper-cert`, the page shows `principalAssets` for a closed bond too, although nothing is at stake then. The form at the bottom of the page only prints the `export` command for a bond id. It runs nothing. The page `#/export` (menu link "Export") makes the certificate in the browser when your first endpoint serves `eth_getProof` for the block.
 
 ### The four-part report as a page
 

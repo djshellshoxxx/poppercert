@@ -6,7 +6,8 @@ traffic is JSON-RPC reads to the URLs you type in, plus one same-origin fetch of
 
 The client **never sends a transaction** and has no wallet code. The only RPC methods it issues are `eth_chainId`,
 `eth_call`, `eth_getBlockByNumber` and `eth_getCode`, plus `eth_getTransactionReceipt` and `eth_getTransactionByHash`
-on the transaction status page (`js/tx-status.js` only). `test/security.test.js` enforces that list. The "How to hunt" panel computes the blinded proof
+on the transaction status page (`js/tx-status.js` only) and `eth_getProof` on the certificate export page
+(`js/cert-export.js` only). `test/security.test.js` enforces that list. The "How to hunt" panel computes the blinded proof
 digest and the commitment hash **locally** (your proof and salt are never sent to an RPC) and prints `cast send`
 commands; you sign with your own tools. It never scans for event logs (only `#/tx` reads the logs of the one receipt you ask about) and never follows or
 renders a bond's `uri` (that field exists only in the `BondMetadata` event, not in storage); `specHash` is displayed
@@ -193,16 +194,16 @@ A `signedRelease` claim commits to the Merkle root of a release manifest:
 * Publish the canonical file (`popper-claim.mjs manifest root --out`) at the bond's `uri`. A hunter needs it to build
   the proof, and a release that is not in the manifest cannot be proven to deviate.
 
-## The seven newer pages
+## The newer pages
 
-`js/routes.js` registers seven more pages, linked from the section menu next to the views above. They are in-tree pages
+`js/routes.js` registers eight more pages, linked from the section menu next to the views above. They are in-tree pages
 of this work stream and are in no audit wave: they need an owner decision before real use. Whether they are published is
 an open owner decision too ([release readiness](../docs/guides/release-readiness.md)).
 
-None of them holds a key: nothing is signed or sent. They are drawn once the client is connected, and the six that read
+None of them holds a key: nothing is signed or sent. They are drawn once the client is connected, and the seven that read
 the chain use the one or two endpoints of that connection. With two, their answers are compared and a disagreement is
-shown as such, not as a number (bond reads follow the rules under "Two RPC endpoints" above). With one, nothing is
-cross-checked. An "unsigned transaction" below is the panel of `js/views-tx.js`: copy the call data, download it as JSON
+shown as such, not as a number (bond reads follow the rules under "Two RPC endpoints" above; `#/export` compares the
+chain id and the block hash, and proves everything else against that hash). With one, nothing is cross-checked. An "unsigned transaction" below is the panel of `js/views-tx.js`: copy the call data, download it as JSON
 or download a Safe Transaction Builder batch, then check and sign it in your own wallet. A bond that has not been
 falsified is never proof that its claim is true. The [claimant](../docs/guides/claimant-quickstart.md) and
 [hunter](../docs/guides/hunter-quickstart.md) quickstarts use these pages, and the [docs index](../docs/README.md) lists every guide.
@@ -283,6 +284,20 @@ falsified is never proof that its claim is true. The [claimant](../docs/guides/c
   --json`.
 * Not checked: the current state of the bond, unless you give a current-state file (and then you trust the node that was
   asked). Never whether the claim is true. `#/certificate` below is the other, one-verdict check.
+
+### `#/export`: export a certificate
+
+* Reads: one bond at one block: the block header, the bond and its storage proofs. The proofs are asked with
+  `eth_getProof`, from the first endpoint, and only after you press "Read and check". Every proof is checked in your
+  browser against the state root of that header. A second endpoint on another host must give the same chain id and
+  block hash. `#/export?bond=<id>&block=<n>` only fills in the fields, and an empty block number means the block the
+  page is connected at.
+* You can take: the certificate as `bond-<id>.json`. It is the one `node tools/popper-cert.mjs export` makes, with the
+  same certificate id; the saved file is indented, the command line's is not. The page keeps no copy.
+* Not checked: whether the block is final. A recent block can still be reorganised, and then nobody can match the file to
+  the chain. Whoever checks the file needs the block hash and the registry address from a source they trust, not from
+  you, this page or the file. A node that has no storage proofs for the block gets no file (an old block needs an
+  archive node), and the page names the command line instead. Never whether the claim is true.
 
 ## Transaction status page
 
@@ -651,7 +666,7 @@ js/status.js                  re-evaluation of the connection verdict (15 s time
 js/config.js, address.js, bytes.js   settings (blocked-storage safe, anti-framing), EIP-55 addresses, hex helpers
 js/boot.js                    classic script warning for file:// or blocked ES modules
 js/badge.js                   badge page logic
-js/routes.js                  the seven newer pages: registry, section menu links, "no such page"
+js/routes.js                  the newer pages: registry, section menu links, "no such page", the switch that holds them back
 js/views-account.js, account.js                 #/account: credits and unsigned withdrawals
 js/views-deadlines.js, deadlines.js             #/deadlines
 js/views-discover.js, discover.js               #/discover: bounded newest-first scan
@@ -664,6 +679,7 @@ js/ext-code-check.js, extensions-code.js        extension code check against the
 js/copool-read.js, trust-gate-read.js           co-pool and trust gate read models
 js/ext-tx-export.js                             extension function list and unsigned extension calls
 js/views-verify.js, cert-evidence.js            #/verify: from files to the verification report
+js/views-export.js, cert-export.js              #/export: reads and proves one bond at one block, builds its certificate (the only eth_getProof caller)
 js/cert-report.js, code-check.js                the four-part report; registry code check
 js/block-anchor.js, cert-manifest.js            block anchors and certificate manifests
 tools/gen-abi.mjs             regenerate js/registry-abi.js from out/ (forge build first)
