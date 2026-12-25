@@ -1,10 +1,10 @@
 // popper-journal.e2e.test.mjs - live Anvil test of the interrupted hunt: commit with the cast command popper-cli prints,
-// forget everything, and find the way again with nothing but the backup file.
+// forget everything, and find the way again with nothing but the backup file, or, once that is deleted too, with the event logs.
 // Run: node --test tools/popper-journal.e2e.test.mjs (needs `anvil`, `forge`, `cast` on PATH). Licence: MIT.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -94,9 +94,11 @@ test('live: a hunter with only the backup file gets through every state', { skip
       send(body.commands[0].command, PK_HUNTER);
       return backup;
     };
+    const lost = []; // secrets of backups that are deleted: they must not come back from anywhere
     const journal = (args) => {
       const r = node(JOURNAL, args);
       const lower = (r.stdout + r.stderr).toLowerCase();
+      for (const secret of lost) assert.ok(!lower.includes(secret.slice(2)), 'a secret reached the output');
       for (const dir of ['one', 'two']) {
         const file = join(work, dir, 'commit.json');
         if (!existsSync(file)) continue;
@@ -107,6 +109,14 @@ test('live: a hunter with only the backup file gets through every state', { skip
     };
     const status = (backup) => JSON.parse(journal(['status', '--backup', backup, '--rpc', url]).stdout);
     const watch = (dir) => journal(['watch', '--dir', join(work, dir), '--rpc', url, '--once']).stdout.split('\n').filter(Boolean).map((l) => JSON.parse(l).event);
+
+    /** What the event logs alone say about this hunter, by commit hash. */
+    const fromLogs = () => {
+      const r = journal(['commits', '--hunter', HUNTER, '--registry', seed.registry, '--from-block', '0', '--rpc', url]);
+      assert.doesNotMatch(r.stdout, /revealAndFalsify|hunter reveal/);
+      const body = JSON.parse(r.stdout);
+      return { ...body, of: (hash) => body.commits.find((c) => c.commitHash === hash) };
+    };
 
     /* path 1: MATURING, REVEALABLE, FORFEITABLE, resolved */
     const first = commit('one');
@@ -126,6 +136,14 @@ test('live: a hunter with only the backup file gets through every state', { skip
 
     /* path 2: a second commit, revealed with the printed command; then the record is gone and the credits explain it */
     const second = commit('two');
+    const third = commit('three');
+    const { commitHash: lostHash, ...thirdSecrets } = JSON.parse(readFileSync(third, 'utf8'));
+    lost.push(thirdSecrets.proofHex, thirdSecrets.salt, thirdSecrets.proofDigest);
+    unlinkSync(third);
+    const hashes = [first, second].map((f) => JSON.parse(readFileSync(f, 'utf8')).commitHash);
+    let logs = fromLogs();
+    assert.deepEqual([...hashes, lostHash].map((h) => [logs.of(h)?.bondId, logs.of(h)?.outcome, logs.of(h)?.phase]), [[bond, 'live', 'FORFEITABLE'], [bond, 'live', 'MATURING'], [bond, 'live', 'MATURING']]);
+    assert.match(logs.note, /proof and the salt cannot be recovered/);
     warp(600);
     assert.equal(status(second).phase, 'REVEALABLE');
     const reveal = cli(['hunter', 'reveal', '--backup', second, '--rpc', url]);
@@ -138,10 +156,24 @@ test('live: a hunter with only the backup file gets through every state', { skip
     assert.match(s.warnings.join('\n'), /credited in the registry.*does not prove/s);
     assert.match(s.warnings.join('\n'), /vault shares/);
 
+    /* the third commit, backup deleted: found again, resolved with the printed command, deposit withdrawn */
+    logs = fromLogs();
+    assert.equal(logs.of(hashes[1]).outcome, 'won');
+    assert.deepEqual([logs.of(lostHash).phase, logs.of(lostHash).resolve.possible], ['REFUNDABLE', true]);
+    send(logs.of(lostHash).resolve.command, PK_HUNTER);
+    logs = fromLogs();
+    assert.equal(logs.of(lostHash).outcome, 'refunded');
+    // other seeded commits of this account may have ended too, so only a lower bound is known
+    assert.ok(BigInt(logs.credits.ethWei) >= 2n * BigInt(DEPOSIT));
+    assert.deepEqual([...new Set(logs.withdraw.map((w) => w.asset))], ['eth', 'shares']);
+    for (const w of logs.withdraw) send(w.command, PK_HUNTER);
+    assert.deepEqual(fromLogs().withdraw, []);
+
     /* the forfeited first commit stays forfeitable after the bond closed late; resolve it from the file */
     assert.equal(status(first).phase, 'FORFEITABLE');
     send(cli(['hunter', 'resolve', '--backup', first, '--rpc', url]).commands[0].command, PK_HUNTER);
     assert.equal(status(first).phase, 'NOT_FOUND');
+    assert.equal(fromLogs().of(hashes[0]).outcome, 'forfeited');
   } finally {
     anvil.kill('SIGTERM');
     rmSync(work, { recursive: true, force: true });

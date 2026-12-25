@@ -10,6 +10,7 @@ import { formatDuration, formatTimestamp, formatNative } from './format.js';
 export const URGENT_SECONDS = 600n;
 
 const CLI = 'node tools/popper-cli.mjs';
+const JOURNAL = 'node tools/popper-journal.mjs';
 const RPC = '--rpc <your rpc>';
 
 const isOpen = (bond) => !!bond && (bond.state === STATE.ACTIVE || bond.state === STATE.UNBONDING);
@@ -23,7 +24,7 @@ export function settlePossible(bond, now) {
 function explainMissing(view, bond, credits, warnings) {
   const eth = credits?.ethWei ?? null;
   const shares = credits?.shares ?? null;
-  warnings.push('no record of this commit on chain. Either the commit transaction was not sent or is not mined yet, or it was already revealed or resolved (refunded or forfeited). The journal does not read event logs, so check your own transaction history.');
+  warnings.push('no record of this commit on chain. Either the commit transaction was not sent or is not mined yet, or it was already revealed or resolved (refunded or forfeited). This command does not read event logs: popper-journal commits does, and shows how a commit ended.');
   if (!bond) {
     warnings.push(`bond #${view.bondId} does not exist on this registry, or could not be read`);
   } else if (bond.state === STATE.FALSIFIED) {
@@ -41,6 +42,34 @@ function explainMissing(view, bond, credits, warnings) {
   if (shares !== null && shares > 0n) warnings.push(`the hunter address has ${shares} vault shares credited in the registry (a successful falsification pays in shares)`);
 }
 
+/** The pull payments the hunter can make now, one per credit. The commands are popper-cli lines, which re-read the credit. */
+function withdrawals(view, bond, credits, scope) {
+  const list = [];
+  const rest = `--to ${view.hunter} --amount all --from ${view.hunter} ${scope}`;
+  if (credits?.ethWei > 0n) list.push({ asset: 'eth', command: `${CLI} claimant withdraw-eth ${rest}` });
+  if (credits?.shares > 0n && bond?.vault) list.push({ asset: 'shares', command: `${CLI} claimant withdraw-shares --vault ${bond.vault} ${rest}` });
+  return list;
+}
+
+/**
+ * What the predicate of an onChainInvariant bond means for a commit that can still be revealed. Anything that is not a clear
+ * violated or holds counts as not checked. `retry` stays when something more basic was not read.
+ */
+function applyPredicate(predicate, phase, deadline, next, warnings) {
+  const again = `${JOURNAL} status --backup <path> ${RPC}`;
+  const why = predicate.reason ? ` (${predicate.reason})` : '';
+  if (predicate.state === 'violated') {
+    warnings.push('the predicate this bond claims is violated at the block that was read. That is one block only: the predicate can hold again before a reveal is mined, and another mature commit can be revealed first.');
+    return { state: 'violated', next };
+  }
+  if (predicate.state === 'holds') {
+    warnings.unshift(`the predicate this bond claims is not violated at the block that was read${why}: a reveal now would revert. Wait until it is violated. If that never happens inside the reveal window, which ends ${formatTimestamp(deadline)}, the deposit is forfeited.`);
+    return { state: 'holds', next: next.action === 'retry' ? next : { action: 'wait', command: again } };
+  }
+  warnings.push(`whether the predicate this bond claims is violated was not checked${why}. A reveal while it is not violated reverts, and the deposit is forfeited if none succeeds inside the reveal window. Check again before revealing.`);
+  return { state: 'not_checked', next: phase === 'REVEALABLE' && next.action !== 'retry' ? { action: 'retry', command: again } : next };
+}
+
 /**
  * @param {object} p
  * @param {{chainId: bigint, registry: string, bondId: bigint, hunter: string, commitHash: string}} p.publicView
@@ -49,13 +78,16 @@ function explainMissing(view, bond, credits, warnings) {
  * @param {{commitMaturity: bigint, revealWindow: bigint}} p.constants
  * @param {bigint} p.now block timestamp
  * @param {boolean|null} p.verifierChanged null = the verifier code could not be checked
- * @param {{ethWei: bigint|null, shares: bigint|null}|null} [p.credits] only used when there is no record
+ * @param {{ethWei: bigint|null, shares: bigint|null}|null} [p.credits] the caller reads them when there is no record
+ * @param {{state: 'violated'|'holds'|'not_checked', reason?: string}|null} [p.predicate] onChainInvariant bonds only: what the
+ *   verifier answers now. null = another claim kind, or not asked; it is ignored once the commit can not be revealed.
  * @returns {{phase: 'NOT_FOUND'|'MATURING'|'REVEALABLE'|'REFUNDABLE'|'FORFEITABLE', maturesAt: bigint|null,
  *   revealDeadline: bigint|null, secondsToMaturity: bigint|null, secondsLeft: bigint|null, warnings: string[],
- *   next: {action: 'wait'|'reveal'|'resolve'|'retry'|'check'|'collect', command: string}}} `command` uses the literal
+ *   next: {action: 'wait'|'reveal'|'resolve'|'retry'|'check'|'collect', command: string}, predicate: 'violated'|'holds'|'not_checked'|null,
+ *   withdraw: Array<{asset: 'eth'|'shares', command: string}>}} `command` uses the literal
  *   `<path>` for the backup file and `<your rpc>`; the caller may fill in the path.
  */
-export function journalEntry({ publicView: view, commit, bond, constants, now, verifierChanged, credits = null }) {
+export function journalEntry({ publicView: view, commit, bond, constants, now, verifierChanged, credits = null, predicate = null }) {
   const warnings = [];
   const t = BigInt(now);
   const exists = !!commit && BigInt(commit.committedAt) !== 0n;
@@ -75,16 +107,18 @@ export function journalEntry({ publicView: view, commit, bond, constants, now, v
   const secondsLeft = open ? cls.deadline - t : null;
 
   const resume = `${CLI} hunter reveal --backup <path> ${RPC}`;
+  const scope = `--registry ${view.registry} --chain ${view.chainId} ${RPC}`;
+  const withdraw = withdrawals(view, bond, credits, scope);
+  let predicateState = null;
   let next;
   if (phase === 'NOT_FOUND') {
-    const scope = `--registry ${view.registry} --chain ${view.chainId} ${RPC}`;
     if (elsewhere) {
       warnings.push(`a record with this commit hash exists under bond #${commit.bondId}, not bond #${view.bondId}: a reveal for bond #${view.bondId} would revert (NoSuchCommit) and publish the proof. The deposit sits in that record and can only be resolved there.`);
       next = { action: 'check', command: `${CLI} status ${commit.bondId} --who ${view.hunter} ${scope}` };
     } else {
       explainMissing(view, bond, credits, warnings);
-      next = credits?.ethWei > 0n
-        ? { action: 'collect', command: `${CLI} claimant withdraw-eth --to ${view.hunter} --amount all --from ${view.hunter} ${scope}` }
+      next = withdraw.length
+        ? { action: 'collect', command: withdraw[0].command }
         : { action: 'check', command: `${CLI} status ${view.bondId} --who ${view.hunter} ${scope}` };
     }
   } else if (phase === 'REFUNDABLE' || phase === 'FORFEITABLE') {
@@ -103,6 +137,7 @@ export function journalEntry({ publicView: view, commit, bond, constants, now, v
       warnings.push('the bond was not read: whether this commit is refundable was not checked. Retry before revealing.');
       if (phase === 'REVEALABLE') next = { action: 'retry', command: resume };
     }
+    if (predicate) ({ state: predicateState, next } = applyPredicate(predicate, phase, cls.deadline, next, warnings));
     if (phase === 'REVEALABLE' && secondsLeft < URGENT_SECONDS) {
       warnings.unshift(`URGENT: only ${formatDuration(secondsLeft)} left before the reveal deadline. A reveal mined after it reverts, still publishes the proof, and the deposit is later forfeited.`);
     }
@@ -116,5 +151,5 @@ export function journalEntry({ publicView: view, commit, bond, constants, now, v
   }
   if (bond && !isOpen(bond) && phase !== 'NOT_FOUND') warnings.push(`the bond is ${stateName(bond.state)}`);
 
-  return { phase, maturesAt: cls.maturesAt, revealDeadline: cls.deadline, secondsToMaturity, secondsLeft, warnings, next };
+  return { phase, maturesAt: cls.maturesAt, revealDeadline: cls.deadline, secondsToMaturity, secondsLeft, warnings, next, predicate: predicateState, withdraw };
 }

@@ -11,7 +11,7 @@ const AT = 1_000_000n; // committedAt
 const MATURE = AT + 600n;
 const DEADLINE = MATURE + 86400n;
 const rec = { bondId: 1n, deposit: 10n ** 16n, committedAt: AT };
-const bond = (over = {}) => ({ state: STATE.ACTIVE, closedAt: 0n, unbondReadyAt: 0n, holdUntil: 0n, ...over });
+const bond = (over = {}) => ({ state: STATE.ACTIVE, closedAt: 0n, unbondReadyAt: 0n, holdUntil: 0n, vault: '0x' + 'bB'.repeat(20), ...over });
 const entry = (over = {}) => journalEntry({ publicView: view, commit: rec, bond: bond(), constants, now: MATURE, verifierChanged: false, ...over });
 const has = (e, re) => e.warnings.some((w) => re.test(w));
 
@@ -114,6 +114,12 @@ test('NOT_FOUND says what the bond and the credits can show, and no more', () =>
   assert.ok(has(paid, /does not prove/));
   assert.ok(has(paid, /FALSIFIED/));
   assert.ok(has(paid, /5 vault shares/));
+  assert.deepEqual(paid.withdraw.map((w) => w.asset), ['eth', 'shares']);
+  assert.deepEqual(open.withdraw, []);
+  const onlyShares = entry({ commit: null, credits: { ethWei: 0n, shares: 5n } });
+  assert.equal(onlyShares.next.action, 'collect');
+  assert.match(onlyShares.next.command, /^node tools\/popper-cli\.mjs claimant withdraw-shares --vault 0x(bB){20} --to 0x7099\w+ --amount all --from 0x7099\w+ --registry .* --chain 31337 --rpc <your rpc>$/);
+  assert.deepEqual(entry({ commit: null, credits: { ethWei: null, shares: null } }).withdraw, []);
 
   assert.ok(has(entry({ commit: none }), /credits were not checked/));
   assert.ok(has(entry({ commit: none, bond: bond({ state: STATE.WITHDRAWN }) }), /WITHDRAWN/));
@@ -131,5 +137,32 @@ test('the journal never builds a reveal transaction', () => {
   for (const now of [MATURE - 1n, MATURE, DEADLINE + 1n]) {
     const e = entry({ now });
     assert.doesNotMatch(JSON.stringify(e, (_k, v) => (typeof v === 'bigint' ? v.toString() : v)), /revealAndFalsify|cast send/);
+  }
+});
+
+test('predicate: holds waits, violated reveals, anything else is checked again; never a promise', () => {
+  const holds = entry({ predicate: { state: 'holds', reason: 'because' } });
+  assert.deepEqual([holds.phase, holds.predicate, holds.next.action], ['REVEALABLE', 'holds', 'wait']);
+  assert.match(holds.next.command, /popper-journal\.mjs status --backup <path>/);
+  assert.match(holds.warnings[0], /because.*would revert.*deposit is forfeited/);
+  const urgent = entry({ predicate: { state: 'holds' }, now: DEADLINE - 5n });
+  assert.match(urgent.warnings[0], /URGENT/);
+  assert.equal(urgent.next.action, 'wait');
+  const violated = entry({ predicate: { state: 'violated' } });
+  assert.deepEqual([violated.predicate, violated.next.action], ['violated', 'reveal']);
+  assert.ok(has(violated, /one block only/));
+  assert.ok(!has(violated, /will (succeed|pass|work)/i));
+  for (const state of ['not_checked', 'surprise', undefined]) {
+    const e = entry({ predicate: { state } });
+    assert.deepEqual([e.predicate, e.next.action], ['not_checked', 'retry']);
+    assert.ok(has(e, /was not checked/));
+  }
+  assert.equal(entry({ predicate: { state: 'not_checked' }, now: MATURE - 1n }).next.action, 'wait');
+  assert.equal(entry({ predicate: { state: 'holds' }, verifierChanged: null }).next.action, 'retry', 'an unread verifier comes first');
+  assert.equal(entry().predicate, null);
+  for (const over of [{ now: DEADLINE + 1n }, { commit: null }, { verifierChanged: true }]) {
+    const e = entry({ ...over, predicate: { state: 'violated' } });
+    assert.equal(e.predicate, null, 'no reveal is ahead, so there is nothing to say');
+    assert.ok(!has(e, /predicate/));
   }
 });
