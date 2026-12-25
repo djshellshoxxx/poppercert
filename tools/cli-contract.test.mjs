@@ -118,15 +118,10 @@ const UNGUARDED = 'entry guard compares argv[1] unresolved: through a symlink it
 const UNPARSED = 'does not parse its arguments: any argument starts the capture (anvil, then forge)';
 const KNOWN = {
   'client/tools/capture-fixture.mjs': { help: UNPARSED, unknown: UNPARSED },
-  'client/tools/gen-extensions-abi.mjs': {
-    help: 'no --help: any argument other than --check rewrites client/js/extensions-abi.js',
-    unknown: 'does not refuse unknown arguments: it rewrites client/js/extensions-abi.js',
-  },
+  'client/tools/gen-extensions-abi.mjs': { help: 'no --help' },
   'client/tools/gen-storage-layout.mjs': { help: 'no --help: it prints the usage line as an error, exit 2' },
   'client/tools/phase1.mjs': { help: 'a library module in a tools directory: it has no command line', unknown: 'a library module in a tools directory: it has no command line' },
-  'client/tools/verifier-codehashes.mjs': { help: UNGUARDED + ' (--check too); run directly it has no --help', unknown: UNGUARDED + '; run directly it accepts unknown arguments' },
-  ...Object.fromEntries(['popper-cert', 'popper-claim', 'popper-cli', 'popper-pools', 'popper-tx', 'rehearse-local', 'solvency-witness', 'watch-bonds']
-    .map((name) => [`tools/${name}.mjs`, { help: UNGUARDED, unknown: UNGUARDED }])),
+  'client/tools/verifier-codehashes.mjs': { help: 'no --help' },
 };
 
 /** path below `dir` -> size and modification time, so that any create, delete or rewrite shows. */

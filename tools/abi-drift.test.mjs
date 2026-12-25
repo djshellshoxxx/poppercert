@@ -262,6 +262,10 @@ test('the signature scanner reads casts, tuples and return groups and skips pros
 
 test('every quoted signature string names a real function with that argument list', opts, (t) => {
   const known = new Set(Object.values(artifacts()).flatMap((a) => Object.keys(a.methodIdentifiers)));
+  // `cast abi-encode "constructor(...)"` encodes constructor arguments: held against the constructors of the same artifacts
+  for (const a of Object.values(artifacts())) {
+    for (const item of a.abi.filter((i) => i.type === 'constructor')) known.add(`constructor(${item.inputs.map(typeSignature).join(',')})`);
+  }
   let total = 0;
   for (const file of SCANNED) {
     const sigs = [...new Set(signatureStrings(src(file)))].filter((s) => !PLACEHOLDERS.has(s.slice(0, s.indexOf('('))));

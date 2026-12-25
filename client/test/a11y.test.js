@@ -2,7 +2,7 @@
 // only, no positive tabindex, labelled fields, typed buttons with text, hash links, announced status and error regions, the
 // page title convention, and focus not being dropped when a view replaces the control that was just used. It cannot see
 // layout, contrast, real focus order, what a disabled button does to focus, or what a screen reader actually says: those
-// need a real browser. A gap in a view this file does not own stays visible as a `todo` test. Licence: MIT.
+// need a real browser. A gap in a view this file does not own would stay visible as a `todo` test: there is none today. Licence: MIT.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { withFakeDom, textOf, findAll, fire, walk } from './helpers/fake-dom.js';
@@ -69,21 +69,12 @@ function violations(root) {
   return found;
 }
 
-/* Gaps in views owned elsewhere. Each has its own `todo` test below; `is` must stay narrow enough to hide nothing else. */
-const KNOWN = {
-  caveat: {
-    why: 'views-claim-builder.js: the claim caveat (#cb-caveat, amber) changes with the claim kind and has no role or aria-live',
-    is: (v) => ['unannounced-banner', 'silent-update'].includes(v.rule) && v.at.startsWith('p#cb-caveat '),
-  },
-  revert: {
-    why: 'views-tx.js renderStatusResult: the red revert reason banner has no role or aria-live',
-    is: (v) => v.rule === 'unannounced-banner' && v.at.startsWith('p# "Reason: '),
-  },
-};
+/* Three gaps in views owned elsewhere were excepted here until those views closed them. They keep a test each, below. */
+const CAVEAT = (v) => ['unannounced-banner', 'silent-update'].includes(v.rule) && v.at.startsWith('p#cb-caveat ');
+const REVERT_REASON = (v) => v.rule === 'unannounced-banner' && v.at.startsWith('p# "Reason: ');
 
 function check(root, where) {
-  const left = violations(root).filter((v) => !Object.values(KNOWN).some((k) => k.is(v)));
-  assert.deepEqual(left, [], where);
+  assert.deepEqual(violations(root), [], where);
 }
 
 /** A page starts with exactly one h2#view-title, tabindex -1. */
@@ -525,30 +516,32 @@ test('claim builder: every kind, build errors move focus to the field, secret ge
   });
 });
 
-/* ------------------------------------------------------------------ known gaps: visible, not silently accepted */
+/* ------------------------------------------------------------------ three gaps that were known and are closed */
 
-test('known gap: claim caveat is announced', { todo: KNOWN.caveat.why }, async () => {
+test('the claim caveat is announced', async () => {
   await withDom(() => {
     const page = renderClaimBuilder({ onBuilt: () => {} });
-    assert.deepEqual(violations(page).filter(KNOWN.caveat.is), [], KNOWN.caveat.why);
+    assert.ok(findAll(page, (n) => n.attrs.id === 'cb-caveat').length, 'the caveat is gone: this test checks nothing');
+    assert.deepEqual(violations(page).filter(CAVEAT), [], 'views-claim-builder.js: the claim caveat changes with the claim kind and must be a live region');
   });
 });
 
-test('known gap: revert reason is announced', { todo: KNOWN.revert.why }, async () => {
+test('the revert reason is announced', async () => {
   await withDom(() => {
-    assert.deepEqual(violations(renderStatusResult(RESULT)).filter(KNOWN.revert.is), [], KNOWN.revert.why);
+    const result = renderStatusResult(RESULT);
+    assert.match(textOf(result), /Reason: /, 'no revert reason is drawn: this test checks nothing');
+    assert.deepEqual(violations(result).filter(REVERT_REASON), [], 'views-tx.js renderStatusResult: the revert reason banner needs a role or aria-live');
   });
 });
 
-const SECRET_GAP = 'views-tx.js txExportPanel: "Show secret reveal data" replaces itself, with no focus() call';
-test('known gap: showing secret data keeps focus', { todo: SECRET_GAP }, async () => {
+test('showing secret data keeps focus', async () => {
   await withDom(async () => {
     const panel = secretPanel();
-    assert.ok(await keepsFocus(panel, button(panel, 'Show secret reveal data')), SECRET_GAP);
+    assert.ok(await keepsFocus(panel, button(panel, 'Show secret reveal data')), 'views-tx.js txExportPanel: "Show secret reveal data" replaces itself and must move focus');
   });
 });
 
-test('the states behind the known gap still meet the rest of the contract', async () => {
+test('the secret panel meets the contract hidden and shown', async () => {
   await withDom(async () => {
     const panel = secretPanel();
     check(panel, 'secret panel, hidden');

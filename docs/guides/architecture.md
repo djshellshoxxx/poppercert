@@ -295,9 +295,8 @@ References: [proof-check.js](../../client/js/proof-check.js) (a local pass is no
 [revealAndFalsify L296](../../src/PopperRegistry.sol#L296), [_slash L327](../../src/PopperRegistry.sol#L327). Use `popper-cli`
 with `--rpc` for the reveal: it checks the timing before it prints. Without `--rpc` it refuses unless you add `--offline`, and
 `--force` turns a failed check into a warning. `popper-tx.mjs export revealAndFalsify` follows the same rule
-([reveal-rule.mjs](../../tools/lib/reveal-rule.mjs)). The pooled `popper-pools.mjs hunt reveal` is different: without `--rpc`
-it still prints, with an "offline ... not checked" warning, and it has no `--offline` flag. The proof must not reach an RPC
-before the reveal itself.
+([reveal-rule.mjs](../../tools/lib/reveal-rule.mjs)), and so does the pooled `popper-pools.mjs hunt reveal`. The proof must
+not reach an RPC before the reveal itself.
 
 ## Trust boundaries
 

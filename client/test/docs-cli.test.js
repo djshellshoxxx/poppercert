@@ -95,7 +95,6 @@ const names = (text, flag) => new RegExp(`--${flag}(?![a-z0-9-])`).test(text);
  */
 const UNDOCUMENTED = {
   // underwrite fund/deposit also take --asset (skips reading the asset from the pool)
-  'popper-pools.mjs': ['asset'],
 };
 
 /** Long options a help text mentions that belong to another program, not to the tool's own parser. */

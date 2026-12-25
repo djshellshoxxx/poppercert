@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:watcher-record",
   "title": "watch-bonds NDJSON record",
-  "description": "One line of watch-bonds --json output (tools/watch-bonds.mjs: watchBonds at line 1667, records emitted from there and from main); validate each line on its own. One branch per record type. Integers that can be large are decimal strings. Known alert names: BLOCK_DATA_OMITTED, HEAD_BEHIND, REORG_DEEPER_THAN_HISTORY, REORG_DETECTED, UNBONDING_SEED_CAPPED, UNBONDING_SEED_FAILED, UNBONDING_SOON, UNBONDING_TRACKING_CAPPED (more may be added). event args, enrichment and verifierInfo are only checked loosely. Passing this schema means the file is well formed, it is NOT verification; a record is what the watcher read from your RPC endpoints (decodeEventLog, verifyStartup and the two-source agreement checks in that file); confirm anything that matters on chain yourself. The watcher can miss events, so silence is not proof of anything.",
+  "description": "One line of watch-bonds --json output (tools/watch-bonds.mjs: watchBonds, records emitted from there and from main); validate each line on its own. One branch per record type. Integers that can be large are decimal strings. Known alert names: BLOCK_DATA_OMITTED, ENDPOINTS_DIFFER, HEAD_BEHIND, REORG_DEEPER_THAN_HISTORY, REORG_DETECTED, UNBONDING_SEED_CAPPED, UNBONDING_SEED_FAILED, UNBONDING_SOON, UNBONDING_TRACKING_CAPPED. Known names in the alerts list of an event or alert record: INVALID_PAYOUT_BPS, LIVE_VALUE_DISPUTED, UNBONDING_SOON, VERIFIER_CODE_CHANGED. Known error codes: DISAGREEMENT, POLL_SLOW, RPC_ERROR. More of each may be added. The startup record gives the number of sources, not their host names: a host name can hold an API key. event args, enrichment and verifierInfo are only checked loosely. Passing this schema means the file is well formed, it is NOT verification; a record is what the watcher read from your RPC endpoints (decodeEventLog, verifyStartup and the two-source agreement checks in that file); confirm anything that matters on chain yourself. The watcher can miss events, so silence is not proof of anything.",
   "$defs": {
     "dec": {
       "type": "string",
@@ -33,7 +33,6 @@
         "blockHash",
         "blockTimestamp",
         "sources",
-        "rpcHosts",
         "constants",
         "forcedInclusionSeconds",
         "unbondWarnWindowSeconds",
@@ -72,12 +71,6 @@
         },
         "sources": {
           "type": "integer"
-        },
-        "rpcHosts": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
         },
         "constants": {
           "type": "object",

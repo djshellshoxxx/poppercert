@@ -200,7 +200,7 @@ test('statements about reveals, routes, schemas and deployment match the code th
   const refused = spawnSync(process.execPath, [resolve(ROOT, 'tools/popper-cli.mjs'), 'hunter', 'reveal', '--backup', 'none.json'], { encoding: 'utf8', timeout: 20_000 });
   assert.equal(refused.status, 2, refused.stderr);
   assert.match(INTEGRATION, /`tools\/popper-cli\.mjs hunter reveal --backup <file> --rpc <url>`/);
-  // popper-tx follows the same rule, popper-pools does not: both guides say so
+  // popper-tx and popper-pools follow the same rule: the guides say so
   const tx = spawnSync(process.execPath, [resolve(ROOT, 'tools/popper-tx.mjs'), 'export', 'revealAndFalsify', '--backup', 'none.json', '--out', join(tmpdir(), 'popper-docs-never-written.json'), '--registry', REG, '--chain', '1'], { encoding: 'utf8', timeout: 20_000 });
   assert.equal(tx.status, 2, tx.stderr);
   assert.match(tx.stderr, /--offline/);
@@ -210,10 +210,11 @@ test('statements about reveals, routes, schemas and deployment match the code th
   for (const doc of DOCS) assert.match(doc.text, /`--force`\s+turns\s+a\s+failed\s+check\s+into\s+a\s+warning/, doc.path);
   assert.match(ARCHITECTURE, /in `tools\/` are Node 22 programs [^.]*, plus one Python script/); // tools/py is not
   for (const doc of DOCS) assert.match(doc.text, /popper-tx\.mjs export revealAndFalsify`[\s\S]{0,20}follows the same rule/, doc.path);
-  const pools = read('tools/popper-pools.mjs');
-  assert.match(pools, /async function huntReveal[\s\S]{0,400}maybeSession/, 'popper-pools hunt reveal changed: update the architecture guide');
-  assert.doesNotMatch(spawnSync(process.execPath, [resolve(ROOT, 'tools/popper-pools.mjs'), '--help'], { encoding: 'utf8' }).stdout, /--offline/);
-  assert.match(ARCHITECTURE, /popper-pools\.mjs hunt reveal` is different/);
+  const pools = spawnSync(process.execPath, [resolve(ROOT, 'tools/popper-pools.mjs'), 'hunt', 'reveal', '--backup', 'none.json'], { encoding: 'utf8', timeout: 20_000 });
+  assert.equal(pools.status, 2, pools.stderr);
+  assert.match(pools.stderr, /--offline/, 'popper-pools hunt reveal changed: update the architecture guide');
+  assert.match(read('tools/popper-pools.mjs'), /from '\.\/lib\/reveal-rule\.mjs'/, 'popper-pools left the shared rule: update the architecture guide');
+  assert.match(ARCHITECTURE, /and so does the pooled `popper-pools\.mjs hunt reveal`/);
   for (const doc of DOCS) assert.match(doc.text, /`--offline`/, `${doc.path}: --offline and --force skip the timing check`);
 
   const routes = read('client/js/routes.js');
@@ -405,8 +406,8 @@ test('the fail bit table is the one in PopperTrustGateLib', () => {
   assert.deepEqual(inGuide, inSource);
   assert.match(INTEGRATION, /gate decode --mask <n>/);
   const help = spawnSync(process.execPath, [resolve(ROOT, 'tools/popper-pools.mjs'), '--help'], { encoding: 'utf8' }).stdout;
-  assert.match(help, /gate check --gate/);
-  assert.match(help, /gate decode --mask/);
+  assert.match(help, /gate check\s+--gate/);
+  assert.match(help, /gate decode\s+--mask/);
   // the documented check command has everything the tool insists on: it gets as far as the network
   const documented = /`gate check (--gate <address>[^`]*)`/.exec(INTEGRATION)[1];
   const values = { '--gate': VAULT, '--registry': REG, '--bond': '1', '--rpc': 'http://127.0.0.1:1' };

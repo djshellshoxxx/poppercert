@@ -101,11 +101,6 @@ test('the README no longer says the client never reads event logs', () => {
   assert.match(readFileSync(join(CLIENT, 'js', 'tx-status.js'), 'utf8'), /\br\.logs\b/);
 });
 
-// The other pull request that is open on this file rewrites this very paragraph (and adds js/holdback.js with it), so it is
-// left alone here to merge cleanly. Once that has landed this test is enforced.
-const waiting = !existsSync(join(CLIENT, 'js', 'holdback.js'));
-
-test('the README no longer says the local proof check leaves signatures unrecovered',
-  { todo: waiting && 'waits for the other pull request, which rewrites this paragraph' }, () => {
-    assert.ok(!/for shape,\s+not recovered/.test(README));
-  });
+test('the README no longer says the local proof check leaves signatures unrecovered', () => {
+  assert.ok(!/for shape,\s+not recovered/.test(README));
+});

@@ -251,17 +251,25 @@ test('the policy file the guide writes is one the tool accepts', () => {
   assert.equal(policy.requireActive, true);
 });
 
-test('the reveal gap of popper-pools is as the guide states it', async () => {
+test('the pooled reveal follows the shared reveal rule, as the guide states it', async () => {
   const lines = [];
   const io = { ...quiet, writeNewFile: refuse, writeOut: (l) => lines.push(l), writeErr: (l) => lines.push(l) };
+  const needsMode = /--rpc <url> .*or an explicit --offline/;
   assert.equal(await popperCli(['hunter', 'reveal', '--backup', '/nonexistent'], io), 2);
-  assert.match(lines.join('\n'), /--rpc <url> .*or an explicit --offline/);
-  assert.equal(await pools(['hunt', 'reveal', '--backup', '/nonexistent', '--offline'], io), 2, 'popper-pools grew --offline: rewrite the paragraph');
-  assert.doesNotMatch(readFileSync(resolve(ROOT, 'tools/popper-pools.mjs'), 'utf8'), /reveal-rule\.mjs/, 'popper-pools now uses the shared rule: rewrite the paragraph');
-  assert.match(flat(DOC), /`popper-pools hunt reveal` does not use the shared reveal rule/);
-  assert.match(flat(DOC), /without `--rpc` it prints the reveal having looked at nothing/);
+  assert.match(lines.join('\n'), needsMode);
+  lines.length = 0;
+  assert.equal(await pools(['hunt', 'reveal', '--backup', '/nonexistent'], io), 2);
+  assert.match(lines.join('\n'), needsMode);
+  const source = readFileSync(resolve(ROOT, 'tools/popper-pools.mjs'), 'utf8');
+  assert.match(source, /from '\.\/lib\/reveal-rule\.mjs'/, 'popper-pools left the shared rule: rewrite the paragraph');
+  assert.match(source, /async function huntReveal[\s\S]{0,2000}checkProof\(/, 'the pooled reveal no longer checks the proof: rewrite the paragraph');
+  assert.match(source, /async function huntCommit[\s\S]{0,6000}judgeProof\(/, 'the pooled commit no longer checks the proof: rewrite the paragraph');
+  assert.match(flat(DOC), /`popper-pools hunt reveal` follows the reveal rule that `popper-cli hunter reveal` follows/);
+  assert.match(flat(DOC), /It refuses to print a reveal unless you give `--rpc` or say `--offline`/);
+  assert.match(flat(DOC), /With `--offline` nothing is read from the chain, and the output says so/);
+  assert.match(flat(DOC), /with `--rpc`, `popper-pools hunt commit` first checks the proof on your machine .* Without `--rpc`, or for a verifier it does not know, the proof is not checked at all/);
 
-  // and it really does: a backup made offline, for a commit that was never sent, still yields a reveal
+  // and it really does: a backup made offline, for a commit that was never sent, yields a reveal only with --offline, and marked as such
   let backup = null;
   const offline = {
     ...io, writeOut: (l) => lines.push(l), writeNewFile: (_, text) => { backup = Buffer.from(text); },
@@ -269,10 +277,14 @@ test('the reveal gap of popper-pools is as the guide states it', async () => {
   };
   const commit = ['hunt', 'commit', '--pool', A(7), '--from', A(5), '--proof-file', 'proof', '--out', 'b.json', '--registry', A(1), '--bond', '3', '--deposit-wei', '1', '--chain', '31337'];
   assert.equal(await pools(commit, offline), 0);
+  assert.doesNotMatch(lines.join('\n'), /local proof check/, 'an offline commit checked the proof: rewrite the paragraph');
   lines.length = 0;
-  assert.equal(await pools(['hunt', 'reveal', '--backup', 'b.json'], offline), 0);
+  assert.equal(await pools(['hunt', 'reveal', '--backup', 'b.json'], offline), 2);
+  assert.doesNotMatch(lines.join('\n'), /cast send/);
+  lines.length = 0;
+  assert.equal(await pools(['hunt', 'reveal', '--backup', 'b.json', '--offline'], offline), 0);
   assert.match(lines.join('\n'), /cast send .*revealAndFalsify/);
-  assert.match(lines.join('\n'), /WARNING: offline: .* was not checked on chain/);
+  assert.match(lines.join('\n'), /NOT CHECKED \(--offline\): nothing was read from the chain/);
   const secrets = JSON.parse(backup);
   for (const s of [secrets.proofHex, secrets.salt]) assert.ok(!lines.join('\n').includes(s), 'the printed text holds the proof or the salt');
 });

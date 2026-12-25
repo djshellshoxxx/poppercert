@@ -381,8 +381,11 @@
     "BlockMismatchError",
     "RegistryReader",
     "describeFailure",
+    "endpointsDifferText",
     "hashCode",
-    "isTransientError"
+    "isTransientError",
+    "uncheckedReads",
+    "verifierCodeProblem"
   ],
   "registryCode": [
     "FROZEN_TEMPLATE_SHA256",
@@ -422,6 +425,8 @@
     "DEFAULTS",
     "RpcClient",
     "RpcError",
+    "hideUrls",
+    "isKeyLabel",
     "parseQuantity",
     "validateRpcUrl"
   ],

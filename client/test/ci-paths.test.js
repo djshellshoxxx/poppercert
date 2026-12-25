@@ -81,6 +81,7 @@ const CODE = [
   'client/tiers.json',
   '.github/workflows/ci.yml',
   'docs/base-sepolia-runbook.md',
+  'docs/deployment-checklist.md',
   'docs/guides/integration.md',
   'docs/reference/cli.md',
   'docs/reference/interface.md',
@@ -102,7 +103,6 @@ const PROSE = [
   'deploy/README.md',
   'docs/README.md',
   'docs/audit-prep.md',
-  'docs/deployment-checklist.md',
   'docs/guides/architecture.md',
   'docs/superpowers/specs/2026-12-16-popper-core-design.md',
 ];
@@ -146,6 +146,7 @@ const TOOL_TEST_DOCS = {
   '../sdk/README.md': 'sdk/README.md',
   '../examples/README.md': 'examples/README.md',
   'base-sepolia-runbook.md': 'docs/base-sepolia-runbook.md',
+  'deployment-checklist.md': 'docs/deployment-checklist.md',
   'rehearsal.md': null, // written by the rehearsal into a temp directory
 };
 

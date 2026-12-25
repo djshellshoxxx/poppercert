@@ -417,7 +417,7 @@ test('inspect registrySolvency: the witness command follows the claim (--eth for
   assert.match(foreign.text, /ANOTHER registry/);
 });
 
-test('a bond whose token answers with an oversized symbol is reported unread; the other bonds are still listed', async () => {
+test('a bond whose token answers with an oversized symbol is listed with an unknown token; the other bonds are still listed', async () => {
   const BAD = '0x' + 'd7'.repeat(20);
   const n = node({ bonds: { ...BONDS, 3: bondFor(2, { asset: BAD }) } });
   const inner = n.fetch;
@@ -429,8 +429,12 @@ test('a bond whose token answers with an oversized symbol is reported unread; th
   // through a real RpcClient, so its response size limit applies
   const real = new RpcClient(RPC1, { fetch: n.fetch });
   const j = await list([], { nodes: { [RPC1]: real } });
-  assert.deepEqual(j.unreadable, ['3']);
-  assert.deepEqual(j.bonds.map((b) => b.id), ['1', '2', '4', '5', '6', '8', '9']);
+  // the reader keeps a token read apart from the bond (client/js/sources.js): the bond is listed, its token is unknown and flagged
+  assert.deepEqual(j.unreadable, []);
+  assert.deepEqual(j.bonds.map((b) => b.id), ['1', '2', '3', '4', '5', '6', '8', '9']);
+  const hostile = j.bonds.find((b) => b.id === '3');
+  assert.deepEqual([hostile.symbol, hostile.decimals], [null, null]);
+  assert.ok(hostile.flags.some((f) => f.code === 'TOKEN_METADATA'), JSON.stringify(hostile.flags));
 });
 
 test('inspect onChainInvariant: a claim the verifier cannot evaluate is never reported as "predicate holds"', async () => {

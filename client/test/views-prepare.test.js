@@ -19,12 +19,15 @@ const OTHER = '0x' + '02'.repeat(20);
 const HASH = '0x' + '33'.repeat(32);
 const UNBONDING = { 3: { state: 2n, unbondReadyAt: 200n } };
 
-/** `sim(call)` answers the simulation (the only eth_call that carries a gas limit); `calls` records them. */
+/** asset(), decimals() and symbol(): Sources reads the token with a fixed gas limit, so a gas limit alone no longer marks the simulation. */
+const TOKEN_READS = new Set(['0x38d52e0f', '0x313ce567', '0x95d89b41']);
+
+/** `sim(call)` answers the simulation (an eth_call with a gas limit that is not a token read); `calls` records them. */
 function node(url, opts = {}, sim = () => '0x', calls = []) {
   const rpc = fakeNode({ url, consts: { bondCount: 3 }, ...opts });
   const request = rpc.request.bind(rpc);
   rpc.request = async (method, params, extra) => {
-    if (method === 'eth_call' && params[0].gas) {
+    if (method === 'eth_call' && params[0].gas && !TOKEN_READS.has(String(params[0].data).slice(0, 10))) {
       calls.push(params[0]);
       return sim(params[0]);
     }

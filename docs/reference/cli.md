@@ -279,7 +279,8 @@ verify:
   --registry <0x..>          address of the Popper registry you expect, from anywhere but this file. Needed for PROVEN
   --registry-codehash <0x..> also check its code hash. Not enough alone: the same code can be deployed with forged storage
   --chain <id>               chain id the file must declare
-  --json                     the full verdict as one JSON object
+  --json                     the full verdict as one JSON object. Its status is PROVEN, UNKNOWN_REGISTRY or UNANCHORED (not proven),
+                             INVALID (the input is not a valid certificate) or ERROR (no verdict: unreadable file, RPC or usage error)
 
 PROVEN is about chain state at one block. It never means that the claim behind the bond is true.
 Exit codes: 0 = ok / PROVEN, 1 = not proven, invalid or runtime error, 2 = usage error.
@@ -316,7 +317,8 @@ claim keyCompromise     --key <0x..> --tag <0x..32 | random>
 claim signedRelease     --key <0x..> (--manifest <file> | --root <0x..32>)
 claim onChainInvariant  --target <0x..> --codehash <0x..32> --call-data <0x..> --op <0..5 or '<' '<=' '>' '>=' '==' '!='> --bound <uint256>
 claim registrySolvency  --registry <0x..> --vault <0x.. | zero address for ETH only>
-  any claim: [--rpc <url> --verifier <0x..> [--chain <id>]]  read-only: asks the verifier validateClaim(claimParams)
+  any claim: [--rpc <url> --verifier <0x..> [--rpc2 <url>] [--chain <id>]]  read-only: asks the verifier validateClaim(claimParams)
+    and checks its code. --rpc2 is a second, independent endpoint (different host): any difference is an error.
 
 digest keyCompromise    --claim-params <0x..> | --key <0x..> --tag <0x..32>
 digest signedRelease    --name <s> --version <s> --signed-hash <0x..32>
@@ -333,7 +335,8 @@ Secrets come from a file or stdin (-), never from the command line. --generate-s
 back with --secret-format json). A proof is written as 0x hex with mode 0600 for `popper-cli hunter commit --proof-format hex`.
 Nothing secret is ever printed, and no existing file is overwritten. Keep a proof offline until the reveal.
   --json  one JSON object on stdout      --help, -h  this help
-Exit codes: 0 = ok, 1 = file/RPC error, evidence does not falsify the claim, or verifier refuses it, 2 = usage or input error.
+Exit codes: 0 = ok, 1 = file/RPC error or disagreement, evidence does not falsify the claim, or verifier refuses it or is refused by
+            the registry, 2 = usage or input error.
 ```
 
 ## tools/popper-cli.mjs
@@ -349,13 +352,15 @@ Usage:
 Common flags:
   --registry <0x..>        PopperRegistry address (EIP-55 checksum enforced if mixed-case)
   --rpc <url>              Optional (required for status): read-only JSON-RPC; checks bond state and refuses illegal actions
-  --rpc2 <url>             Optional second independent RPC (different host); answers are cross-checked, a disagreement is an error
+  --rpc2 <url>             Optional second independent RPC (different host); answers are cross-checked, a disagreement is an error. Only the token
+                           data and the live value of a bond, which contracts chosen by its creator answer, are left out with a warning
   --chain <id>             Expected chain id (decimal or 0x hex); verified against --rpc when given; needed by `hunter commit` offline
   --force                  Print the command even when a check says it would revert or lose the deposit (warning added)
   --json                   One compact JSON object on stdout instead of commented shell text
   --help, -h               This help
 
 claimant create:  --vault --verifier --spec-hash --unbonding-days --commit-deposit-wei --assets [--claim-params 0x..] [--metadata-ref s] [--tranche-bps n] [--min-shares-out n]
+                  With --rpc a verifier without code or with EIP-7702 delegated code is refused: createBond reverts on both.
 claimant topup:   --bond --assets [--min-shares-out n] [--asset <0x..>  (or --rpc to read it from the bond)]
 claimant harvest | skim | unbond | settle:   --bond
 claimant withdraw-shares:  --vault --to --amount <n|all> [--from <0x..>]     (amount "all" needs --from and --rpc)
@@ -365,8 +370,10 @@ hunter commit:    --bond --hunter --proof-file <path> --out <backup.json> [--pro
                   The proof stays local: only the salt-blinded commit hash is printed. The 0600 backup (proof + salt) is written to --out
                   (never overwritten). Keep it secret until reveal. --salt on the command line lands in shell history: prefer the random default.
                   With --rpc the proof is first checked LOCALLY against the bond claim; a proof that cannot falsify is refused.
+                  It also warns when the commit would not hold settle() back: then the bond can close before the reveal.
 hunter reveal:    --backup <backup.json> | (--bond --hunter --proof-file <path> --salt 0x..)     [--registry --chain]
                   Needs --rpc (checks the commit is revealable) or an explicit --offline (nothing is checked): a reveal publishes the proof.
+                  With --rpc it warns when settle() can land before the reveal, or when little time is left.
                   With --backup (a file, not a pipe) the printed command reads the proof and the salt from it (jq); neither is printed.
                   The registry accepts a reveal only from 600 s after the commit was mined (maturity) until 24 h later (the
                   reveal window). A reveal that reverts (too early, too late, bond closed, proof not accepted, too little gas)
@@ -674,31 +681,51 @@ In no audit wave: needs an owner decision before real use.
 Popper extension pools CLI - zero-dep, non-custodial, read-only. Prints `cast` commands; never signs or sends.
 
 Usage: node tools/popper-pools.mjs <hunt|underwrite|gate> <action> [options]
-  hunt status --pool <p> --rpc <url> [--from <a>] [--nonce 0x..]
-  hunt pledge --pool <p> --amount <n> [--token <a>] [--from <a>]
-  hunt commit --pool <p> --from <a> --proof-file <path|-> --out <backup.json> [--proof-format raw|hex] [--nonce 0x..]
-              (offline also: --registry --bond --deposit-wei --chain)
-  hunt reveal --backup <backup.json>          hunt resolve --backup <f> | --pool <p> --from <a> --nonce 0x..
-  hunt claim-bounty --pool <p> --to <a>       hunt claim-shares --pool <p> --to <a> --amount <n|all>
-  hunt withdraw-eth --pool <p> --nonce 0x.. --to <a> --amount <n|all> [--from <a>]
-  hunt refund --pool <p> --to <a>
-  underwrite status --pool <p> --rpc <url> [--from <a>]
-  underwrite fund --pool <p> [--first-loss <n>] [--premium <n>]     (sponsor)
-  underwrite deposit --pool <p> --amount <n> [--claim-params 0x..]   (checks a state-only claim before you deposit)
-  underwrite withdraw --pool <p> --amount <n|all> --to <a> [--from <a>]   (underwriter, only before the launch)
-  underwrite launch --pool <p> --claim-params 0x.. --min-underwritten <n> [--verifier <a>] [--spec-hash 0x..] [--uri s] [--min-shares n]
-              (sponsor; --min-underwritten: revert if less is underwritten when the launch is mined, 0 accepts any amount)
-  underwrite unbond | finalize --pool <p>
-  underwrite claim | refund --pool <p> --to <a> [--from <a>] [--role underwriter|sponsor]
-  gate check --gate <a> --registry <a> --bond <id> [--policy <file.json> | policy flags]
-  gate check policy flags: --required-vault --verifier-codehash --min-principal --min-live --min-survival --min-unbonding --max-tranche-bps --require-active --require-unchallenged --require-verifier-intact --claim-hash --spec-hash --claimant --max-commit-deposit-wei
-  gate decode --mask <n>
+  hunt status          --pool <a> --rpc <url> [--from <a>] [--nonce 0x..]
+  hunt pledge          --pool <a> --amount <n> [--from <a>] [--token <a>]   (--token, the bounty token, is needed without --rpc)
+  hunt commit          --pool <a> --from <a> --proof-file <path|-> --out <new backup.json> [--proof-format raw|hex] [--nonce 0x..]
+                       [--registry <a>] [--bond <id>] [--deposit-wei <n>]   (these three and --chain are needed without --rpc)
+                       With --rpc the proof is first checked LOCALLY against the bond claim; one that cannot falsify is refused.
+  hunt reveal          --backup <backup.json> [--pool <a>]
+                       Needs --rpc (checks the commit is revealable) or an explicit --offline (nothing is checked): a reveal publishes
+                       the proof. The printed command reads the proof and the salt from the backup with jq; neither is printed. So
+                       --backup must be a regular file, not a pipe or /dev/stdin.
+                       The registry accepts a reveal only from 600 s after the commit was mined (maturity) until 24 h later (the
+                       reveal window). A reveal that reverts (too early, too late, bond closed, proof not accepted, too little gas)
+                       still publishes the proof and the salt.
+  hunt resolve         --backup <backup.json> | --pool <a> --from <committer> --nonce 0x..
+  hunt claim-bounty    --pool <a> --to <a> [--from <a>]
+  hunt claim-shares    --pool <a> --to <a> --amount <n|all> [--from <a>]
+  hunt withdraw-eth    --pool <a> --nonce 0x.. --to <a> --amount <n|all> [--from <a>]
+  hunt refund          --pool <a> --to <a> [--from <a>]
+  underwrite status    --pool <a> --rpc <url> [--from <a>]
+  underwrite fund      --pool <a> [--first-loss <n>] [--premium <n>] [--from <a>] [--asset <a>]     (sponsor)
+  underwrite deposit   --pool <a> --amount <n> [--claim-params 0x..] [--from <a>] [--asset <a>]
+                       --claim-params: checks a state-only claim before you deposit. --asset, the pool asset, is needed without --rpc.
+  underwrite withdraw  --pool <a> --amount <n|all> --to <a> [--from <a>]     (underwriter, only before the launch)
+  underwrite launch    --pool <a> --claim-params 0x.. --min-underwritten <n> [--min-shares <n>] [--uri <s>] [--from <a>]     (sponsor)
+                       [--verifier <a>] [--spec-hash 0x..]   (both are needed without --rpc)
+                       --min-underwritten: revert if less is underwritten when the launch is mined, 0 accepts any amount.
+  underwrite unbond    --pool <a> [--from <a>]
+  underwrite finalize  --pool <a>
+  underwrite claim     --pool <a> --to <a> [--from <a>] [--role underwriter|sponsor]
+  underwrite refund    --pool <a> --to <a> [--from <a>] [--role underwriter|sponsor]
+  gate check           --gate <a> --registry <a> --bond <id> [--policy <file.json> | policy flags]
+                       policy flags: --required-vault --verifier-codehash --min-principal --min-live --min-survival --min-unbonding --max-tranche-bps
+                       --require-active --require-unchallenged --require-verifier-intact --claim-hash --spec-hash --claimant --max-commit-deposit-wei
+  gate decode          --mask <n>
 
 Common: --rpc <url> (read-only checks; refuses what the contract would revert), --rpc2 <url> (cross-check, different host),
-        --chain <id>, --force (print anyway), --json, --help. Amounts are integers in token base units.
-        --from is the address that will SIGN the printed command.
+        --chain <id>, --offline (hunt reveal only), --force (print anyway), --json, --help. Amounts are integers in token base units;
+        "all" needs --rpc and --from (claim-shares: only --rpc). --from is the address that will SIGN the printed command.
 
-Every printed command uses https://rpc.example.org and --account <keystore>. The printed reveal needs jq.
+Addresses: this tool does NOT verify the bytecode at --pool or --gate. A look-alike contract can answer every read and keep what you
+        send, a revealed proof included, or pass any bond. Take these addresses only from a source you trust, such as your own deployment.
+        --to is refused when the contract would revert or the payout would be lost: the pool, its registry, vault, token and commit
+        escrow, and the burn address (without --rpc only the pool and the burn address are known).
+
+Every printed command uses https://rpc.example.org and --account <keystore>; the RPC URL you pass is never printed.
+Sends carry --chain <id> whenever the chain id is known (--rpc, --chain or --backup). The printed reveal needs jq.
 Exit codes: 0 = ok, 1 = runtime/RPC/not-legal/policy-failed error, 2 = CLI usage or input error.
 ```
 
@@ -758,7 +785,7 @@ popper-tx: track a transaction, or export an unsigned one. Read-only: never sign
   node tools/popper-tx.mjs status <txHash> --rpc <url> [--rpc2 <url>] --registry <0x..> --chain <id> [--confirmations n] [--json]
   node tools/popper-tx.mjs export <action> --registry <0x..> --chain <id> [fields] [--safe [--safe-address <0x..>]] [--out <file>] [--json]
 
-  --confirmations  target, default 12, capped at 256
+  --confirmations  target, 1 to 256, default 12; a larger number is refused
   actions and fields:
     createBond       --vault --verifier --spec-hash --unbonding-days --commit-deposit-wei --assets [--claim-params] [--metadata-ref] [--tranche-bps] [--min-shares-out]
     approve          --token --amount           (spender is always the registry)
@@ -771,12 +798,20 @@ popper-tx: track a transaction, or export an unsigned one. Read-only: never sign
     resolveCommit    --bond --hunter --commit-hash
     revealAndFalsify --backup <commit backup json> --out <new file> [--bond] (--rpc <url> [--rpc2 <url>] [--force] | --offline)
                      --rpc refuses a commit that is not revealable now; --force writes the file anyway; --offline checks nothing.
+                     It warns when settle() can land before the reveal, or when little time is left.
                      No Safe export: a proposal would publish the proof.
                      The registry accepts a reveal only from 600 s after the commit was mined (maturity) until 24 h later (the
                      reveal window). A reveal that reverts (too early, too late, bond closed, proof not accepted, too little gas)
                      still publishes the proof and the salt.
 
 For every other action export checks the inputs only, not the chain state: the registry may still revert it.
+
+Exit codes:
+  0 = ok; for status only when the transaction succeeded and has the wanted confirmations ("ok": true in --json)
+  1 = runtime or RPC error, endpoints that disagree, wrong chain, invalid input, or a Safe transaction whose effect no event shows
+  2 = usage error
+  3 = status: not final yet (pending, not found, reorged, too few confirmations, or not confirmed by both endpoints): ask again later
+  4 = status: final and failed (reverted, or the call inside a Safe transaction failed): asking again will not change it
 ```
 
 ## tools/popper-verify-current.mjs
@@ -981,9 +1016,21 @@ Options:
 Follow mode also watches bonds already UNBONDING at startup (newest 5000 bonds at most). It prints only their number
 ([SEED], or the "seed" record with --json) and names each one when its UNBONDING_SOON alert fires.
 --once reports only events inside the scanned block range.
+The logs of the newest 16 blocks are read again in every poll: "no logs" may only mean that an endpoint did not have
+the block yet. --once reads each block one time, so use a --to-block that far below the head when they matter.
 BLOCK_DATA_OMITTED: one block could not be read in full (too large, timeout or server error); its BondMetadata was left
 out, all other events are shown.
 UNBONDING_TRACKING_CAPPED: more bonds are unbonding than can be watched; the earliest readyAt ones were dropped.
+ENDPOINTS_DIFFER: --rpc and --rpc2 gave different answers. Nothing from them is shown; follow mode asks both again, at
+most 5 times and 60 seconds until a poll is confirmed by both, then exits 1 with DISAGREEMENT.
+A different chain id, registry code or protocol constant, a chain split more than 16 blocks deep, and any
+difference with --once exit 1 at once.
+A heartbeat means that the whole poll was read within 60 seconds (and confirmed by both endpoints), except
+BondMetadata of a block reported as BLOCK_DATA_OMITTED. A poll that takes longer goes on, but is reported as POLL_SLOW and
+gets no heartbeat. So an event is shown at most 60 s + --poll-ms + 60 s after both endpoints have its block, or an
+error record, a HEAD_BEHIND alert or the exit says that something is wrong.
+After an exit, restart with --from-block <deploy block>, or the resumeFromBlock of the last record: missed events are
+printed again.
 REORG_DEEPER_THAN_HISTORY: the fork point is unknown, older events may be missing; rescan from an earlier block.
 
 Exit codes: 0 = clean pass/shutdown, 1 = runtime/RPC/disagreement error, 2 = CLI usage error.
