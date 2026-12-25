@@ -24,6 +24,7 @@ import { validate } from '../../client/js/json-schema.js';
 import { WRITE_ABI } from '../../client/js/tx-export.js';
 import { PINNED_CONTRACTS } from '../build-manifest.mjs';
 import { HUNT_BACKUP_SCHEMA } from '../popper-pools.mjs';
+import { NO_REPORT } from '../../client/tools/pin-registry.mjs';
 import { itemsConfirmed } from '../target-probe.mjs';
 import { CANARY_BACKUP_SCHEMA } from '../../client/js/claim-build.js';
 import { buildCommitBackup } from '../../client/js/commit.js';
@@ -469,8 +470,8 @@ function buildCheckProblem(r) {
   return passed ? null : 'not the JSON of a passing build check (build-manifest, checking, with JSON output and ok true)';
 }
 
-/** The words client/tools/pin-registry.mjs ends an entry's source text with when it was given no deployment report. */
-const UNCHECKED_PIN = /\(no deployment report checked\)$/;
+/** client/tools/pin-registry.mjs ends an entry's source text with these words, in brackets, when it was given no deployment report. */
+const uncheckedPin = (source) => typeof source === 'string' && source.endsWith(`(${NO_REPORT})`);
 
 /**
  * A pin-registry entry, bare or inside its --json output, for this chain and registry. Only the --json output says whether
@@ -489,7 +490,7 @@ function pinCheckProblem(r, header) {
   if (String(e.chainId) !== header.chainId) return 'the entry is for a different chain id than the bundle';
   if (!header.registry) return 'the bundle header has no registry, so the entry cannot be matched to one (init the bundle with --registry)';
   if (e.address !== header.registry) return 'the entry is for a different registry than the bundle';
-  if (UNCHECKED_PIN.test(e.source) || (wrapped && !r.reportChecked)) {
+  if (uncheckedPin(e.source) || (wrapped && !r.reportChecked)) {
     return 'no deployment report was checked for this entry (run pin-registry with --report and file its --json output)';
   }
   return wrapped ? null : 'a bare entry does not show whether a deployment report was checked (file the pin-registry --json output, made with --report)';

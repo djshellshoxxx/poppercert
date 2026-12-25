@@ -201,7 +201,8 @@ Decisions already taken are numbered 1 to 19 in
 - [ ] deploy-evidence: the DECISIONS table of the bundle, and whether any decision should ask for an `extension-report`.
       Such a report is refused when its creation transaction was not checked, like a deployment report: keep that, or
       take it with the gap named? An instance made by a Safe or another factory can then only go on file as `note`.
-      (A probe report from one source is now kept on file and not counted.) Bundles made before the stricter checks
+      (A probe report from one source is now kept on file and not counted, and so is a `build-check` or `pin-check`
+      file that fails the content rule of its role.) Bundles made before the stricter checks
       that hold a report now refused no longer verify and need a new bundle: keep that, or leave such files uncounted?
 - [ ] verify-extension: fail without --strict when the bond's verifier code changed; judging immutables read from matching code.
 - [ ] Printing a CoUnderwritingPool deployment command.

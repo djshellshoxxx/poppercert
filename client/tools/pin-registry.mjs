@@ -47,7 +47,8 @@ const EXPECTED_REVEAL_WINDOW = 86400n;
 const MAX_NAME_LEN = 80;
 const MAX_SOURCE_LEN = 200;
 const MAX_REPORT_BYTES = 1 << 20;
-const NO_REPORT = 'no deployment report checked';
+/** What an entry's source text ends with, in brackets, when no deployment report was given. tools/lib/evidence-chain.mjs reads it. */
+export const NO_REPORT = 'no deployment report checked';
 const DEFAULT_SOURCE = 'deployment pinned with client/tools/pin-registry.mjs';
 
 const ANSI_ESCAPE_RE = /\x1b\][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|\x1b[PX^_][^\x1b\x9c]*(?:\x1b\\|\x9c)|[\x90\x98\x9d\x9e\x9f][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;

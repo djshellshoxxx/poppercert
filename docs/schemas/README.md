@@ -84,7 +84,7 @@ Most objects refuse unknown members. Exceptions, on purpose:
 - `target-probe-report`: each item carries its own evidence members.
 - `tiers`: every object is open, because `parseTiers` ignores members it does not know.
 - `watcher-record` and `keeper-record`: `args`, `enrichment`, `verifierInfo`, `constants` and `details` are only loosely checked.
-- `track-record`: the `args` of a call are a free map of strings. `preflight-report`: the decoded `claim` under `facts` is only loosely checked. `extension-report`: `immutables` is a free map of strings.
+- `track-record`: the `args` of a call are a free map of strings. `preflight-report`: the decoded `claim` under `facts` is only loosely checked; `ok` means no blocker among the checks that could be made, and `coreNotRead` lists the core reads without a usable answer and is absent when none is missing. `extension-report`: `immutables` is a free map of strings.
 
 `journal-record` closes every object on purpose, so a proof, salt or digest member cannot slip into the journal output unnoticed. It does not look inside strings. A file the journal could not check is a `NOT_CHECKED` line under `watch` and an entry of `notChecked` under `list`, never a silent skip.
 

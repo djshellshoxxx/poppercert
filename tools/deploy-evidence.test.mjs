@@ -21,7 +21,7 @@ import { HUNT_COMMIT_ESCROW_CREATION_CODE, HUNT_POOL_ABI } from '../client/js/ex
 import { keccak256Hex } from '../client/js/keccak.js';
 import { RpcClient } from '../client/js/rpc.js';
 import { buildUnsignedTx } from '../client/js/tx-export.js';
-import { buildRegistryEntry } from '../client/tools/pin-registry.mjs';
+import { buildRegistryEntry, NO_REPORT } from '../client/tools/pin-registry.mjs';
 import { PINNED_CONTRACTS } from './build-manifest.mjs';
 import { buildReveal } from './lib/cli-builders.mjs';
 import { createAddress } from './lib/deploy-tx-check.mjs';
@@ -799,7 +799,7 @@ const buildOk = (over = {}) => ({ ok: true, action: 'check', source: 'out/', man
 /** The entry the real builder of pin-registry makes, and the --json envelope its main prints around it. */
 const pinEntry = (over = {}) => ({ ...buildRegistryEntry({ chainId: 84532n, address: REG, codehash: '0x' + H64 }), ...over });
 const pinJson = (over = {}, entry = {}) => ({ ok: true, reportChecked: true, warnings: [], entry: pinEntry(entry), ...over });
-const UNCHECKED_SOURCE = 'deployment pinned with client/tools/pin-registry.mjs (no deployment report checked)';
+const UNCHECKED_SOURCE = `deployment pinned with client/tools/pin-registry.mjs (${NO_REPORT})`;
 
 const MIXED = '0x5FbDB2315678afecb367f032d93F642f64180aa3';
 
@@ -921,10 +921,6 @@ test('an older bundle that holds such files still verifies, takes more files and
   // the same bytes under a role that is judged on presence alone still count there
   addEvidence(s.dir, 'ci-results', s.file('hashes matched\n'));
   assert.equal(lacks(s.dir, 'ci-results'), false);
-});
-
-test('the words the pin rule looks for are still the ones pin-registry writes', () => {
-  assert.match(readFileSync(new URL('../client/tools/pin-registry.mjs', import.meta.url), 'utf8'), /const NO_REPORT = 'no deployment report checked';/);
 });
 
 test('a bundle that does not verify lists nothing as not counted', (t) => {

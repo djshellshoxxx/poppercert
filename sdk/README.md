@@ -69,6 +69,7 @@ surface is repository-local and unversioned until the owner decides otherwise.
 | `sources` | cross-check two RPC endpoints | reads |
 | `tiers` | local risk labels for verifiers and vaults | reads |
 | `timeline` | what happened to a bond | reads |
+| `topupTx` | the reads before a top-up: balance, allowance, the vault's preview and limit, and what blocks it | reads |
 | `trustGateRead` | check a `PopperTrustGate` policy and ask the gate about one bond | reads |
 | `trustPolicy` | pin a `PopperTrustGate` policy to a bond, read and write policy files, decide a policy without the gate | reads |
 | `txExport` | unsigned registry transactions and Safe batches | unsigned data |

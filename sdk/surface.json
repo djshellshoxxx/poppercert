@@ -466,6 +466,9 @@
     "STEP_STATUS",
     "deriveTimeline"
   ],
+  "topupTx": [
+    "topUpPreflight"
+  ],
   "trustGateRead": [
     "GATE_FAIL_BITS",
     "GATE_VERDICT_LIMIT",

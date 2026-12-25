@@ -46,6 +46,7 @@ export * as rpc from '../client/js/rpc.js';
 export * as sources from '../client/js/sources.js';
 export * as tiers from '../client/js/tiers.js';
 export * as timeline from '../client/js/timeline.js';
+export * as topupTx from '../client/js/topup-tx.js';
 export * as trustGateRead from '../client/js/trust-gate-read.js';
 export * as trustPolicy from '../client/js/trust-policy.js';
 export * as txExport from '../client/js/tx-export.js';

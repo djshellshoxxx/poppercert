@@ -62,6 +62,14 @@ Roles:
   extension-report
   note
 
+"Counted" means that status takes the file towards what a decision asks for. Three kinds of role:
+  Refused by add when the content is wrong: deployment-report, target-probe-report, extension-report.
+  Kept whatever they hold, but counted only when the content is right: build-check, pin-check. verify still
+  passes, and status lists each build-check or pin-check that is not counted, with the reason. A single-source probe
+  report is kept and not counted either; status --json gives their number as probeSingleSource.
+  Every other role is counted on presence alone: the content is not looked at beyond the secret check.
+  No decision asks for extension-report or note, so neither is ever counted.
+
 deployment-report: verify-deployment --strict --json output with strictOk true, same chain id and registry as the
   bundle (so the bundle needs --registry at init), covering all four Phase-1 verifiers. The creation transaction has
   to be checked too: a report whose deploy_tx row is missing or not_checked is refused.
@@ -73,6 +81,11 @@ extension-report: verify-extension --strict --json output that is ok, same chain
   An escrow report whose creation is covered by its pool is taken, and is only as good as the report of that pool.
   Optional: status lists it, no decision asks for it. trust-gate and solvency-falsifier are bound to no registry, so
   there the registry is only the one the check was started with.
+build-check: the --json output of a passing build-manifest check (ok true), not its text line. The file names no commit
+  and no chain, so nothing ties it to the commit of the bundle.
+pin-check: the pin-registry entry for the chain id and registry of the bundle (so it needs --registry at init), filed
+  as the --json output that says reportChecked true. A bare entry is not counted: it does not show that a deployment
+  report was checked. The output is unsigned and nothing in it is checked again here.
 A failed or unrelated report can still be kept under the role "note".
 
 add refuses files that look like they hold secrets or API keys. That check reads plain text only and can miss things,
@@ -178,6 +191,19 @@ popper-bond: check before you stake, read a bond's terms, follow your own bonds,
   --assets is in raw units of the vault asset; --shares and --min-shares-out are raw vault share units.
   --unsigned prints the unsigned transactions in order (approve only when the allowance is short).
   With a blocker no transaction data is printed or written unless --force. The registry may still revert it, or accept a bad bond.
+
+preflight: ok means no blocker among the checks that could be made. Items listed as "not checked" are not passes, and without
+  --unsigned or --safe-out they do not change the exit code. With either option no transaction data is printed or written
+  and the exit code is 1 while a core read has no usable answer. --force overrides blockers only, not this. Core reads:
+    create: the vault code, the verifier code, the verifier validateClaim answer (a revert is an answer),
+      the registry MIN_COMMIT_DEPOSIT, the registry MAX_COMMIT_DEPOSIT, the registry MAX_TRANCHE_BPS
+    topup: the bond, the verifier code (compared with the pinned codehash), the registry slashableAssets of the bond
+    both: vault.asset() and vault.maxDeposit (a revert is an answer), the sender asset balance, the sender allowance,
+      vault.previewDeposit, vault.convertToAssets
+  With two endpoints in use, a read that only one of them served has no usable answer. A second endpoint that cannot be used
+  at all is dropped: the run goes on with one source, warns NotCrossChecked and shows check.sources 1. A read that a blocker
+  makes pointless (no code at the vault, for instance) does not count. A --json report lists the missing ones in coreNotRead;
+  without that member none is missing.
 
 mine: lists the bonds whose claimant is that address among the newest 200 bond ids, with state, live value, open
   challenge, unbond-ready time and next step. When there are more bonds than that, it says that some may be missing.
