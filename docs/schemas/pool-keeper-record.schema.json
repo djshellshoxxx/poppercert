@@ -1,0 +1,843 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:pool-keeper-record",
+  "title": "popper-pool-keeper JSON record",
+  "description": "The one JSON line of popper-pool-keeper scan, co-scan or commits with --json (tools/popper-pool-keeper.mjs), or its error line. One entry per pool of --pools. A pool that could not be read at all, or whose answers differ between the two endpoints, has only the common members, with ok false and the reason in notChecked: that is not a statement that nothing is due. A pool that was read can also have notChecked entries; then its action list may be incomplete. ok is false as soon as one pool has such an entry. Integers from the chain are decimal strings, a value that could not be read is null. The command member is text for a person to review, tx (scan --unsigned) is an unsigned transaction from client/js/ext-tx-export.js, and a reveal is only ever a pointer to tools/popper-pools.mjs. Passing this schema means the file is well formed, it is NOT verification: nothing is read from the chain again, the code at the pool addresses was not checked (tools/verify-extension.mjs does that), and a bond that has not been falsified is never proof that its claim is true. In no audit wave: needs an owner decision before real use.",
+  "$defs": {
+    "dec": {
+      "type": "string",
+      "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+    },
+    "address": {
+      "type": "string",
+      "pattern": "^0x[0-9a-fA-F]{40}$"
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^0x[0-9a-f]{64}$"
+    },
+    "unsignedTx": {
+      "type": "object",
+      "required": [
+        "chainId",
+        "to",
+        "value",
+        "data",
+        "gas",
+        "description",
+        "action",
+        "secret",
+        "warnings"
+      ],
+      "properties": {
+        "chainId": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 20
+        },
+        "to": {
+          "$ref": "#/$defs/address"
+        },
+        "value": {
+          "const": "0"
+        },
+        "data": {
+          "type": "string",
+          "pattern": "^0x(?:[0-9a-f]{2})*$"
+        },
+        "gas": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+        },
+        "description": {
+          "type": "string"
+        },
+        "action": {
+          "enum": [
+            "hunt.resolve",
+            "hunt.refund",
+            "hunt.claimBounty",
+            "hunt.claimShares",
+            "hunt.withdrawEth"
+          ]
+        },
+        "secret": {
+          "const": false
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "huntAction": {
+      "type": "object",
+      "required": [
+        "kind",
+        "action",
+        "signer",
+        "why",
+        "command"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "due",
+            "optional"
+          ]
+        },
+        "action": {
+          "enum": [
+            "resolveCommit",
+            "refundPledge",
+            "claimBounty",
+            "claimRegistryShares",
+            "withdrawEth"
+          ]
+        },
+        "signer": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/address"
+            }
+          ]
+        },
+        "why": {
+          "type": "string"
+        },
+        "command": {
+          "type": "string"
+        },
+        "tx": {
+          "$ref": "#/$defs/unsignedTx"
+        }
+      },
+      "additionalProperties": false
+    },
+    "coAction": {
+      "type": "object",
+      "required": [
+        "kind",
+        "action",
+        "signer",
+        "why",
+        "command"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "due",
+            "optional"
+          ]
+        },
+        "action": {
+          "enum": [
+            "cancelFunding",
+            "initiateUnbond",
+            "finalize",
+            "claimUnderwriter",
+            "claimSponsor"
+          ]
+        },
+        "signer": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/address"
+            }
+          ]
+        },
+        "why": {
+          "type": "string"
+        },
+        "command": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "reveal": {
+      "type": "object",
+      "required": [
+        "deadline",
+        "line"
+      ],
+      "properties": {
+        "deadline": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+        },
+        "line": {
+          "type": "string",
+          "pattern": "^REVEAL   window open until [^:]+:[^:]+:[^:]+: node tools/popper-pools\\.mjs hunt reveal --backup <backup\\.json>$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "huntPool": {
+      "type": "object",
+      "required": [
+        "pool",
+        "ok",
+        "actions",
+        "reveals",
+        "later",
+        "warnings",
+        "notChecked",
+        "bondId",
+        "phase",
+        "reason",
+        "deadline",
+        "holdUntil",
+        "totalPledged",
+        "nextAt"
+      ],
+      "properties": {
+        "pool": {
+          "$ref": "#/$defs/address"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/huntAction"
+          }
+        },
+        "reveals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/reveal"
+          }
+        },
+        "later": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "notChecked": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "bondId": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+            }
+          ]
+        },
+        "phase": {
+          "enum": [
+            "UNKNOWN",
+            "WON",
+            "OPEN",
+            "HOLD",
+            "REFUND"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "deadline": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+            }
+          ]
+        },
+        "holdUntil": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+            }
+          ]
+        },
+        "totalPledged": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+            }
+          ]
+        },
+        "nextAt": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+            }
+          ]
+        },
+        "commitsSeen": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false
+    },
+    "huntPoolNotRead": {
+      "type": "object",
+      "required": [
+        "pool",
+        "ok",
+        "actions",
+        "reveals",
+        "later",
+        "warnings",
+        "notChecked"
+      ],
+      "properties": {
+        "pool": {
+          "$ref": "#/$defs/address"
+        },
+        "ok": {
+          "const": false
+        },
+        "actions": {
+          "type": "array",
+          "maxItems": 0
+        },
+        "reveals": {
+          "type": "array",
+          "maxItems": 0
+        },
+        "later": {
+          "type": "array",
+          "maxItems": 0
+        },
+        "warnings": {
+          "type": "array",
+          "maxItems": 0
+        },
+        "notChecked": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "coPool": {
+      "type": "object",
+      "required": [
+        "pool",
+        "ok",
+        "actions",
+        "later",
+        "warnings",
+        "notChecked",
+        "state",
+        "phase",
+        "reason",
+        "nextAt",
+        "bondId",
+        "sponsor",
+        "sponsorFirstLoss",
+        "premiumAssets",
+        "totalUnderwritten",
+        "deadlines"
+      ],
+      "properties": {
+        "pool": {
+          "$ref": "#/$defs/address"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/coAction"
+          }
+        },
+        "later": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "notChecked": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "state": {
+          "enum": [
+            "FUNDING",
+            "BONDED",
+            "UNBONDING",
+            "SETTLED_WITHDRAWN",
+            "SETTLED_FALSIFIED",
+            "CANCELED"
+          ]
+        },
+        "phase": {
+          "enum": [
+            "UNKNOWN",
+            "FUNDING",
+            "EXPIRED",
+            "BONDED",
+            "TERM_OVER",
+            "UNBONDING",
+            "FINALIZABLE",
+            "SETTLED_WITHDRAWN",
+            "SETTLED_FALSIFIED",
+            "CANCELED"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "nextAt": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+            }
+          ]
+        },
+        "bondId": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+            }
+          ]
+        },
+        "sponsor": {
+          "$ref": "#/$defs/address"
+        },
+        "sponsorFirstLoss": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+        },
+        "premiumAssets": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+        },
+        "totalUnderwritten": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+        },
+        "deadlines": {
+          "type": "object",
+          "required": [
+            "fundingDeadline",
+            "earliestUnbond",
+            "termEnd",
+            "settleAfter"
+          ],
+          "properties": {
+            "fundingDeadline": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+                }
+              ]
+            },
+            "earliestUnbond": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+                }
+              ]
+            },
+            "termEnd": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+                }
+              ]
+            },
+            "settleAfter": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "coPoolNotRead": {
+      "type": "object",
+      "required": [
+        "pool",
+        "ok",
+        "actions",
+        "later",
+        "warnings",
+        "notChecked"
+      ],
+      "properties": {
+        "pool": {
+          "$ref": "#/$defs/address"
+        },
+        "ok": {
+          "const": false
+        },
+        "actions": {
+          "type": "array",
+          "maxItems": 0
+        },
+        "later": {
+          "type": "array",
+          "maxItems": 0
+        },
+        "warnings": {
+          "type": "array",
+          "maxItems": 0
+        },
+        "notChecked": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "commit": {
+      "type": "object",
+      "required": [
+        "commitNonce",
+        "escrow",
+        "commitHash",
+        "depositWei",
+        "holdUntil",
+        "blockNumber",
+        "transactionHash"
+      ],
+      "properties": {
+        "commitNonce": {
+          "$ref": "#/$defs/hash"
+        },
+        "escrow": {
+          "$ref": "#/$defs/address"
+        },
+        "commitHash": {
+          "$ref": "#/$defs/hash"
+        },
+        "depositWei": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+        },
+        "holdUntil": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+        },
+        "blockNumber": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+        },
+        "transactionHash": {
+          "$ref": "#/$defs/hash"
+        }
+      },
+      "additionalProperties": false
+    },
+    "scan": {
+      "type": "object",
+      "required": [
+        "ok",
+        "command",
+        "chainId",
+        "block",
+        "sources",
+        "registry",
+        "commitsChecked",
+        "commitsFromBlock",
+        "pools"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "command": {
+          "const": "scan"
+        },
+        "chainId": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+        },
+        "block": {
+          "type": "object",
+          "required": [
+            "number",
+            "timestamp"
+          ],
+          "properties": {
+            "number": {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+            },
+            "timestamp": {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+            }
+          },
+          "additionalProperties": false
+        },
+        "sources": {
+          "enum": [
+            1,
+            2
+          ]
+        },
+        "registry": {
+          "$ref": "#/$defs/address"
+        },
+        "commitsChecked": {
+          "type": "boolean"
+        },
+        "commitsFromBlock": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+            }
+          ]
+        },
+        "pools": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/huntPool"
+              },
+              {
+                "$ref": "#/$defs/huntPoolNotRead"
+              }
+            ]
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "coScan": {
+      "type": "object",
+      "required": [
+        "ok",
+        "command",
+        "chainId",
+        "block",
+        "sources",
+        "registry",
+        "pools"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "command": {
+          "const": "co-scan"
+        },
+        "chainId": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+        },
+        "block": {
+          "type": "object",
+          "required": [
+            "number",
+            "timestamp"
+          ],
+          "properties": {
+            "number": {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+            },
+            "timestamp": {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+            }
+          },
+          "additionalProperties": false
+        },
+        "sources": {
+          "enum": [
+            1,
+            2
+          ]
+        },
+        "registry": {
+          "$ref": "#/$defs/address"
+        },
+        "pools": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/coPool"
+              },
+              {
+                "$ref": "#/$defs/coPoolNotRead"
+              }
+            ]
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "commits": {
+      "type": "object",
+      "required": [
+        "ok",
+        "command",
+        "chainId",
+        "sources",
+        "pool",
+        "committer",
+        "fromBlock",
+        "toBlock",
+        "commits"
+      ],
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "command": {
+          "const": "commits"
+        },
+        "chainId": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+        },
+        "sources": {
+          "enum": [
+            1,
+            2
+          ]
+        },
+        "pool": {
+          "$ref": "#/$defs/address"
+        },
+        "committer": {
+          "$ref": "#/$defs/address"
+        },
+        "fromBlock": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+        },
+        "toBlock": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+        },
+        "commits": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/commit"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "errorLine": {
+      "type": "object",
+      "required": [
+        "ok",
+        "error"
+      ],
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/scan"
+    },
+    {
+      "$ref": "#/$defs/coScan"
+    },
+    {
+      "$ref": "#/$defs/commits"
+    },
+    {
+      "$ref": "#/$defs/errorLine"
+    }
+  ]
+}

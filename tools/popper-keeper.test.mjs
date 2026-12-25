@@ -25,6 +25,10 @@ import { WATCHED_EVENTS } from './watch-bonds.mjs';
 import { STATE } from '../client/js/metrics.js';
 import { toChecksumAddress } from '../client/js/address.js';
 import { bytesToHex } from '../client/js/bytes.js';
+import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import { fileURLToPath } from 'node:url';
+import { MAX_RETRIES, NOT_CHECKED } from './lib/isolated-reads.mjs';
 
 const DAY = 86_400n;
 const NOW = 1_800_000_000n;
@@ -112,6 +116,8 @@ function handleCall(st, params) {
   const f = BY_SELECTOR.get(sel);
   if (!f) return revert;
   const args = f.inputs.length ? decode(f.inputs, '0x' + data.slice(10)) : [];
+  const forced = st.hostile && st.hostile(to, f, args); // a contract (or an endpoint) that answers what it likes
+  if (forced) return forced;
   const out = (vals) => bytesToHex(encode(f.outputs, vals));
   if (to === REG_L) {
     switch (f.name) {
@@ -424,7 +430,7 @@ test('exit 1 on chain id mismatch, transport errors and two-RPC disagreement; th
 
   const a = world();
   const b = world();
-  b.live.set(1n, 1_200_000_000n); // the second endpoint reports a different vault value
+  b.shareCredits.set(`${VAULT}:${SINK}`, 1n); // the second endpoint reports different registry storage
   const mkTwo = (url) => client(url, url.includes('rpc-b') ? b : a);
   const out = [];
   const err = [];
@@ -581,7 +587,7 @@ test('serializeNdjson stringifies BigInts; formatHumanRecord never lets control 
   assert.equal(serializeNdjson({ a: 5n, b: [1n] }), '{"a":"5","b":["1"]}');
   const line = formatHumanRecord({ type: 'note', message: 'bad\x1b[31m\nFAKE' });
   assert.equal(/[\x00-\x1f]/.test(line), false);
-  const recs = reportRecords({ chainId: 1n, block: { number: 1n, timestamp: 2n }, registry: REG, range: { from: null, to: null, bondCount: 0n }, counts: { open: 0, closed: 0 }, actions: [], upcoming: [], blocked: [], notes: [], unsupported: [] });
+  const recs = reportRecords({ chainId: 1n, block: { number: 1n, timestamp: 2n }, registry: REG, range: { from: null, to: null, bondCount: 0n }, counts: { open: 0, closed: 0 }, actions: [], upcoming: [], blocked: [], notChecked: [], notes: [], unsupported: [] });
   assert.deepEqual(recs.map((r) => r.type), ['scan', 'summary']);
 });
 
@@ -630,6 +636,7 @@ test('--unsigned: every action carries the unsigned tx that matches its cast lin
     assert.equal(a.tx.to, REG);
     assert.equal(a.tx.value, '0');
     assert.equal(a.tx.chainId, '1');
+    assert.deepEqual([a.tx.action, a.tx.secret], [a.action, false]);
     for (const k of ['chainId', 'to', 'value', 'data', 'gas', 'description']) assert.equal(typeof a.tx[k], 'string', k);
     assert.ok(a.tx.warnings.every((w) => typeof w === 'string'));
     assert.doesNotMatch(JSON.stringify(a.tx), /private.?key|mnemonic|keystore/i);
@@ -670,4 +677,217 @@ test('usage errors are one JSON line under --json and no error echoes an argumen
   }
   const above = await runMain(['--rpc', 'https://rpc-a.example.com', '--registry', REG, '--once', '--json', '--from-id', '4242', '--commits-from-block', '777777'], world());
   assert.doesNotMatch(above.out.join(''), /4242|777777/);
+});
+
+/* ------------------------------------------------------------------ one hostile vault must not blind the scan */
+
+const VAULT3 = '0x1313131313131313131313131313131313131313';
+const NODE_ERROR = { error: { code: -32000, message: 'out of gas: gas required exceeds allowance' } };
+
+/** Three open bonds of OTHER, each on its own vault, all with a skim and a harvest to do. Bond 2 is the hostile one. */
+function threeBonds({ without2 = false } = {}) {
+  const st = chain();
+  const b = (vault) => bond({ claimant: OTHER, vault, principalAssets: 900_000_000n });
+  putBond(st, 1, b(VAULT), 1_100_000_000n);
+  if (!without2) putBond(st, 2, b(VAULT2), 1_100_000_000n);
+  putBond(st, 3, b(VAULT3), 1_100_000_000n);
+  st.vaultMath = { previewWithdraw: (x) => x - 60_000_000n, convertToShares: (x) => x };
+  st.shareCredits.set(`${VAULT}:${SINK}`, 4242n);
+  return st;
+}
+
+/** Which read of bond 2 is hostile, and what is withheld for it. */
+const READS = {
+  slashableAssets: { hit: (to, f, args) => to === REG_L && f.name === 'slashableAssets' && args[0] === 2n, value: [true, 1_100_000_001n], withheld: ['skimYield', 'harvestYield'] },
+  convertToShares: { hit: (to, f) => to === VAULT2 && f.name === 'convertToShares', value: [7n], withheld: ['skimYield', 'harvestYield'] },
+  previewWithdraw: { hit: (to, f) => to === VAULT2 && f.name === 'previewWithdraw', value: [7n], withheld: ['harvestYield'] },
+};
+/** reason -> what endpoint A and endpoint B do to that read (null: answer honestly). */
+const MODES = {
+  'failed on both': ['failed', () => NODE_ERROR, () => NODE_ERROR],
+  'failed on one': ['failed', null, () => NODE_ERROR],
+  undecodable: ['undecodable', () => '0x01', () => '0x01'],
+  'empty answer': ['undecodable', () => '0x', () => '0x'],
+  disputed: ['disputed', null, (f, v) => bytesToHex(encode(f.outputs, v))],
+  'value against revert': ['disputed', null, () => revert],
+};
+const TWO = ['--rpc', 'https://rpc-a.example.com', '--rpc2', 'https://rpc-b.example.org', '--registry', REG, '--json', '--include-optional', '--accounts', OTHER];
+
+/** One fresh chain per endpoint; `how` = [reason, a, b] applied to one read. */
+function pair(read, how) {
+  const [, ...acts] = how;
+  const [a, b] = acts.map((act) => {
+    const st = threeBonds();
+    if (act) st.hostile = (to, f, args) => (read.hit(to, f, args) ? act(f, read.value) : null);
+    return st;
+  });
+  return { a, b, mkClient: (url) => client(url, url.includes('rpc-b') ? b : a) };
+}
+const about = (recs, id) => recs.filter((r) => r.bondId === id);
+const rest = (recs) => recs.filter((r) => r.bondId !== '2' && r.type !== 'summary' && r.type !== 'scan');
+
+for (const [name, read] of Object.entries(READS)) {
+  for (const [label, how] of Object.entries(MODES)) {
+    test(`a hostile ${name} answer (${label}) costs only its own bond`, async () => {
+      for (const extra of [[], ['--unsigned']]) {
+        const honest = await runMain([...TWO, '--once', ...extra], threeBonds({ without2: true }));
+        assert.equal(honest.code, 0);
+        const r = await runMain([...TWO, '--once', ...extra], null, { mkClient: pair(read, how).mkClient });
+        assert.equal(r.code, 0, r.err.join('\n'));
+        assert.deepEqual(r.err, []);
+        const recs = ndjson(r.out);
+        assert.deepEqual(rest(recs), rest(ndjson(honest.out)), 'the honest bonds read exactly as without the hostile one');
+        assert.ok(rest(recs).filter((x) => x.type === 'action').length >= 7);
+        const mine = about(recs, '2');
+        const gaps = mine.filter((x) => x.type === 'notChecked');
+        assert.deepEqual(gaps, [{ type: 'notChecked', bondId: '2', read: name, reason: how[0], actions: read.withheld, message: NOT_CHECKED[how[0]] }]);
+        for (const x of mine) if (x.type !== 'notChecked') assert.ok(!read.withheld.includes(x.action), `${x.type} ${x.action}`);
+        assert.ok(!recs.some((x) => x.type === 'note' && /bond 2/.test(x.message)));
+        // what needs only the registry's storage is still offered
+        assert.ok(mine.some((x) => x.type === 'action' && x.action === 'initiateUnbond'));
+        assert.equal(mine.some((x) => x.action === 'skimYield'), name === 'previewWithdraw');
+        assert.equal(recs.at(-1).notChecked, 1);
+      }
+      const text = (await runMain([...TWO.filter((x) => x !== '--json'), '--once'], null, { mkClient: pair(read, how).mkClient })).out.join('\n');
+      assert.match(text, new RegExp(`^NOT CHECKED bond=2 ${name}\\(\\) ${how[0]}: .*; nothing is said about ${read.withheld.join(', ')}$`, 'm'));
+      assert.match(text, /^summary: .* 1 bond\(s\) NOT CHECKED$/m);
+    });
+  }
+}
+
+test('a hostile vault does not hide a settle, which needs no answer from it', async () => {
+  const { a, b, mkClient } = pair(READS.slashableAssets, MODES.disputed);
+  for (const st of [a, b]) putBond(st, 2, bond({ vault: VAULT2, state: STATE.UNBONDING, unbondReadyAt: NOW - 1n }), 1_100_000_000n);
+  const mine = about(ndjson((await runMain([...TWO, '--once'], null, { mkClient })).out), '2');
+  assert.deepEqual(mine.map((x) => [x.type, x.action ?? x.actions.join()]), [['action', 'settle'], ['notChecked', 'skimYield']]);
+});
+
+test('an action that is withheld is not also printed as blocked when another read of the same vault reverts', async () => {
+  const st = threeBonds();
+  st.hostile = (to, f, args) => {
+    if (to !== VAULT2) return null;
+    if (f.name === 'previewWithdraw') return revert;
+    return args[0] > 50_000_000n ? NODE_ERROR : null; // the harvest amount, not the fee
+  };
+  const mine = about(ndjson((await runMain([...TWO, '--once'], st)).out), '2');
+  assert.deepEqual(mine.map((x) => [x.type, x.action ?? x.actions.join()]), [['action', 'skimYield'], ['action', 'initiateUnbond'], ['notChecked', 'harvestYield']]);
+});
+
+test('polling: a bond that turns hostile is reported once, the pass goes on, and its action is not news again afterwards', async () => {
+  const { b, mkClient } = pair(READS.slashableAssets, MODES.disputed);
+  const lie = b.hostile;
+  b.hostile = null;
+  const recs = [];
+  const cfg = validateConfig(parseArgs(TWO));
+  let polls = 0;
+  const sleep = async () => {
+    polls++;
+    recs.push({ type: 'poll' });
+    b.hostile = polls === 1 || polls === 2 ? lie : null; // passes 2 and 3 are disputed, pass 4 is not
+  };
+  await runKeeper(cfg, { mkClient, onRecord: (r) => recs.push(r), sleep, maxPolls: 4 });
+  assert.ok(!recs.some((r) => r.type === 'error'));
+  const [first, second, third, fourth] = recs.reduce((acc, r) => (r.type === 'poll' ? acc.push([]) : acc.at(-1).push(r), acc), [[]]);
+  assert.ok(first.some((r) => r.type === 'action' && r.action === 'skimYield' && r.bondId === '2'));
+  assert.deepEqual(second.filter((r) => r.type === 'action'), []);
+  assert.deepEqual(second.filter((r) => r.type === 'notChecked').map((r) => [r.bondId, r.reason]), [['2', 'disputed']]);
+  assert.deepEqual([third, fourth], [[], []]);
+});
+
+test('polling: a node error on one vault read is not a failed pass', async () => {
+  const { mkClient } = pair(READS.convertToShares, MODES['failed on both']);
+  const recs = [];
+  await runKeeper(validateConfig(parseArgs(TWO)), { mkClient, onRecord: (r) => recs.push(r), sleep: async () => {}, maxPolls: 3 });
+  assert.deepEqual(recs.filter((r) => r.type === 'error' || r.type === 'notChecked').map((r) => r.type), ['notChecked']);
+});
+
+test('registry storage stays strict: a node error or a difference there ends the pass with nothing printed', async () => {
+  const cases = [
+    ['getBond', () => NODE_ERROR, 'RPC_ERROR'],
+    ['shareCredits', () => NODE_ERROR, 'RPC_ERROR'],
+    ['getBond', (f, args) => bytesToHex(encode(f.outputs, [bond({ claimant: OTHER, vault: VAULT, shares: 5n + args[0] })])), 'DISAGREEMENT'],
+    ['ethCredits', (f) => bytesToHex(encode(f.outputs, [9n])), 'DISAGREEMENT'],
+  ];
+  for (const [name, act, code] of cases) {
+    const b = threeBonds();
+    b.hostile = (to, f, args) => (to === REG_L && f.name === name ? act(f, args) : null);
+    const r = await runMain([...TWO, '--once'], null, { mkClient: (url) => client(url, url.includes('rpc-b') ? b : threeBonds()) });
+    assert.equal(r.code, 1, name);
+    assert.deepEqual(ndjson(r.out).map((x) => [x.type, x.code]), [['error', code]], name);
+  }
+});
+
+test('a transport failure during a vault read still ends the pass', async () => {
+  for (const [bytes, kind] of [[null, 'http'], ['0x' + '00'.repeat(1 << 20), 'size'], ['zz', 'shape']]) {
+    const st = threeBonds();
+    const mkClient = (url) => {
+      const c = client(url, st);
+      const inner = c.fetch;
+      c.fetch = async (u, init) => {
+        if (!init.body.includes(selector(INFO.convertToShares).slice(2))) return inner(u, init);
+        if (bytes === null) return new Response('', { status: 503 });
+        const q = [].concat(JSON.parse(init.body)).map((x) => ({ jsonrpc: '2.0', id: x.id, result: bytes }));
+        return new Response(JSON.stringify(q.length > 1 ? q : q[0]));
+      };
+      return c;
+    };
+    const r = await runMain([...BUSY.slice(0, 6), '--accounts', OTHER], null, { mkClient });
+    assert.equal(r.code, 1, kind);
+    assert.deepEqual(ndjson(r.out).map((x) => x.code), ['RPC_ERROR'], kind);
+  }
+});
+
+test('many hostile bonds: the extra requests of a pass are bounded', async () => {
+  const requests = async (hostile) => {
+    const st = chain();
+    for (let id = 1; id <= 120; id++) putBond(st, id, bond({ vault: VAULT2 }), 1_100_000_000n);
+    if (hostile) st.hostile = (to, f) => (f.name === 'slashableAssets' ? NODE_ERROR : null);
+    let n = 0;
+    const r = await runMain(['--rpc', 'https://rpc-a.example.com', '--registry', REG, '--once', '--json'], null, {
+      mkClient: (url) => {
+        const c = client(url, st);
+        const inner = c.fetch;
+        c.fetch = (u, init) => {
+          n++;
+          return inner(u, init);
+        };
+        return c;
+      },
+    });
+    assert.equal(r.code, 0);
+    return { n, gaps: ndjson(r.out).filter((x) => x.type === 'notChecked').length };
+  };
+  const honest = await requests(false);
+  const attacked = await requests(true);
+  assert.deepEqual([honest.gaps, attacked.gaps], [0, 120]);
+  assert.ok(attacked.n <= honest.n + MAX_RETRIES, `${attacked.n} against ${honest.n}`);
+});
+
+test('as a program: a closed output pipe ends the poll loop quietly with exit 0', async () => {
+  const st = threeBonds();
+  let nonce = 0n;
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (d) => { body += d; });
+    req.on('end', async () => {
+      nonce += 1n;
+      st.ethCredits.set(OTHER, nonce); // always something new to print
+      const answer = await client('http://127.0.0.1:1', st).fetch('', { body });
+      res.setHeader('content-type', 'application/json');
+      res.end(await answer.text());
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const child = spawn(process.execPath, [fileURLToPath(new URL('./popper-keeper.mjs', import.meta.url)), '--rpc', `http://127.0.0.1:${server.address().port}`, '--registry', REG, '--json', '--accounts', OTHER, '--poll-ms', '250']);
+  const timer = setTimeout(() => child.kill('SIGKILL'), 20_000);
+  try {
+    let stderr = '';
+    child.stderr.on('data', (d) => { stderr += d; });
+    child.stdout.once('data', () => child.stdout.destroy());
+    const [code, signal] = await new Promise((r) => child.on('close', (...x) => r(x)));
+    assert.deepEqual([code, signal, stderr], [0, null, '']);
+  } finally {
+    clearTimeout(timer);
+    server.close();
+  }
 });

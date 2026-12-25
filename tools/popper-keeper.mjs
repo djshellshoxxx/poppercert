@@ -7,10 +7,15 @@
 // ready-to-review `cast send` line with a PLACEHOLDER RPC and `--account <keystore>`. Output is human text or NDJSON (--json).
 // With --unsigned each action also carries an UNSIGNED transaction (client/js/tx-export.js) to sign somewhere else.
 //
+// A bond's vault is a contract its creator chose. An answer that comes out of it (slashableAssets, the vault previews) is judged
+// per bond (lib/isolated-reads.mjs): when it fails, does not decode or differs between the endpoints, that bond is listed as
+// "not checked", no action that depends on that answer is printed, and the pass goes on. The registry's own storage is read strictly: a node
+// error or a difference there stops the pass. Extra requests for that: at most 3 rounds x 50 retries per endpoint and pass.
+//
 // Non-custodial: no private key, no signing, no transaction send, no wallet API. RPC methods used: eth_chainId,
 // eth_getBlockByNumber, eth_getCode, eth_call, eth_getLogs only. Your RPC URL is never echoed into a command.
 //
-// Exit codes: 0 = scan completed (actions, if any, printed), 1 = runtime / RPC / disagreement error, 2 = usage error.
+// Exit codes: 0 = scan completed (actions, if any, printed; look for notChecked records), 1 = runtime / RPC / disagreement error, 2 = usage error.
 // Polling mode: after a first good scan, a transient RPC fault is reported and retried with backoff instead of exiting.
 // Licence: MIT.
 
@@ -41,6 +46,8 @@ import {
   verifyStartup,
 } from './watch-bonds.mjs';
 import { isMain } from './lib/is-main.mjs';
+import { isolatedReads, NOT_CHECKED } from './lib/isolated-reads.mjs';
+import { quietPipe } from './lib/quiet-pipe.mjs';
 
 /* ------------------------------------------------------------------ constants & ABIs */
 
@@ -211,6 +218,7 @@ export function validateConfig(raw) {
 /* ------------------------------------------------------------------ multi-RPC reads */
 
 /**
+ * STRICT reads, for the registry's own storage only (what a vault can influence goes through isolatedReads).
  * Batched eth_call of ABI functions at one block tag against every client. A transport / RPC error is thrown (unknown is not
  * different); a revert on every client is an answer (`{ok:false}`); one client answering where another reverts, or two different
  * raw answers, is a DisagreementError. Returns [{ok:true, value} | {ok:false, error}] in input order.
@@ -260,7 +268,9 @@ const actionKey = (a) => `${a.action}|${a.bondId ?? '-'}|${a.args.join(',')}`;
 
 /**
  * One full read-only pass at a single pinned block.
- * @returns {Promise<{chainId, block, registry, range, counts, actions, upcoming, blocked, notes, unsupported}>}
+ * @returns {Promise<{chainId, block, registry, range, counts, actions, upcoming, blocked, notChecked, notes, unsupported}>}
+ *          `notChecked`: [{bondId, read, reason: failed|undecodable|disputed, actions, message}], at most one entry per bond;
+ *          `actions` names what was withheld
  */
 export async function scanKeeper(clients, cfg) {
   const registry = cfg.registry;
@@ -299,6 +309,7 @@ export async function scanKeeper(clients, cfg) {
     actions: [],
     upcoming: [],
     blocked: [],
+    notChecked: [],
     notes: [],
     unsupported: [],
   };
@@ -329,28 +340,37 @@ export async function scanKeeper(clients, cfg) {
   report.counts.open = openIds.length;
   report.counts.closed = bonds.size - openIds.length;
 
-  /* ---- vault reads for yield (convertToAssets via slashableAssets, then the two-round preview reads) ---- */
+  /* ---- vault reads for yield (convertToAssets via slashableAssets, then the two-round preview reads): the vault decides
+     what they answer, so each one is judged on its own and a bond with an unusable answer is asked nothing more ---- */
   const yieldInfo = new Map();
+  const unread = new Map(); // id -> {read, key, reason} of the first answer that could not be used
   if (openIds.length) {
-    const sl = await readCalls(clients, openIds.map((id) => ({ to: registry, fn: FN_SLASHABLE, args: [id] })), tag);
+    const sl = await isolatedReads(clients, openIds.map((id) => ({ to: registry, fn: FN_SLASHABLE, args: [id] })), tag);
     openIds.forEach((id, i) => {
-      yieldInfo.set(id, sl[i].ok ? { liveOk: sl[i].value[0], live: sl[i].value[1] } : { liveOk: false, live: 0n });
+      const { status, value } = sl[i];
+      if (status === 'ok') yieldInfo.set(id, { liveOk: value[0], live: value[1] });
+      else if (status === 'reverted') yieldInfo.set(id, { liveOk: false, live: 0n });
+      else unread.set(id, { read: FN_SLASHABLE.name, key: 'live', reason: status });
     });
     for (let round = 0; round < 3; round++) {
       const todo = [];
       for (const id of openIds) {
+        if (unread.has(id)) continue;
         const b = bonds.get(id);
         const wantHarvest = accountSet.has(b.claimant);
         for (const r of neededVaultReads({ bond: b, now, constants, yieldInfo: yieldInfo.get(id), wantHarvest })) todo.push({ id, ...r });
       }
       if (todo.length === 0) break;
-      const rs = await readCalls(
+      const rs = await isolatedReads(
         clients,
         todo.map((t) => ({ to: bonds.get(t.id).vault, fn: KEEPER_ABI[t.method], args: [t.arg] })),
         tag,
       );
       todo.forEach((t, i) => {
-        yieldInfo.get(t.id)[t.key] = rs[i].ok ? rs[i].value[0] : null; // null = the vault read failed
+        const { status, value } = rs[i];
+        if (status === 'ok') yieldInfo.get(t.id)[t.key] = value[0];
+        else if (status === 'reverted') yieldInfo.get(t.id)[t.key] = null; // null = the vault read failed
+        else if (!unread.has(t.id)) unread.set(t.id, { read: t.method, key: t.key, reason: status });
       });
     }
   }
@@ -358,9 +378,19 @@ export async function scanKeeper(clients, cfg) {
   for (const id of [...bonds.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
     const b = bonds.get(id);
     if (!isOpen(b)) continue;
+    const mine = accountSet.has(b.claimant);
+    const bad = unread.get(id);
+    // Without the value or the fee shares nothing can be said about a skim, and so nothing about a harvest either.
+    const noSkim = bad !== undefined && (bad.key === 'live' || bad.key === 'feeShares');
     const a = analyzeBond({
-      bond: b, bondId: id, nowSec: now, constants, yieldInfo: yieldInfo.get(id), includeClaimant: accountSet.has(b.claimant),
+      bond: b, bondId: id, nowSec: now, constants, yieldInfo: noSkim ? undefined : yieldInfo.get(id), includeClaimant: mine,
     });
+    if (bad) {
+      const withheld = [...(noSkim ? [ACTION.SKIM_YIELD] : []), ...(mine && b.state === STATE.ACTIVE ? [ACTION.HARVEST_YIELD] : [])];
+      a.notes = []; // they only say "not evaluated", which the entry says with the reason
+      a.blocked = a.blocked.filter((x) => !withheld.includes(x.action)); // another read of the same vault reverted: still nothing is said
+      report.notChecked.push({ bondId: String(id), read: bad.read, reason: bad.reason, actions: withheld, message: NOT_CHECKED[bad.reason] });
+    }
     report.actions.push(...a.actions);
     report.upcoming.push(...a.upcoming);
     report.blocked.push(...a.blocked);
@@ -481,11 +511,11 @@ export function serializeNdjson(record) {
 
 /** The unsigned transaction of one action. Throws (nothing is printed for the pass) without a chain id or for an action tx-export rejects. */
 function unsignedTx(a, { registry, chainId }) {
-  const { to, value, data, gas, description, warnings, chainId: chain } = txFromDueAction(a, { registry, chainId });
-  return { chainId: chain, to, value, data, gas, description, warnings };
+  const { to, value, data, gas, description, action, secret, warnings, chainId: chain } = txFromDueAction(a, { registry, chainId });
+  return { chainId: chain, to, value, data, gas, description, action, secret, warnings }; // docs/schemas/unsigned-tx.schema.json
 }
 
-/** The records a pass emits, in order: scan, (action | upcoming | blocked | note | unsupported)*, summary. */
+/** The records a pass emits, in order: scan, (action | upcoming | blocked | notChecked | note | unsupported)*, summary. */
 export function reportRecords(report, { includeOptional = false, only = null, unsigned = false } = {}) {
   const keep = (a) => (includeOptional || a.kind === 'due') && (only === null || only.has(actionKey(a)));
   const actions = report.actions.filter(keep);
@@ -495,6 +525,8 @@ export function reportRecords(report, { includeOptional = false, only = null, un
   for (const a of actions) recs.push({ type: 'action', ...a, ...(unsigned ? { tx: unsignedTx(a, report) } : {}) });
   for (const u of report.upcoming) recs.push({ type: 'upcoming', ...u });
   for (const b of report.blocked) recs.push({ type: 'blocked', ...b });
+  const notChecked = report.notChecked ?? []; // a report put together by hand may leave it out
+  for (const n of notChecked) recs.push({ type: 'notChecked', ...n });
   for (const n of report.notes) recs.push({ type: 'note', message: n });
   for (const u of report.unsupported) recs.push({ type: 'unsupported', ...u });
   recs.push({
@@ -503,6 +535,7 @@ export function reportRecords(report, { includeOptional = false, only = null, un
     optional: actions.filter((a) => a.kind === 'optional').length,
     upcoming: report.upcoming.length,
     blocked: report.blocked.length,
+    notChecked: notChecked.length,
   });
   return recs;
 }
@@ -525,12 +558,14 @@ export function formatHumanRecord(rec) {
       return `LATER    ${rec.action} bond=${rec.bondId} from t=${rec.atSec}: ${s(rec.reason)}`;
     case 'blocked':
       return `BLOCKED  ${rec.action}${rec.bondId ? ' bond=' + rec.bondId : ''}: ${s(rec.reason)}`;
+    case 'notChecked':
+      return `NOT CHECKED bond=${rec.bondId} ${rec.read}() ${rec.reason}: ${s(rec.message)}; nothing is said about ${rec.actions.join(', ')}`;
     case 'note':
       return `note: ${s(rec.message)}`;
     case 'unsupported':
       return `UNSUPPORTED ${rec.feature}: ${s(rec.reason, 600)}`;
     case 'summary':
-      return `summary: ${rec.due} due, ${rec.optional} optional, ${rec.upcoming} upcoming, ${rec.blocked} blocked`;
+      return `summary: ${rec.due} due, ${rec.optional} optional, ${rec.upcoming} upcoming, ${rec.blocked} blocked${rec.notChecked ? `, ${rec.notChecked} bond(s) NOT CHECKED` : ''}`;
     case 'error':
       return `error: ${s(rec.message, 300)}${rec.transient ? ` (retrying in ${rec.retryInMs} ms)` : ''}`;
     case 'shutdown':
@@ -566,7 +601,8 @@ function isTransient(e) {
 
 /**
  * Run one pass (`cfg.once`) or poll until aborted. In polling mode an action is printed once, and again only if it disappears
- * and later reappears; scan / summary lines are printed when something new was found. Once a scan has succeeded, a transient
+ * and later reappears (an action withheld because its bond could not be checked has not disappeared); a bond that could not be
+ * checked is news too. Scan / summary lines are printed when something new was found. Once a scan has succeeded, a transient
  * RPC fault yields an `error` record and a retry after pollMs, doubling up to MAX_BACKOFF_MS. Everything else is thrown.
  * @param {object} rawCfg validated or raw config (validateConfig is applied)
  * @param {{mkClient?: Function, onRecord?: Function, signal?: AbortSignal, maxPolls?: number, sleep?: Function}} [hooks]
@@ -577,6 +613,7 @@ export async function runKeeper(rawCfg, hooks = {}) {
   const { mkClient = (u) => new RpcClient(u), onRecord = () => {}, signal = null, maxPolls = Infinity, sleep = sleepAbortable } = hooks;
   const clients = cfg.rpcs.map((u) => mkClient(u));
   let emitted = new Set();
+  let unchecked = new Set();
   let polls = 0;
   let last = null;
   let failures = 0;
@@ -588,8 +625,12 @@ export async function runKeeper(rawCfg, hooks = {}) {
       const visible = report.actions.filter((a) => cfg.includeOptional || a.kind === 'due');
       const current = new Set(visible.map(actionKey));
       const fresh = new Set([...current].filter((k) => !emitted.has(k)));
-      emitted = current;
-      if (cfg.once || polls === 1 || fresh.size > 0) {
+      const withheld = new Set(report.notChecked.flatMap((n) => n.actions.map((action) => actionKey({ action, bondId: n.bondId, args: [n.bondId] }))));
+      emitted = new Set([...current, ...[...emitted].filter((k) => withheld.has(k))]);
+      const gaps = report.notChecked.map((n) => `${n.bondId}|${n.read}|${n.reason}`);
+      const newGap = gaps.some((k) => !unchecked.has(k));
+      unchecked = new Set(gaps);
+      if (cfg.once || polls === 1 || fresh.size > 0 || newGap) {
         for (const rec of reportRecords(report, { includeOptional: cfg.includeOptional, only: cfg.once ? null : fresh, unsigned: cfg.unsigned })) onRecord(rec);
       }
       last = report;
@@ -620,7 +661,7 @@ export const USAGE = [
   '  --registry <0x...>           PopperRegistry address (EIP-55 enforced if mixed-case)',
   '',
   'Options:',
-  '  --rpc2 <url>                 second independent RPC (different host); every read must agree byte for byte',
+  '  --rpc2 <url>                 second independent RPC (different host); every read of the registry must agree byte for byte',
   '  --chain <id>                 expected chain id, decimal or 0x hex (exit 1 on mismatch); the cast commands carry the chain id',
   '  --from-id <n>, --to-id <n>   bond id range to scan (default 1..bondCount; at most 5000 bonds)',
   '  --accounts <a,b,..>          addresses YOU sign for: lists their withdrawShares / withdrawEth credits and, for bonds they',
@@ -638,6 +679,11 @@ export const USAGE = [
   '                               chain id the endpoint reports, to review and sign somewhere else',
   '  --json                       NDJSON, one record per line (a usage error is one {"ok":false,"error":..} line)',
   '  --help, -h                   this text',
+  '',
+  'A vault is a contract the bond creator chose. When a read that runs its code (slashableAssets, convertToShares, previewWithdraw)',
+  'fails with a node error, does not decode or differs between the endpoints, that bond is listed as NOT CHECKED (record type',
+  'notChecked) without the actions that depend on that answer; the scan goes on and still exits 0. A node error or a difference on the registry\'s own',
+  'storage, and any transport failure, ends the scan.',
   '',
   'Printed commands use a placeholder RPC (https://rpc.example.org) and `--account <keystore>`; substitute your own and review each',
   'one: this tool never broadcasts. Exit codes: 0 = scan done, 1 = runtime / RPC / disagreement error, 2 = usage error.',
@@ -702,6 +748,7 @@ export async function main(argv, io = {}) {
 }
 
 if (isMain(import.meta.url)) {
+  quietPipe(); // `| head` ends it with 0: records are only printed once a scan is complete
   main(process.argv.slice(2)).then(
     (code) => void (process.exitCode = code),
     (e) => {

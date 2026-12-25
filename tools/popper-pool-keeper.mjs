@@ -5,6 +5,9 @@
 // commands. `commits` reads a hunt pool's own ChallengeCommitted logs. Never holds a key, signs or sends, and never builds, prints
 // or simulates a reveal: tools/popper-pools.mjs `hunt reveal` is the one place for that. A launch is not printed either: it needs
 // the claim, so co-scan points at tools/popper-pools.mjs `underwrite launch`.
+// A listed pool can be any contract, so what it answers is judged per pool: a failed, undecodable or disputed answer (two
+// endpoints that differ) ends that pool's section as "not checked" and the other pools are still read. The registry's own
+// storage, contract code and logs are read strictly: a difference there ends the run. No read is ever repeated for this.
 // It does NOT check the code at a pool address: that is tools/verify-extension.mjs.
 // Exit codes: 0 = everything asked for was read, 1 = runtime / RPC / disagreement / something not checked, 2 = usage.
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
@@ -12,19 +15,21 @@
 import { parseArgs } from 'node:util';
 import { RpcClient, validateRpcUrl } from '../client/js/rpc.js';
 import { RegistryReader } from '../client/js/registry.js';
-import { Sources } from '../client/js/sources.js';
+import { Sources, SourceDisagreement } from '../client/js/sources.js';
 import { readHuntPool } from '../client/js/ext-read.js';
 import { readCoPool, COPOOL_LAUNCH_TOOL } from '../client/js/copool-read.js';
 import { buildExtensionTx, extFunction } from '../client/js/ext-tx-export.js';
 import { CO_POOL_ABI, HUNT_POOL_ABI } from '../client/js/extensions-abi.js';
-import { decode, signature, topic0 } from '../client/js/abi.js';
+import { AbiError, decode, encodeCall, signature, topic0 } from '../client/js/abi.js';
 import { parseAddress, toChecksumAddress, ZERO_ADDRESS } from '../client/js/address.js';
 import { isHexN } from '../client/js/bytes.js';
 import { PLACEHOLDER_RPC } from '../client/js/claimant.js';
 import { formatTimestamp, sanitizeLine } from '../client/js/format.js';
+import { REGISTRY_ABI } from '../client/js/registry-abi.js';
 import { GAS } from './popper-pools.mjs';
 import { fetchRangeLogs, normalizedHostKey } from './watch-bonds.mjs';
 import { isMain } from './lib/is-main.mjs';
+import { quietPipe } from './lib/quiet-pipe.mjs';
 
 export const LIMITS = Object.freeze({ pools: 20, accounts: 20, commitsPerPool: 200, logs: 2_000, maxRange: 2_000, headSkew: 12n });
 
@@ -71,7 +76,8 @@ export const USAGE = [
   '',
   'Common options:',
   '  --rpc <url>          https JSON-RPC endpoint (plain http only for localhost / 127.0.0.1)',
-  '  --rpc2 <url>         a second endpoint on another host; any disagreement is an error',
+  '  --rpc2 <url>         a second endpoint on another host. If the two differ about the registry, a contract\'s code or a',
+  '                       log, that is an error; if only a pool\'s own answers differ, that pool is NOT CHECKED',
   '  --chain <id>         the chain id you expect',
   `  --max-range <n>      block span of one log request (scan and commits, default ${LIMITS.maxRange})`,
   '  --json               one JSON line on stdout',
@@ -220,9 +226,62 @@ async function readCommitLogs(clients, pool, from, to, maxRange) {
 
 /* ------------------------------------------------------------------ scan */
 
+const GET_BOND = extFunction(REGISTRY_ABI, 'getBond');
+
+/**
+ * Sources.connect() compares the last bond of the registry on both endpoints through loadBonds, which also asks that bond's
+ * vault and token. Anyone can create the last bond, so its vault could end every run. Here only the stored bond is compared.
+ */
+class StorageReader extends RegistryReader {
+  async loadBonds(ids) {
+    const rs = await this._many(ids.map((id) => ({ to: this.registry, fn: GET_BOND, args: [id] })));
+    return ids.map((id, i) => {
+      const r = rs[i];
+      return {
+        id, bond: r.ok ? r.value[0] : null, scs: null, slashable: null, challenged: null, token: null,
+        errors: r.ok ? [] : ['getBond: ' + r.error], transient: r.transient ? ['getBond'] : [], errorKinds: r.errorKind ? { getBond: r.errorKind } : {},
+      };
+    });
+  }
+}
+
+const flat = (v) => JSON.stringify(v, (_, x) => (typeof x === 'bigint' ? x + 'n' : x));
+
+/** `reader` with a memory: what the registry's storage and the code of a contract looked like through this endpoint. */
+function witness(reader) {
+  const chain = new Map();
+  return Object.assign(Object.create(reader), {
+    chain,
+    async _many(specs) {
+      const rs = await reader._many(specs);
+      specs.forEach((s, i) => {
+        if (s.to === reader.registry && !rs[i].transient) chain.set(encodeCall(s.fn, s.args || []), rs[i].ok ? flat(rs[i].value) : rs[i].errorKind);
+      });
+      return rs;
+    },
+    async codeInfo(address) {
+      const c = await reader.codeInfo(address);
+      if (c) chain.set('code ' + address.toLowerCase(), c.hash);
+      return c;
+    },
+  });
+}
+
+/** The session of one pool: its own agreement, so that one pool's disputed answers do not turn the session of the next red. */
+function poolSession(sources) {
+  const s = new Sources(sources.active.map(witness));
+  s.agreement = sources.agreement;
+  return s;
+}
+
+/** Did the endpoints differ about something the pool can not influence: the registry's storage or the code at an address? */
+function chainDisputed({ active: [a, b] }) {
+  return b !== undefined && [...a.chain].some(([k, v]) => b.chain.has(k) && b.chain.get(k) !== v);
+}
+
 async function connect(cfg, env) {
   const clients = cfg.rpcs.map((u) => env.mkClient(u));
-  const sources = new Sources(clients.map((c) => new RegistryReader(c, cfg.registry)));
+  const sources = new Sources(clients.map((c) => new StorageReader(c, cfg.registry)));
   const info = await sources.connect();
   // Anything short of a full agreement between two endpoints is "not checked", which is not good enough to print commands on.
   if (sources.agreement.level !== (clients.length === 2 ? 'ok' : 'single')) throw new KeeperError(`not cross-checked: ${sources.agreement.text}`);
@@ -386,19 +445,29 @@ async function scanCoPool(cfg, ctx, out) {
   }
 }
 
-/** Run `one` for every pool. A bad pool only ends its own section; a lying or unreachable endpoint ends the whole run. */
+/** Fixed words for an answer of the pool itself that can not be used, or null for every other error. */
+function unusable(e, sources) {
+  if (e instanceof SourceDisagreement && !chainDisputed(sources)) return 'disputed: the RPC endpoints answer differently for this pool, so nothing is said about it';
+  // copool-read.js asks the registry for the bond the pool names, and this pool named none
+  if (e instanceof AbiError) return 'undecodable: this contract does not answer like a pool of this kind, so nothing is said about it';
+  return null;
+}
+
+/** Run `one` for every pool. A bad pool only ends its own section; endpoints that differ about the chain, or do not answer, end the run. */
 async function eachPool(cfg, ctx, one) {
   const pools = [];
   for (const pool of cfg.pools) {
-    const out = { pool: toChecksumAddress(pool), ok: false, actions: [], reveals: [], later: [], warnings: [], notChecked: [] };
+    const blank = () => ({ pool: toChecksumAddress(pool), ok: false, actions: [], reveals: [], later: [], warnings: [], notChecked: [] });
+    let out = blank();
+    const sources = poolSession(ctx.sources);
     try {
-      await one(cfg, ctx, out);
+      await one(cfg, { ...ctx, sources }, out);
     } catch (e) {
-      if (e?.name !== 'ExtReadError' && !(e instanceof KeeperError)) throw e;
-      out.actions = [];
-      out.reveals = [];
-      out.later = [];
-      out.notChecked.push(sanitizeLine(e.message, 400));
+      const why = unusable(e, sources);
+      if (why === null && e?.name !== 'ExtReadError' && !(e instanceof KeeperError)) throw e;
+      // What was read before an unusable answer came from the same contract: drop it too.
+      out = why === null ? { ...out, actions: [], reveals: [], later: [] } : blank();
+      out.notChecked.push(why ?? sanitizeLine(e.message, 400));
     }
     out.ok = out.notChecked.length === 0;
     pools.push(out);
@@ -590,5 +659,6 @@ export async function main(argv, io = {}) {
 }
 
 if (isMain(import.meta.url)) {
+  quietPipe({ exitCode: 1 }); // 0 says "everything was read", which a report nobody took in does not
   process.exitCode = await main(process.argv.slice(2));
 }

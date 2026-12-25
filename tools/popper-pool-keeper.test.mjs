@@ -4,7 +4,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
@@ -237,12 +238,12 @@ test('scan: a log that the pool state contradicts is not acted on', async () => 
   assert.match(r.body.pools[0].notChecked.join(), /does not match its own log/);
 });
 
-test('scan: two endpoints that disagree are an error with nothing printed; the same host twice is refused', async () => {
+test('scan: two endpoints that disagree about the registry are an error with nothing printed; the same host twice is refused', async () => {
   const two = [...SCAN, '--rpc2', RPC2];
   const ok = await json(two, [node(), node({ url: RPC2 })]);
   assert.equal(ok.code, 0, ok.err);
   assert.equal(ok.body.sources, 2);
-  const lie = await json(two, [node(), node({ url: RPC2, pool: { totalPledged: 1n } })]);
+  const lie = await json(two, [node(), node({ url: RPC2, pool: { bond: { holdUntil: 9n } } })]);
   assert.equal(lie.code, 1);
   assert.deepEqual(Object.keys(lie.body), ['ok', 'error']);
   assert.match(lie.body.error, /different data/);
@@ -508,12 +509,12 @@ test('co-scan: failed reads, contradictions and wrong contracts are NOT CHECKED 
   }
 });
 
-test('co-scan: two endpoints that disagree are an error with nothing printed', async () => {
+test('co-scan: two endpoints that disagree about the registry are an error with nothing printed', async () => {
   const two = [...CO, '--rpc2', RPC2];
   const ok = await json(two, [coNode(), coNode({ url: RPC2 })]);
   assert.equal(ok.code, 0, ok.err);
   assert.deepEqual([ok.body.sources, ok.body.pools[0].warnings], [2, []]);
-  const lie = await json(two, [coNode(), coNode({ url: RPC2, co: { totalUnderwritten: 4999n } })]);
+  const lie = await json(two, [coNode({ co: live() }), coNode({ url: RPC2, co: live(), bond: { holdUntil: 9n } })]);
   assert.equal(lie.code, 1);
   assert.deepEqual(Object.keys(lie.body), ['ok', 'error']);
   assert.match(lie.body.error, /different data/);
@@ -529,5 +530,142 @@ test('co-scan: read-only methods, no log request, and options of the other comma
     const r = await run([...CO, ...extra], [coNode()]);
     assert.equal(r.code, 2, extra.join(' '));
     assert.ok(!(r.out + r.err).includes(secret.slice(2)));
+  }
+});
+
+/* ------------------------------------------------------------------ one hostile pool must not blind the run */
+
+const OTHER = a('99');
+const DISPUTED = 'disputed: the RPC endpoints answer differently for this pool, so nothing is said about it';
+
+/** Answer calls to OTHER with what `inner` says for POOL, except where `twist(name, result)` returns a JSON-RPC result or error. */
+function withHostile(client, abi, twist) {
+  const inner = client.fetch;
+  client.fetch = async (u, init) => {
+    const q = JSON.parse(init.body);
+    const list = [].concat(q);
+    const mapped = list.map((r) => (r.method === 'eth_call' && r.params[0].to === OTHER ? { ...r, params: [{ ...r.params[0], to: POOL }, r.params[1]] } : r));
+    const answers = [].concat(await (await inner(u, { ...init, body: JSON.stringify(Array.isArray(q) ? mapped : mapped[0]) })).json());
+    const out = answers.map((res, i) => {
+      if (mapped[i] === list[i]) return res;
+      const fn = abi.find((f) => f.type === 'function' && selector(f) === list[i].params[0].data.slice(0, 10));
+      const t = twist(fn.name, fn);
+      return t ? { jsonrpc: '2.0', id: list[i].id, ...t } : res;
+    });
+    return new Response(JSON.stringify(Array.isArray(q) ? out : out[0]));
+  };
+  return client;
+}
+const word1 = (n) => ({ result: bytesToHex(encode([{ type: 'uint256' }], [n])) });
+const REVERT = { error: { code: 3, message: 'execution reverted', data: '0x' } };
+/** what the first and the second endpoint do to the read called `name` */
+const HOW = {
+  failed: [() => ({ error: { code: -32000, message: 'out of gas' } }), () => ({ error: { code: -32000, message: 'out of gas' } })],
+  undecodable: [() => ({ result: '0x01' }), () => ({ result: '0x01' })],
+  disputed: [() => null, () => word1(77n)],
+  'value against revert': [() => null, () => REVERT],
+};
+const POOLS = [
+  // something is due on both; BOND_ID and bondId also decide which bond the registry is asked for
+  ['scan', HUNT_POOL_ABI, ['totalPledged', 'BOND_ID', 'pledges'], () => ({ pool: { DEADLINE: NOW - 10n, canRefund: true }, pledged: 500n }), node],
+  ['co-scan', CO_POOL_ABI, ['totalUnderwritten', 'bondId', 'underwrites'], (read) => ({ co: read === 'bondId' ? live({ launchedAt: NOW - 10_000n }) : { FUNDING_DEADLINE: NOW - 1n, canCancel: true } }), coNode],
+];
+for (const [command, abi, reads, opts, make] of POOLS) {
+  test(`${command}: a hostile pool in front ends its own section only, whatever it answers`, async () => {
+    const argv = (pools) => [command, '--pools', pools, '--registry', REG, '--rpc', RPC, '--rpc2', RPC2, '--accounts', PLEDGER];
+    for (const read of reads) {
+      const honest = await json(argv(POOL), [make(opts(read)), make({ ...opts(read), url: RPC2 })]);
+      assert.equal(honest.code, 0, honest.err);
+      assert.ok(honest.body.pools[0].actions.length > 0);
+      for (const [label, how] of Object.entries(HOW)) {
+        const nodes = [RPC, RPC2].map((url, i) => withHostile(make({ ...opts(read), url }), abi, (name, fn) => (name === read ? how[i](fn) : null)));
+        const r = await json(argv(`${OTHER},${POOL}`), nodes);
+        const what = `${read} ${label}`;
+        assert.equal(r.code, 1, what);
+        assert.equal(r.code, 1, what);
+        assert.ok(r.body.pools, `${what}: ${r.out}`);
+        assert.deepEqual(r.body.pools[1], honest.body.pools[0], what);
+        const [bad] = r.body.pools;
+        assert.equal(bad.ok, false, what);
+        assert.ok(bad.notChecked.length > 0, what);
+        if (/disputed|revert/.test(label)) {
+          const { reveals, ...rest } = bad;
+          assert.deepEqual(rest, { pool: toChecksumAddress(OTHER), ok: false, actions: [], later: [], warnings: [], notChecked: [DISPUTED] }, what);
+          assert.deepEqual(reveals, command === 'scan' ? [] : undefined);
+          const text = (await run(argv(`${OTHER},${POOL}`), nodes)).out;
+          assert.match(text, /^NOT CHECKED  disputed: /m);
+          assert.equal(text.match(/nothing is due/g), null);
+        }
+      }
+    }
+  });
+}
+
+test('the last bond of the registry is compared by its storage only: its vault and token are never asked', async () => {
+  // Sources.connect() alone would ask slashableAssets, asset(), decimals() and symbol() of a bond that anyone can create.
+  const two = (bondOf2 = {}) => [RPC, RPC2].map((url, i) => {
+    const c = node({ url, pool: { bond: i ? bondOf2 : {} } });
+    const inner = c.fetch;
+    c.fetch = async (u, init) => {
+      const q = JSON.parse(init.body);
+      const count = selector(REGISTRY_ABI.find((f) => f.name === 'bondCount'));
+      const slashable = selector(REGISTRY_ABI.find((f) => f.name === 'slashableAssets'));
+      const res = await (await inner(u, init)).json();
+      const fix = (r, x) => {
+        if (r.method !== 'eth_call') return x;
+        assert.ok(!r.params[0].data.startsWith(slashable), 'slashableAssets runs the vault');
+        assert.notEqual(r.params[0].to, VAULT);
+        return r.params[0].data === count ? { jsonrpc: '2.0', id: r.id, ...word1(9n) } : x;
+      };
+      return new Response(JSON.stringify(Array.isArray(q) ? q.map((r, k) => fix(r, res[k])) : fix(q, res)));
+    };
+    return c;
+  });
+  const ok = await json([...SCAN, '--rpc2', RPC2], two());
+  assert.equal(ok.code, 0, ok.err);
+  const lie = await json([...SCAN, '--rpc2', RPC2], two({ shares: 6n }));
+  assert.equal(lie.code, 1);
+  assert.match(lie.body.error, /last bond/);
+});
+
+test('scan: different code at a pool is a difference about the chain, not an answer of the pool', async () => {
+  const r = await json([...SCAN, '--rpc2', RPC2], [node(), withCode(node({ url: RPC2 }))]);
+  assert.equal(r.code, 1);
+  assert.deepEqual(Object.keys(r.body), ['ok', 'error']);
+});
+/** The same node with other code at POOL only. */
+function withCode(client) {
+  const inner = client.fetch;
+  client.fetch = async (u, init) => {
+    const q = JSON.parse(init.body);
+    if (q.method === 'eth_getCode' && q.params[0].toLowerCase() === POOL) return new Response(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: '0x6001' }));
+    return inner(u, init);
+  };
+  return client;
+}
+
+test('as a program: a closed output pipe ends it without a stack trace', async () => {
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (d) => { body += d; });
+    req.on('end', async () => {
+      child.stdout.destroy(); // long before the report is printed
+      res.end(await (await node({}).fetch('', { body })).text());
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const argv = ['scan', '--pools', POOL, '--registry', REG, '--rpc', `http://127.0.0.1:${server.address().port}`];
+  const child = spawn(process.execPath, [CLI, ...argv]);
+  const timer = setTimeout(() => child.kill('SIGKILL'), 20_000);
+  try {
+    let stderr = '';
+    child.stderr.on('data', (d) => { stderr += d; });
+    const [code, signal] = await new Promise((r) => child.on('close', (...x) => r(x)));
+    assert.equal(stderr, '');
+    assert.equal(signal, null);
+    assert.ok(code === 0 || code === 1, String(code)); // the report's own 0 when it was set before the pipe error came in
+  } finally {
+    clearTimeout(timer);
+    server.close();
   }
 });
