@@ -19,30 +19,13 @@ const fnOf = (abi, name) => {
   return f;
 };
 
-const URL_RUN = 8;
-
-/** Does `text` hold 8 characters in a row of what follows the scheme in one of `urls`? A key that a length limit cut short is found too. */
-function repeatsUrl(text, urls) {
-  const low = text.toLowerCase();
-  return urls.some((u) => {
-    const at = u.indexOf('://');
-    const rest = at < 0 ? '' : u.slice(at + 3).toLowerCase();
-    for (let i = 0; i + URL_RUN <= rest.length; i++) if (low.includes(rest.slice(i, i + URL_RUN))) return true;
-    return false;
-  });
-}
-
 /**
  * Short, safe, human text for any failure: at most 120 characters, one line, no bidi / zero-width / combining
- * characters. Messages can carry text chosen by a hostile RPC or contract, so EVERY return path is sanitised.
- * `urls` (any strings; the tools pass their arguments) are the RPC URLs in use: a node may quote its own URL, API key included, and such a
- * text is not shown.
+ * characters. Messages can carry text chosen by a hostile RPC or contract, so EVERY return path is sanitised. RpcClient has
+ * already hidden the URL of the endpoint in them.
  */
-export function describeFailure(e, urls = []) {
-  if (e instanceof RpcError) {
-    if (e.kind === 'revert') return describeRevert(e.data, REGISTRY_ERRORS);
-    return repeatsUrl(e.message, urls) ? 'the RPC answered with an error that repeats its URL, so the text is not shown: the URL can hold a key' : sanitizeLine(e.message, 120);
-  }
+export function describeFailure(e) {
+  if (e instanceof RpcError && e.kind === 'revert') return describeRevert(e.data, REGISTRY_ERRORS);
   if (e instanceof AbiError) return sanitizeLine('malformed return data (' + e.code + ')', 120);
   return sanitizeLine(e && e.message ? e.message : String(e), 120);
 }
@@ -61,6 +44,17 @@ export function uncheckedReads(agreement, view) {
     ...(caveats.includes('CODE_UNAVAILABLE') ? ['registry code'] : []),
     ...(view.unchecked ?? []).filter((k) => k === 'bond' || k === 'verifierCode'),
   ];
+}
+
+/**
+ * What to say about a bond of which two endpoints answered a part differently (`disputed`, see sources.js), or null. The page and the tools go on,
+ * because the creator of the bond can cause it at will, so whoever shows the bond or prints a command for it must say this.
+ * @param {{disputed?: string[]}|null} view of Sources.loadBonds
+ * @returns {string|null}
+ */
+export function endpointsDifferText(view) {
+  if (!view?.disputed?.length) return null;
+  return `THE TWO RPC ENDPOINTS DIFFER ABOUT THIS BOND: ${view.disputed.join(', ')} not shown. Contracts that the creator of this bond chose answer it and can answer each node differently, or one endpoint is wrong or lying. Do not rely on this bond.`;
 }
 
 /**

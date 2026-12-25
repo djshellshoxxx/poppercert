@@ -281,8 +281,8 @@ test('an endpoint that quotes its own URL in an error does not get the key print
     for (const argv of [EXPORT, verify]) {
       const r = await run(argv, { input, nodes: says(text) }); // run() looks for the key and the host in both streams
       assert.equal(r.code, 1);
-      assert.match(r.err, /error: the RPC answered with an error that repeats its URL.*not shown/, text);
-      if (argv === verify) assert.match(JSON.parse(r.out).failure.message, /repeats its URL/);
+      assert.match(r.err, /error: (invalid key|no access to|denied:) \[URL hidden\]/, text);
+      if (argv === verify) assert.match(JSON.parse(r.out).failure.message, /\[URL hidden\]/);
     }
     // the other tools print through the same helper
     for (const [tool, argv] of [[cliMain, ['status', '1', '--registry', REGISTRY, '--rpc', RPC, '--json']], [txMain, ['status', HASH, '--registry', REGISTRY, '--chain', '31337', `--rpc=${RPC}`]],
@@ -291,7 +291,7 @@ test('an endpoint that quotes its own URL in an error does not get the key print
       const lines = [];
       const add = (l) => lines.push(l);
       assert.equal(await tool(argv, { writeOut: add, writeErr: add, mkClient: (u) => new RpcClient(u, { fetch: says(text)[RPC] }) }), 1);
-      assert.match(lines.join(), /repeats its URL/, argv.join(' '));
+      assert.match(lines.join(), /\[URL hidden\]/, argv.join(' '));
       assert.doesNotMatch(lines.join(), /secretkey|rpc-one/i, argv.join(' '));
     }
   }
@@ -323,6 +323,13 @@ test('usage errors: exit 2, no value echoed, no request made', async () => {
     assert.match(r.err, /^error: [^\n]+\nrun with --help for usage\n$/);
     assert.equal(r.out, '');
   }
+  for (const pasted of ['--' + 'ab'.repeat(32), '--0x' + 'ab'.repeat(32), '-abababababab', '--Abababababab=x', '--' + 'ab'.repeat(11)]) {
+    const r = await run([...EXPORT, pasted]);
+    assert.equal(r.code, 2);
+    assert.ok(!/abab/i.test(r.err), r.err);
+  }
+  assert.match((await run([...EXPORT, '--private-key=SECRETKEY'])).err, /unknown argument for "export": --private-key \(position \d+\)\n/);
+  assert.match((await run(['id', 'a.json', '--Pasted'])).err, /unknown argument for "id" at position 3\n/);
   assert.equal((await run(['--help'])).out, USAGE + '\n');
   assert.deepEqual(parseArgs(['verify', '-', '--json']), { command: 'verify', positional: '-', flags: { json: true }, help: false });
 });

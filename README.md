@@ -82,6 +82,14 @@ node tools/rehearse-local.mjs --out "$(mktemp -d)"                            # 
 
 Behaviour worth knowing:
 
+- Error texts of an RPC endpoint are shown with `[URL hidden]` where they quote its URL (path, query, a key-like
+  host label) or any other URL; the other words stay, also names of networks that the URL holds too. This finds plain and
+  percent-encoded text, not other encodings, and a key piece of fewer than 8 characters only when it stands alone and mixes
+  letters and digits. Where a host is shown, such a label reads `[hidden]`; the last two labels are always shown.
+- `popper-cli`, `popper-pools`, `popper-claim`, `popper-cert` and `popper-tx` never repeat an argument they do not know: it
+  may be a pasted secret. For an unknown flag the first four give the position, and the name if it is short.
+- The same five tools and `solvency-witness` can be piped into a reader that stops early (`... | head -1`): the rest of the
+  output is dropped and the exit code stays the one of the work.
 - `popper-cli hunter commit --rpc` checks the proof locally and refuses one that cannot falsify (`--force` overrides).
   With `--rpc`, `claimant create` and `hunter commit` also refuse `claimParams` for which the verifier's `validateClaim`
   returns false (`--force` overrides). Offline, or if the call cannot be read, this is only a warning.
@@ -92,6 +100,9 @@ Behaviour worth knowing:
 - `popper-cli hunter reveal` and `popper-tx export revealAndFalsify` need `--rpc` (refuses a commit that is not revealable)
   or an explicit `--offline`. From `--backup`, `hunter reveal` prints a command that reads the file with `jq`. Printed sends
   carry `--chain <id>` when the id is known.
+- With `--rpc2` a disagreement is an error, except about the token data and the live value of a bond: contracts that its
+  creator chose answer those and could else block every commit and reveal. `popper-cli` and `popper-tx` then go on, warn that
+  the two endpoints differ, and list the parts under `disputed` in `--json`.
 - A commit mined at or after `unbondReadyAt` does not hold `settle()` back. With `--rpc`, `hunter commit` warns before the
   deposit is spent, and both reveal paths warn when `settle()` can land first or less than 10 minutes are left: a reveal that
   lands too late reverts and has still published the proof. At the deadline, by the later of the newest block and your own
@@ -118,10 +129,12 @@ Behaviour worth knowing:
 - `popper-keeper` retries transient RPC failures after one good scan; watch for repeated `error` records. It still exits 1
   on endpoint disagreement, a chain id mismatch, other HTTP 4xx and oversized replies.
 - `popper-pools hunt commit` and `hunt reveal` follow the same rules as `popper-cli`: a local proof check with `--rpc`, and a
-  reveal only with `--rpc` or an explicit `--offline`, from a backup that is a regular file (no pipe, no `/dev/stdin`).
+  reveal only with `--rpc` or an explicit `--offline`, from a backup that is a regular file (no pipe, no `/dev/stdin`, no
+  link that leads to one). With `--rpc`, `hunt commit` also warns before the deposit is spent when `settle()` can land first.
 - `popper-pools` refuses a `--to` that would revert or lose the payout (pool, registry, vault, token, commit escrow, burn
   address; `--force` overrides). It does not verify the bytecode at `--pool` or `--gate`: take those addresses only from a
   source you trust.
+- `popper-pools underwrite launch --rpc` refuses a verifier without code or with EIP-7702 delegated code (`--force` overrides).
 - `popper-pools underwrite launch` needs `--min-underwritten <n>`: the launch reverts if less is underwritten when it is
   mined. `0` accepts any amount and lets a dust deposit take the whole premium. `popper-pools underwrite withdraw` takes
   an underwriter's own stake back, only before the launch.

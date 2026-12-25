@@ -10,6 +10,7 @@
 
 import { readFileSync, writeFileSync, chmodSync, openSync, fstatSync, readSync, closeSync, constants } from 'node:fs';
 import { isMain } from './lib/is-main.mjs';
+import { ignoreClosedOutput } from './lib/closed-output.mjs';
 import { parseArgs } from 'node:util';
 import { RpcClient, RpcError, validateRpcUrl } from '../client/js/rpc.js';
 import { hostKey } from '../client/js/sources.js';
@@ -209,7 +210,7 @@ async function buildReveal(flags, net, env) {
     warnings.push(...r.warnings, `Commit ${r.status} at block ${ctx.check.block} (${formatTimestamp(ctx.check.blockTimestamp)}); ${ctx.check.text}.`
       + (r.status === 'REVEALABLE' ? ` The reveal window closes at ${formatTimestamp(r.deadline)}: do not send this later.` : ''));
     claimParams = r.bond?.claimParams ?? null;
-    checked = { status: r.status, summary: r.summary, maturesAt: r.maturesAt, deadline: r.deadline, block: ctx.check.block, sources: ctx.check.sources, proofCheck: r.proofCheck };
+    checked = { status: r.status, summary: r.summary, maturesAt: r.maturesAt, deadline: r.deadline, block: ctx.check.block, sources: ctx.check.sources, disputed: ctx.check.disputed, proofCheck: r.proofCheck };
   } else {
     warnings.push(REVEAL_NOT_CHECKED + '.');
   }
@@ -282,7 +283,7 @@ export async function main(argv, io = {}) {
     throw new UsageError('expected `status` or `export` (see --help)');
   } catch (e) {
     const usage = e instanceof UsageError;
-    const message = e instanceof RpcError ? describeFailure(e, argv) : sanitizeLine(String(e?.message || 'failed'), 600);
+    const message = e instanceof RpcError ? describeFailure(e) : sanitizeLine(String(e?.message || 'failed'), 600);
     if (json) env.out(JSON.stringify({ ok: false, error: message }));
     env.err('Error: ' + message);
     return usage ? 2 : 1;
@@ -290,5 +291,6 @@ export async function main(argv, io = {}) {
 }
 
 if (isMain(import.meta.url)) {
+  ignoreClosedOutput();
   process.exitCode = await main(process.argv.slice(2));
 }

@@ -21,14 +21,15 @@ import { utf8ToBytes, bytesToHex } from '../client/js/bytes.js';
 import { decodeOutputs, encode } from '../client/js/abi.js';
 import { REGISTRY_ABI } from '../client/js/registry-abi.js';
 import { HUNT_POOL_ABI } from '../client/js/extensions-abi.js';
-import { PLACEHOLDER_RPC } from '../client/js/claimant.js';
+import { GAS_CREATE_OR_VAULT, PLACEHOLDER_RPC } from '../client/js/claimant.js';
 import { buildCanaryBackup } from '../client/js/claim-build.js';
-import { FAIL_BITS } from './popper-pools.mjs';
+import { FAIL_BITS, GAS } from './popper-pools.mjs';
+import { foundryTestEnv } from './lib/test-env.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(here, '..');
 const CLI = resolve(here, 'popper-pools.mjs');
-const ENV = { ...process.env, PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}` };
+const ENV = foundryTestEnv();
 
 // Anvil's public default accounts (worthless outside a local node).
 const PK_SPONSOR = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80'; // account 0: claimant, sponsor, pledger
@@ -212,6 +213,12 @@ test('popper-pools live E2E: printed hunt, underwrite and gate commands work, an
     const keepSecrets = (path) => {
       const b = JSON.parse(readFileSync(path, 'utf8'));
       secrets.push(b.proofHex.slice(2), b.salt.slice(2), b.proofDigest.slice(2));
+    };
+    /** The gas the registry needs for the same bond without a pool. */
+    const createBondEstimate = (estimate, { verifier, params, uri }) => {
+      tx(PK_SPONSOR, USD, 'approve(address,uint256)', REG, String(6_000n * ONE));
+      return estimate(`cast send ${REG} "createBond((address,address,bytes,bytes32,string,uint40,uint16,uint96,uint256,uint256))" `
+        + `"(${VAULT},${verifier},${params},${specHash},${uri},${14 * DAY},500,${DEPOSIT},${6_000n * ONE},0)" --rpc-url ${url} --from ${SPONSOR}`);
     };
     const gateArgs = (bond, ...extra) => ['gate', 'check', '--gate', gateAddr, '--registry', REG, '--bond', String(bond), ...extra];
 
@@ -520,6 +527,24 @@ test('popper-pools live E2E: printed hunt, underwrite and gate commands work, an
       run(launch(4_000n * ONE), PK_SPONSOR);
       assert.equal(big(pool, 'totalBondedAssets()(uint256)'), 5_000n * ONE + 1n);
       refused(['underwrite', 'withdraw', '--pool', pool, '--amount', '1', '--to', UW, '--from', UW], PK_UW, /is BONDED/);
+    });
+
+    await t.test('the longest launch fits the printed gas limit, with the margin that createBond has: a pool costs gas too', async () => {
+      const estimate = (command) => {
+        const line = command.split('\n').find((l) => l.startsWith('cast send')).replace('cast send', 'cast estimate').replace(/ --gas-limit \d+/, '')
+          .replace(/ --chain 31337\b/, '').replaceAll(PLACEHOLDER_RPC, url).replaceAll('--account <keystore>', `--from ${SPONSOR}`);
+        return Number(execFileSync('bash', ['-c', line], { encoding: 'utf8', env: ENV }).trim());
+      };
+      const verifier = seed.honestVerifier; // takes any claim
+      const params = '0x' + 'ab'.repeat(2048); // MAX_CLAIM_PARAMS of the registry
+      const uri = 'x'.repeat(512); // the most the CLI takes
+      const pool = await coPool(7 * DAY, { verifier, params });
+      fundBoth(pool);
+      const launch = ['underwrite', 'launch', '--pool', pool, '--claim-params', params, '--uri', uri, '--from', SPONSOR, '--min-underwritten', String(5_000n * ONE)];
+      const needed = estimate(ok(launch).commands[0].command);
+      const create = createBondEstimate(estimate, { verifier, params, uri });
+      assert.ok(GAS.LAUNCH - needed >= GAS_CREATE_OR_VAULT - create, `launchBond needs ${needed} of ${GAS.LAUNCH}, createBond ${create} of ${GAS_CREATE_OR_VAULT}`);
+      run(launch, PK_SPONSOR);
     });
 
     /* ------------------------------------------------------------ underwrite: launch hazards */

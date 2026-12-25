@@ -9,6 +9,7 @@ import * as A from '../js/assess.js';
 import { badgeFor } from '../js/badge.js';
 import { parseTiers } from '../js/tiers.js';
 import { hashCode, RegistryReader } from '../js/registry.js';
+import { Sources } from '../js/sources.js';
 import { renderList, renderDetail, decorate } from '../js/views.js';
 import { STATE } from '../js/metrics.js';
 import { fakeNode, strWord, word, REG, VAULT } from './helpers/fake-node.js';
@@ -89,8 +90,10 @@ const TIERS = parseTiers({
 const EMPTY = parseTiers({ version: 1, registries: [], verifiers: [], vaults: [] });
 const ctxOf = (tiers) => ({ reader: null, info: { chainId: 31337n, commitMaturity: 600n, revealWindow: 86400n }, settings: { chainId: 31337n, registry: REG }, tiers, regAssess: { known: true, flags: [] } });
 
-async function baseView() {
-  const r = new RegistryReader(fakeNode({ decimals: word(6), symbol: strWord('mUSD') }), REG);
+/** The view of one endpoint, or with `nodes` (fakeNode options of each) of two that are compared. */
+async function baseView(nodes = null) {
+  const readers = (nodes ?? [{}]).map((o, i) => new RegistryReader(fakeNode({ decimals: word(6), symbol: strWord('mUSD'), url: `https://rpc-${i}.example`, ...o }), REG));
+  const r = nodes ? new Sources(readers) : readers[0];
   await r.connect();
   const [v] = await r.loadBonds([1n]);
   return v;
@@ -172,6 +175,14 @@ const SCENARIOS = [
     ],
   },
   {
+    name: 'a vault with EIP-7702 delegated code',
+    tiers: TIERS,
+    mutate: (v) => {
+      v.vaultCode = hashCode('0xef0100' + '22'.repeat(20));
+    },
+    chips: [['DELEGATED CODE', 'VAULT_DELEGATED']],
+  },
+  {
     name: 'unlisted verifier and vault',
     tiers: EMPTY,
     mutate: () => {},
@@ -192,12 +203,33 @@ const SCENARIOS = [
       ['UNBONDING SOON', 'UNBONDING_SOON'],
     ],
   },
+  {
+    name: 'the vault tells each endpoint another live value',
+    tiers: TIERS,
+    nodes: [{}, { consts: { live: 2 } }],
+    mutate: () => {},
+    chips: [['RPC ENDPOINTS DIFFER', 'ENDPOINTS_DIFFER'], ['UNAVAILABLE', 'VAULT_VIEW_FAILED']],
+  },
+  {
+    name: 'the token tells each endpoint other decimals',
+    tiers: TIERS,
+    nodes: [{}, { decimals: word(18) }],
+    mutate: () => {},
+    chips: [['RPC ENDPOINTS DIFFER', 'ENDPOINTS_DIFFER'], ['TOKEN META', 'TOKEN_METADATA']],
+  },
+  {
+    name: 'a closed bond: its live value is not shown any more, the difference still is',
+    tiers: TIERS,
+    nodes: [{}, { consts: { live: 2 } }].map((o) => ({ ...o, bondOverrides: { state: STATE.FALSIFIED, closedAt: 200n } })),
+    mutate: () => {},
+    chips: [['RPC ENDPOINTS DIFFER', 'ENDPOINTS_DIFFER']],
+  },
 ];
 
 test('L3: every flag chip of the bond list and detail has the level the shared FLAGS table gives its flag', async () => {
   await withDom(async () => {
     for (const sc of SCENARIOS) {
-      const v = await baseView();
+      const v = await baseView(sc.nodes);
       sc.mutate(v);
       const ctx = ctxOf(sc.tiers);
       decorate(ctx, [v]);
@@ -210,6 +242,17 @@ test('L3: every flag chip of the bond list and detail has the level the shared F
         assert.ok(hits.some((c) => c.level === want), `${sc.name}: chip "${label}" (${code}) has level ${want} in ${JSON.stringify(hits)}`);
       }
     }
+  });
+});
+
+test('the first chip in the Flags column of a disputed bond is the red one that says so', async () => {
+  await withDom(async () => {
+    const v = await baseView([{}, { consts: { live: 2 } }]);
+    v.challenged = true;
+    const ctx = ctxOf(EMPTY);
+    decorate(ctx, [v]);
+    const labels = chipsOf(renderList(ctx, [v], 1, 1, 1)).map((c) => c.text);
+    assert.equal(labels.indexOf('RPC ENDPOINTS DIFFER') + 1, labels.indexOf('CHALLENGED'), labels.join(' | '));
   });
 });
 
@@ -233,7 +276,7 @@ test('L3: the chip level and the badge level of a flag are the same severity (BA
   for (const [code, meta] of Object.entries(FLAGS)) assert.equal(A.severityOf(code), meta.level, code);
   await withDom(async () => {
     for (const sc of SCENARIOS) {
-      const v = await baseView();
+      const v = await baseView(sc.nodes);
       sc.mutate(v);
       const ctx = ctxOf(sc.tiers);
       decorate(ctx, [v]);

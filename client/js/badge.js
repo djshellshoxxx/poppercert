@@ -95,7 +95,8 @@ export function badgeFor({ regAssess, view, bondId, source }) {
   const byCode = new Map(all.map((f) => [f.code, f]));
   const vaultKnown = !!a.vault.known;
   const verifierKnown = !!a.verifier.known;
-  const vaultTrouble = ['UNVETTED_VAULT', 'VAULT_VIEW_FAILED', 'TOKEN_METADATA', 'NO_VAULT_CODE', 'VAULT_CODE_UNAVAILABLE'].some((c) => byCode.has(c));
+  const vaultTrouble = ['UNVETTED_VAULT', 'VAULT_VIEW_FAILED', 'TOKEN_METADATA', 'NO_VAULT_CODE', 'VAULT_CODE_UNAVAILABLE', 'VAULT_DELEGATED']
+    .some((c) => byCode.has(c));
 
   const parts = [];
   let level = 'ok';

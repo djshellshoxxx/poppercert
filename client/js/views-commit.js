@@ -10,7 +10,7 @@ import { el, chip, setChildren } from './dom.js';
 import { formatDuration, formatTimestamp, formatNative, rawUnits } from './format.js';
 import { toChecksumAddress } from './address.js';
 import { laterOf, revealWindowLeft, settleRaceWarning } from './holdback.js';
-import { describeFailure, RegistryReader, uncheckedReads } from './registry.js';
+import { describeFailure, endpointsDifferText, RegistryReader, uncheckedReads } from './registry.js';
 import { Sources, SourceDisagreement } from './sources.js';
 import { revealGasLimit } from './claimant.js';
 import { buildUnsignedTx } from './tx-export.js';
@@ -194,6 +194,9 @@ export function renderCommitLookup(ctx, preset = {}) {
   );
 }
 
+/** Follows endpointsDifferText where a hunter decides. The commands stay: whoever made the bond could else hide them at will. */
+export const PAYOUT_UNKNOWN = ' What a reveal would pay is unknown.';
+
 /** Everything shown for one answered lookup. `agreement` is null for a plain reader. */
 function resultLines({ ctx, preset, lk, info, chainId, agreement, commit, view }) {
   const lines = [el('div', { class: 'hunter-echo' },
@@ -211,6 +214,8 @@ function resultLines({ ctx, preset, lk, info, chainId, agreement, commit, view }
       lines.push(banner('amber', 'The newest block this RPC serves is ' + formatDuration(age) + ' behind your clock, so the chain may already be in a later phase. The endpoint may be lagging: compare with another one before acting.'));
     }
   }
+  const differ = endpointsDifferText(view);
+  if (differ) lines.push(banner('red', differ + PAYOUT_UNKNOWN));
   // Fail closed: without the bond state AND the verifier code, closedInWindow / verifierChanged are unknown, so no phase is claimed.
   if (exists && (!view || !view.bond || !view.verifierCode)) {
     lines.push(

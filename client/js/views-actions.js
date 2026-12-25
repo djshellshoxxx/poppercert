@@ -135,6 +135,8 @@ export function shapeActions(view, ctx = {}) {
   }
 
   /* skimYield ------------------------------------------------------------- */
+  const differs = (view.disputed ?? []).includes('slashable');
+  const noLive = differs ? 'The two RPC endpoints differ about the live vault value (slashableAssets)' : 'The live vault value (slashableAssets) could not be read';
   const sk = skimOutcome({ bond, now, constants: c, yieldInfo });
   const due = act(ACTION.SKIM_YIELD);
   const later = upc(ACTION.SKIM_YIELD);
@@ -152,7 +154,7 @@ export function shapeActions(view, ctx = {}) {
   } else if (skimBlocked) {
     row(ACTION.SKIM_YIELD, ACTION_STATUS.UNAVAILABLE, skimBlocked.reason + '.');
   } else if (sk.status === 'unknown') {
-    row(ACTION.SKIM_YIELD, ACTION_STATUS.UNKNOWN, 'The live vault value (slashableAssets) could not be read, so yield is unknown.');
+    row(ACTION.SKIM_YIELD, ACTION_STATUS.UNKNOWN, noLive + ', so yield is unknown.');
   } else if (sk.status === 'noop') {
     row(ACTION.SKIM_YIELD, ACTION_STATUS.UNAVAILABLE, sk.why.charAt(0).toUpperCase() + sk.why.slice(1) + '.');
   } else {
@@ -174,7 +176,7 @@ export function shapeActions(view, ctx = {}) {
     } else if (h.status === 'nothing') {
       row(ACTION.HARVEST_YIELD, ACTION_STATUS.UNAVAILABLE, h.why.charAt(0).toUpperCase() + h.why.slice(1) + '.');
     } else {
-      row(ACTION.HARVEST_YIELD, ACTION_STATUS.UNKNOWN, 'Harvestable shares need vault reads (previewWithdraw, convertToShares) that could not be read and cross-checked.');
+      row(ACTION.HARVEST_YIELD, ACTION_STATUS.UNKNOWN, differs ? noLive + ', so the harvestable shares are unknown.' : 'Harvestable shares need vault reads (previewWithdraw, convertToShares) that could not be read and cross-checked.');
     }
   }
 

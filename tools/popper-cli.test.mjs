@@ -4,14 +4,14 @@
 
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, writeFileSync, statSync, existsSync, rmSync, readdirSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, statSync, existsSync, rmSync, readdirSync, symlinkSync, openSync, closeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { parseArgs, main, USAGE, UsageError } from './popper-cli.mjs';
+import { parseArgs, main, USAGE, UsageError, isRereadable } from './popper-cli.mjs';
 import { GAS_REVEAL } from './lib/cli-builders.mjs';
-import { fakeNode, REG, VAULT, ASSET, VERIFIER, word } from '../client/test/helpers/fake-node.js';
+import { fakeNode, REG, VAULT, ASSET, VERIFIER, word, strWord } from '../client/test/helpers/fake-node.js';
 import { RpcClient } from '../client/js/rpc.js';
 import { hashCode } from '../client/js/registry.js';
 import { REGISTRY_ABI } from '../client/js/registry-abi.js';
@@ -143,6 +143,23 @@ test('parseArgs rejects unknown, duplicate, empty and valueless flags and never 
   assert.throws(() => parseArgs(['hunter', 'commit', 'stray']), /unexpected argument/);
   const p = parseArgs(['claimant', 'harvest', '--bond', ' 7 ', '--json', '--force']);
   assert.deepEqual([p.group, p.action, p.flags.bond, p.json, p.force], ['claimant', 'harvest', '7', true, true]);
+});
+
+test('an unexpected argument is never echoed: it may be a pasted secret or passphrase; only the name of a flag is', async () => {
+  for (const secret of ['ab'.repeat(32), '0x' + 'ab'.repeat(32), 'correct horse battery staple', 'Tr0ub4dor']) {
+    for (const argv of [[secret], ['claimant', secret], ['hunter', 'commit', secret], ['status', '1', secret], ['status', secret, '--registry', REGISTRY], ['hunter', 'commit', `--${secret}`, 'x'],
+      ['hunter', 'commit', `-${secret}`], ['hunter', 'commit', `--${secret}=x`], ['hunter', 'commit', `--salt=${secret}`]]) {
+      for (const extra of [[], ['--json']]) {
+        const r = await run([...argv, ...extra]);
+        assert.equal(r.code, 2, argv.join(' '));
+        for (const piece of [secret.slice(0, 9), secret.slice(-9)]) assert.ok(!(r.err + r.out).includes(piece), r.err);
+      }
+    }
+  }
+  assert.match((await run(['hunter', 'commit', '--bonds=7'])).err, /unknown argument: --bonds \(position 3\)\n/);
+  assert.match((await run(['status', '1', '--' + 'ab'.repeat(11)])).err, /unknown argument at position 3\n/, 'longer than any flag');
+  assert.match((await run(['frobnicate'])).err, /unknown command, expected one of: claimant, hunter, status/);
+  assert.match((await run(['claimant', 'frobnicate'])).err, /unknown claimant action, expected one of: create, /);
 });
 
 test('a flag that does not belong to the action, or a key flag, is a usage error (exit 2) that does not echo its value', async () => {
@@ -635,6 +652,31 @@ test('hunter reveal --backup refuses a pipe or /dev/stdin, which the printed com
   assert.ok(resolved.stdout.includes(backup.commitHash));
 });
 
+test('hunter reveal --backup refuses a link of the user that leads to /dev/stdin or a file descriptor, through any number of hops', async () => {
+  const { path } = await makeBackup();
+  const at = mkdtempSync(join(dir, 'links-'));
+  const link = (name, target) => (symlinkSync(target, join(at, name)), join(at, name));
+  link('hop', '/dev/stdin');
+  const refused = [link('stdin', '/dev/stdin'), link('two', 'hop'), link('fd', '/dev/fd/0'), join(link('dev', '/dev'), 'stdin'), join(link('proc', '/proc/self/fd'), '0'), link('up', '../../../../../../../../../dev/stdin')];
+  const cli = fileURLToPath(new URL('./popper-cli.mjs', import.meta.url));
+  const reveal = (file) => {
+    const stdin = openSync(path, 'r'); // a regular file behind all of these paths: only the way there tells that it is gone later
+    const r = spawnSync(process.execPath, [cli, 'hunter', 'reveal', '--backup', file, '--offline'], { encoding: 'utf8', stdio: [stdin, 'pipe', 'pipe'] });
+    closeSync(stdin);
+    return r;
+  };
+  for (const file of refused) {
+    assert.equal(isRereadable(file), false, file);
+    const r = reveal(file);
+    assert.deepEqual([r.status, r.stdout], [1, ''], file);
+    assert.match(r.stderr, /^error: --backup must be a regular file.*reads this path again/, file);
+  }
+  // links to a real file stay usable, also through a linked folder; a loop or a missing file is left to the read that follows
+  for (const file of [link('file', path), link('again', 'file'), join(link('folder', dirname(path)), basename(path))]) assert.equal(reveal(file).status, 0, file);
+  assert.equal(isRereadable(link('loop', 'loop')), true);
+  assert.match(reveal(join(at, 'loop')).stderr, /^error: cannot read --backup \(ELOOP\)/);
+});
+
 test('hunter reveal with --rpc checks the commit window (maturing, revealable, forfeitable, unknown) using only public data', async () => {
   const { path, backup } = await makeBackup();
   const log = [];
@@ -1045,4 +1087,48 @@ test('read-only: only eth_chainId / eth_getBlockByNumber / eth_getCode / eth_cal
 
 test('an RpcClient built by default points at the given URL only (no fallback endpoints) and stays pinned to https/loopback', () => {
   assert.throws(() => new RpcClient('http://rpc.example.org'), /https/);
+});
+
+test('a bond whose own contracts answer the two endpoints differently: every command for it says so, in text and in --json, and is still printed', async () => {
+  const token = { decimals: word(6), symbol: strWord('AAA') };
+  const DIFFER = (part) => `THE TWO RPC ENDPOINTS DIFFER ABOUT THIS BOND: ${part} not shown`;
+  const proofFile = writeProof('flow-proof-bytes');
+  const { path, backup } = await makeBackup();
+  const commitOf = (seconds) => ({ commits: { [backup.commitHash]: { bondId: 1n, deposit: 10n ** 16n, committedAt: BigInt(NOW) - seconds } } });
+  const bond = ['--bond', '1', '--registry', REGISTRY];
+  const unbonding = { bondOverrides: { state: STATE.UNBONDING, unbondReadyAt: BigInt(NOW) - 5n } };
+  const commands = [
+    [['hunter', 'commit', ...bond, '--hunter', HUNTER, '--proof-file', proofFile], {}],
+    [['hunter', 'reveal', '--backup', path], commitOf(700n)],
+    [['hunter', 'resolve', '--backup', path], commitOf(700n + 86_400n)],
+    [['claimant', 'harvest', ...bond], { bondOverrides: YIELD }],
+    [['claimant', 'skim', ...bond], {}],
+    [['claimant', 'topup', ...bond, '--assets', '1000'], {}],
+    [['claimant', 'unbond', ...bond], {}],
+    [['claimant', 'settle', ...bond], unbonding],
+    [['status', '1', '--registry', REGISTRY], {}],
+  ];
+  const at = (chain, second) => ({ nodes: { [RPC1]: mockNode({ ...token, ...chain, url: RPC1 }), [RPC2]: mockNode({ ...token, ...chain, ...second, url: RPC2 }) } });
+  for (const [argv, chain] of commands) {
+    const name = argv.slice(0, 2).join(' ');
+    const call = (second, ...extra) => run([...argv, ...(name === 'hunter commit' ? ['--out', tmpPath('dispute.json')] : []), '--rpc', RPC1, '--rpc2', RPC2, ...extra], at(chain, second));
+    for (const [part, second] of [['slashable', { vaultBroken: true }], ['token', { decimals: word(18) }]]) {
+      const text = await call(second);
+      assert.deepEqual([text.code, text.err], [0, ''], name);
+      assert.equal(text.out.split(DIFFER(part)).length, 2, `${name}: said once`);
+      if (name !== 'status 1') assert.match(text.out, /^cast send /m, name);
+      const json = parseJson((await call(second, '--json')).out);
+      assert.deepEqual([json.ok, json.check.level, json.check.disputed], [true, 'amber', [part]], name);
+      const notices = name === 'status 1' ? json.flags.filter((f) => f.code === 'ENDPOINTS_DIFFER').map((f) => f.text) : json.warnings;
+      assert.equal(notices.filter((w) => w.startsWith(DIFFER(part))).length, 1, name);
+    }
+    const agreed = await call({}, '--json');
+    assert.deepEqual(parseJson(agreed.out).check.disputed, [], name);
+    assert.doesNotMatch(agreed.out, /ENDPOINTS DIFFER/);
+  }
+  const live = async (second) => /live slashable (.*?)(?: {3}|$)/m.exec((await run(['status', '1', '--registry', REGISTRY, '--rpc', RPC1, '--rpc2', RPC2], at({}, second))).out)[1];
+  assert.equal(await live({ vaultBroken: true }), 'unknown (the two endpoints differ)');
+  assert.match(await live({}), /^0\.9 AAA/);
+  const broken = await run(['status', '1', '--registry', REGISTRY, '--rpc', RPC1], { nodes: one({ vaultBroken: true }) });
+  assert.match(broken.out, /live slashable unknown \(vault view failed\)/);
 });

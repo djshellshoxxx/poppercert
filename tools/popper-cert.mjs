@@ -17,6 +17,7 @@
 
 import { createReadStream, writeFileSync } from 'node:fs';
 import { isMain } from './lib/is-main.mjs';
+import { ignoreClosedOutput } from './lib/closed-output.mjs';
 import { RpcClient, RpcError, validateRpcUrl, parseQuantity } from '../client/js/rpc.js';
 import { describeFailure } from '../client/js/registry.js';
 import { hostKey } from '../client/js/sources.js';
@@ -40,6 +41,7 @@ import {
 } from '../client/js/certificate.js';
 import { principalNote, standingText } from '../client/js/cert-text.js';
 import { UsageError, CliError } from './popper-cli.mjs';
+import { unknownToken } from './lib/args.mjs';
 
 const DEFAULT_CONFIRMATIONS = 5n;
 const RPC_OPTIONS = Object.freeze({ maxResponseBytes: 8 * 1024 * 1024, timeoutMs: 30_000 }); // up to 77 storage proofs in one answer
@@ -101,7 +103,7 @@ export function parseArgs(argv) {
     }
     const name = token.slice(2);
     if (!token.startsWith('--') || !(spec.value.includes(name) || spec.bool.includes(name))) {
-      throw new UsageError(`unknown argument for "${command}": ${sanitizeLine(token.split('=')[0], 40)}`);
+      throw new UsageError(`unknown argument for "${command}"${unknownToken(token, i + 1)}`);
     }
     if (Object.hasOwn(flags, name)) throw new UsageError(`duplicate flag: --${name}`);
     if (spec.bool.includes(name)) {
@@ -424,7 +426,7 @@ export async function main(argv, io = {}) {
     return await COMMANDS[parsed.command](parsed, env);
   } catch (e) {
     const usage = e instanceof UsageError;
-    const message = usage || e instanceof CliError ? sanitizeLine(e.message, 300) : describeFailure(e, argv);
+    const message = usage || e instanceof CliError ? sanitizeLine(e.message, 300) : describeFailure(e);
     if (argv[0] === 'verify' && argv.includes('--json')) {
       env.out(JSON.stringify({ status: 'ERROR', verified: false, failure: { code: usage ? 'USAGE' : String(e?.code ?? 'ERROR'), message } }));
     }
@@ -434,5 +436,6 @@ export async function main(argv, io = {}) {
 }
 
 if (isMain(import.meta.url)) {
+  ignoreClosedOutput();
   main(process.argv.slice(2)).then((code) => void (process.exitCode = code));
 }

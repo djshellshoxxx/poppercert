@@ -1,18 +1,22 @@
 // display.js - small pure helpers shared by the full client and the badge: RPC URL redaction, amount text that always
 // names the asset, and the verifier-tier descriptors. Nothing here touches the DOM. Licence: MIT.
 
+import { isKeyLabel } from './rpc.js';
 import { formatUnits, formatCapitalDays, rawUnits, validDecimals, sanitizeText } from './format.js';
 import { shortAddress } from './address.js';
 
+/** host[:port] with each label that looks like an API key replaced: some providers put the key there. */
+const shownHost = (u) => u.hostname.split('.').map((l, i, all) => (isKeyLabel(l, i, all) ? '[hidden]' : l)).join('.') + (u.port ? ':' + u.port : '');
+
 /**
  * RPC URL for display: scheme, host and port only. Provider URLs routinely carry the API key in the path or query, so
- * those are never shown (a trailing "/..." says something was hidden). Never throws.
+ * those are never shown (a trailing "/..." says something was hidden), nor is a host label that looks like a key. Never throws.
  */
 export function redactRpcUrl(url) {
   try {
     const u = new URL(String(url));
     const more = (u.pathname && u.pathname !== '/') || u.search || u.hash;
-    return u.origin + (more ? '/...' : '');
+    return u.protocol + '//' + shownHost(u) + (more ? '/...' : '');
   } catch (_) {
     return '(invalid RPC URL)';
   }
@@ -21,7 +25,7 @@ export function redactRpcUrl(url) {
 /** host[:port] of an RPC URL for one-line displays (badge). */
 export function rpcHostLabel(url) {
   try {
-    return new URL(String(url)).host;
+    return shownHost(new URL(String(url)));
   } catch (_) {
     return '(invalid RPC URL)';
   }

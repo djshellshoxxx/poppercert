@@ -109,6 +109,22 @@ test('a second endpoint that is down degrades to an AMBER single source; a faili
   await assert.rejects(new Sources([dead, reader()]).connect(), /./);
 });
 
+test('a second endpoint that answers a header or code read with a revert error has failed to answer: amber with its own words, never an answer that differs', async () => {
+  for (const [method, code, shown] of [['eth_getBlockByNumber', 'SECOND_RPC_FAILED', /quota used up/], ['eth_getCode', 'PARTIAL_CHECK', /registry code could not be fetched from the second endpoint/]]) {
+    const b = reader({ url: 'https://rpc-b.example' });
+    const { fetch } = b.rpc;
+    b.rpc.fetch = async (url, init) => {
+      const one = (r) => (r.method === method ? { jsonrpc: '2.0', id: r.id, error: { code: 3, message: 'quota used up' } } : null);
+      const req = JSON.parse(init.body);
+      const answers = [].concat(await (await fetch(url, init)).json()).map((r, i) => one([].concat(req)[i]) ?? r);
+      return new Response(JSON.stringify(Array.isArray(req) ? answers : answers[0]));
+    };
+    const { agreement } = await new Sources([reader(), b]).connect();
+    assert.deepEqual([agreement.level, agreement.code], ['amber', code], agreement.text);
+    assert.match(agreement.text, shown);
+  }
+});
+
 test('commitHashOnChain requires both endpoints to agree', async () => {
   const mk = (h) => {
     const r = reader();

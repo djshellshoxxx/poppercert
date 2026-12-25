@@ -410,7 +410,11 @@ export function buildCanaryBackup(secret) {
   return { schema: CANARY_BACKUP_SCHEMA, warning: CANARY_BACKUP_WARNING, canaryHash: keccak256Hex(s), secretHex: bytesToHex(s) };
 }
 
-/** Read a backup back (untrusted text) into the secret bytes; the stored hash must match the stored secret. */
+/**
+ * Read a backup back (untrusted text) into the secret bytes; the stored hash must match the stored secret. Members it does not know are
+ * ignored, as by the readers of the commit and hunt backups: nothing but the checked secret is used, and a file that its owner annotated
+ * must still open on the day it is needed.
+ */
 export function parseCanaryBackup(json) {
   let o = null;
   try {

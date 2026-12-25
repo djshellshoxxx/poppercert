@@ -41,12 +41,15 @@ const note = (level, text) => el('div', { class: 'banner banner-' + level, role:
 const row = (k, v) => el('div', { class: 'kv' }, el('dt', { text: k }), el('dd', { class: 'mono wrap', text: v }));
 
 /**
- * @param {{onBuilt: (claimParams: string, kind: string) => void}} p called with the 0x hex after every successful Build
+ * @param {{onBuilt: (claimParams: string, kind: string) => void, onStale?: (s: {claimParams: string, secretLost: boolean}) => void}} p
+ *   `onBuilt` gets the 0x hex after every successful Build. `onStale` (optional) says that the claim handed over last is no longer what this
+ *   panel shows: a field or the kind changed, or its generated secret was replaced. `secretLost`: that secret is gone without a backup.
+ *   It can be called many times for one claim. A page that printed something for that claim takes it back.
  * @returns {HTMLElement} a section with its own form (so it must not be placed inside another form)
  */
-export function renderClaimBuilder({ onBuilt }) {
+export function renderClaimBuilder({ onBuilt, onStale = () => {} }) {
   const kindSelect = el('select', { id: 'cb-kind' }, Object.entries(CLAIM_FORMS).map(([value, f]) => el('option', { value, text: f.label })));
-  const caveat = el('p', { id: 'cb-caveat', class: 'banner banner-amber' });
+  const caveat = el('p', { id: 'cb-caveat', class: 'banner banner-amber', role: 'status', 'aria-live': 'polite' });
   const fieldsBox = el('div', { id: 'cb-fields' });
   const status = el('p', { id: 'cb-status', role: 'status', 'aria-live': 'polite' });
   const result = el('div', { id: 'cb-result' });
@@ -155,6 +158,7 @@ export function renderClaimBuilder({ onBuilt }) {
   const stale = () => {
     showResult(filled === null ? null
       : note('amber', 'The fields changed after the last build: the Claim params field below still holds the earlier claim. Press Build again.'));
+    if (filled !== null) onStale({ claimParams: filled, secretLost: secretLost() });
   };
 
   const showKind = () => {

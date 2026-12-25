@@ -19,6 +19,7 @@
 
 import { writeFileSync, chmodSync, readFileSync } from 'node:fs';
 import { isMain } from './lib/is-main.mjs';
+import { ignoreClosedOutput } from './lib/closed-output.mjs';
 import { RpcClient, RpcError, validateRpcUrl, parseQuantity } from '../client/js/rpc.js';
 import { REGISTRY_ABI } from '../client/js/registry-abi.js';
 import { encode, encodeCall, decodeOutputs, decode, topic0 } from '../client/js/abi.js';
@@ -841,5 +842,6 @@ export async function main(argv, io = {}) {
 }
 
 if (isMain(import.meta.url)) {
+  ignoreClosedOutput();
   main(process.argv.slice(2)).then((code) => void (process.exitCode = code));
 }

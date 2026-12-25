@@ -448,6 +448,22 @@ test('CJ-1: a commit mined after the page connected is found, on one endpoint an
   });
 });
 
+test('a commit against a bond whose vault or token tells each endpoint something else: said in red, and the reveal command stays', async () => {
+  await withFakeDom(async () => {
+    const chain = chainAt();
+    chain.commits = commitAt(chain.timestamp - 700);
+    for (const [part, second] of [['slashable', { consts: { live: 2 } }], ['token', { decimals: '0x' + '12'.padStart(64, '0') }], [null, {}]]) {
+      const p = await livePanel({ chain, nodes: [{}, second] });
+      const t = await p.run();
+      const red = findAll(p.byId('hc-out'), (n) => n.attrs.class === 'banner banner-red').map(textOf);
+      if (part) assert.ok(red.length === 1 && red[0].startsWith(`THE TWO RPC ENDPOINTS DIFFER ABOUT THIS BOND: ${part} not shown.`) && red[0].endsWith('What a reveal would pay is unknown.'), t);
+      else assert.deepEqual(red, []);
+      assert.match(t, /REVEALABLE/);
+      assert.match(t, /revealAndFalsify/);
+    }
+  });
+});
+
 test('CJ-1: two endpoints are read at one common block, and a different record turns the whole session red', async () => {
   await withFakeDom(async () => {
     const chain = chainAt();

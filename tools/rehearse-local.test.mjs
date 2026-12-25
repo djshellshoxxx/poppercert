@@ -2,12 +2,15 @@
 // Run: node --test tools/rehearse-local.test.mjs (the end-to-end test needs anvil, forge, cast and `forge build`; it skips
 // without them unless CI_REQUIRE_BUILD=1, where a missing prerequisite fails). Licence: MIT.
 
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync,
+} from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { delimiter, join, sep } from 'node:path';
+import { basename, delimiter, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { LABEL, ROW_FIELDS, parseArgs, UsageError, toMarkdown } from './rehearse-local.mjs';
 
@@ -71,6 +74,43 @@ test('evidence fields are the runbook Step 7 table, and the markdown is labelled
 
 const SKIP = !ready && !process.env.CI_REQUIRE_BUILD && 'needs anvil, forge, cast and `forge build`';
 
+/**
+ * A private copy of the checkout, made once for this file: tracked and new files as they are now, and the forge output. The runs below use its
+ * tool, so whatever a run writes into "the checkout" lands here, while other tests may use the real one at the same time (every
+ * `forge script --broadcast` writes broadcast/ and cache/ there). One commit is history enough: the src/ tree hash depends on the content alone.
+ */
+const copies = [];
+after(() => copies.forEach((root) => rmSync(root, { recursive: true, force: true })));
+function checkout() {
+  if (copies.length > 0) return copies[0];
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'popper-rehearse-checkout-')));
+  copies.push(root);
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 1 << 26 });
+  const files = git(ROOT, 'ls-files', '-z', '--cached', '--others', '--exclude-standard').split('\0').filter(Boolean);
+  // of the forge caches only the compiler index: next to it lie the run records of other tests
+  const built = ['out', 'out-extensions', 'cache/solidity-files-cache.json', 'cache-extensions/solidity-files-cache.json', 'node_modules/@openzeppelin'];
+  for (const part of new Set([...files, ...built])) {
+    if (!existsSync(join(ROOT, part))) continue; // deleted in the working tree, or not built
+    cpSync(join(ROOT, part), join(root, part), { recursive: true, verbatimSymlinks: true, filter: (p) => basename(p) !== '.git' });
+  }
+  git(root, 'init', '--quiet');
+  git(root, 'add', '--all');
+  const who = ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false'];
+  git(root, ...who, 'commit', '--quiet', '--no-verify', '-m', 'copy');
+  return root;
+}
+const privateTool = () => join(checkout(), 'tools', 'rehearse-local.mjs');
+
+/** Path, mode, time and content of everything below `root`. Only the index of git is left out: `git status` may refresh it. */
+function snapshot(root) {
+  return readdirSync(root, { recursive: true }).filter((p) => p !== join('.git', 'index')).sort().map((p) => {
+    const st = lstatSync(join(root, p));
+    // the time of a folder changes with the index file in it, so a folder is judged by what it holds
+    if (!st.isFile()) return `${p} ${st.mode}`;
+    return `${p} ${st.mode} ${st.mtimeMs} ${createHash('sha256').update(readFileSync(join(root, p))).digest('hex')}`;
+  });
+}
+
 /** What cast 1.5.1 occasionally writes to stdout after a `send --json` receipt that is fine. */
 const CAST_NOISE = 'ERROR alloy_provider::blocks: failed to fetch block number=14 err=error sending request for url (http://127.0.0.1:1/)';
 
@@ -126,7 +166,7 @@ test('a failed run claims nothing that did not run', { skip: SKIP }, () => {
   const work = mkdtempSync(join(tmpdir(), 'popper-rehearse-test-'));
   try {
     const { home } = shimHome(work, ['forge']);
-    const r = spawnSync(process.execPath, [TOOL, '--json'], { encoding: 'utf8', env: { ...process.env, PATH, HOME: home, TMPDIR: work }, timeout: 60_000 });
+    const r = spawnSync(process.execPath, [privateTool(), '--json'], { encoding: 'utf8', env: { ...process.env, PATH, HOME: home, TMPDIR: work }, timeout: 60_000 });
     assert.equal(r.status, 1, r.stderr);
     const evidence = JSON.parse(r.stdout);
     assert.equal(evidence.ok, false);
@@ -143,7 +183,7 @@ test('SIGHUP kills anvil and removes the temporary files', { skip: SKIP }, async
     const { home, calls } = shimHome(work);
     const tmp = join(work, 'tmp');
     mkdirSync(tmp);
-    const child = spawn(process.execPath, [TOOL], { env: { ...process.env, PATH, HOME: home, TMPDIR: tmp }, stdio: ['ignore', 'ignore', 'pipe'] });
+    const child = spawn(process.execPath, [privateTool()], { env: { ...process.env, PATH, HOME: home, TMPDIR: tmp }, stdio: ['ignore', 'ignore', 'pipe'] });
     let stderr = '';
     let sent = false;
     child.stderr.on('data', (d) => {
@@ -170,16 +210,17 @@ test('end to end on a throwaway anvil', { skip: SKIP }, () => {
   assert.ok(ready, 'CI_REQUIRE_BUILD is set but anvil/forge/cast or out/ is missing');
   const work = mkdtempSync(join(tmpdir(), 'popper-rehearse-test-'));
   try {
-    const records = () => (existsSync(join(ROOT, 'broadcast')) ? readdirSync(join(ROOT, 'broadcast'), { recursive: true }).sort() : []);
-    const before = records();
+    const root = checkout();
+    const before = snapshot(root);
+    assert.ok(before.length > 100 && !existsSync(join(root, 'broadcast')), 'the private copy is complete and holds no record yet');
     const out = join(work, 'evidence');
     const shim = shimHome(work, [], true); // every `cast send` also prints the stray log line
     // Hostile caller environment: none of it may reach the child tools.
     const env = { ...process.env, PATH, HOME: shim.home, TMPDIR: work, DEPLOY_SALT: 'junk', EXPECTED_CHAIN_ID: '1', FEE_SINK: 'junk', ETH_RPC_URL: 'https://rpc.example.org' };
-    const r = spawnSync(process.execPath, [TOOL, '--out', out, '--json'], { encoding: 'utf8', env, timeout: 600_000, maxBuffer: 1 << 24 });
+    const r = spawnSync(process.execPath, [privateTool(), '--out', out, '--json'], { cwd: root, encoding: 'utf8', env, timeout: 600_000, maxBuffer: 1 << 24 });
     assert.equal(r.status, 0, r.stderr);
     // Foundry loads .env from its working directory, so none of its programs may run inside the checkout.
-    const inCheckout = shim.calls().filter((c) => (c.cwd + sep).startsWith(join(ROOT, sep)));
+    const inCheckout = shim.calls().filter((c) => [root, ROOT].some((r) => (c.cwd + sep).startsWith(join(r, sep))));
     assert.deepEqual(inCheckout, [], 'anvil, forge or cast ran inside the checkout');
     assert.ok(['anvil', 'forge', 'cast'].every((n) => shim.calls().some((c) => c.name === n)), 'the shims were not used');
     const evidence = JSON.parse(r.stdout);
@@ -203,7 +244,7 @@ test('end to end on a throwaway anvil', { skip: SKIP }, () => {
     assert.deepEqual(JSON.parse(readFileSync(join(out, 'rehearsal.json'), 'utf8')), evidence);
     assert.ok(readFileSync(join(out, 'rehearsal.md'), 'utf8').includes(LABEL));
     assert.deepEqual(readdirSync(work).sort(), ['calls.log', 'evidence', 'home'], 'temporary project and client copy are removed');
-    assert.deepEqual(records(), before, 'no broadcast record lands in the checkout');
+    assert.deepEqual(snapshot(root), before, 'the rehearsal writes nothing into the checkout: no broadcast record, no cache, no other file');
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

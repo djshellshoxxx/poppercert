@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { main as cliMain, USAGE as CLI_USAGE } from './popper-cli.mjs';
 import { main as txMain, USAGE as TX_USAGE } from './popper-tx.mjs';
 import { judgeReveal, revealModeProblem } from './lib/reveal-rule.mjs';
-import { fakeNode, REG, word } from '../client/test/helpers/fake-node.js';
+import { fakeNode, REG, strWord, word } from '../client/test/helpers/fake-node.js';
 import { hashCode } from '../client/js/registry.js';
 import { toChecksumAddress } from '../client/js/address.js';
 import { hexToBytes, utf8ToBytes } from '../client/js/bytes.js';
@@ -315,6 +315,18 @@ test('maturity, window and "a failed reveal is still public" are said in both --
   assert.ok(tx.doc.warnings.includes(REVEAL_RISK));
   assert.ok(tx.text.includes(REVEAL_RISK));
   assert.ok((await viaCli({ one: { commits: READY } }, ['--rpc', RPC1])).text.includes(REVEAL_RISK));
+});
+
+test('a bond whose token answers the endpoints differently can still be revealed: both tools name the difference', async () => {
+  const token = { commits: READY, symbol: strWord('AAA') };
+  for (const [name, via] of Object.entries(TOOLS)) {
+    const r = await via({ one: token, two: { ...token, decimals: word(18) } }, ['--rpc', RPC1, '--rpc2', RPC2, '--json']);
+    assert.equal(r.code, 0, r.text);
+    assert.match(r.text, /THE TWO RPC ENDPOINTS DIFFER ABOUT THIS BOND: token not shown/, name);
+    assert.match(r.text, /"disputed":\["token"\]/, name);
+    if (r.doc) assert.ok(r.doc.warnings.some((w) => w.includes('ENDPOINTS DIFFER')), 'the file says it too');
+    clean(r, name);
+  }
 });
 
 /* ------------------------------------------------------------------ popper-tx export only */

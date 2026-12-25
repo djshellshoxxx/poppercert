@@ -64,7 +64,7 @@ const coState = (over = {}) => ({
  * A node answering by (to, selector) from plain state objects. `hunt.predict` / `hunt.hashFor` default to the honest local
  * formulas; every request body is appended to `log` so tests can prove what was, and was not, sent.
  */
-function mockNode({ hunt = huntState(), co = coState(), registry = {}, gateResult = [true, 0n], bondOver = {}, commit = null, balance = 10n ** 30n, noCode = [], log = [], lie = {}, maxDeposit = null, falsified = null, live = null } = {}) {
+function mockNode({ hunt = huntState(), co = coState(), registry = {}, gateResult = [true, 0n], bondOver = {}, commit = null, balance = 10n ** 30n, noCode = [], codes = {}, log = [], lie = {}, maxDeposit = null, falsified = null, live = null } = {}) {
   const tables = new Map();
   const put = (to, abi, name, impl) => {
     const fn = abi.find((i) => i.type === 'function' && i.name === name);
@@ -103,7 +103,7 @@ function mockNode({ hunt = huntState(), co = coState(), registry = {}, gateResul
     const ok = (result) => ({ jsonrpc: '2.0', id: r.id, result });
     if (r.method === 'eth_chainId') return ok('0x7a69');
     if (r.method === 'eth_getBlockByNumber') return ok({ number: '0x5', hash: '0x' + '05'.repeat(32), timestamp: '0x' + NOW.toString(16) });
-    if (r.method === 'eth_getCode') return ok(noCode.map(lower).includes(r.params[0]) ? '0x' : CODE);
+    if (r.method === 'eth_getCode') return ok(noCode.map(lower).includes(r.params[0]) ? '0x' : codes[toChecksumAddress(r.params[0])] ?? CODE);
     assert.equal(r.method, 'eth_call', 'read-only methods only');
     const { to, data } = r.params[0];
     const hit = tables.get(to)?.get(data.slice(0, 10));
@@ -304,7 +304,7 @@ test('underwrite: state, sponsor, cap, claim-param and role rules', async () => 
 
   const ok = await json(launch, mockNode({ co: coState({ sponsorFirstLoss: 10n, premiumAssets: 5n }) }));
   assert.equal(ok.code, 0, ok.err);
-  assert.ok(ok.body.commands[0].command.includes(`"launchBond(address,bytes,bytes32,string,uint256,uint256)" ${VERIFIER} 0x1234 0x${'ab'.repeat(32)} '' 0 0 --gas-limit 3000000 `));
+  assert.ok(ok.body.commands[0].command.includes(`"launchBond(address,bytes,bytes32,string,uint256,uint256)" ${VERIFIER} 0x1234 0x${'ab'.repeat(32)} '' 0 0 --gas-limit 3200000 `));
 
   const expired = coState({ FUNDING_DEADLINE: NOW - 1n, underwrites: 9n });
   const refund = await json(['underwrite', 'refund', '--pool', CO, '--to', ME, '--from', ME], mockNode({ co: expired }));
@@ -449,6 +449,23 @@ const warned = (r, re) => r.body.warnings.some((w) => re.test(w));
 const funded = (over = {}) => coState({ sponsorFirstLoss: 10n, premiumAssets: 100n, totalUnderwritten: 1n, ...over });
 const launchArgs = ['underwrite', 'launch', '--pool', CO, '--claim-params', '0x1234', '--from', SPONSOR, '--min-underwritten', '0'];
 const depositArgs = ['underwrite', 'deposit', '--pool', CO, '--amount', '1', '--from', ME];
+
+test('underwrite launch: a verifier that createBond refuses is refused here: no code, or an account that delegates its code (EIP-7702)', async () => {
+  const launch = ['underwrite', 'launch', '--pool', CO, '--claim-params', '0x1234', '--from', SPONSOR, '--min-underwritten', '0'];
+  const co = coState({ sponsorFirstLoss: 10n, premiumAssets: 5n });
+  const go = (node, extra = []) => json([...launch, ...extra], mockNode({ co, ...node }));
+  const delegated = { codes: { [VERIFIER]: '0xef0100' + '22'.repeat(20) } };
+  for (const [node, why] of [[{ noCode: [VERIFIER] }, /no contract code at the verifier address.*NotAContract/], [delegated, new RegExp(`delegates its code to ${OTHER} \\(EIP-7702\\).*DelegatedVerifier`)]]) {
+    const r = await go(node);
+    assert.equal(r.code, 1);
+    assert.match(r.body.error.message, why);
+    const forced = await go(node, ['--force']);
+    assert.equal(forced.code, 0, forced.err);
+    assert.ok(warned(forced, why));
+  }
+  // 23 bytes with another prefix, or the prefix in longer code, are ordinary contracts
+  for (const code of ['0xef0101' + '22'.repeat(20), '0xef0100' + '22'.repeat(21)]) assert.equal((await go({ codes: { [VERIFIER]: code } })).code, 0);
+});
 
 test('underwrite: a total small against the premium is called out with the defence, at launch and on deposit', async () => {
   for (const argv of [launchArgs, depositArgs]) {
@@ -816,7 +833,9 @@ test('hunt reveal: under 600 s left only warns; once the pool deadline has passe
 
 test('hunt reveal: a backup path that cannot be opened again is refused before anything is read; hunt resolve still takes it', async () => {
   const { argv, out, state } = await committed();
-  for (const path of ['/dev/stdin', '/dev/fd/9', '/proc/self/fd/0']) {
+  const toStdin = tmp('stdin.json');
+  symlinkSync('/dev/stdin', toStdin);
+  for (const path of ['/dev/stdin', '/dev/fd/9', '/proc/self/fd/0', toStdin]) {
     for (const extra of [['--offline'], ['--rpc', RPC], ['--offline', '--force']]) {
       const log = [];
       const r = await json([...argv.slice(0, 3), path, ...extra], null, { mkClient: () => mockNode({ ...state(700n), log }) });
@@ -829,7 +848,7 @@ test('hunt reveal: a backup path that cannot be opened again is refused before a
   // The same with a real shell, where a regular file stands behind the descriptor: it can be read once, not again by the printed jq.
   const cli = resolve(import.meta.dirname, 'popper-pools.mjs');
   const shell = (line) => spawnSync('bash', ['-c', line, 'sh', process.execPath, cli, out], { encoding: 'utf8' });
-  for (const line of ['"$1" "$2" hunt reveal --backup /dev/stdin --offline < "$3"', '"$1" "$2" hunt reveal --backup /dev/fd/9 --offline 9< "$3"', '"$1" "$2" hunt reveal --backup <(cat "$3") --offline']) {
+  for (const line of ['"$1" "$2" hunt reveal --backup /dev/stdin --offline < "$3"', '"$1" "$2" hunt reveal --backup /dev/fd/9 --offline 9< "$3"', '"$1" "$2" hunt reveal --backup <(cat "$3") --offline', `"$1" "$2" hunt reveal --backup ${toStdin} --offline < "$3"`]) {
     const r = shell(line);
     assert.equal(r.status, 1, line);
     assert.equal(r.stdout, '', line);
@@ -937,6 +956,27 @@ test('hunt commit: an unbonding bond that can settle before the reveal is called
   const at = async (over) => warned(await json(commitArgs(tmp('hold.json'), proof), mockNode({ bondOver: { state: 2n, ...over } })), /NO HOLDBACK.*settle\(\) can close the bond before you can reveal/);
   assert.ok(await at({ unbondReadyAt: NOW - 1n }));
   assert.ok(!(await at({ unbondReadyAt: NOW + 5n * 86_400n })));
+});
+
+test('hunt commit and hunt reveal judge the settle race by this clock when the block of the endpoint lags', async () => {
+  const proof = tmp('proof');
+  writeFileSync(proof, 'p');
+  const at = (seconds) => ({ now: () => Number(NOW + seconds) * 1000 });
+  const bondOver = { state: 2n, unbondReadyAt: NOW + 1800n };
+  const commitAt = async (seconds, over = {}) => json(commitArgs(tmp('lag.json'), proof), mockNode({ bondOver: { ...bondOver, ...over } }), at(seconds));
+  for (const [seconds, over, text] of [[0n, {}, null], [1500n, {}, /HOLDBACK AT RISK: only 300 s until unbondReadyAt/], [3600n, {}, /NO HOLDBACK: unbondReadyAt has passed/],
+    [3600n, { holdUntil: NOW + 9000n }, /NO NEW HOLDBACK/], [-3600n, { unbondReadyAt: NOW }, /NO HOLDBACK/]]) { // a slow clock does not hide what the block shows
+    const r = await commitAt(seconds, over);
+    assert.equal(r.code, 0, r.err);
+    if (text === null) assert.ok(!r.body.warnings.some((w) => /HOLDBACK/.test(w)));
+    else assert.ok(warned(r, text), JSON.stringify(r.body.warnings));
+  }
+
+  const { argv, state } = await committed();
+  const go = (seconds) => run(argv, mockNode(state(700n, { bondOver: { state: 2n, unbondReadyAt: NOW + 100n } })), { ...canary, ...at(seconds) });
+  const [byBlock, byClock] = [await go(0n), await go(200n)];
+  assert.match(byBlock.out, /THIS COMMIT DOES NOT HOLD SETTLEMENT OPEN/, byBlock.err);
+  assert.match(byClock.out, /SETTLE CAN LAND FIRST/, byClock.err);
 });
 
 /* ------------------------------------------------------------------ every printed send, every payout, every address */

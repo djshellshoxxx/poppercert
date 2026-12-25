@@ -185,6 +185,8 @@ test('canary backup round-trips and a damaged one is refused', () => {
   const b = buildCanaryBackup(secret);
   assert.deepEqual([b.schema, b.canaryHash, b.secretHex], ['popper-canary-secret/v1', keccak256Hex(secret), h('5e')]);
   assert.deepEqual(parseCanaryBackup(JSON.stringify(b)), secret);
+  // a note of the owner does not lock the secret away, and does not reach the result
+  assert.deepEqual(parseCanaryBackup(JSON.stringify({ ...b, note: 'second copy in the safe', canaryhash: h('00') })), secret);
   for (const bad of ['', 'null', '[]', '{}', JSON.stringify({ ...b, schema: 'x' }), JSON.stringify({ ...b, secretHex: '0x5' }), JSON.stringify({ ...b, secretHex: bytesToHex(new Uint8Array(1025)) }), JSON.stringify({ ...b, secretHex: h('5f') })]) {
     rejects(() => parseCanaryBackup(bad), 'secret', /./, { hidden: [h('5e')] });
   }

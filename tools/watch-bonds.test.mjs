@@ -47,13 +47,11 @@ import { STATE } from '../client/js/metrics.js';
 import { toChecksumAddress } from '../client/js/address.js';
 import { bytesToHex, bigintToBytes, utf8ToBytes } from '../client/js/bytes.js';
 import { keccak256 } from '../client/js/keccak.js';
+import { foundryTestEnv } from './lib/test-env.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(here, '..');
-const ENV = {
-  ...process.env,
-  PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}`,
-};
+const ENV = foundryTestEnv();
 
 const PK_CLAIMANT = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
 const REG_ADDR = '0x5FbDB2315678afecb367f032d93F642f64180aa3';
@@ -3009,7 +3007,9 @@ test('WD14: only a revert that every endpoint gave to the call itself ends the s
       ];
       const { records, error } = await followPair(chain, { lie, steps });
       assert.equal(error, null, String(error));
-      assert.deepEqual(alertsNamed(records, 'UNBONDING_SEED_FAILED').map((a) => a.transient), [true], `header read ${nth}`);
+      // a header read cannot revert (client/js/rpc.js), so one such answer is a node error: asked again at once, and nothing to report
+      assert.ok(n > nth, `header read ${nth} was asked again`);
+      assert.deepEqual(alertsNamed(records, 'UNBONDING_SEED_FAILED'), [], `header read ${nth}`);
       const seed = records.findIndex((r) => r.type === 'seed');
       assert.equal(records[seed].unbonding, 1);
       assert.ok(seed < records.findIndex((r) => r.type === 'heartbeat'), 'no heartbeat before the list is complete');

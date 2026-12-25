@@ -1,5 +1,5 @@
-// reveal-rule.mjs - the one rule every tool applies before it hands a reveal to a person (popper-cli, popper-tx; popper-pools can use it with
-// its own RPC session). A reveal publishes the proof and the salt even when it reverts, so a command or a file for one is given only if
+// reveal-rule.mjs - the one rule every tool applies before it hands a reveal to a person (popper-cli, popper-tx and, with its
+// own RPC session, popper-pools). A reveal publishes the proof and the salt even when it reverts, so a command or a file for one is given only if
 //   * --rpc: the commit exists and is REVEALABLE at the newest block, its window is not over by the local clock either, the bond and its
 //     verifier code were read, that block is recent, and every endpoint the user named answered every read the rule uses. Anything else
 //     is a refusal; --force turns a refusal into a warning. A settle() that can land first and a window about to close are warnings: waiting

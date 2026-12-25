@@ -44,7 +44,9 @@ arrive via a URL are used for that visit but are **never saved automatically** (
 saved settings) and **never silently pre-filled**: each value taken from a link is marked "from link, not yet saved"
 until you press **Connect and save**. The page always shows which RPC hosts, registry and chain are in use. RPC URLs
 are displayed as origin only (`https://host/...`): provider URLs routinely carry the API key in the path or query, so
-those are never shown anywhere on the page or in the badge.
+those are never shown anywhere on the page or in the badge. A part of the host name that looks like a key is shown as
+`[hidden]`, except in the last two labels, which name the provider. If an endpoint quotes a URL in an error, the page shows
+`[URL hidden]` in its place (`js/rpc.js`).
 
 **RPCs that arrive in a link cap the verdict at amber.** Whoever wrote a link chose its RPC endpoints; two attacker-run
 endpoints that return identical fabricated data would otherwise look like "2 independent RPC endpoints agree". An RPC
@@ -89,7 +91,8 @@ the browser can detect that, so the connection verdict is **amber "single source
    and token, and such a contract can answer two honest endpoints differently (by the base fee a node shows in an
    `eth_call`, for one), so a difference in the live vault value or in the token info is kept to that bond: neither value
    is shown, the bond carries a red `ENDPOINTS_DIFFER` flag, and other bonds are not affected; if it is the last bond, the
-   connection is amber and names it. Token reads carry the same explicit gas on both endpoints. The comparison is per part (bond struct, survival capital, slashable assets,
+   connection is amber and names it. The bond list shows a red `RPC ENDPOINTS DIFFER` chip. The hunt and commit panels say it
+   in red and keep their commands, because the creator of a bond could else hide them at will. Token reads carry the same explicit gas on both endpoints. The comparison is per part (bond struct, survival capital, slashable assets,
    challenged flag, verifier code, vault code, token info, claim check). A part that **differs** is red as above; a part one
    endpoint merely **failed to read** (timeout, HTTP error, node-side error, anything except an EVM revert) is amber
    `NOT CROSS-CHECKED` with the parts named, is **not cached**, and is read again the next time the bond (or the list
@@ -150,14 +153,17 @@ Rendering the status stays a pure function of the connection state and `Date.now
   badge, and the 10% drawdown threshold lives in `assess.js` only). `test/badge.test.js` enumerates the table and scans
   `assess.js` for flags that are not in it; `test/chips.test.js` renders the list and detail views and compares every
   flag chip with the table and with the badge;
-* an unvetted vault (`UNVETTED VAULT`), a vault whose value cannot be read (`VAULT VALUE UNKNOWN`, red), token
-  metadata problems, missing or unreadable code, an unaudited verifier, a rejected claim, `INSIDER-PROVABLE` and
-  `FLIP-CONTESTABLE` verifiers and drawdowns are written into the text and never read as clean;
+* an unvetted vault (`UNVETTED VAULT`), a vault that is an account with EIP-7702 delegated code (`VAULT CODE IS DELEGATED`,
+  amber), a vault whose value cannot be read (`VAULT VALUE UNKNOWN`, red), token metadata problems, missing or
+  unreadable code, an unaudited verifier, a rejected claim, `INSIDER-PROVABLE` and `FLIP-CONTESTABLE` verifiers and
+  drawdowns are written into the text and never read as clean;
 * RPCs in the badge URL are chosen by whoever wrote the link: unless you saved them (the badge page shares your saved
   settings) or `tiers.json` `rpcs[]` lists them, the badge is at most amber and says `RPC from link`;
 * for an unvetted vault the badge prints **no token symbol and no formatted amount**, only raw units and the short
   asset address, because both come from the vault and the token;
-* one RPC endpoint is amber `single source`; stale data is amber; disagreeing endpoints are red and show nothing.
+* one RPC endpoint is amber `single source`; stale data is amber; disagreeing endpoints are red and show nothing. The
+  exception is a difference in the live value or the token info of the bond, which contracts chosen by its creator answer:
+  the badge is red, says `RPC ENDPOINTS DIFFER ABOUT THIS BOND`, and still shows what both endpoints agree on.
 * the bond detail view includes a collapsed **Embed verification badge** panel generating copyable relative path, HTML `<iframe>` embed, and Markdown link snippets (with `<your-static-mirror>` and placeholder public RPCs `https://rpc.example.org` / `https://rpc.example.net` — your saved/active RPC URLs are never embedded because provider URLs may contain API keys).
 
 ## Claim builder panel and release manifest
@@ -165,7 +171,8 @@ Rendering the status stays a pure function of the connection state and `Date.now
 The "Build the claim parameters" panel of `#/claimant` encodes `claimParams` for the four Phase-1 verifiers and for
 `RegistrySolvencyFalsifier`, then fills the form field. It makes **no request**. A manifest file is read in the page and
 never uploaded. A generated canary secret is never shown in the document; it leaves only through the download button, and
-the panel keeps a red notice while the filled-in hash belongs to a secret that was not downloaded. The panel names the
+the panel keeps a red notice while the filled-in hash belongs to a secret that was not downloaded. When the fields change
+or another secret is generated after a Build, the commands printed for the earlier claim are removed. The panel names the
 verifier contract the Verifier address field must point to: another verifier may accept the same bytes as a different
 claim. It does not ask the verifier `validateClaim` (`node tools/popper-claim.mjs claim ... --rpc [--rpc2]` does). The page
 does not read the code at the vault and verifier addresses either; `node tools/popper-cli.mjs claimant create --rpc` does, and
@@ -248,6 +255,9 @@ page is not covered.
   `convertToAssets(shares received)`, so for a vault that lies the principal is **influenced by the claimant**; for an
   unvetted vault the page says so, prints the asset address beside every amount (a token symbol is just a label chosen
   by whoever deployed the token) and never trusts a symbol it has not allow-listed.
+* Vault with EIP-7702 delegated code: amber `VAULT CODE IS DELEGATED`, also when `tiers.json` lists the vault (it lists the
+  address, not the code). The registry refuses such an account as a verifier, not as a vault; the holder of its key can
+  change the code at any time.
 * Token symbols are shown only if, after Unicode NFKC normalisation, they match `^[A-Za-z0-9._-]{1,12}$`; otherwise the
   short asset address is shown and the raw answer appears only as an escaped, length-capped excerpt. The token is the
   asset **pinned in the bond at creation** (`bond.asset`); a vault that now reports a different `asset()` is flagged.
@@ -519,7 +529,7 @@ tiers.json                    trust lists: 4 Phase-1 verifiers + §11b RegistryS
 js/keccak.js                  pure-JS Keccak-256 (0x01 padding, not NIST SHA3)
 js/abi.js                     generic ABI encoder/decoder driven by ABI JSON; hostile-input safe; describeRevert
 js/registry-abi.js            GENERATED subset of the ABI (tools/gen-abi.mjs)
-js/rpc.js                     fetch JSON-RPC: timeout, size cap, shape and hex validation, batch with fallback
+js/rpc.js                     fetch JSON-RPC: timeout, size cap, shape and hex validation, batch with fallback, URLs hidden in node errors
 js/registry.js                read-only registry access, local code hashing, token metadata, validateClaim
 js/sources.js                 two-endpoint cross-check (headers, constants, last bond), bond-state hash, data age, connection verdict
 js/tiers.js, assess.js        trust lists (pinning, hardcoded risk classes, rpcs[], RPC trust), matching; assess.js FLAGS = the one severity table
@@ -538,7 +548,7 @@ js/storage-layout.js          GENERATED registry storage layout (tools/gen-stora
 js/extensions-abi.js          GENERATED extension ABI (tools/gen-extensions-abi.mjs), used by tools/popper-pools.mjs
 js/tx-status.js, tx-export.js transaction tracking; unsigned transaction and Safe batch export
 js/actions.js, claimant.js    due actions; validation and cast command builders, gas limits
-js/holdback.js                does a commit hold settlement open, how long is a reveal safe (also popper-cli and popper-tx)
+js/holdback.js                does a commit hold settlement open, how long is a reveal safe (also popper-cli, popper-tx and popper-pools)
 js/commit-lookup.js           phase of an existing commit and its reveal / resolve commands
 js/commit.js                  local proofDigestOf / commitHashLocal (mirror the contract), throwaway cross-check vector, hunt input parsing
 js/dom.js, views.js, app.js   DOM builder (text nodes only), views, controller

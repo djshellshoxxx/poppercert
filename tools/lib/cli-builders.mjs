@@ -24,7 +24,7 @@ import { holdbackWarning } from '../../client/js/holdback.js';
 import { STATE, stateName } from '../../client/js/metrics.js';
 import { formatDuration } from '../../client/js/format.js';
 
-export { holdbackWarning }; // popper-pools takes it from here
+export { holdbackWarning }; // also imported from here by tools that print a commit
 
 export {
   GAS_CREATE_OR_VAULT,

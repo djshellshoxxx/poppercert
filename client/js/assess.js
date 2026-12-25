@@ -2,9 +2,11 @@
 // Pure; every flag carries a severity ('red' | 'amber' | 'info') and exact text. Licence: MIT.
 
 import { MSG, classifyRegistry, classifyVerifier, classifyVault, effectiveRisk } from './tiers.js';
+import { toChecksumAddress } from './address.js';
 import { shortHex, formatRatio, formatDuration } from './format.js';
 import { STATE, unbondingProximity, unbondWarnThreshold } from './metrics.js';
 import { foreignRegistryWarning } from './claims.js';
+import { endpointsDifferText } from './registry.js';
 
 const deepFreeze = (o) => Object.freeze(Object.fromEntries(Object.entries(o).map(([k, v]) => [k, Object.freeze(v)])));
 
@@ -37,6 +39,7 @@ export const FLAGS = deepFreeze({
   // vault and token
   NO_VAULT_CODE: { level: 'red', badge: 'NO VAULT CODE' },
   VAULT_CODE_UNAVAILABLE: { level: 'amber', badge: 'VAULT CODE UNAVAILABLE' },
+  VAULT_DELEGATED: { level: 'amber', badge: 'VAULT CODE IS DELEGATED (EIP-7702)' },
   UNVETTED_VAULT: { level: 'amber', badge: 'UNVETTED VAULT' },
   VAULT_AUDIT_PENDING: { level: 'info', badge: null },
   VAULT_VIEW_FAILED: { level: 'red', badge: 'VAULT VALUE UNKNOWN' },
@@ -140,6 +143,10 @@ export function assessBond(tiers, chainId, view, opts = {}) {
   } else if (vaultCode.size === 0) {
     flags.push(flag('NO_VAULT_CODE', MSG.NO_VAULT_CODE));
   } else {
+    if (vaultCode.delegate !== undefined) { // also for a listed vault: the list holds addresses, not code
+      flags.push(flag('VAULT_DELEGATED', 'VAULT CODE IS DELEGATED (EIP-7702): the vault is an account that runs the code of '
+        + `${toChecksumAddress(vaultCode.delegate)}, and the holder of its key can change that at any time. The registry does not refuse such a vault.`));
+    }
     vault = classifyVault(tiers, chainId, bond.vault);
     if (!vault.known) flags.push(flag('UNVETTED_VAULT', MSG.UNVETTED_VAULT));
     else if (!vault.entry.audited) flags.push(flag('VAULT_AUDIT_PENDING', `Known vault "${vault.entry.name}" (independent audit: pending)`));
@@ -188,9 +195,8 @@ export function assessBond(tiers, chainId, view, opts = {}) {
   }
   if (view.tokenProblem) flags.push(flag('TOKEN_METADATA', view.tokenProblem));
   // Parts that a second endpoint could not read (transport / RPC error) were NOT compared: amber, never green, retried on the next load.
-  if (disputed.length) {
-    flags.push(flag('ENDPOINTS_DIFFER', `THE TWO RPC ENDPOINTS DIFFER ABOUT THIS BOND: ${disputed.join(', ')} not shown. Contracts that the creator of this bond chose answer it and can answer each node differently, or one endpoint is wrong or lying. Do not rely on this bond.`));
-  }
+  const differ = endpointsDifferText(view);
+  if (differ) flags.push(flag('ENDPOINTS_DIFFER', differ));
   const unread = (view.unchecked ?? []).filter((k) => !disputed.includes(k));
   if (unread.length) {
     flags.push(flag('PARTIAL_CROSS_CHECK', `NOT FULLY CROSS-CHECKED: ${unread.join(', ')} of this bond could not be read from one of the two RPC endpoints (network or RPC error), so ${unread.length > 1 ? 'they were' : 'it was'} not compared; open the bond again to retry`));

@@ -622,3 +622,27 @@ test('a MISMATCH of the registry cross-check prints no command; a check that cou
     assert.match(failed, /cast send .*commitChallenge/);
   });
 });
+
+test('a bond whose vault or token tells each endpoint something else: the panel says so in red, and the reveal command stays', async () => {
+  await withFakeDom(async () => {
+    const LINE = (part) => new RegExp(`THE TWO RPC ENDPOINTS DIFFER ABOUT THIS BOND: ${part} not shown\\..*What a reveal would pay is unknown\\.`);
+    for (const [part, second] of [['slashable', { consts: { bondCount: 3, live: 2 } }], ['token', { decimals: '0x' + '12'.padStart(64, '0') }], [null, {}]]) {
+      const sources = new Sources(liveClients({ latest: 5n, consts: { bondCount: 3 } }, [{}, second]).map((client) => new RegistryReader(client, NODE_REG)));
+      const info = await sources.connect();
+      const [view] = await sources.loadBonds([3n]);
+      const ctx = { info, settings: { chainId: 31337n, registry: NODE_REG } };
+      // the view the page has loaded, and the one the panel reads itself
+      for (const preset of [{ bondId: 3n, deposit: 10n ** 16n, view }, {}]) {
+        const p = await panel(sources, preset, ctx);
+        const t = await p.compute();
+        for (let i = 0; i < 50 && /^Computing/.test(textOf(p.out)); i++) await new Promise((r) => setTimeout(r, 1));
+        const shown = /^Computing/.test(t) ? textOf(p.out) : t;
+        const red = findAll(p.out, (n) => n.attrs.class === 'banner banner-red').map(textOf);
+        if (part) assert.ok(red.length === 1 && LINE(part).test(red[0]), `${part}: ${shown}`);
+        else assert.deepEqual(red, []);
+        assert.match(shown, /revealAndFalsify\(uint256,bytes,bytes32\)/);
+        assert.match(shown, /commitChallenge\(uint256,bytes32\)/);
+      }
+    }
+  });
+});

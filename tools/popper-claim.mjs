@@ -18,8 +18,10 @@
 import { closeSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { isMain } from './lib/is-main.mjs';
+import { ignoreClosedOutput } from './lib/closed-output.mjs';
 import { UsageError, CliError, knownVerifier } from './popper-cli.mjs';
 import { readFlags, same, agreedChainId, agreedBlockHash } from './popper-cert.mjs';
+import { UNEXPECTED_ARGUMENT, unknownToken } from './lib/args.mjs';
 import { decodeOutputs, encodeCall } from '../client/js/abi.js';
 import { parseAddress, ZERO_ADDRESS } from '../client/js/address.js';
 import { bytesToHex, bytesToUtf8, hexToBytes, isHex, isHexN } from '../client/js/bytes.js';
@@ -108,8 +110,8 @@ export function parseArgs(argv) {
   for (; i < argv.length; i++) {
     const token = String(argv[i]);
     const name = token === '-h' ? 'help' : token.startsWith('--') ? token.slice(2) : null;
-    if (name === null) throw new UsageError('unexpected argument (secrets are never accepted on the command line)');
-    if (!BOOL_FLAGS.has(name) && !VALUE_FLAGS.has(name)) throw new UsageError('unknown argument' + (/^[a-z][a-z-]{0,30}$/.test(name) ? `: --${name}` : ''));
+    if (name === null) throw new UsageError(UNEXPECTED_ARGUMENT);
+    if (!BOOL_FLAGS.has(name) && !VALUE_FLAGS.has(name)) throw new UsageError(`unknown argument${unknownToken(token, i + 1)}`);
     if (seen.has(name)) throw new UsageError(`duplicate flag: --${name}`);
     seen.add(name);
     if (BOOL_FLAGS.has(name)) {
@@ -380,13 +382,13 @@ function runManifest(action, flags, env) {
 // Input properties whose value comes from a file: a problem there is bad evidence (exit 1), not a bad command line (exit 2).
 const FROM_FILE = new Set(['secret', 'signature', 'manifest']);
 
-function describeError(e, argv) {
+function describeError(e) {
   if (e instanceof UsageError) return { exit: 2, code: 'USAGE', message: e.message };
   if (e instanceof ClaimBuildError && e.code === 'INPUT' && !FROM_FILE.has(e.field)) return { exit: 2, code: 'USAGE', message: e.message };
   if (e instanceof ClaimBuildError) return { exit: 1, code: e.code, message: e.message };
   if (e instanceof CliError) return { exit: 1, code: e.code, message: e.message };
   if (e instanceof ManifestError) return { exit: 1, code: 'MANIFEST', message: e.message };
-  if (e instanceof RpcError) return { exit: 1, code: 'RPC_ERROR', message: describeFailure(e, argv) };
+  if (e instanceof RpcError) return { exit: 1, code: 'RPC_ERROR', message: describeFailure(e) };
   return { exit: 1, code: 'ERROR', message: describeFailure(e) };
 }
 
@@ -410,7 +412,7 @@ export async function main(argv, io = {}) {
     }
     return 0;
   } catch (e) {
-    const d = describeError(e, argv);
+    const d = describeError(e);
     const message = sanitizeLine(d.message, 500);
     if (json) env.out(JSON.stringify({ ok: false, error: { code: d.code, message } }));
     env.err(`error: ${message}` + (d.exit === 2 ? '\nrun with --help for usage' : ''));
@@ -419,5 +421,6 @@ export async function main(argv, io = {}) {
 }
 
 if (isMain(import.meta.url)) {
+  ignoreClosedOutput();
   main(process.argv.slice(2)).then((code) => void (process.exitCode = code));
 }

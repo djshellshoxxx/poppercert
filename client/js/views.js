@@ -11,7 +11,7 @@ import { REGISTRY_ABI } from './registry-abi.js';
 import { assessBond, severityOf, drawdownLevel } from './assess.js';
 import { effectiveRisk, effectiveClaimMeta, claimKindForCodehash, CLAIM_CLASS_LABELS, EMPTY_TIERS } from './tiers.js';
 import { STATE, stateName, BPS, DEFAULT_SLASH_FEE_BPS, DEFAULT_YIELD_FEE_BPS, computeHunterPayout, unbondingTierNote } from './metrics.js';
-import { describeFailure } from './registry.js';
+import { describeFailure, endpointsDifferText } from './registry.js';
 import {
   commitHashLocal, proofDigestOf, parseHuntInput, crossCheckVector, COMMIT_DOMAIN_HASH, buildCommitBackup, commitProblem,
 } from './commit.js';
@@ -20,7 +20,7 @@ import { checkProofLocally, rawProofMistakes } from './proof-check.js';
 import { holdbackWarning, laterOf } from './holdback.js';
 import { buildUnsignedTx } from './tx-export.js';
 import {
-  renderCommitLookup, resultArea, exportDetails, atNewestBlock, blockText, blockAge, wallClock, isDisagreement, OtherChain,
+  PAYOUT_UNKNOWN, renderCommitLookup, resultArea, exportDetails, atNewestBlock, blockText, blockAge, wallClock, isDisagreement, OtherChain,
 } from './views-commit.js';
 import { renderClaimBuilder } from './views-claim-builder.js';
 import { bytesToHex, hexToBytes, isHex, isHexN } from './bytes.js';
@@ -50,6 +50,7 @@ const flagChip = (code, text, level) => chip(text, severityOf(code, level));
 
 /** Chips of the bond list's "Flags" column: [flag code, label], in this order, each at the severity of the flag the bond actually carries. */
 const LIST_FLAG_CHIPS = [
+  ['ENDPOINTS_DIFFER', 'RPC ENDPOINTS DIFFER'],
   ['CHALLENGED', 'CHALLENGED'],
   ['UNBONDING_SOON', 'UNBONDING SOON'],
   ['VERIFIER_CHANGED', 'VERIFIER CHANGED'],
@@ -107,8 +108,9 @@ function vaultCell(view) {
   const a = view.assess;
   if (view.vaultCode === null || view.vaultCode === undefined) return el('span', {}, flagChip('VAULT_CODE_UNAVAILABLE', 'CODE UNAVAILABLE'), ' retry');
   if (view.vaultCode.size === 0) return flagChip('NO_VAULT_CODE', 'NO CODE');
-  if (!a.vault.known) return flagChip('UNVETTED_VAULT', 'UNVETTED');
-  return el('span', {}, chip(a.vault.entry.audited ? 'AUDITED' : 'KNOWN', 'ok'), ' ' + tierName(a.vault.entry));
+  const delegated = view.vaultCode.delegate === undefined ? [] : [flagChip('VAULT_DELEGATED', 'DELEGATED CODE'), ' '];
+  if (!a.vault.known) return el('span', {}, delegated, flagChip('UNVETTED_VAULT', 'UNVETTED'));
+  return el('span', {}, delegated, chip(a.vault.entry.audited ? 'AUDITED' : 'KNOWN', 'ok'), ' ' + tierName(a.vault.entry));
 }
 
 function liveCell(view) {
@@ -473,8 +475,15 @@ export function renderDetail(ctx, view) {
   const tk = view.token;
   add('Collateral asset', addr(tk.asset || b.asset), el('div', { class: 'muted', text: 'decimals: ' + (tk.decimals ?? 'unavailable') + ', symbol: ' + (tk.symbol ? tk.symbol : tk.symbolRaw !== null && tk.symbolRaw !== undefined ? 'REJECTED (escaped: ' + sanitizeText(tk.symbolRaw, 40, { ascii: true }) + ')' : 'unavailable') }));
   if (view.stateHash) {
-    const partial = view.sources > 1 && Array.isArray(view.unchecked) && view.unchecked.length > 0;
-    add('Bond-state hash', shortHex(view.stateHash, 18, 8), el('div', { class: 'muted', text: partial ? 'identical on ' + view.sources + ' RPC endpoints for every part both could read; NOT compared: ' + view.unchecked.join(', ') + ' (retry by opening the bond again)' : view.sources > 1 ? 'identical on ' + view.sources + ' independent RPC endpoints' : 'one RPC endpoint only (single source)' }));
+    const disputed = view.disputed ?? [];
+    const unread = (view.unchecked ?? []).filter((k) => !disputed.includes(k));
+    const but = [
+      disputed.length ? 'DIFFERENT on the two endpoints and not shown: ' + disputed.join(', ') : '',
+      unread.length ? 'NOT compared: ' + unread.join(', ') + ' (retry by opening the bond again)' : '',
+    ].filter(Boolean).join('; ');
+    const compared = view.sources > 1
+      ? 'identical on ' + view.sources + (but ? ' RPC endpoints for every part except: ' + but : ' independent RPC endpoints') : 'one RPC endpoint only (single source)';
+    add('Bond-state hash', shortHex(view.stateHash, 18, 8), el('div', { class: 'muted', text: compared }));
   }
   root.append(el('dl', { class: 'summary' }, kv));
   appendTimeline(root, view, ctx);
@@ -776,6 +785,8 @@ export function renderHunt(ctx, preset = {}) {
           : el('p', { class: 'muted', text: seen }));
       }
       if (agreement && agreement.level === 'amber') lines.push(alertBanner('amber', 'NOT FULLY CROSS-CHECKED: ' + agreement.text + '.'));
+      const differ = endpointsDifferText(view);
+      if (differ) lines.push(alertBanner('red', differ + PAYOUT_UNKNOWN));
       const holdback = bond && !(problem && problem.level === 'red')
         ? holdbackWarning(bond, age === null ? wallClock() : laterOf(info.block.timestamp, wallClock()), ctx.info.commitMaturity ?? undefined) : null;
       if (holdback) lines.push(alertBanner('amber', holdback + '.'));
@@ -882,10 +893,10 @@ function formFields(node, out = []) {
 /** A claim builder that stays the same element (and keeps the secret it generated) however often its page is redrawn. */
 function claimBuilderSlot() {
   let node = null;
-  let built = null;
-  return ({ onBuilt }) => {
-    built = onBuilt;
-    node ||= renderClaimBuilder({ onBuilt: (...a) => built(...a) });
+  let page = null; // the callbacks of the page that shows it now
+  return (callbacks) => {
+    page = callbacks;
+    node ||= renderClaimBuilder({ onBuilt: (...a) => page.onBuilt(...a), onStale: (...a) => page.onStale?.(...a) });
     return node;
   };
 }
@@ -919,10 +930,9 @@ export function inputCarry() {
     },
     /** The built page `node` is about to be shown: fill it. */
     shown(scope, route, node, builder) {
-      const fields = formFields(node);
-      if (!fields.length) return;
+      if (!formFields(node).length) return;
       for (const [id, value] of kept?.values ?? []) {
-        const f = fields.find((x) => x.getAttribute('id') === id);
+        const f = formFields(node).find((x) => x.getAttribute('id') === id); // looked up each time: a restored select can rebuild the fields after it
         if (!f || f.value === value) continue;
         f.value = value;
         for (const type of ['input', 'change']) f.dispatchEvent?.(new Event(type, { bubbles: true })); // list filters act on these
@@ -1068,11 +1078,19 @@ export function renderClaimant(ctx) {
     el('p', { text: 'Build copyable Foundry cast commands locally in your browser. This page never signs, never connects a wallet, and never broadcasts transactions.' }),
     boundsLine ? el('p', { class: 'muted mono', text: 'Active registry bounds: ' + boundsLine }) : null,
     el('p', { class: 'banner banner-amber', role: 'note', text: 'Immutable risk disclosure: once deployed, a bond\'s vault, verifier, claimParams, unbondingPeriod, trancheBps, and commitDepositWei cannot be changed. Always verify verifier bytecode and run a dry-run simulation first.' }),
-    (ctx.claimBuilder || renderClaimBuilder)({ onBuilt: (claimParams) => {
-      inputs.claimParams.value = claimParams;
-      // Commands that are already on screen carry the earlier claim: never leave them there to be copied.
-      area.stale('The claim changed: generate the commands again.');
-    } }),
+    (ctx.claimBuilder || renderClaimBuilder)({
+      onBuilt: (claimParams) => {
+        inputs.claimParams.value = claimParams;
+        // Commands that are already on screen carry the earlier claim: never leave them there to be copied.
+        area.stale('The claim changed: generate the commands again.');
+      },
+      onStale: ({ claimParams, secretLost }) => {
+        if (inputs.claimParams.value.trim().toLowerCase() !== claimParams) return; // the commands are for a claim that was typed in by hand
+        area.stale(secretLost
+          ? 'The commands were removed: the secret behind their claim was discarded without a backup, so nobody could ever show that it leaked. Build another claim, then generate the commands again.'
+          : 'The commands were removed: you changed the claim fields after the last Build. Press Build again, then generate the commands again.');
+      },
+    }),
     el('form', { class: 'claimant-form', on: { submit: (e) => { e.preventDefault(); generate(); }, input: edited, change: edited } },
       field('Vault address (ERC-4626, EIP-55)', inputs.vault),
       field('Verifier address (IFalsifier, EIP-55)', inputs.verifier),

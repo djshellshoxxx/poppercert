@@ -17,27 +17,29 @@
 import { readFileSync, writeFileSync, chmodSync, statSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { isMain } from './lib/is-main.mjs';
+import { ignoreClosedOutput } from './lib/closed-output.mjs';
 import { fileURLToPath } from 'node:url';
-import { UsageError, CliError, enforce, isRereadable } from './popper-cli.mjs';
+import { UsageError, CliError, enforce, requireRereadable, wallClock } from './popper-cli.mjs';
+import { UNEXPECTED_ARGUMENT, unknownToken } from './lib/args.mjs';
+import { badProof, checkProof, judgeProof, proofCheckLine } from './lib/proof-rule.mjs';
 import { judgeReveal, revealModeProblem, revealRiskHelp, REVEAL_NOT_CHECKED } from './lib/reveal-rule.mjs';
-import { holdbackWarning } from './lib/cli-builders.mjs';
 import { RpcClient, RpcError, validateRpcUrl } from '../client/js/rpc.js';
-import { hashCode, describeFailure } from '../client/js/registry.js';
+import { hashCode, describeFailure, verifierCodeProblem } from '../client/js/registry.js';
+import { holdbackWarning, laterOf } from '../client/js/holdback.js';
 import { hostKey } from '../client/js/sources.js';
 import { encode, encodeCall, decodeOutputs, describeRevert, signature, AbiError } from '../client/js/abi.js';
-import { keccak256, keccak256Hex } from '../client/js/keccak.js';
+import { keccak256 } from '../client/js/keccak.js';
 import { parseAddress, toChecksumAddress, ZERO_ADDRESS } from '../client/js/address.js';
 import { isHex, isHexN, hexToBytes, bytesToHex, concatBytes, utf8ToBytes } from '../client/js/bytes.js';
 import { parseChainId } from '../client/js/config.js';
 import { parseBondId, sanitizeLine, formatTimestamp, formatDuration } from '../client/js/format.js';
 import { proofDigestOf, commitHashLocal, buildCommitBackup, crossCheckVector, COMMIT_BACKUP_WARNING, REVEAL_RISK } from '../client/js/commit.js';
-import { checkProofLocally, rawProofMistakes } from '../client/js/proof-check.js';
 import { BURN_ADDRESS } from '../client/js/actions.js';
 import {
   PLACEHOLDER_RPC, GAS_CREATE_OR_VAULT, GAS_UNBOND, GAS_WITHDRAW_SHARES, GAS_WITHDRAW_ETH, MAX_AMOUNT, MAX_CLAIM_PARAMS, MAX_SHELL_PROOF_BYTES,
   MAX_UINT96, sendFlags, shellQuote,
 } from '../client/js/claimant.js';
-import { EMPTY_TIERS, parseTiers, claimKindForCodehash } from '../client/js/tiers.js';
+import { EMPTY_TIERS, parseTiers } from '../client/js/tiers.js';
 import { STATE, stateName, DEFAULT_SLASH_FEE_BPS } from '../client/js/metrics.js';
 import { PHASE1_BY_CODEHASH } from '../client/js/phase1.js';
 import { REGISTRY_ABI, REGISTRY_ERRORS } from '../client/js/registry-abi.js';
@@ -79,7 +81,7 @@ export const GAS = Object.freeze({
   WITHDRAW_ETH: GAS_WITHDRAW_ETH,
   REFUND: 1_000_000,
   FUND: GAS_UNBOND,
-  LAUNCH: GAS_CREATE_OR_VAULT,
+  LAUNCH: 3_200_000, // createBond through the pool: the longest claim and --uri need 2,442,980 (estimated on anvil), createBond alone 2,298,508 of its 3,000,000
   UNBOND: GAS_UNBOND,
   FINALIZE: GAS_CREATE_OR_VAULT,
   CLAIM_POOL: GAS_WITHDRAW_SHARES,
@@ -259,9 +261,6 @@ export const USAGE = [
   'Exit codes: 0 = ok, 1 = runtime/RPC/not-legal/policy-failed error, 2 = CLI usage or input error.',
 ].join('\n');
 
-/** Only what looks like the name of a flag is echoed: anything else may be a pasted secret. */
-const unknownFlag = (token) => 'unknown argument' + (/^--[a-z][a-z0-9-]{0,30}$/.test(token) ? `: ${token}` : '');
-
 export function parseArgs(argv) {
   const out = { group: null, action: null, flags: {}, json: false, help: false, force: false, offline: false };
   let i = 0;
@@ -277,7 +276,7 @@ export function parseArgs(argv) {
   const seen = new Set();
   for (; i < argv.length; i++) {
     const token = String(argv[i]) === '-h' ? '--help' : String(argv[i]);
-    if (!token.startsWith('--')) throw new UsageError('unexpected argument (secrets are never accepted on the command line)');
+    if (!token.startsWith('--')) throw new UsageError(UNEXPECTED_ARGUMENT);
     const key = token.slice(2);
     if (BOOL_FLAGS.has(key)) {
       if (seen.has(key)) throw new UsageError(`duplicate flag: --${key}`);
@@ -285,7 +284,7 @@ export function parseArgs(argv) {
       out[key] = true;
       continue;
     }
-    if (!ALL_VALUE_FLAGS.has(key)) throw new UsageError(unknownFlag(token));
+    if (!ALL_VALUE_FLAGS.has(key)) throw new UsageError(`unknown argument${unknownToken(token, i + 1)}`);
     if (seen.has(key)) throw new UsageError(`duplicate flag: --${key}`);
     if (i + 1 >= argv.length) throw new UsageError(`missing value for --${key}`);
     const v = String(argv[++i]).trim();
@@ -728,13 +727,12 @@ async function judgeCommit(ctx, env, info, escrow, commitHash, bond, intact) {
     ctx.one(info.registry, REGISTRY_ABI, 'COMMIT_MATURITY'),
     ctx.one(info.registry, REGISTRY_ABI, 'REVEAL_WINDOW'),
   ]);
-  const wallClock = BigInt(Math.floor(env.now() / 1000));
   const judged = judgeReveal({
     commit, bondId: info.BOND_ID, bond, verifier: intact ? 'ok' : 'changed', commitMaturity, revealWindow,
-    block: { number: ctx.block, timestamp: ctx.now }, wallClock,
+    block: { number: ctx.block, timestamp: ctx.now }, wallClock: wallClock(env),
     endpoints: { asked: ctx.check.sources, answered: ctx.check.sources }, resolveWith: '`hunt resolve`',
   });
-  if (judged.status === 'REVEALABLE' && (wallClock > ctx.now ? wallClock : ctx.now) > info.DEADLINE) {
+  if (judged.status === 'REVEALABLE' && laterOf(ctx.now, wallClock(env)) > info.DEADLINE) {
     // The shared rule says that a missed window can be followed by a new commit. This pool takes none after its DEADLINE.
     const last = `the pool deadline ${formatTimestamp(info.DEADLINE)} has passed, so this pool takes no new commit (DeadlinePassed): if this window is missed,`
       + ' you can only commit on the registry itself (tools/popper-cli.mjs hunter commit), without the side bounty';
@@ -747,36 +745,18 @@ async function judgeCommit(ctx, env, info, escrow, commitHash, bond, intact) {
 
 /* ------------------------------------------------------------------ the local proof check */
 
-/** Will this proof falsify the claim of this bond? Pure: no part of the proof goes into an RPC call. An unreadable tiers.json only narrows it. */
-function checkProof(env, bond, proof) {
-  let tiers = EMPTY_TIERS;
+/** The tiers.json of the client. An unreadable one only narrows the proof check: the Phase-1 verifiers are hardcoded in the client. */
+function shippedTiers(env) {
   try {
-    tiers = parseTiers(JSON.parse(Buffer.from(env.readFile(fileURLToPath(DEFAULT_TIERS_URL), MAX_JSON_BYTES)).toString('utf8')));
+    return parseTiers(JSON.parse(Buffer.from(env.readFile(fileURLToPath(DEFAULT_TIERS_URL), MAX_JSON_BYTES)).toString('utf8')));
   } catch (_) {
-    /* the Phase-1 verifiers are hardcoded in the client */
+    return EMPTY_TIERS;
   }
-  return checkProofLocally({ kind: claimKindForCodehash(tiers, bond.verifierCodehash), claimParams: bond.claimParams, proof });
 }
-
-const badProof = (why) => ({ code: 'BAD_PROOF', message: `the proof fails the local check, its reveal would revert and publish it (${why})` });
 
 function showProofCheck(res, check) {
   res.proofCheck = check;
-  res.lines.push(`local proof check: ${check.status.toUpperCase()}: ${check.reason}`);
-}
-
-/** Refuse a proof that cannot falsify, and a canary backup file in place of the secret in it. `bond` is null offline: nothing to check against. */
-function assertProof(cfg, env, res, bond, proof) {
-  const check = bond && checkProof(env, bond, proof);
-  const mistakes = cfg.proofFormat === 'raw' ? rawProofMistakes(proof, { proofFile: shellQuote(cfg.proofFile), claimParams: bond?.claimParams }) : [];
-  const hints = mistakes.map((m) => `${m.problem}: ${m.fix}${bond && m.fixedProof && checkProof(env, bond, m.fixedProof).status === 'ok' ? ' (the corrected bytes pass)' : ''}`);
-  if (check?.status === 'bad') {
-    enforce(cfg, res.warnings, [badProof([check.reason, ...hints].join('; '))]);
-  } else if (check?.status !== 'ok' && !(bond && keccak256Hex(proof) === bond.claimParams.toLowerCase())) {
-    // Not judged. (An unknown verifier may be bonded to the hash of these very bytes: then they are meant.)
-    mistakes.forEach((m, i) => (m.code === 'CANARY_BACKUP' ? enforce(cfg, res.warnings, [{ code: 'BAD_PROOF', message: hints[i] }]) : res.warnings.push(hints[i])));
-  }
-  if (check) showProofCheck(res, check);
+  res.lines.push(proofCheckLine(check));
 }
 
 /* ------------------------------------------------------------------ hunt actions that send */
@@ -819,7 +799,7 @@ async function huntCommit(cfg, env) {
     bond = await assertCanEnter(cfg, ctx, res, info, 'the commit');
     if (deposit !== null && deposit !== bond.commitDepositWei) gate(cfg, res.warnings, false, `--deposit-wei ${deposit} differs from the bond commitDepositWei ${bond.commitDepositWei} (WrongDeposit)`);
     deposit = bond.commitDepositWei;
-    const holdback = holdbackWarning(bond, ctx.now);
+    const holdback = holdbackWarning(bond, laterOf(ctx.now, wallClock(env))); // the block of an endpoint can lag
     if (holdback) res.warnings.push(holdback);
   } else {
     for (const [n, v] of [['registry', registry], ['bond', bondId], ['deposit-wei', deposit], ['chain', chainId]]) {
@@ -849,7 +829,10 @@ async function huntCommit(cfg, env) {
     if (!cfg.force) throw new CliError(`${why}, so the deposit would pay for a reveal this tool cannot run (use --force if you will reveal by other means)`, 'PROOF');
     res.warnings.push(`${why} (printed anyway because of --force)`);
   }
-  assertProof(cfg, env, res, bond, proof);
+  const judged = judgeProof({ tiers: bond && shippedTiers(env), bond, proof, proofFormat: cfg.proofFormat, proofFile: cfg.proofFile });
+  enforce(cfg, res.warnings, judged.problems);
+  res.warnings.push(...judged.warnings);
+  if (judged.check) showProofCheck(res, judged.check);
   const salt = bytesToHex(env.random(32));
   const proofDigest = proofDigestOf(proof, salt);
   const commitHash = commitHashLocal({ chainId, registry, bondId, hunter: escrow, proofDigest, salt });
@@ -913,9 +896,7 @@ async function poolProblems(ctx, info, b, judged) {
 async function huntReveal(cfg, env) {
   const mode = revealModeProblem(cfg, 'hunt reveal');
   if (mode !== null) throw new UsageError(mode);
-  if (!isRereadable(cfg.backup)) {
-    throw new CliError('--backup must be a regular file, not a pipe or /dev/stdin: the printed command reads this path again when you run it. Save the backup in a file only you can read (umask 077) and use that path', 'FILE');
-  }
+  requireRereadable(cfg.backup);
   const res = makeResult('hunt reveal', cfg, null);
   const b = loadBackup(env, cfg.backup);
   if (cfg.pool !== null && cfg.pool !== b.pool) throw new UsageError('--pool differs from the pool stored in --backup');
@@ -929,7 +910,7 @@ async function huntReveal(cfg, env) {
     const intact = await verifierIntact(ctx, bond);
     const judged = await judgeCommit(ctx, env, info, b.escrow, b.commitHash, bond, intact);
     const problems = [...(await poolProblems(ctx, info, b, judged)), ...judged.problems];
-    const check = intact ? checkProof(env, bond, b.proof) : null;
+    const check = intact ? checkProof(shippedTiers(env), bond, b.proof) : null;
     if (check?.status === 'bad') problems.push(badProof(check.reason));
     enforce(cfg, res.warnings, problems);
     res.warnings.push(...judged.warnings);
@@ -1265,7 +1246,8 @@ async function underwriteLaunch(cfg, env) {
     gate(cfg, res.warnings, p.premiumAssets >= p.MIN_PREMIUM, `premium ${p.premiumAssets} is below the minimum ${p.MIN_PREMIUM} (InsufficientPremium)`);
     const never = min > p.MAX_UNDERWRITER_ASSETS ? `; it can never be met, MAX_UNDERWRITER_ASSETS is ${p.MAX_UNDERWRITER_ASSETS}` : '';
     gate(cfg, res.warnings, p.totalUnderwritten >= min, `only ${p.totalUnderwritten} base units are underwritten but --min-underwritten is ${min} (InsufficientUnderwriting)${never}`);
-    gate(cfg, res.warnings, (await ctx.code(verifier)).size > 0, 'the verifier has no code (createBond would revert NotAContract)');
+    const codeProblem = verifierCodeProblem(await ctx.code(verifier));
+    gate(cfg, res.warnings, codeProblem === null, codeProblem);
     const total = p.sponsorFirstLoss + p.totalUnderwritten;
     smallTotal(res, p.premiumAssets, p.totalUnderwritten);
     const room = await vaultRoom(ctx, res, p);
@@ -1632,6 +1614,7 @@ export async function main(argv, io = {}) {
 }
 
 if (isMain(import.meta.url)) {
+  ignoreClosedOutput();
   main(process.argv.slice(2)).then(
     (code) => void (process.exitCode = code),
     (e) => {
