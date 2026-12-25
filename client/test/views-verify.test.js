@@ -70,6 +70,7 @@ function fill(page, files, typed = {}) {
   if (typed.registry !== undefined) type(page, 'verify-registry', typed.registry);
   if (typed.hash !== undefined) type(page, 'verify-hash', typed.hash);
   if (typed.manifestId !== undefined) type(page, 'verify-manifest-id', typed.manifestId);
+  if (typed.chain !== undefined) type(page, 'verify-chain', typed.chain);
 }
 const submit = (page) => fire(findAll(page, (n) => n.tag === 'form')[0], 'submit');
 
@@ -96,6 +97,7 @@ async function printed(files, typed) {
   if (files.anchor === undefined) argv.push('--block-hash', typed.hash);
   else argv.push('--trusted-hash', typed.hash);
   if (typed.manifestId) argv.push('--manifest-id', typed.manifestId);
+  if (typed.chain) argv.push('--chain', typed.chain);
   for (const name of Object.keys(files)) if (name !== 'certificate') argv.push('--' + name, name);
   let out = '';
   await main(argv, { writeOut: (l) => (out += l + '\n'), writeErr: () => {}, readInput: async (name) => Buffer.from(files[name]).toString('utf8') });
@@ -137,12 +139,12 @@ test('nothing is requested and the context is never touched; a query fills no tr
   globalThis.fetch = () => assert.fail('a request was made');
   const touched = [];
   const ctx = new Proxy({}, { get: (_t, k) => { touched.push(k); throw new Error('ctx touched'); } });
-  const query = { registry: REGISTRY, hash: chain.block.hash, manifestId: ID };
+  const query = { registry: REGISTRY, hash: chain.block.hash, manifestId: ID, chain: '31337', expectedChainId: '31337' };
   try {
     await withFakeDom(async () => {
       for (const q of [query, new URLSearchParams(query)]) {
         const page = route.render(ctx, { path: '/verify', params: {}, query: q });
-        for (const id of ['verify-registry', 'verify-hash', 'verify-manifest-id']) assert.equal(byId(page, id).value, '', id);
+        for (const id of ['verify-registry', 'verify-hash', 'verify-manifest-id', 'verify-chain']) assert.equal(byId(page, id).value, '', id);
         fill(page, take('registry-code', 'anchor', 'current', 'manifest'), { ...BY_ANCHOR, manifestId: ID });
         await submit(page);
         assert.ok(await download(page));
@@ -269,7 +271,7 @@ test('the trusted values come from the person only; a file is never used to fill
     const page = renderVerify();
     fill(page, take('anchor', 'manifest'));
     await submit(page);
-    for (const id of ['verify-registry', 'verify-hash', 'verify-manifest-id']) assert.equal(byId(page, id).value, '', id);
+    for (const id of ['verify-registry', 'verify-hash', 'verify-manifest-id', 'verify-chain']) assert.equal(byId(page, id).value, '', id);
     // an anchor and a manifest without the typed value that goes with them make no report at all
     assert.equal(button(page, 'Download report JSON'), undefined);
     assert.match(textOf(page), /hash you trust/);
@@ -356,10 +358,12 @@ test('any changed input removes the verdict, and so does stop', async () => {
       () => type(page, 'verify-registry', REGISTRY),
       () => type(page, 'verify-hash', chain.block.hash),
       () => type(page, 'verify-manifest-id', ''),
+      () => type(page, 'verify-chain', '31337'),
     ];
     for (const [i, change] of changes.entries()) {
       for (const name of Object.keys(FILE_IDS)) choose(page, name, name === 'certificate' ? fileOf(TEXT.certificate) : null);
       type(page, 'verify-manifest-id', '');
+      type(page, 'verify-chain', '');
       type(page, 'verify-hash', chain.block.hash);
       await submit(page);
       assert.ok(button(page, 'Download report JSON'), `case ${i}: a verdict first`);
@@ -392,7 +396,7 @@ test('every input has a label, every button a type, status and errors are announ
     const { page } = await reportOf(take(), BY_HASH);
     const labelled = new Set(findAll(page, (n) => n.tag === 'label').map((n) => n.attrs.for));
     const controls = findAll(page, (n) => n.tag === 'input' || n.tag === 'textarea' || n.tag === 'select');
-    assert.equal(controls.length, 9);
+    assert.equal(controls.length, 10);
     for (const c of controls) assert.ok(c.attrs.id && labelled.has(c.attrs.id), c.attrs.id);
     const buttons = findAll(page, (n) => n.tag === 'button');
     assert.equal(buttons.length, 2);
@@ -408,5 +412,77 @@ test('words the project never uses about itself are not on the page', async () =
     const { page } = await reportOf(take('registry-code'), BY_HASH);
     assert.ok(!/\b(is audited|risk-free|production-ready)\b/i.test(textOf(page)));
     assert.match(textOf(page), /In no audit wave/);
+  });
+});
+
+test('expected chain id: typed and equal shows the match, and the report is the one the command line prints', async () => {
+  await withFakeDom(async () => {
+    for (const typedChain of ['31337', ' 0x7a69 ']) {
+      const typed = { ...BY_HASH, chain: typedChain };
+      const { page, text, report } = await reportOf(take(), typed);
+      assert.deepEqual([report.ok, report.chainBinding.status, report.chainBinding.chainId], [true, 'MATCHED', '31337'], typedChain);
+      assert.equal(text, await printed(take(), { ...typed, chain: typedChain.trim() }), typedChain);
+      const shown = textOf(byId(page, 'verify-out'));
+      assert.ok(shown.includes('31337 (the id you typed; the file declares it, no certificate can prove it)'), shown);
+      assert.ok(!shown.includes('declared by the file only') && !shown.includes('only declared by the file'));
+    }
+    // with every kind of evidence too, where the manifest check gets the expected id as well
+    const all = take('registry-code', 'anchor', 'current', 'manifest');
+    for (const typedChain of ['31337', '1']) {
+      const typed = { ...BY_ANCHOR, manifestId: ID, chain: typedChain };
+      assert.equal((await reportOf(all, typed)).text, await printed(all, typed), typedChain);
+    }
+    // without a registry or a hash the comparison is still made and shown, and nothing becomes proven by it
+    const bare = await reportOf(take(), { chain: '31337' });
+    assert.deepEqual([bare.report.ok, bare.report.status, bare.report.chainBinding.status], [false, 'UNANCHORED', 'MATCHED']);
+    assert.match(textOf(bare.page), /NOT PROVEN/);
+  });
+});
+
+test('expected chain id: another id fails the report with the chain failure class', async () => {
+  await withFakeDom(async () => {
+    const { page, report, text } = await reportOf(take(), { ...BY_HASH, chain: '1' });
+    assert.deepEqual([report.ok, report.failure.code, report.failure.class], [false, 'CHAIN', certReport.classifyFailure('CHAIN')]);
+    assert.equal(text, await printed(take(), { ...BY_HASH, chain: '1' }));
+    const shown = textOf(byId(page, 'verify-out'));
+    assert.ok(shown.includes('INVALID') && shown.includes(`Failure class ${report.failure.class}, code CHAIN`), shown);
+    assert.ok(!/PROVEN: CHAIN STATE|is proven against/.test(shown));
+    assert.deepEqual(green(page), []);
+  });
+});
+
+test('expected chain id: left empty nothing changes, and no file or address fills it', async () => {
+  await withFakeDom(async () => {
+    const without = await reportOf(take(), BY_HASH);
+    const blank = await reportOf(take(), { ...BY_HASH, chain: '   ' });
+    assert.equal(blank.text, without.text);
+    assert.equal(blank.text, await printed(take(), BY_HASH));
+    assert.deepEqual([blank.report.ok, blank.report.chainBinding.status], [true, 'DECLARED']);
+    assert.match(textOf(blank.page), /31337 \(declared by the file only\)/);
+    const saved = globalThis.location;
+    globalThis.location = { hash: '#/verify?chain=1', search: '?chain=1' };
+    try {
+      const page = renderVerify();
+      fill(page, take('registry-code', 'anchor', 'current', 'manifest'), { ...BY_ANCHOR, manifestId: ID });
+      await submit(page);
+      assert.equal(byId(page, 'verify-chain').value, '');
+    } finally {
+      globalThis.location = saved;
+    }
+  });
+});
+
+test('expected chain id: anything that is not a positive chain id is refused with a fixed text and never echoed', async () => {
+  await withFakeDom(async () => {
+    const texts = new Set();
+    for (const bad of ['secretvalue', '-31337', '0', '0x0', '3.14', '1e5', '31337 1', '9'.repeat(400), '18446744073709551616', '<img src=x>']) {
+      const { page, report } = await reportOf(take(), { ...BY_HASH, chain: bad });
+      assert.equal(report, null, bad.slice(0, 20));
+      assert.equal(byId(page, 'verify-out').children.length, 0);
+      const alert = textOf(findAll(page, (n) => n.attrs.id === 'verify-error')[0]);
+      texts.add(alert);
+      if (bad.length > 3) assert.ok(!textOf(page).includes(bad), 'echoed');
+    }
+    assert.deepEqual([...texts], ['Expected chain id: a positive whole number below 2^64 (decimal or 0x hex).']);
   });
 });

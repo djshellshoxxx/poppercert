@@ -14,6 +14,11 @@ import { inputCarry } from '../js/views.js';
 import { renderClaimBuilder } from '../js/views-claim-builder.js';
 import { bytesToHex, utf8ToBytes } from '../js/bytes.js';
 import { keccak256 } from '../js/keccak.js';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const FROM = '0x' + '01'.repeat(20);
 const CODE_HASH = hashCode('0x60016000').hash; // what the fake node serves for the vault and verifier
@@ -376,4 +381,29 @@ test('after a refresh the page still knows which kind the last Build was for, so
   await submit(page);
   assert.doesNotMatch(textOf(byId(page, 'create-out')), mismatch);
   stopCreateViews();
+}));
+
+test('the spec hash hint says what the value is, and the command it names gives that value', () => withPage({}, async (page) => {
+  assert.equal(byId(page, 'create-specHash').attrs['aria-describedby'], 'create-specHash-hint');
+  const hint = textOf(byId(page, 'create-specHash-hint'));
+  assert.match(hint, /0x \+ 64 hex characters/);
+  assert.match(hint, /keccak256 of the exact bytes of your claim text/);
+  assert.match(hint, /This page does not compute it/);
+  const command = /node (tools\/popper-claim-doc\.mjs) hash --text <file>$/.exec(hint);
+  assert.ok(command, hint);
+  const dir = mkdtempSync(join(tmpdir(), 'popper-spec-'));
+  try {
+    const file = join(dir, 'claim.txt');
+    const bytes = utf8ToBytes('A claim, \u00e9 included.\r\n');
+    writeFileSync(file, bytes);
+    const tool = fileURLToPath(new URL('../../' + command[1], import.meta.url));
+    const run = spawnSync(process.execPath, [tool, 'hash', '--text', file], { encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    assert.ok(run.stdout.includes('specHash: ' + bytesToHex(keccak256(bytes))), run.stdout);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  // the convention is an open owner question: the page must not become a second place that computes it
+  const view = readFileSync(new URL('../js/views-create.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(view, /keccak\.js/);
 }));

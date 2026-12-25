@@ -1,7 +1,7 @@
 // views-verify.js - the "Verify a certificate" page: the four-part popper-verification-report/v1 in the browser, from a
 // certificate and optional evidence files. It is the same report popper-verify prints, because both go through
-// cert-evidence.js. Offline: no connection is used and no file is uploaded. The trusted block hash, the registry address and
-// the manifest id are what the person typed, never taken from a file or from the page address. A changed input drops the
+// cert-evidence.js. Offline: no connection is used and no file is uploaded. The trusted block hash, the registry address, the
+// manifest id and the expected chain id (optional) are what the person typed, never taken from a file or from the page address. A changed input drops the
 // report on screen. Everything from a file reaches the DOM as text only.
 //
 // Registered in routes.js through `route` below. render() includes its own h2#view-title.
@@ -14,6 +14,7 @@ import { CODE_CHECK_NOTE } from './code-check.js';
 import { MANIFEST_STATEMENT } from './cert-manifest.js';
 import { parseAddress, toChecksumAddress } from './address.js';
 import { isHexN } from './bytes.js';
+import { parseChainId } from './config.js';
 import { formatTimestamp, sanitizeLine } from './format.js';
 
 const REPORT_FILE = 'popper-verification-report.json';
@@ -61,7 +62,8 @@ function authenticity(r) {
   // as on the certificate page: a hash or address that only the file vouches for is not shown, so it cannot be typed back as trusted
   const rows = [row('Certificate id', r.certificateId), row('Block', a.provenAgainstTrustedHash ? `${a.block.number} ${a.block.hash}` : a.block.number)];
   if (a.status === 'PROVEN') rows.push(row('Registry', `${toChecksumAddress(a.registry.address)}, code hash ${a.registry.codeHash}`));
-  rows.push(row('Chain id', `${r.chainBinding.chainId} (declared by the file only)`));
+  const chainHow = r.chainBinding.status === 'MATCHED' ? 'the id you typed; the file declares it, no certificate can prove it' : 'declared by the file only';
+  rows.push(row('Chain id', `${r.chainBinding.chainId} (${chainHow})`));
   if (r.anchor.kind !== 'NONE') {
     rows.push(row('Block hash from', { READER_SUPPLIED: 'you', PARENT_CHAIN: 'the anchor, derived from the newer hash you trust' }[r.anchor.kind] ?? r.anchor.kind));
   }
@@ -208,6 +210,7 @@ export function renderVerify() {
   const registryIn = textInput('verify-registry', '0x + 40 hex characters');
   const hashIn = textInput('verify-hash', '0x + 64 hex characters');
   const idIn = textInput('verify-manifest-id', '0x + 64 hex characters');
+  const chainIn = textInput('verify-chain', 'for example 1');
   const live = el('p', { id: 'verify-live', role: 'status', 'aria-live': 'polite' });
   const problem = el('div', { id: 'verify-error', role: 'alert' });
   const out = el('div', { id: 'verify-out', class: 'cert-verdict' });
@@ -229,7 +232,7 @@ export function renderVerify() {
     changed();
     inputs.certificate.value = '';
   });
-  for (const input of [registryIn, hashIn, idIn]) input.addEventListener('input', changed);
+  for (const input of [registryIn, hashIn, idIn, chainIn]) input.addEventListener('input', changed);
 
   const chosen = (name) => (inputs[name].files && inputs[name].files[0]) || null;
 
@@ -241,6 +244,7 @@ export function renderVerify() {
     const registry = registryIn.value.trim();
     const hash = hashIn.value.trim();
     const id = idIn.value.trim();
+    const chain = chainIn.value.trim();
     if (registry) {
       const p = parseAddress(registry);
       if (!p.ok) refuse('Expected registry address: ' + p.error);
@@ -253,6 +257,10 @@ export function renderVerify() {
     if (id && !files.manifest) refuse('A manifest id was typed, but no manifest file was chosen.');
     if (hash) typed[files.anchor ? 'anchorTrustedHash' : 'trustedBlockHash'] = hash;
     if (id) typed.manifestId = id;
+    if (chain) {
+      typed.expectedChainId = parseChainId(chain);
+      if (typed.expectedChainId === null) refuse('Expected chain id: a positive whole number below 2^64 (decimal or 0x hex).');
+    }
     return { files, typed };
   }
 
@@ -299,6 +307,7 @@ export function renderVerify() {
       el('p', { text: 'Type the next values yourself. Get them from somewhere other than the certificate, the other files or whoever sent them: they decide what the result means.' }),
       field('Expected registry address', registryIn),
       field('Trusted block hash', hashIn, 'Without an anchor file: the hash of the block the certificate is for. With one: the hash of the newer block the anchor starts at.'),
+      field('Expected chain id', chainIn, 'Optional. The chain you expect the certificate to be about, decimal or 0x hex. It is compared with the id the file declares.'),
       el('p', { text: 'Optional evidence. Each file fills one part of the report, and is only held against a certificate that is proven.' }),
       field('Registry code file', inputs['registry-code'], 'Output of cast code for the registry at the certificate block.'),
       field('Block anchor file', inputs.anchor, 'From tools/popper-anchor.mjs collect.'),

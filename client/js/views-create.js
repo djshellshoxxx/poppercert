@@ -23,7 +23,7 @@ const FIELDS = Object.freeze([
   ['vault', 'Vault address (ERC-4626, EIP-55)', 'The stake is deposited here.', false],
   ['verifier', 'Verifier address (EIP-55)', 'Decides what falsifies the bond.', false],
   ['claimParams', 'Claim params (0x hex, max 2048 bytes)', 'Filled in by the builder above, or paste your own.', false],
-  ['specHash', 'Spec hash (bytes32)', '0x + 64 hex characters.', false],
+  ['specHash', 'Spec hash (bytes32)', '0x + 64 hex characters: the keccak256 of the exact bytes of your claim text (one added or changed line break changes it). The registry only stores it. This page does not compute it. Save the text to a file and run: node tools/popper-claim-doc.mjs hash --text <file>', false],
   ['metadataRef', 'Metadata reference (optional)', 'Public, event-only string.', false],
   ['assets', 'Stake amount (raw asset units)', 'Smallest units of the vault asset, not whole tokens.', true],
   ['minSharesOut', 'Minimum shares out (raw units)', 'Left empty means 0. Nothing is filled in for you; a suggestion appears after the check.', true],

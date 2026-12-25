@@ -243,7 +243,8 @@ test('the report page section uses the labels of views-verify.js, and the page d
   assert.ok(part.length > 500);
   for (const label of [
     'Certificate file', 'Or paste the certificate', 'Expected registry address', 'Trusted block hash', 'Registry code file', 'Block anchor file',
-    'Current state file', 'Manifest file', 'Expected manifest id (with a manifest file)', 'Check certificate', 'Download report JSON', 'NOT PROVEN',
+    'Current state file', 'Manifest file', 'Expected manifest id (with a manifest file)', 'Expected chain id', 'Check certificate',
+    'Download report JSON', 'NOT PROVEN',
   ]) {
     assert.ok(part.includes(label), `guide: ${label}`);
     assert.ok(view.includes(label), `views-verify.js: ${label}`);
@@ -253,7 +254,9 @@ test('the report page section uses the labels of views-verify.js, and the page d
   // "uses no connection": the page imports nothing that could ask an endpoint or read saved settings
   const imports = [...view.matchAll(/from '\.\/([a-z-]+)\.js'/g)].map((m) => m[1]);
   assert.ok(imports.includes('cert-evidence'));
-  for (const name of ['rpc', 'sources', 'registry', 'tiers', 'config']) assert.ok(!imports.includes(name), 'the page imports ' + name + ' now: update the guide');
+  for (const name of ['rpc', 'sources', 'registry', 'tiers']) assert.ok(!imports.includes(name), 'the page imports ' + name + ' now: update the guide');
+  // from config.js only the chain id parser, which popper-verify uses too: nothing that reads saved settings or the address
+  assert.deepEqual([...view.matchAll(/import \{([^}]*)\} from '\.\/config\.js'/g)].map((m) => m[1].trim()), ['parseChainId']);
   await withFakeDom(async () => {
     const page = renderVerify();
     const byId = (id) => findAll(page, (n) => n.attrs.id === id)[0];
@@ -277,6 +280,16 @@ test('the report page section uses the labels of views-verify.js, and the page d
     assert.match(textOf(page), /PROVEN/);
     assert.doesNotMatch(textOf(page), /NOT PROVEN/);
     assert.equal(findAll(page, (n) => n.tag === 'button' && n.text === 'Download report JSON').length, 1);
+    // what the section says about the chain id: declared when left empty, a match or the CHAIN failure when typed
+    assert.match(part, /only declared by the file/);
+    assert.match(textOf(page), /declared by the file only/);
+    assert.match(part, /`IDENTITY_MISMATCH`/);
+    type('verify-chain', '31337');
+    await check();
+    assert.match(textOf(page), /the id you typed/);
+    type('verify-chain', '1');
+    await check();
+    assert.match(textOf(page), /Failure class IDENTITY_MISMATCH, code CHAIN/);
     stopVerify();
   });
 });
