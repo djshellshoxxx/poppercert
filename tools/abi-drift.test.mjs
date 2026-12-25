@@ -12,7 +12,7 @@ import { selector, signature, topic0, typeSignature } from '../client/js/abi.js'
 import { keccak256Hex } from '../client/js/keccak.js';
 import { utf8ToBytes } from '../client/js/bytes.js';
 import { WRITE_ABI } from '../client/js/tx-export.js';
-import { EFFECT_EVENTS } from '../client/js/tx-status.js';
+import { EFFECT_EVENTS, EXTENSION_EVENTS } from '../client/js/tx-status.js';
 import { SIGNATURE } from '../client/js/actions.js';
 import { KEEPER_ABI } from './popper-keeper.mjs';
 import { EXPECTED_CONSTANTS as WATCH_CONSTANTS, WATCHED_EVENTS } from './watch-bonds.mjs';
@@ -218,6 +218,9 @@ test('event fragments: watch-bonds, tx-status, solvency-witness and the pool kee
   report(t, 'tools/popper-pool-keeper.mjs', [[HUNT_COMMIT_EVENT.name, eventProblem('huntPool', HUNT_COMMIT_EVENT, true)]]);
   report(t, 'tools/watch-bonds.mjs', WATCHED_EVENTS.map((e) => [e.name, eventProblem('registry', e, true)]));
   report(t, 'client/js/tx-status.js', Object.values(EFFECT_EVENTS).map((e) => [e.name, eventProblem(e.name === 'Approval' ? 'erc20' : 'registry', e, false)]));
+  // the pool events are written out by hand in tx-status.js (the generated extensions ABI carries no events)
+  report(t, 'client/js/tx-status.js (HuntPool)', Object.values(EXTENSION_EVENTS.HuntPool).map((e) => [e.name, eventProblem('huntPool', e, false)]));
+  report(t, 'client/js/tx-status.js (CoUnderwritingPool)', Object.values(EXTENSION_EVENTS.CoUnderwritingPool).map((e) => [e.name, eventProblem('coPool', e, false)]));
   const local = [...src('tools/solvency-witness.mjs').matchAll(/^\s*ev\('(\w+)', (\[.*\])\),$/gm)]
     .map(([, name, list]) => ({ name, inputs: json(list).map(([n, type, indexed]) => ({ name: n, type, indexed })) }));
   assert.ok(local.length >= 3 && local.length === count(src('tools/solvency-witness.mjs'), /\bev\('/g), 'the ev() pattern no longer matches: update this test');

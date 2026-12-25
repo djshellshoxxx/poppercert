@@ -64,7 +64,7 @@ invalid deploy:
 
 ### Keeper
 
-`popper-keeper` scans bonds and lists the actions that are due: skim, settle, sweep fees and, with `--commits-from-block`, resolve a commit. It reads state only.
+`popper-keeper` scans bonds and lists the actions that are due: skim, settle, sweep fees and, with `--commits-from-block`, resolve a commit. It reads state only. A bond whose vault gives no usable answer is listed as `NOT CHECKED` and the pass goes on for the others. The exit code is still 0 then, so a script must read those records.
 
 Scan once. Add `--unsigned` to get each due action as unsigned transaction data, and `--json` for one record per line:
 
@@ -119,7 +119,7 @@ In follow mode you also get `[STARTUP]`, `[SEED]` (bonds already unbonding) and 
 
 ### Hunt pools
 
-If you run or use `HuntPool` instances, `popper-pool-keeper` reads what is due on them and finds your commits from the pool's logs. It doesn't check the pool's code, so do that first with `verify-extension` (see the [extensions guide](extensions-guide.md), which also shows how to deploy a practice pool).
+If you run or use `HuntPool` instances, `popper-pool-keeper` reads what is due on them and finds your commits from the pool's logs. It doesn't check the pool's code, so do that first with `verify-extension` (see the [extensions guide](extensions-guide.md), which also shows how to deploy a practice pool). For `CoUnderwritingPool` instances the command is `co-scan`. With `--unsigned`, `scan` and `co-scan` add the unsigned transaction to each command they list as due (a co-pool launch and a stake taken back before launch get none), and `popper-ext-tx` writes any `hunt.` or `co.` call as a file or a Safe batch (there is no Safe batch for a commit).
 
 Check the pool's code, scan it, and look up one committer:
 
@@ -153,7 +153,7 @@ It reverts on chain until the pool allows refunds, and the tool cannot know that
 
 ## Following a transaction you sent
 
-`popper-track wait` waits until the transaction is final (12 confirmations) and gives a script-safe exit code: 0 only when it succeeded and is final, 1 for everything else (including a timeout), 2 for bad usage. A registry call or a token approve also needs its own event in the receipt: without it the result is final but unconfirmed, and the exit code is 1. A `skimYield` with no fee to charge emits nothing, so it exits 1 too.
+`popper-track wait` waits until the transaction is final (12 confirmations) and gives a script-safe exit code: 0 only when it succeeded and is final, 1 for everything else (including a timeout), 2 for bad usage. A registry call or a token approve also needs its own event in the receipt: without it the result is final but unconfirmed, and the exit code is 1. A `skimYield` with no fee to charge emits nothing, so it exits 1 too. A `HuntPool` or `CoUnderwritingPool` call needs its event from the called address in the same way. A success whose transaction the endpoint does not return is polled again until the timeout and then exits 1, and a transaction that an endpoint reports for another chain id than the expected one exits 1 too. An escrow call and a call the tool does not recognise have no event to check and exit 0 on their status alone.
 
 Wait for a sent transaction:
 

@@ -625,7 +625,7 @@ popper-pool-keeper: what is due on your hunt and co-underwriting pools, and wher
 no sending.
 
   node tools/popper-pool-keeper.mjs scan --pools <0x..,0x..> --registry <0x..> --rpc <url> [options]
-  node tools/popper-pool-keeper.mjs co-scan --pools <0x..,0x..> --registry <0x..> --rpc <url> [--accounts <0x..,0x..>]
+  node tools/popper-pool-keeper.mjs co-scan --pools <0x..,0x..> --registry <0x..> --rpc <url> [--accounts <0x..,0x..>] [--unsigned]
   node tools/popper-pool-keeper.mjs commits --pool <0x..> --committer <0x..> --from-block <n> --rpc <url> [--to-block <n>]
 
 Common options:
@@ -641,6 +641,8 @@ scan options:
   --accounts <a,b>     addresses you sign for: looks up their refundPledge (at most 20)
   --from-block <n>     read the pools' commit logs from block n. Without it commits are not looked for, so resolveCommit,
                        withdrawEth and an open reveal window are not reported
+
+scan and co-scan:
   --unsigned           each command also carries an UNSIGNED transaction (client/js/ext-tx-export.js)
 
 scan prints resolveCommit, refundPledge, claimBounty, claimRegistryShares and withdrawEth when the pool state allows them. The
@@ -650,7 +652,8 @@ co-scan reads CoUnderwritingPool addresses. It prints cancelFunding, finalize, c
 allows them, and claimUnderwriter for the sponsor and the addresses in --accounts (at most 20). An OPTIONAL
 initiateUnbond is the sponsor's choice and can not be undone. A pool that is ready for a launch gets a pointer, not a command:
 node tools/popper-pools.mjs underwrite launch. Taking a stake back before the launch is
-`underwrite withdraw` in the same tool. co-scan has no --unsigned.
+`underwrite withdraw` in the same tool. Neither of those two gets a transaction with --unsigned. A call that
+ext-tx-export.js refuses to build (a payout to the registry, say) keeps its command, and a WARNING says there is no transaction.
 commits finds the nonce and escrow of your commits. It cannot recover the proof or the salt: without the backup you cannot
 reveal. The ETH deposit then comes back only if the bond closes before the reveal window ends or its verifier code changes.
 Otherwise it is burned once somebody resolves the commit after the window.
@@ -734,8 +737,11 @@ States: not-found, pending, mined, final, reverted, reorged, disagree, wrong-cha
 A disagreement, a missing transaction or an unreadable endpoint is polled again until the timeout; wrong chain stops at once.
 Exit codes: 0 succeeded and final. 1 everything else, including reverted and timed out. 2 usage.
 A registry call or token approve counts only when the receipt holds the event it emits, sent directly or through a Safe.
+So does a HuntPool or CoUnderwritingPool call: its event must come from the called address, whose code is not verified here.
 Without that event the result is final but unconfirmed, and exits 1. A skimYield with no fee to charge emits nothing, so it exits 1 too.
 So does a success whose transaction the endpoint does not return: it is polled again until the timeout.
+And a transaction that an endpoint reports for another chain id than the expected one.
+An escrow call emits no event, and a call that is not recognised has none to look for: both exit 0 on their status alone.
 If the reader closes the output before the answer is known, the tool stops quietly and exits 1.
 Exit 0 says the transaction went through, not that any claim is true. Read the "call:" line: it may not be a registry call.
 

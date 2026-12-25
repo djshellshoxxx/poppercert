@@ -19,6 +19,11 @@ Shapes for the files PopperCert tools write and read, so you can check a file wi
 | `watcher-record.schema.json` | one NDJSON line | `watch-bonds --json` | your scripts |
 | `keeper-record.schema.json` | one NDJSON line | `popper-keeper --json` | your scripts |
 | `pool-keeper-record.schema.json` | one JSON line: a pool scan, a co-underwriting scan or a commit lookup | `popper-pool-keeper --json` | your scripts |
+| `ext-unsigned-tx.schema.json` | unsigned `HuntPool`, `HuntCommitEscrow` or `CoUnderwritingPool` transaction, the line for an `--out` file, or a refusal | `popper-ext-tx export --json` | you, then your wallet |
+| `anchor-report.schema.json` | the report of one anchor run (the anchor file itself is `block-anchor`) | `popper-anchor collect --json`, `popper-anchor verify --json` | you, your scripts |
+| `certificate-check-py.schema.json` | `popper-certificate-check-py/v1`, or an error line | the Python verifier's `--json` | you, your scripts |
+| `doctor-report.schema.json` | checkout and toolchain checks | `popper-doctor --json` | you, your CI |
+| `config-check-report.schema.json` | the answer about one operator file | `popper-config-check --json` | you, your scripts |
 | `deployment-report.schema.json` | deployment check report | `verify-deployment --json` | you, your CI, `pin-registry --report`, `deploy-evidence` |
 | `target-probe-report.schema.json` | chain evidence record | `target-probe --json` | you, `deploy-evidence` |
 | `deploy-config.schema.json` | deployment config | you (see `deploy/README.md`) | `deploy-plan --config` |
@@ -47,7 +52,7 @@ In the verification report, `manifest` is the result of the manifest check and `
 
 In the deployment report, a check that was not made has `ok` null and `state` `not_checked`. That is not a pass: without `--deploy-tx` the row `deploy_tx` is such a check and `summary.creationChecked` is false.
 
-Any output that is not in the list has no schema here: for example `popper-anchor --json`, `popper-doctor --json`, `popper-config-check --json`, the Python verifier's `--json`, and `popper-ext-tx export`. The last one prints a transaction object with other `action` values, so `unsigned-tx.schema.json` rejects it (its Safe batch does pass `safe-batch.schema.json`).
+Any output that is not in the list has no schema here: for example `popper-policy --json` and `pin-registry --json`. `popper-ext-tx export` prints a transaction object with other `action` values than `popper-tx`, so `unsigned-tx.schema.json` rejects it and `ext-unsigned-tx.schema.json` is the one for it (its Safe batch passes `safe-batch.schema.json`).
 
 The three backup files marked **secret** must stay private: never commit them, upload them, paste them or send them to an RPC.
 
@@ -94,6 +99,6 @@ For the backups, the schema describes what the producer writes. Readers differ o
 
 These schemas and the validator are in no audit wave: they need an owner decision before real use.
 
-**Open owner question:** should these schemas become a versioned compatibility promise (for example additive changes only)? Until that is decided they describe the current code and may change with it. The watcher, keeper, verify-deployment and target-probe outputs carry no version field today, and neither do the journal, hunt, preflight, bond terms, extension and verify-current outputs.
+**Open owner question:** should these schemas become a versioned compatibility promise (for example additive changes only)? Until that is decided they describe the current code and may change with it. The watcher, keeper, verify-deployment and target-probe outputs carry no version field today, and neither do the journal, hunt, preflight, bond terms, extension, verify-current, anchor, doctor, config-check and extension transaction outputs.
 
 The tests `client/test/schemas.test.js`, `client/test/schemas-new.test.js` and the `client/test/schema-*.test.js` files (one per later schema or group of schemas) check the schemas against output from the producers, so a shape change shows up as a failing test. The build manifest check uses the committed `deploy/build-manifest.json`, and the extension report check uses a stand-in build of `PopperTrustGate`, so neither needs forge.

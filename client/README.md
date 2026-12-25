@@ -188,7 +188,8 @@ the chain use the one or two endpoints of that connection. With two, their answe
 shown as such, not as a number (bond reads follow the rules under "Two RPC endpoints" above). With one, nothing is
 cross-checked. An "unsigned transaction" below is the panel of `js/views-tx.js`: copy the call data, download it as JSON
 or download a Safe Transaction Builder batch, then check and sign it in your own wallet. A bond that has not been
-falsified is never proof that its claim is true.
+falsified is never proof that its claim is true. The [claimant](../docs/guides/claimant-quickstart.md) and
+[hunter](../docs/guides/hunter-quickstart.md) quickstarts use these pages, and the [docs index](../docs/README.md) lists every guide.
 
 ### `#/account`: account ledger
 
@@ -218,7 +219,9 @@ falsified is never proof that its claim is true.
 
 * Reads: for an action on a bond, the bond (and for `resolveCommit` the commit record), and judges the action against the
   registry's own guards at that block. By default it simulates every action with `eth_call`. A signing address, if you
-  type one, goes to your endpoints. `#/prepare?action=settle&bond=<id>` picks the action and the bond.
+  type one, goes to your endpoints. `#/prepare?action=settle&bond=<id>` picks the action and the bond. For a `topUp`
+  with a signing address it also reads your balance and allowance, the vault's deposit preview and its limit, and lists
+  blockers and warnings before the export. A share minimum is suggested behind a button and never filled in for you.
 * You can take: an unsigned transaction for `approve`, `topUp`, `harvestYield`, `skimYield`, `initiateUnbond`, `settle`,
   `withdrawShares`, `withdrawEth`, `sweepFees` or `resolveCommit`. When it is expected to revert you have to tick a box
   to see it.
@@ -238,25 +241,28 @@ falsified is never proof that its claim is true.
   with the `approve` before it when the allowance is short, and one Safe batch holding both. The claim builder can also
   download a canary secret backup it generated: that file is a secret, not a transaction.
 * Not checked: nothing is simulated. It does not vouch for the vault or the verifier, and it takes the spec hash as you
-  type it: it never sees your claim text. No blockers is not a promise that the transaction succeeds.
+  type it: it never sees your claim text (the page names the `popper-claim-doc` command that computes the hash of a text
+  file). No blockers is not a promise that the transaction succeeds.
 
 ### `#/extensions`: extensions
 
 * Reads: one `HuntPool`, `HuntCommitEscrow`, `CoUnderwritingPool` or `PopperTrustGate` verdict, at one pinned block, with
-  phase, amounts, deadlines and next actions. A value that could not be read means no values are shown. An optional
-  account address goes to your endpoints.
+  phase, amounts, deadlines and next actions. Before that it compares the code at the address with the unaudited build
+  this client was generated from: other code, or code bound to another registry, shows no values and no next step. A
+  value that could not be read means no values are shown. An optional account address goes to your endpoints.
 * You can take: command lines to run yourself (`tools/popper-pools.mjs`, `tools/popper-ext-tx.mjs`,
   `tools/verify-extension.mjs`), with placeholders for what is yours. The page builds no transaction data, and a reveal
   is only named.
-* Not checked: that the address runs this repository's code. A look-alike can answer every read, so run the
+* Not checked: which constructor ran and what it wrote into storage first. Matching code does not show that, so run the
   `verify-extension` command the page prints. It takes no commit nonce, so it cannot look at one commit. The extension
   contracts are not audited: a human audit is planned for them and has not happened.
 
 ### `#/verify`: verify a certificate
 
 * Reads: files you choose or paste (a certificate and, optionally, registry code, block anchor, current-state result and
-  manifest) plus the registry address, block hash and manifest id you type. The check uses no endpoint and uploads
-  nothing, although the client only draws the page once it is connected. The page takes nothing from the address bar.
+  manifest) plus the registry address, block hash, manifest id and, optionally, the chain id you expect, all typed by
+  you. The check uses no endpoint and uploads nothing, although the client only draws the page once it is connected.
+  The page takes nothing from the address bar.
 * You can take: the report as `popper-verification-report.json`, the output of `node tools/popper-verify.mjs report
   --json`.
 * Not checked: the current state of the bond, unless you give a current-state file (and then you trust the node that was
@@ -621,9 +627,11 @@ js/views-account.js, account.js                 #/account: credits and unsigned 
 js/views-deadlines.js, deadlines.js             #/deadlines
 js/views-discover.js, discover.js               #/discover: bounded newest-first scan
 js/views-prepare.js, prepare.js                 #/prepare: registry guards and simulation before an unsigned export
+js/topup-tx.js                                  the top-up preflight on #/prepare
 js/views-create.js, create-tx.js                #/create: reads, then unsigned approve and createBond
 js/preflight.js, conditions.js                  createBond blockers and warnings; the terms of a bond (also tools/popper-bond.mjs)
 js/views-extensions.js, ext-read.js             #/extensions; hunt pool and escrow read models
+js/ext-code-check.js, extensions-code.js        extension code check against the local build, and its generated data
 js/copool-read.js, trust-gate-read.js           co-pool and trust gate read models
 js/ext-tx-export.js                             extension function list and unsigned extension calls
 js/views-verify.js, cert-evidence.js            #/verify: from files to the verification report

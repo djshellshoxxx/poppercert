@@ -233,11 +233,11 @@ test('statements about reveals, routes, schemas and deployment match the code th
   }
   assert.ok(app.includes("'./views-cert.js'"), 'the guide names views-cert.js as a reachable page');
 
-  // not every format has a schema (the doctor's report is one without), so "each file" would be false
+  // not every format has a schema (the report of the policy tool is one without), so "each file" would be false
   const schemas = read('docs/schemas/README.md');
   assert.ok(schemas.includes('popper-verification-report/v1'));
-  assert.ok(!readdirSync(resolve(ROOT, 'docs/schemas')).some((f) => f.includes('doctor')), 'the doctor report has a schema now');
-  assert.match(schemas, /has no schema here:[^\n]*`popper-doctor --json`/);
+  assert.ok(!readdirSync(resolve(ROOT, 'docs/schemas')).some((f) => f.includes('policy-report')), 'the policy tool report has a schema now');
+  assert.match(schemas, /has no schema here:[^\n]*`popper-policy --json`/);
   for (const doc of DOCS) assert.doesNotMatch(doc.text, /for (each file|the files) the tools write/i, doc.path);
 
   // rehearse-local runs the deployment script against its own node

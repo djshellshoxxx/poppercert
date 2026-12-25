@@ -57,6 +57,7 @@ Start with the line that sounds like you and read in order. If you're new to all
 3. [Audit preparation](audit-prep.md): scope, sizes, coverage and static-analysis triage.
 4. [Threat model](threat-model.md): threats and residual risks.
 5. [Second review](review-2.md): an AI-assisted adversarial review and what changed. It is not an independent audit.
+6. [Traceability](reference/traceability.md): each section of the brief and each owner decision, with its code and test.
 
 ## Is it ready?
 
