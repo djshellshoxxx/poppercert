@@ -93,7 +93,7 @@ copy runs with the tool tests on main, nightly and manual runs, not on pull requ
       [audit-prep.md](../audit-prep.md). State: not run for this page.
 - [ ] The browser end-to-end runs pass. Shown by: `node client/e2e/e2e.mjs` and `node client/e2e/routes-e2e.mjs`, which
       need Chrome and playwright-core as set up in the `client-e2e` job. State: both passed on one machine with the
-      pages linked (251 checks, and 198 checks with 2 known gaps printed). Not yet seen passing in CI on this commit.
+      pages linked (251 checks, and 312 checks with no known gap). Not yet seen passing in CI on this commit.
 
 ## 2. Audit state
 
@@ -230,17 +230,18 @@ Each was checked against the files named.
   `#/prepare`, `#/create`, `#/extensions` and `#/verify`, and [app.js](../../client/js/app.js) links them.
   [routes-e2e.mjs](../../client/e2e/routes-e2e.mjs) opens them in Chrome against a local chain. For `#/extensions` it
   compares every value row, deadline and printed command with real pool, escrow, co-pool and gate contracts, and for
-  `#/verify` the report with a real certificate; text such as reasons and limits is not compared. It prints two
-  `KNOWN GAP` lines: the exports on `#/account` and `#/prepare` warn that the registry has no checksum even when you gave
-  one.
+  `#/verify` the report with a real certificate; text such as reasons and limits is not compared. It also gives
+  `#/extensions` a pool with one byte more and a co-pool of a second registry, and both are refused.
 - **There are two certificate pages.** `#/certificate` gives one verdict and can read the block hash from two endpoints.
   `#/verify` makes the four-part report from files, offline, with the JSON download. Whether to merge them is the
   owner's call. The app prints its "This view shows chain data as of block N" warning above `#/verify` too, although that
   page shows no chain data.
 - **The extensions page reads and prints commands, nothing more.** `#/extensions` shows a `HuntPool`, a
   `HuntCommitEscrow`, a `CoUnderwritingPool` or a `PopperTrustGate` verdict, and the `cast` commands for the calls that
-  are open. It does not check the code at the address (run `tools/verify-extension.mjs`), and it exports no unsigned
-  transaction file: that is `tools/popper-ext-tx.mjs`.
+  are open. It compares the code at the address with the unaudited build the client was generated from, and shows
+  nothing when it differs or is bound to another registry. It does not check which constructor ran or storage written
+  by another constructor (run `tools/verify-extension.mjs --deploy-tx`), and it exports no unsigned transaction file:
+  that is `tools/popper-ext-tx.mjs`.
 - **`popper-cli.mjs` and `popper-pools.mjs` print `cast` commands only.** For unsigned registry transactions use
   `tools/popper-tx.mjs export`, and for `HuntPool`, its escrow and `CoUnderwritingPool` use `tools/popper-ext-tx.mjs`.
   `PopperTrustGate` needs none, it has only read functions.

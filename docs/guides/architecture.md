@@ -211,6 +211,8 @@ flowchart LR
   block anchor, current-state result, manifest) to that report. `popper-verify` uses it, and it runs in a browser too.
 - [code-check.js](../../client/js/code-check.js) with [registry-code.js](../../client/js/registry-code.js) checks a runtime
   bytecode against the frozen build.
+- [ext-code-check.js](../../client/js/ext-code-check.js) with [extensions-code.js](../../client/js/extensions-code.js) does
+  the same for the extension contracts, against the local unaudited build.
 - [cert-compare.js](../../client/js/cert-compare.js), [cert-manifest.js](../../client/js/cert-manifest.js) and
   [block-anchor.js](../../client/js/block-anchor.js) compare two proven verdicts, list certificates together, and carry trust
   from a newer block hash back to an older one.

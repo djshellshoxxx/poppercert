@@ -32,6 +32,7 @@ export const GENERATORS = Object.freeze([
   { path: 'client/tools/gen-abi.mjs', needs: ['out'], fix: 'node client/tools/gen-abi.mjs' },
   { path: 'client/tools/gen-storage-layout.mjs', needs: ['forge', 'out'], fix: 'node client/tools/gen-storage-layout.mjs --write' },
   { path: 'client/tools/gen-extensions-abi.mjs', needs: ['out-extensions'], fix: 'node client/tools/gen-extensions-abi.mjs' },
+  { path: 'client/tools/gen-extensions-code.mjs', needs: ['out-extensions'], fix: 'node client/tools/gen-extensions-code.mjs --write' },
   { path: 'client/tools/verifier-codehashes.mjs', needs: ['out', 'out-extensions'], fix: 'node client/tools/verifier-codehashes.mjs --write' },
   { path: 'client/tools/gen-registry-code.mjs', needs: ['out'], fix: 'node client/tools/gen-registry-code.mjs --write' },
   { path: 'client/tools/gen-interface.mjs', needs: ['out', 'out-extensions'], fix: 'node client/tools/gen-interface.mjs --write' },

@@ -686,7 +686,8 @@ export const USAGE = [
   'storage, and any transport failure, ends the scan.',
   '',
   'Printed commands use a placeholder RPC (https://rpc.example.org) and `--account <keystore>`; substitute your own and review each',
-  'one: this tool never broadcasts. Exit codes: 0 = scan done, 1 = runtime / RPC / disagreement error, 2 = usage error.',
+  'one: this tool never broadcasts. Exit codes: 0 = scan done, also when bonds are NOT CHECKED (a script must read those',
+  'records or the summary count), 1 = runtime / RPC / disagreement error, 2 = usage error.',
 ].join('\n');
 
 export async function main(argv, io = {}) {

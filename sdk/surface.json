@@ -276,6 +276,10 @@
     "verifierKindOf",
     "verifierKindOptions"
   ],
+  "extCodeCheck": [
+    "EXT_CODE_REASONS",
+    "verifyExtensionCode"
+  ],
   "extRead": [
     "ETH_CREDITS_FN",
     "ExtReadError",

@@ -39,6 +39,7 @@ export const CLIENT_TOOLS = Object.freeze([
   ['capture-fixture.mjs', 're-captures client/test/fixtures/getbond-anvil.json from a fresh local anvil', 'no argument check: any run rewrites the fixture', 'forge, cast, anvil, out/', 'the fixture, on any run'],
   ['gen-abi.mjs', 'writes client/js/registry-abi.js', 'no flag writes; `--check`; `--help`; anything else is refused', 'out/', 'client/js/registry-abi.js when run with no flag'],
   ['gen-extensions-abi.mjs', 'writes client/js/extensions-abi.js', '`--check`; any other argument, or none, writes', 'out-extensions/', 'client/js/extensions-abi.js unless --check'],
+  ['gen-extensions-code.mjs', 'writes client/js/extensions-code.js', '`--write` or no flag writes; `--check`; `--help`; anything else is refused', 'out-extensions/', 'client/js/extensions-code.js with --write or no flag'],
   ['gen-interface.mjs', 'writes docs/reference/abi/*.abi.json and docs/reference/interface.md', '`--write`, `--check` or `--help`, exactly one', 'out/, out-extensions/', 'docs/reference/abi/*.abi.json and docs/reference/interface.md with --write'],
   ['gen-registry-code.mjs', 'writes client/js/registry-code.js', '`--write` or no flag writes; `--check`', 'out/', 'client/js/registry-code.js with --write or no flag'],
   ['gen-storage-layout.mjs', 'writes client/js/storage-layout.js', '`--write` or no flag writes; `--check`', 'forge', 'client/js/storage-layout.js with --write or no flag'],

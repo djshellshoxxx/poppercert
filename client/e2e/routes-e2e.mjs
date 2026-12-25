@@ -564,12 +564,9 @@ async function hostile(env, { name, startHash, tamper, drive, values }) {
 
 /* ---------------------------------------------------------------- per-route data checks, by route name */
 
-/**
- * validateSettings lower-cases the registry, and views-account.js / views-prepare.js hand it to the transaction builder as
- * it is, so every export there warns that the registry has no checksum, whatever the user typed. Flip to check() once fixed.
- */
-const registryWarning = async (view, sel, route) => knownGap(!/Registry has no EIP-55 checksum/.test(await text(view, sel)),
-  `${route}: the export does not warn about the checksum of the connected registry`, 'shows "Registry has no EIP-55 checksum"');
+/** The registry comes from the settings in lower case; the pages checksum it before building, so no export may warn about it. */
+const registryWarning = async (view, sel, route) => check(!/Registry has no EIP-55 checksum/.test(await text(view, sel)),
+  `${route}: the export does not warn about the checksum of the connected registry`);
 
 const DATA = {
   async account(env, view) {

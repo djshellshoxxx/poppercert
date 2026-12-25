@@ -27,6 +27,7 @@ export * as createTx from '../client/js/create-tx.js';
 export * as deadlines from '../client/js/deadlines.js';
 export * as deployReport from '../client/js/deploy-report.js';
 export * as discover from '../client/js/discover.js';
+export * as extCodeCheck from '../client/js/ext-code-check.js';
 export * as extRead from '../client/js/ext-read.js';
 export * as extTxExport from '../client/js/ext-tx-export.js';
 export * as format from '../client/js/format.js';

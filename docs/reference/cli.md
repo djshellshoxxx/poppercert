@@ -555,7 +555,8 @@ notChecked) without the actions that depend on that answer; the scan goes on and
 storage, and any transport failure, ends the scan.
 
 Printed commands use a placeholder RPC (https://rpc.example.org) and `--account <keystore>`; substitute your own and review each
-one: this tool never broadcasts. Exit codes: 0 = scan done, 1 = runtime / RPC / disagreement error, 2 = usage error.
+one: this tool never broadcasts. Exit codes: 0 = scan done, also when bonds are NOT CHECKED (a script must read those
+records or the summary count), 1 = runtime / RPC / disagreement error, 2 = usage error.
 ```
 
 ## tools/popper-policy.mjs
@@ -964,6 +965,7 @@ an unknown flag on them to see what happens.
 | capture-fixture.mjs | re-captures client/test/fixtures/getbond-anvil.json from a fresh local anvil | no argument check: any run rewrites the fixture | forge, cast, anvil, out/ |
 | gen-abi.mjs | writes client/js/registry-abi.js | no flag writes; `--check`; `--help`; anything else is refused | out/ |
 | gen-extensions-abi.mjs | writes client/js/extensions-abi.js | `--check`; any other argument, or none, writes | out-extensions/ |
+| gen-extensions-code.mjs | writes client/js/extensions-code.js | `--write` or no flag writes; `--check`; `--help`; anything else is refused | out-extensions/ |
 | gen-interface.mjs | writes docs/reference/abi/*.abi.json and docs/reference/interface.md | `--write`, `--check` or `--help`, exactly one | out/, out-extensions/ |
 | gen-registry-code.mjs | writes client/js/registry-code.js | `--write` or no flag writes; `--check` | out/ |
 | gen-storage-layout.mjs | writes client/js/storage-layout.js | `--write` or no flag writes; `--check` | forge |

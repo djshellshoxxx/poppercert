@@ -50,6 +50,7 @@ surface is repository-local and unversioned until the owner decides otherwise.
 | `deadlines` | dates that matter for bonds and commits, with a JSON export | reads |
 | `deployReport` | whether a `verify-deployment` report may back a registry pin or be filed as evidence | reads |
 | `discover` | scan, filter and sort bonds | reads |
+| `extCodeCheck` | does this bytecode match the local unaudited build of an extension contract, and which immutables it carries | reads |
 | `extRead` | state and next steps of a `HuntPool` and its escrows | reads, unsigned data |
 | `extTxExport` | `HuntPool`, escrow and `CoUnderwritingPool` transactions, never a reveal | unsigned data |
 | `format` | safe text, numbers and dates for output | reads |
