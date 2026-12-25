@@ -153,7 +153,7 @@ It reverts on chain until the pool allows refunds, and the tool cannot know that
 
 ## Following a transaction you sent
 
-`popper-track wait` waits until the transaction is final (12 confirmations) and gives a script-safe exit code: 0 only when it succeeded and is final, 1 for everything else (including a timeout), 2 for bad usage.
+`popper-track wait` waits until the transaction is final (12 confirmations) and gives a script-safe exit code: 0 only when it succeeded and is final, 1 for everything else (including a timeout), 2 for bad usage. A registry call or a token approve also needs its own event in the receipt: without it the result is final but unconfirmed, and the exit code is 1. A `skimYield` with no fee to charge emits nothing, so it exits 1 too.
 
 Wait for a sent transaction:
 
@@ -212,14 +212,18 @@ Trimmed strict output on the local chain:
 [PASS] Registry exact bytecode match: 21361 bytes matched (...)
 [PASS] Verifier exact bytecode match: 4 verifier(s) matched compiled artifacts byte-for-byte (...)
 [PASS] On-chain constants & immutables: all 15 constants + 3 immutables (...) + bondCount=13 verified
+[NOT CHECKED] Deployment transaction: the creation transaction, the constructor that ran and the initial storage were NOT checked: --deploy-tx was not supplied. (...)
 [WARN] single RPC endpoint only; pass --rpc2 <independent url> to cross-check against a second source
 
 Result: FAIL (8 passed, 0 failed, 1 warning(s))
+CREATION NOT CHECKED: the creation transaction, the constructor that ran and the initial storage were NOT checked: --deploy-tx was not supplied. (...)
 ```
 
 The plain check also passes, with eight warnings (missing verifiers and expected values, one endpoint) and exit 0. That is why strict mode exists.
 
 That `FAIL` is expected: `--strict` refuses any warning, and one RPC is a warning. Give it a second, independent endpoint with `--rpc2`. A pass says the bytes match, not that they are safe.
+
+`NOT CHECKED` is not a pass. Code that matches byte for byte says nothing about what another constructor wrote into storage first, a credit for the deployer for example. Add `--deploy-tx <hash>` with the hash of the transaction that created the registry to have the creation checked too. `--strict` does not insist on it (an open owner decision), so read the row, not only the exit code. A report without that check cannot back a pin (`pin-registry --report`) and is refused as deployment evidence.
 
 ### Check the build against the manifest
 

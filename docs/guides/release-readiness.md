@@ -233,7 +233,8 @@ Each was checked against the files named.
   `PopperTrustGate` needs none, it has only read functions.
 - **Deploy planning and pins skip extensions.** `tools/deploy-plan-extensions.mjs` does not cover `CoUnderwritingPool`,
   and [build-manifest.json](../../deploy/build-manifest.json) pins no extension.
-- **The interface reference covers the core only.** See [interface.md](../reference/interface.md).
+- **The interface reference lists the extension contracts too.** They are unaudited and outside the frozen registry.
+  See [interface.md](../reference/interface.md).
 - **The runbook is behind the tools.** [It](../base-sepolia-runbook.md) does not use `--deploy-tx` or `--fee-sink-kind` of
   `tools/verify-deployment.mjs`, or `--report` of `client/tools/pin-registry.mjs`.
 - **No changelog file and no release process.**

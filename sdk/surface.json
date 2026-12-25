@@ -79,6 +79,14 @@
     "parseAnchor",
     "verifyAnchor"
   ],
+  "bondWatch": [
+    "BOND_EVENT",
+    "bondEvents",
+    "bondSnapshot",
+    "creditArrived",
+    "newWatch",
+    "watchStep"
+  ],
   "bytes": [
     "BytesError",
     "bigintToBytes",
@@ -97,6 +105,11 @@
     "COMPARE_STATUS",
     "CompareError",
     "compareProven"
+  ],
+  "certEvidence": [
+    "INPUT_LIMITS",
+    "reportFromFiles",
+    "unreadable"
   ],
   "certFormats": [
     "SUPPORTED",
@@ -118,6 +131,8 @@
     "verifyManifest"
   ],
   "certReport": [
+    "CURRENT_NOTES",
+    "CURRENT_STALE_SECONDS",
     "EVIDENCE_INPUTS",
     "FAILURE_CLASS",
     "REPORT_FORMAT",
@@ -244,6 +259,10 @@
     "buildDeadlinesExport",
     "commitDeadlines",
     "describeDeadline"
+  ],
+  "deployReport": [
+    "REQUIRED_DEPLOYMENT_CHECKS",
+    "deploymentReportProblem"
   ],
   "discover": [
     "DEFAULT_SCAN_CAP",

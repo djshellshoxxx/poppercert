@@ -67,7 +67,7 @@ clear
 node tools/verify-extension.mjs --kind hunt-pool --address "$POOL" --registry "$REG" --rpc "$RPC" --chain 31337 --expect BOND_ID=3
 ```
 
-`--kind` can be `hunt-pool`, `hunt-escrow`, `co-underwriting`, `trust-gate` or `solvency-falsifier`. On a real chain add `--rpc2` (a second endpoint on another host), `--chain`, `--expect` for every immutable, and `--strict`, which fails unless all of that is there.
+`--kind` can be `hunt-pool`, `hunt-escrow`, `co-underwriting`, `trust-gate` or `solvency-falsifier`. On a real chain add `--rpc2` (a second endpoint on another host), `--chain`, `--expect` for every immutable, and `--strict`, which fails unless all of that is there. Also give `--deploy-tx` with the hash of the creation transaction: `--strict` does not require it, and without it the report says the creation was NOT CHECKED.
 
 **A pass means** the runtime code matches your local build of this repository, which is unaudited, and the immutables agree with the getters and your expectations.
 
@@ -75,7 +75,7 @@ node tools/verify-extension.mjs --kind hunt-pool --address "$POOL" --registry "$
 
 - that the token, the vault or the bond behind the instance is any good (only the facts listed are checked);
 - that the registry at `--registry` is genuine (check it with `tools/verify-deployment.mjs`);
-- that the constructor really ran: a hostile deployer can install the same code with other immutables or pre-written storage, such as a pledge nobody made, because this tool does not read the creation transaction;
+- that the constructor really ran, unless you add `--deploy-tx <hash>` and the row `Creation transaction` says PASS: a hostile deployer can install the same code with other immutables or pre-written storage, such as a pledge nobody made. The option covers an instance created directly by a transaction or through the standard CREATE2 factory. One made by a multisig, a smart account or another factory fails the check even when it is honest;
 - that the claim is true.
 
 If it fails, send nothing to that address.

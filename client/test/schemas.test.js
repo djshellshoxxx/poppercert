@@ -71,9 +71,11 @@ const H = '0x' + 'ab'.repeat(32);
 /* ------------------------------------------------------------------ the schema files themselves */
 
 test('every schema in docs/schemas has a test, uses only the supported subset and says what passing means', () => {
-  // NAMES are exercised below with real producer output; the later schemas in the test files named here
-  const elsewhere = ['schemas-new.test.js', 'schema-verification-report.test.js']
-    .map((f) => new URL(f, import.meta.url)).filter((u) => existsSync(u)).map((u) => readFileSync(u, 'utf8'));
+  // NAMES are exercised below with real producer output; the later schemas in the other schema test files of this
+  // directory (schemas-new.test.js and every schema-<name>.test.js), so a new one needs no edit here
+  const elsewhere = readdirSync(new URL('.', import.meta.url)).filter((f) => /^schemas?-[a-z0-9-]+\.test\.js$/.test(f))
+    .map((f) => readFileSync(new URL(f, import.meta.url), 'utf8'));
+  assert.ok(elsewhere.length >= 2, 'the other schema test files were not found');
   const files = readdirSync(DIR).filter((f) => f.endsWith('.json')).sort();
   const all = files.map((f) => f.replace(/\.schema\.json$/, ''));
   assert.ok(files.every((f) => f.endsWith('.schema.json')), 'only schema files are JSON here');

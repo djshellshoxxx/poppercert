@@ -10,11 +10,11 @@ import { checkSurface, currentSurface, main } from '../sdk/gen-surface.mjs';
 
 const url = (p) => new URL(p, import.meta.url);
 const NAMESPACES = [
-  'abi', 'account', 'actions', 'address', 'blockAnchor', 'bytes', 'certCompare', 'certFormats', 'certManifest', 'certReport',
-  'certificate', 'claimBuild', 'claimDoc', 'claims', 'codeCheck', 'commit', 'commitBackup', 'conditions', 'copoolRead', 'createTx',
-  'deadlines', 'discover', 'extRead', 'extTxExport', 'format', 'huntJournal', 'jsonSchema', 'keccak', 'mpt', 'preflight',
-  'prepare', 'proofCheck', 'registry', 'registryCode', 'releaseManifest', 'rlp', 'rpc', 'sources', 'tiers', 'timeline',
-  'trustGateRead', 'txExport', 'txStatus',
+  'abi', 'account', 'actions', 'address', 'blockAnchor', 'bondWatch', 'bytes', 'certCompare', 'certEvidence', 'certFormats',
+  'certManifest', 'certReport', 'certificate', 'claimBuild', 'claimDoc', 'claims', 'codeCheck', 'commit', 'commitBackup',
+  'conditions', 'copoolRead', 'createTx', 'deadlines', 'deployReport', 'discover', 'extRead', 'extTxExport', 'format',
+  'huntJournal', 'jsonSchema', 'keccak', 'mpt', 'preflight', 'prepare', 'proofCheck', 'registry', 'registryCode',
+  'releaseManifest', 'rlp', 'rpc', 'sources', 'tiers', 'timeline', 'trustGateRead', 'txExport', 'txStatus',
 ];
 // Names that look like signing or sending and do neither. sdk/README.md explains each; anything new fails the test.
 const LOOKS_LIKE_SIGNING = [

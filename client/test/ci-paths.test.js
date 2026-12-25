@@ -174,6 +174,8 @@ test('every documentation file that a tools test names counts as code', () => {
 const BUILD_TEST_DOCS = {
   'docs-guides.test.js': ['docs/guides/integration.md'], // its Solidity snippet is compiled with forge
   'docs-interface.test.js': ['docs/reference/interface.md', 'docs/reference/abi/PopperRegistry.abi.json'],
+  'schema-deployment-report.test.js': ['docs/schemas/deployment-report.schema.json'],
+  'schema-extension-report.test.js': ['docs/schemas/extension-report.schema.json'],
   'schema-verification-report.test.js': ['docs/schemas/verification-report.schema.json'],
 };
 

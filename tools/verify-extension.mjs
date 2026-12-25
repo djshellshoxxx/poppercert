@@ -39,9 +39,8 @@ export { MAX_CLAIM_PARAMS };
 /** Longest --claim-params this tool reads at all; between the two limits the report says why the claim cannot be used. */
 const MAX_CLAIM_ARG_BYTES = 1 << 16;
 
-/** The limits of ext-attest.mjs, with the one sentence that --deploy-tx changes. The sentence is true with and without that option. */
-export const LIMITS = Object.freeze(ATTEST_LIMITS.map((l) => l.replace('This tool does not read the creation transaction.',
-  'Only --deploy-tx rules that out, and only for an instance created directly by a transaction or through the standard CREATE2 factory.')));
+/** The limits of ext-attest.mjs, part of every report. Its sentence about --deploy-tx is true with and without that option. */
+export const LIMITS = ATTEST_LIMITS;
 
 export class UsageError extends Error {}
 

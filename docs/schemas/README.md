@@ -18,7 +18,7 @@ Shapes for the files PopperCert tools write and read, so you can check a file wi
 | `safe-batch.schema.json` | Safe Transaction Builder batch | `popper-tx export --safe`, `popper-ext-tx export --safe`, `popper-bond preflight --safe-out`, the client | the Safe app |
 | `watcher-record.schema.json` | one NDJSON line | `watch-bonds --json` | your scripts |
 | `keeper-record.schema.json` | one NDJSON line | `popper-keeper --json` | your scripts |
-| `deployment-report.schema.json` | deployment check report | `verify-deployment --json` | you, your CI |
+| `deployment-report.schema.json` | deployment check report | `verify-deployment --json` | you, your CI, `pin-registry --report`, `deploy-evidence` |
 | `target-probe-report.schema.json` | chain evidence record | `target-probe --json` | you |
 | `deploy-config.schema.json` | deployment config | you (see `deploy/README.md`) | `deploy-plan --config` |
 | `claim-doc.schema.json` | `popper-claim-doc/v1`, which claim text a `specHash` stands for | `popper-claim-doc`, `serializeClaimDoc` | `parseClaimDoc` |
@@ -29,14 +29,18 @@ Shapes for the files PopperCert tools write and read, so you can check a file wi
 | `build-manifest.schema.json` | `popper-build-manifest/v1`, `deploy/build-manifest.json` | `build-manifest --write` | `build-manifest --check`, `verify-deployment --strict` |
 | `journal-record.schema.json` | one JSON line | `popper-journal --json` | your scripts |
 | `hunt-list.schema.json` | the hunt list (not `inspect`) | `popper-hunt list --json` | your scripts |
+| `hunt-inspect.schema.json` | one bond as `inspect` shows it, with `specHash` and the claimant's unverified metadata reference | `popper-hunt inspect --json` | your scripts |
 | `preflight-report.schema.json` | preflight report | `popper-bond preflight --json` | you, your scripts |
+| `bond-watch.schema.json` | one JSON line: the bond list, or a watch status, event, warning or error | `popper-bond mine --json` | you, your scripts |
 | `extension-report.schema.json` | extension check report | `verify-extension --json` | you, your CI |
 | `track-record.schema.json` | `popper-track/v1`, one NDJSON line | `popper-track wait --json` | your scripts |
 | `deadlines-export.schema.json` | `popper-deadlines/v1` download | `buildDeadlinesExport` (`client/js/deadlines.js`) | you |
 | `verify-current-report.schema.json` | certificate against the bond as it is now | `popper-verify-current --json` | you, your scripts, `popper-verify report --current` |
-| `verification-report.schema.json` | `popper-verification-report/v1` | `popper-verify report --json` | you, your scripts |
+| `verification-report.schema.json` | `popper-verification-report/v1` | `popper-verify report --json`, `popper-verify inspect --json` | you, your scripts |
 
 In the verification report, `manifest` is the result of the manifest check and `evidenceProblems` lists supplied evidence that was not used, with the reason. The failure class `EVIDENCE_INVALID` means a supplied piece could not be used (unreadable, or made for another certificate), `EVIDENCE_CONTRADICTS` that it was used and speaks against the report. Registry code that does not match is `IDENTITY_MISMATCH`. A manifest verdict marks a supplied file that is not a certificate with `UNPARSABLE_FILE`.
+
+In the deployment report, a check that was not made has `ok` null and `state` `not_checked`. That is not a pass: without `--deploy-tx` the row `deploy_tx` is such a check and `summary.creationChecked` is false.
 
 Any output that is not in the list has no schema here: for example `popper-anchor --json`, `popper-pool-keeper --json`, `popper-doctor --json`, `popper-config-check --json`, the Python verifier's `--json`, and `popper-ext-tx export`. The last one prints a transaction object with other `action` values, so `unsigned-tx.schema.json` rejects it (its Safe batch does pass `safe-batch.schema.json`).
 
@@ -57,7 +61,7 @@ if (!ok) for (const e of errors) console.log(`${e.path || '/'} ${e.keyword}: ${e
 
 - Error messages and paths never include anything from your file, so they are safe to log even for a backup.
 - The validator sees parsed values, so it cannot spot duplicate JSON keys. The real readers (`parseCertificate`, `parseClaimDoc`, the `parseManifest` of each manifest format, `parseAnchor`) refuse them; run the matching reader too.
-- For `watcher-record`, `keeper-record`, `journal-record` and `track-record`, validate one line at a time.
+- For `watcher-record`, `keeper-record`, `journal-record`, `track-record` and `bond-watch`, validate one line at a time.
 
 Other JSON Schema validators that understand draft 2020-12 should work as well. These schemas only use the keywords below.
 
@@ -86,4 +90,4 @@ These schemas and the validator are in no audit wave: they need an owner decisio
 
 **Open owner question:** should these schemas become a versioned compatibility promise (for example additive changes only)? Until that is decided they describe the current code and may change with it. The watcher, keeper, verify-deployment and target-probe outputs carry no version field today, and neither do the journal, hunt, preflight, extension and verify-current outputs.
 
-The tests `client/test/schemas.test.js`, `client/test/schemas-new.test.js` and `client/test/schema-verification-report.test.js` check the schemas against output from the producers, so a shape change shows up as a failing test. The build manifest check uses the committed `deploy/build-manifest.json`, and the extension report check uses a stand-in build of `PopperTrustGate`, so neither needs forge.
+The tests `client/test/schemas.test.js`, `client/test/schemas-new.test.js` and the `client/test/schema-*.test.js` files (one per later schema or group of schemas) check the schemas against output from the producers, so a shape change shows up as a failing test. The build manifest check uses the committed `deploy/build-manifest.json`, and the extension report check uses a stand-in build of `PopperTrustGate`, so neither needs forge.

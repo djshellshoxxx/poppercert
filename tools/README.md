@@ -21,7 +21,7 @@ human audit, whatever its row says below.
 | `popper.mjs` | developer | lists the tools by who uses them and starts one | offline itself; the tool it starts may need a node | nothing itself | none |
 | `popper-anchor.mjs` | certificate reader | derives an older block hash from a newer one you trust | `collect` needs a node, `verify` is offline | anchor file (`collect`) | none |
 | `popper-backup.mjs` | claimant | does a canary secret backup still match the claim | offline with `--claim-params`, node with `--bond` | no | none |
-| `popper-bond.mjs` | claimant | preflight for create and top-up, bond terms, vault share redeem | node | unsigned batch with `--safe-out` | none |
+| `popper-bond.mjs` | claimant | preflight for create and top-up, bond terms, your own bonds and a watch on them, vault share redeem | node | unsigned batch with `--safe-out` | none |
 | `popper-cert-manifest.mjs` | anyone listing certificates | builds and checks a list of certificates | offline | manifest (`build`) | none |
 | `popper-cert.mjs` | claimant, integrator | exports and verifies a bond certificate | `export` needs a node; `verify` and `id` can run offline | certificate with `--out` | 2 |
 | `popper-claim-doc.mjs` | claimant, reader | ties a claim text to a bond's specHash | offline, node only for `verify --bond` | claim document (`build`) | none |
@@ -30,7 +30,7 @@ human audit, whatever its row says below.
 | `popper-cli.mjs` | claimant, hunter, keeper | checks input and bond state, prints `cast` commands | optional node; `status` needs one | hunter commit backup | 2 |
 | `popper-doctor.mjs` | developer, deployer | is the checkout ready: Node, Foundry pin, locked dependencies, build output, generated files, frozen sources | offline; runs local `forge` and the generators' checks | no | none |
 | `popper-ext-tx.mjs` | pool users signing elsewhere | unsigned HuntPool, escrow and CoUnderwritingPool transaction or Safe batch (no reveal) | offline | the export with `--out` | none |
-| `popper-hunt.mjs` | hunter | which bonds are open, what they might pay, next step | node | no | none |
+| `popper-hunt.mjs` | hunter | which bonds are open (filter by claimant, vault or verifier), what they might pay, the claimant's unverified metadata reference, next step | node | no | none |
 | `popper-journal.mjs` | hunter | where your commitments stand, from their backup files | node; `verify` is offline | no | none |
 | `popper-keeper.mjs` | keeper | which calls are due now, printed as `cast` lines | node | no | 2 |
 | `popper-pool-keeper.mjs` | pool keeper, pool users | which HuntPool and CoUnderwritingPool calls are due, where a HuntPool's commitments stand (no reveal) | node | no | none |
@@ -44,7 +44,7 @@ human audit, whatever its row says below.
 | `solvency-witness.mjs` | hunter | looks for a shortfall in the registry's liabilities | node | proof file when there is a shortfall | 2 |
 | `target-probe.mjs` | deployer | collects evidence about a target chain | node | no | 2 |
 | `verify-deployment.mjs` | deployer, anyone checking a registry | compares deployed code and constants with the local build | node; needs `out/` | no | 1 |
-| `verify-extension.mjs` | integrator | compares one extension instance with the local build | node; needs `out-extensions/` | no | none |
+| `verify-extension.mjs` | integrator | compares one extension instance with the local build, and its creation transaction with `--deploy-tx` | node; needs `out-extensions/` | no | none |
 | `watch-bonds.mjs` | hunter, keeper | follows registry events | node | no | 2 |
 
 `lib/` holds shared code, not commands. `gen-cli-docs.mjs` writes the CLI reference:
@@ -138,6 +138,7 @@ error or a "disagree" state, never a pass. With one endpoint you are trusting th
 | encode a claim before bonding | `popper-claim.mjs claim <kind>` |
 | pin a claim text to a bond | `popper-claim-doc.mjs hash`, `build`, `verify` |
 | check a bond would be accepted before I stake | `popper-bond.mjs preflight create` or `preflight topup` |
+| list my bonds and watch for a commit, a falsification or a settle | `popper-bond.mjs mine --claimant <address>` (add `--watch`) |
 | create, top up, unbond, settle or withdraw | `popper-cli.mjs claimant <action>` |
 | check my canary backup still matches | `popper-backup.mjs verify` |
 | find something to falsify | `popper-hunt.mjs list`, then `inspect <bondId>` |

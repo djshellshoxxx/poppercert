@@ -21,12 +21,14 @@ import { isHexN } from '../client/js/bytes.js';
 import { sanitizeLine, formatTimestamp } from '../client/js/format.js';
 import { CLAIM_STATEMENT, MAX_CERTIFICATE_CHARS, STATUS, CertificateError, parseCertificate, verifyCertificate } from '../client/js/certificate.js';
 import { COMPARE_STATUS, compareProven } from '../client/js/cert-compare.js';
+import { CURRENT_STALE_SECONDS } from '../client/js/cert-report.js';
 import { main as popperCert } from './popper-cert.mjs';
 import { isMain } from './lib/is-main.mjs';
 
 export const UNKNOWN = 'UNKNOWN';
 /** Older than this and the output warns that the endpoint may be behind (it does not change the status). */
-const STALE_SECONDS = 3600;
+// one limit for "the endpoint may be behind", shared with the report that reads this tool's output
+const STALE_SECONDS = CURRENT_STALE_SECONDS;
 /** Allowed clock difference before a block counts as being from the future. */
 const FUTURE_SECONDS = 60;
 const NEEDS_OWNER = 'In no audit wave: needs an owner decision before real use.';

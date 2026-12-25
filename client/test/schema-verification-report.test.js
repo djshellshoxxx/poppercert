@@ -111,7 +111,7 @@ test('proven, with and without each optional evidence input', async () => {
   const anchored = await report(['--registry', REGISTRY, '--anchor', 'a', '--trusted-hash', SCENE.trusted]);
   assert.equal(anchored.anchor.kind, 'PARENT_CHAIN');
   for (const status of [...Object.values(COMPARE_STATUS), 'UNKNOWN']) {
-    const changed = status === 'CHANGED' || status === 'CLOSED' ? ['state'] : [];
+    const changed = { CHANGED: ['shares'], CLOSED: ['state', 'closedAt'] }[status] ?? [];
     const r = await report([...byHash(), '--current', 'now'], { ...SCENE.files, now: SCENE.nowFile(status, changed) }, status);
     assert.equal(r.currentState.status, status);
   }

@@ -220,10 +220,10 @@ test('optional inputs that contradict themselves or the certified block (100) ar
     cur({ status: 'CHANGED' }), // changed, and yet nothing did
     cur({ status: 'CHANGED', changed: new Array(2) }),
     cur({ blockNumber: 99 }), // "current" from before the certified block
-    cur({ status: 'CLOSED', changed: ['state'], blockNumber: 99 }),
+    cur({ status: 'CLOSED', changed: ['state', 'closedAt'], blockNumber: 99 }),
     cur({ blockNumber: 100 }), // another block at the same height is a fork, not the same state
     cur({ status: 'CHANGED', changed: ['shares'], blockNumber: 100, blockHash: certified }), // one block holds one state
-    cur({ status: 'CLOSED', changed: ['state'], blockNumber: 100, blockHash: certified }),
+    cur({ status: 'CLOSED', changed: ['state', 'closedAt'], blockNumber: 100, blockHash: certified }),
     { registryCodeCheck: { status: 'MATCH', code: 'TEMPLATE', immutables: null } },
     anchor('PARENT_CHAIN', 50, 30), // an older block cannot lead to the certified one
     anchor('PARENT_CHAIN', 130, 29),
@@ -321,6 +321,10 @@ test('a current state that cannot follow from the proven bond is refused', () =>
     ['named twice', OPEN, 'CHANGED', ['shares', 'shares']],
     ['open before, closed now, and the state did not change', OPEN, 'CLOSED', []],
     ['open before, closed now, and the state did not change', OPEN, 'CLOSED', ['shares', 'closedAt']],
+    ['closed now without a closing time', OPEN, 'CLOSED', ['state']],
+    ['closed now without a closing time', UNBONDING, 'CLOSED', ['state', 'shares']],
+    ['a new state without the time unbonding ends', OPEN, 'CHANGED', ['state']],
+    ['a new state without the time unbonding ends', OPEN, 'CHANGED', ['state', 'shares']],
     ['still open, yet closed at some time', OPEN, 'CHANGED', ['closedAt']],
     ['unbonding started without a new state', OPEN, 'CHANGED', ['unbondReadyAt']],
     ['unbonding cannot be undone', UNBONDING, 'CHANGED', ['state']],

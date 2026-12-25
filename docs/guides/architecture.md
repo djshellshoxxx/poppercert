@@ -206,6 +206,8 @@ flowchart LR
 - [certificate.js](../../client/js/certificate.js) is the one parser and verifier.
 - [cert-formats.js](../../client/js/cert-formats.js) dispatches by format version and [cert-report.js](../../client/js/cert-report.js)
   lays a verdict out as separate questions.
+- [cert-evidence.js](../../client/js/cert-evidence.js) goes from the contents of the files (certificate, registry code,
+  block anchor, current-state result, manifest) to that report. `popper-verify` uses it, and it runs in a browser too.
 - [code-check.js](../../client/js/code-check.js) with [registry-code.js](../../client/js/registry-code.js) checks a runtime
   bytecode against the frozen build.
 - [cert-compare.js](../../client/js/cert-compare.js), [cert-manifest.js](../../client/js/cert-manifest.js) and
@@ -222,7 +224,7 @@ like now, which a certificate cannot say. See [the certificate guide](certificat
 ## SDK and schemas
 
 [sdk/index.mjs](../../sdk/index.mjs) re-exports the portable client modules under namespaces, so integrators use the same code
-as the page. It is not published anywhere and has no compatibility promise ([sdk/README.md](../../sdk/README.md)). Four
+as the page. It is not published anywhere and has no compatibility promise ([sdk/README.md](../../sdk/README.md)). Small
 sample programs are in [examples](../../examples/README.md). [docs/schemas](../schemas/README.md) holds JSON Schemas for
 certificates, backups, unsigned transactions, Safe batches and tool output, checked by
 [json-schema.js](../../client/js/json-schema.js). A file that passes a schema is well formed, not verified.

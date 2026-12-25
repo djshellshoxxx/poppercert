@@ -186,8 +186,10 @@ certificate, `parseCertificate`). Backups that hold a proof, salt or secret must
   [KeyCompromiseFalsifier](../reference/abi/KeyCompromiseFalsifier.abi.json),
   [SignedReleaseFalsifier](../reference/abi/SignedReleaseFalsifier.abi.json),
   [OnChainInvariantFalsifier](../reference/abi/OnChainInvariantFalsifier.abi.json).
-- Extension ABIs are not covered there. The client keeps the fragments it uses in
-  [extensions-abi.js](../../client/js/extensions-abi.js).
+- The same page and `docs/reference/abi/` also cover `HuntPool`, `HuntCommitEscrow`, `CoUnderwritingPool`,
+  `PopperTrustGate` and `RegistrySolvencyFalsifier`: separate unaudited contracts outside the frozen registry. The client
+  keeps the fragments it uses in [extensions-abi.js](../../client/js/extensions-abi.js), and
+  [read-hunt-pool.mjs](../../examples/read-hunt-pool.mjs) shows a read.
 
 Units trip people up: `assets` are base units of the underlying token, shares and payouts are ERC-4626 vault shares, deposits
 are wei, and survival capital-seconds are asset base units times seconds.

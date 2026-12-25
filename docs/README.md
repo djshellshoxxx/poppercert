@@ -33,8 +33,8 @@ Start with the line that sounds like you and read in order. If you're new to all
 
 1. [Integration guide](guides/integration.md): reading bonds, checking certificates, building unsigned transactions.
 2. [SDK](../sdk/README.md): the one import surface, kept in this repository.
-3. [Examples](../examples/README.md): four small programs you can run and copy.
-4. [Interface reference](reference/interface.md): selectors, events and errors of the core contracts.
+3. [Examples](../examples/README.md): small programs you can run and copy.
+4. [Interface reference](reference/interface.md): selectors, events and errors of the core and extension contracts.
 5. [JSON Schemas](schemas/README.md): the shapes of the files the tools write and read.
 
 ## Deployer or operator

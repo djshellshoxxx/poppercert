@@ -364,7 +364,8 @@ test('registry code file: text that is not hex is unusable evidence, not a misma
 
 test('a bond that is CHANGED, CLOSED or UNKNOWN now does not fail the report, and the guide says so', async () => {
   const { certificateId, blockHash, certificate } = fixture;
-  for (const [status, changed] of [['CHANGED', ['shares']], ['CLOSED', ['state']], ['UNKNOWN', []]]) {
+  // the shapes the comparison really gives: closing writes the state and the closing time together
+  for (const [status, changed] of [['CHANGED', ['shares']], ['CLOSED', ['state', 'closedAt']], ['UNKNOWN', []]]) {
     const at = status === 'UNKNOWN' ? { blockNumber: null, blockHash: null } : { blockNumber: '99', blockHash: '0x' + 'cd'.repeat(32) };
     const now = JSON.stringify({
       ok: false, currentState: { status, ...at, ageSeconds: null, changed }, current: { status, changed, ...at }, reason: 'x',

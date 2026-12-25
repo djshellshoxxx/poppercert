@@ -151,19 +151,33 @@ In no audit wave: needs an owner decision before real use.
 ## tools/popper-bond.mjs
 
 ```text
-popper-bond: check before you stake, read a bond's terms, redeem vault shares. Read-only: never signs or sends.
+popper-bond: check before you stake, read a bond's terms, follow your own bonds, redeem vault shares. Read-only: never signs or sends.
 
   node tools/popper-bond.mjs preflight create --registry <0x..> --rpc <url> [--rpc2 <url>] [--chain <id>] --from <0x..>
         --vault <0x..> --verifier <0x..> --spec-hash <0x..32> --unbonding-days <n> --commit-deposit-wei <n> --assets <n>
         [--claim-params <0x..>] [--metadata-ref <text>] [--tranche-bps <n>] [--min-shares-out <n>] [--kind <kind>]
   node tools/popper-bond.mjs preflight topup --registry <0x..> --rpc <url> --from <0x..> --bond <id> --assets <n> [--min-shares-out <n>]
+        [--rpc2 <url>] [--chain <id>]
         preflight also takes: [--unsigned] [--safe-out <new file>] [--force] [--json]
   node tools/popper-bond.mjs terms <bondId> --registry <0x..> --rpc <url> [--rpc2 <url>] [--chain <id>] [--json]
+  node tools/popper-bond.mjs mine --claimant <0x..> --registry <0x..> --rpc <url> [--rpc2 <url>] [--chain <id>] [--watch [--interval <seconds>]] [--json]
   node tools/popper-bond.mjs redeem --vault <0x..> --owner <0x..> [--shares <n|all>] [--receiver <0x..>] --rpc <url> [--rpc2 <url>] [--chain <id>] [--json]
 
   --assets is in raw units of the vault asset; --shares and --min-shares-out are raw vault share units.
   --unsigned prints the unsigned transactions in order (approve only when the allowance is short).
   With a blocker no transaction data is printed or written unless --force. The registry may still revert it, or accept a bad bond.
+
+mine: lists the bonds whose claimant is that address among the newest 200 bond ids, with state, live value, open
+  challenge, unbond-ready time and next step. When there are more bonds than that, it says that some may be missing.
+  --watch looks again every --interval seconds (default 30, 1 to 3600) until Ctrl-C and reports CHALLENGED, FALSIFIED,
+  UNBONDING, SETTLE_READY and CREDIT_WAITING, each once per bond (CHALLENGED once per challenge window; a credit again only
+  when it grows). The first look reports what is already the case. A bond it has found stays watched. Nothing is saved, so
+  a restart reports the current situation again. With --json there is one line per event, plus status, warning and error
+  lines. A failed or disagreeing read is an error line and exit code 1 when the watch ends; if the first look fails, it ends at once.
+  What it cannot see: the bond record only holds the close of the latest challenge window. It does not say who committed,
+  how many commits there are, whether they are still pending or whether anyone holds a valid proof, and a commit cannot
+  be seen before it is mined. A further commit inside an open window is not reported again. Share credits are kept per
+  vault and address, not per bond, and are only read for vaults of the bonds listed. Watching does not protect the bond.
 
 redeem: withdrawShares pays out vault SHARES, not the underlying asset. Redeeming at the vault turns them into assets.
 The vault may gate, delay or refuse it, the shares may be worth less than you expect, and ERC-4626 redeem has no minimum
@@ -179,8 +193,8 @@ In no audit wave: needs an owner decision before real use.
 popper-cert-manifest - list certificates together, offline. No signatures, and nothing about whether a claim is true.
 
 Usage:
-  node tools/popper-cert-manifest.mjs build <certificate files...> --out <new file>
-  node tools/popper-cert-manifest.mjs id <manifest file>
+  node tools/popper-cert-manifest.mjs build <certificate files...> --out <new file> [--json]
+  node tools/popper-cert-manifest.mjs id <manifest file> [--json]
   node tools/popper-cert-manifest.mjs verify <manifest file> <certificate files...> --manifest-id <0x..> --registry <0x..>
        --block-hashes <file> [--chain <id>] [--json]
 
@@ -189,6 +203,7 @@ Usage:
   --block-hashes <file>  one "number hash" pair per line: block hashes you trust, not copied from the certificates
   --chain <id>           chain id you expect (default: the one the manifest names, which is only declared)
   --out <file>           build writes here; an existing file is never overwritten
+  --json                 one JSON line: for build and id {ok, manifestId, entries, ...}, for verify the verdict
 
 verify reports a certificate file that does not parse as UNPARSABLE_FILE and still checks the others; build stops at it.
 
@@ -439,7 +454,16 @@ list only:
   --from-id <n> --to-id <n>   bond id range (default: all)
   --kind <kind>               one of canary, keyCompromise, signedRelease, onChainInvariant, registrySolvency, unknown
   --include-closed            also list FALSIFIED and WITHDRAWN bonds (default: ACTIVE and UNBONDING only)
+  --claimant <0x..>           only bonds of this claimant (exact address; mixed case must pass its checksum)
+  --vault <0x..>              only bonds held in this vault
+  --verifier <0x..>           only bonds using this verifier
   At most 5000 ids are read per run, 100 at a time; the output says when the cap cut the list.
+
+inspect only:
+  --metadata                  also read the bond's metadata reference from its BondMetadata log (eth_getLogs)
+  --from-block <n>            with --metadata: search from this block (at or before creation) instead of by timestamp
+  The reference is the claimant's own unverified text and is never fetched. At most 500 log requests of up to 2000 blocks.
+  "not found" means this search found no log; it does not show that there is no reference.
 
 inspect asks an onChainInvariant verifier isFalsified with an empty proof (nothing secret leaves). No other kind is asked:
 prepare and check its proof offline with popper-claim and popper-cli.
@@ -619,8 +643,10 @@ Final means 12 confirmations, the block still in the chain and, with --rpc2, bot
 States: not-found, pending, mined, final, reverted, reorged, disagree, wrong-chain, not-checked.
 A disagreement, a missing transaction or an unreadable endpoint is polled again until the timeout; wrong chain stops at once.
 Exit codes: 0 succeeded and final. 1 everything else, including reverted and timed out. 2 usage.
-A final success through a Safe whose inner effect is not shown by any event exits 1.
+A registry call or token approve counts only when the receipt holds the event it emits, sent directly or through a Safe.
+Without that event the result is final but unconfirmed, and exits 1. A skimYield with no fee to charge emits nothing, so it exits 1 too.
 So does a success whose transaction the endpoint does not return: it is polled again until the timeout.
+If the reader closes the output before the answer is known, the tool stops quietly and exits 1.
 Exit 0 says the transaction went through, not that any claim is true. Read the "call:" line: it may not be a registry call.
 
 In no audit wave: needs an owner decision before real use.
@@ -683,7 +709,7 @@ In no audit wave: needs an owner decision before real use.
 popper-verify - offline verification report for a popper-certificate file.
 
 Usage:
-  node tools/popper-verify.mjs inspect <file | ->
+  node tools/popper-verify.mjs inspect <file | -> [--json]
   node tools/popper-verify.mjs report <file | -> --registry <0x..> --block-hash <0x..> [--chain <id>] [--tiers <file>] [--json] [evidence]
   node tools/popper-verify.mjs report <file | -> --registry <0x..> --anchor <file> --trusted-hash <0x..> [the same options]
 
@@ -691,7 +717,8 @@ Usage:
   --block-hash <0x..>  block hash you trust, from anywhere but the certificate (own node, several explorers)
   --chain <id>         chain id the file must declare (a certificate cannot prove its chain)
   --tiers <file>       tiers.json used to label verifiers; whoever wrote it controls those labels
-  --json               the report as one JSON object (popper-verification-report/v1)
+  --json               the report as one JSON object (popper-verification-report/v1). With inspect its "ok" is always false,
+                       because nothing is anchored: the exit code says whether the file is self-consistent
 
 Optional evidence, each a file, each filling one section of the report:
   --registry-code <file>  runtime code of the registry (cast code <registry> --block <certificate block>): is it the frozen
@@ -787,6 +814,9 @@ usage: node tools/verify-deployment.mjs --rpc <url> --registry <0x..> [--rpc2 <u
                                         --allow-unpinned-artifacts lifts that, and such a run is never strictOk.
                                         --deploy-tx is the transaction whose receipt created the registry. forge without
                                         --slow can file it under another contract in its broadcast file: check the receipt.
+                                        A pass without --deploy-tx, also under --strict, says nothing about storage written
+                                        by the constructor, and equal runtime code does not cover it. The report then has
+                                        summary.creationChecked false and the deploy_tx check in state "not_checked".
 ```
 
 ## tools/verify-extension.mjs
@@ -807,6 +837,11 @@ verify-extension: check that a deployed extension instance is the code in this r
   --pool <0x..> --owner <0x..> --nonce <n>
                         hunt-escrow: also check that pool.escrowOf(owner, nonce) is this address (all three together;
                         the nonce is the 32-byte hex value popper-pools printed, or a decimal number)
+  --deploy-tx <hash>    the transaction that created the instance: its input must be the local creation code plus constructor arguments
+                        equal to the immutables, and the address it creates must be --address. Only a direct contract creation and
+                        the standard CREATE2 factory are covered: an instance made by a multisig, a smart account, another factory or any
+                        other internal call fails. Not for hunt-escrow, which its pool creates (use --pool, --owner and --nonce).
+                        Without this option the report says NOT CHECKED; the exit code does not change, with --strict neither
   --strict              fail unless there are two endpoints on different hosts, --chain and an expectation for every immutable
   --json                one JSON line on stdout
 
@@ -816,7 +851,7 @@ Exit codes: 0 every check passed, 1 a check failed or could not be made, 2 usage
 A pass means: the code matches the local build of this repository, which is unaudited.
 Matching code says nothing about the tokens, the vault or the bond this instance points at, beyond the facts listed.
 The registry at --registry is itself not checked here, and every fact about a bond is that contract's own answer. Check it with tools/verify-deployment.mjs.
-Runtime code does not prove which constructor deployed it: a hostile deployer can install the same code with other immutables or with storage written in advance (for example a pledge nobody made). This tool does not read the creation transaction.
+Runtime code does not prove which constructor deployed it: a hostile deployer can install the same code with other immutables or with storage written in advance (for example a pledge nobody made). Only --deploy-tx rules that out, and only for an instance created directly by a transaction or through the standard CREATE2 factory.
 A bond that has not been falsified is never proof that its claim is true.
 In no audit wave: needs an owner decision before real use.
 ```
@@ -866,9 +901,9 @@ an unknown flag on them to see what happens.
 | capture-fixture.mjs | re-captures client/test/fixtures/getbond-anvil.json from a fresh local anvil | no argument check: any run rewrites the fixture | forge, cast, anvil, out/ |
 | gen-abi.mjs | writes client/js/registry-abi.js | no flag writes; `--check`; `--help`; anything else is refused | out/ |
 | gen-extensions-abi.mjs | writes client/js/extensions-abi.js | `--check`; any other argument, or none, writes | out-extensions/ |
-| gen-interface.mjs | writes docs/reference/abi/*.abi.json and docs/reference/interface.md | `--write`, `--check` or `--help`, exactly one | out/ |
+| gen-interface.mjs | writes docs/reference/abi/*.abi.json and docs/reference/interface.md | `--write`, `--check` or `--help`, exactly one | out/, out-extensions/ |
 | gen-registry-code.mjs | writes client/js/registry-code.js | `--write` or no flag writes; `--check` | out/ |
 | gen-storage-layout.mjs | writes client/js/storage-layout.js | `--write` or no flag writes; `--check` | forge |
 | phase1.mjs | library used by verifier-codehashes.mjs | not a command | out/ when called |
-| pin-registry.mjs | prints a tiers.json registry entry read from an endpoint; writes no file | `--rpc`, `--registry` and optional flags (see its header comment) | a node |
+| pin-registry.mjs | prints a tiers.json registry entry read from an endpoint; writes no file | `--rpc`, `--registry` and optional flags such as `--report` and `--json` (see `--help`) | a node |
 | verifier-codehashes.mjs | prints, checks or writes the verifier entries in client/tiers.json and client/js/phase1.js | no flag prints; `--check`; `--write` | out/, out-extensions/ |

@@ -174,13 +174,14 @@ test('unexported view fragments in solvency-witness and popper-cli', opts, (t) =
 
 test('unexported fragments in popper-bond, popper-hunt and popper-journal', opts, (t) => {
   const bond = bondFunctions();
-  const hunt = literalViews('tools/popper-hunt.mjs');
+  const hunt = literalViews('tools/lib/invariant-check.mjs');
   const journal = journalFunctions();
   assert.ok(bond.length >= 7 && hunt.length === 1 && journal.length === 2, 'the source patterns no longer find the fragments: update this test');
   const token = new Set(['balanceOf', 'allowance']);
   report(t, 'tools/popper-bond.mjs', bond.map((f) => [f.name, functionProblem(token.has(f.name) ? 'erc20' : 'erc4626', f.name, f.inputs, f.outputs)]));
-  // isFalsified is declared by every falsifier with the same shape; popper-hunt calls it on the bond's own verifier
-  report(t, 'tools/popper-hunt.mjs', hunt.map((f) => [f.name, functionProblem('falsifier', f.name, f.inputs, f.outputs)]));
+  // isFalsified is declared by every falsifier with the same shape; the shared predicate check (used by popper-hunt)
+  // calls it on the bond's own verifier
+  report(t, 'tools/lib/invariant-check.mjs', hunt.map((f) => [f.name, functionProblem('falsifier', f.name, f.inputs, f.outputs)]));
   report(t, 'tools/popper-journal.mjs', journal.map((f) => [f.name, functionProblem('registry', f.name, f.inputs, f.outputs)]));
 });
 
@@ -269,6 +270,6 @@ test('every quoted signature string names a real function with that argument lis
 
 test('coverage: hand-written ABI fragments live only in the files checked above', () => {
   const withAbi = TOOL_FILES.filter((f) => /type: '(function|event)'/.test(src(f)));
-  const checked = ['popper-bond', 'popper-cli', 'popper-hunt', 'popper-journal', 'popper-keeper', 'popper-pool-keeper', 'popper-pools', 'solvency-witness', 'target-probe', 'verify-deployment', 'watch-bonds'].map((n) => `tools/${n}.mjs`);
+  const checked = ['popper-bond', 'popper-cli', 'popper-hunt', 'popper-journal', 'popper-keeper', 'popper-pool-keeper', 'popper-pools', 'solvency-witness', 'target-probe', 'verify-deployment', 'watch-bonds', 'lib/invariant-check'].map((n) => `tools/${n}.mjs`);
   assert.deepEqual(withAbi.filter((f) => !checked.includes(f)), [], 'a tool declares its own ABI: add it to tools/abi-drift.test.mjs');
 });

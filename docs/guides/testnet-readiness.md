@@ -28,7 +28,7 @@ exits 0. So use the short commands to look at one thing, and the full strict com
 |---|---|---|---|---|
 | Reproducible contract builds | `node tools/build-manifest.mjs --check`, `node tools/build-manifest.mjs --clean-copy`, `node client/tools/gen-registry-code.mjs --check`, `node client/tools/verifier-codehashes.mjs --check` | `build-manifest`: the registry and the four Phase-1 verifiers built here match `deploy/build-manifest.json`, `src/` and compiler settings included. The other two: the client's own code tables match the same local build | That a second machine gets the same bytes. Extension contracts are not in the manifest. `verifier-codehashes` also needs `FOUNDRY_PROFILE=extensions forge build` first | `--check` only |
 | Deployment configuration validation | `node tools/deploy-plan.mjs --config deploy/base-sepolia.example.json` (fails until the sink placeholder is replaced); for extensions `node tools/deploy-plan-extensions.mjs --config deploy/extensions.example.json` (fails the same way) | The config is well formed: known keys, checksummed addresses, Base deposit bounds | That the values are the ones the owner approved. It never touches a chain | Core planner yes, extension planner no |
-| Dry-run deployment preparation | `forge script script/Deploy.s.sol:Deploy --rpc-url "$RPC_URL" --account "$DEPLOYER_ACCOUNT"` (no `--broadcast`) | The script's guards pass against that RPC and nothing is sent | Real gas cost, or that a later broadcast behaves the same | Yes, with anvil's unlocked account instead of a keystore |
+| Dry-run deployment preparation | `FOUNDRY_PROFILE=default forge script script/Deploy.s.sol:Deploy --rpc-url "$RPC_URL" --account "$DEPLOYER_ACCOUNT"` (no `--broadcast`) | The script's guards pass against that RPC and nothing is sent | Real gas cost, or that a later broadcast behaves the same | Yes, with anvil's unlocked account instead of a keystore |
 | Constructor parameter verification | `node tools/verify-deployment.mjs --rpc "$RPC_URL" --registry "$REGISTRY" --fee-sink "$FEE_SINK" --min-deposit "$MIN_COMMIT_DEPOSIT" --max-deposit "$MAX_COMMIT_DEPOSIT" --deploy-tx "$DEPLOY_TX"` | The deployed immutables equal what you passed, and the creation transaction used the pinned creation code plus exactly those arguments | That the expected values were right in the first place | Yes, including a wrong transaction hash and a second registry with another sink |
 | Chain id validation | `chainId` in the planner config, `EXPECTED_CHAIN_ID` for the script, `--chain` on `node tools/verify-deployment.mjs --rpc "$RPC_URL" --registry "$REGISTRY" --chain 84532` | The endpoint reports the chain you named | Which network that is. A local anvil can report 84532 | Matching id only, no wrong-chain case |
 | Fee-sink verification | `node tools/verify-deployment.mjs --rpc "$RPC_URL" --registry "$REGISTRY" --fee-sink "$FEE_SINK" --fee-sink-kind eoa` | The immutable sink is that address, and at the pinned block it is an EOA (or with `contract`, a contract), and not an EIP-7702 account when a kind is given | Who holds its key, or that a Safe is configured well. "eoa" only means no code at that block | `eoa` only, `contract` no |
@@ -49,11 +49,16 @@ Its `open` items stay open whatever the exit code says.
 ### Flags the runbook does not mention yet
 
 - `--deploy-tx` and `--fee-sink-kind` of `verify-deployment` are not in runbook Step 3 yet.
-- `--report` of `pin-registry` is not in runbook Step 6b yet. Without it the tool still prints an entry, with a warning.
+- `--report` of `pin-registry` is not in runbook Step 6b yet. Without it the tool still prints an entry, with a warning,
+  and the entry's `source` text ends in "(no deployment report checked)". With it, the report must come from a run
+  with `--deploy-tx` whose creation check passed: a report from runbook Step 3 as written is refused.
+- The runbook's `forge script` lines have no `FOUNDRY_PROFILE=default` in front, and it has no line that unsets the
+  build settings forge takes from the environment.
 - `build-manifest`, `deploy-plan`, `deploy-evidence` and `verify-extension` are not runbook steps yet. The runbook's own
   manual checks remain the procedure. (`target-probe` is in it, at Step 4.)
 
-The commands `deploy-plan` prints do carry them: the broadcast command ends in `--broadcast --slow`, the verify command
+The commands `deploy-plan` prints do carry them: both `forge script` commands start with `FOUNDRY_PROFILE=default`, the
+broadcast command ends in `--broadcast --slow`, the verify command
 has `--deploy-tx "$DEPLOY_TX"` and `--fee-sink-kind`, sends its report to `deployment-report.json`, and the pin command
 reads that file with `--report`. You fill in `DEPLOY_TX`, the hash of the transaction whose receipt created the registry.
 The walk-through below types the same options by hand, with its own file names.
@@ -106,7 +111,10 @@ ok: 5 contracts, compiler settings and src/ match deploy/build-manifest.json (sh
 
 ### 3. Validate the config and take the environment from it
 
-The fee sink is anvil's account 9, a throwaway. The `export` lines are the ones the planner prints.
+The fee sink is anvil's account 9, a throwaway. The `unset` and `export` lines are the ones the planner prints. The
+`unset` line comes first: it clears a leftover salt and every build setting forge would take from the environment, so
+that what you deploy is the build `build-manifest` checked. It does not clear a `.env` file in the project root or
+`~/.foundry/foundry.toml`, and forge reads the same names in lower case too. The plan says so; look for yourself.
 
 Run: make a config from the example, print the plan, export its values
 
@@ -114,33 +122,35 @@ Run: make a config from the example, print the plan, export its values
 clear
 jq '.feeSink="0xa0Ee7A142d267C1f36714E4a8F75612F20a79720" | .name="Local rehearsal"' deploy/base-sepolia.example.json > "$WORK/config.json"
 node tools/deploy-plan.mjs --config "$WORK/config.json"
+unset DEPLOY_SALT FOUNDRY_CONFIG FOUNDRY_EVM_VERSION FOUNDRY_OPTIMIZER FOUNDRY_OPTIMIZER_RUNS FOUNDRY_OPTIMIZER_DETAILS FOUNDRY_VIA_IR FOUNDRY_SOLC FOUNDRY_SOLC_VERSION FOUNDRY_BYTECODE_HASH FOUNDRY_CBOR_METADATA FOUNDRY_OUT FOUNDRY_REMAPPINGS FOUNDRY_REVERT_STRINGS FOUNDRY_ADDITIONAL_COMPILER_PROFILES FOUNDRY_COMPILATION_RESTRICTIONS DAPP_EVM_VERSION DAPP_OPTIMIZER DAPP_OPTIMIZER_RUNS DAPP_OPTIMIZER_DETAILS DAPP_VIA_IR DAPP_SOLC DAPP_SOLC_VERSION DAPP_BYTECODE_HASH DAPP_CBOR_METADATA DAPP_OUT DAPP_REMAPPINGS DAPP_REVERT_STRINGS DAPP_ADDITIONAL_COMPILER_PROFILES DAPP_COMPILATION_RESTRICTIONS
 export FEE_SINK=0xa0Ee7A142d267C1f36714E4a8F75612F20a79720
 export MIN_COMMIT_DEPOSIT=5000000000000000
 export MAX_COMMIT_DEPOSIT=1000000000000000000
 export EXPECTED_CHAIN_ID=84532
 export ALLOW_CONTRACT_SINK=0
-unset DEPLOY_SALT
 ```
 
 ```text
 Deployment plan: Local rehearsal (chainId 84532, CREATE)
 ...
+  unset DEPLOY_SALT FOUNDRY_CONFIG FOUNDRY_EVM_VERSION ...
   export FEE_SINK=0xa0Ee7A142d267C1f36714E4a8F75612F20a79720
-  unset DEPLOY_SALT
+...
   # set manually: DEPLOYER_ACCOUNT (keystore name, or use --ledger)
   # set manually: RPC_URL (RPC URL, not committed)
 ```
 
 ### 4. Dry run, then deploy to the local node
 
-The planner prints `--account "$DEPLOYER_ACCOUNT"`. On anvil we use `--unlocked --sender` instead.
+The planner prints `--account "$DEPLOYER_ACCOUNT"`. On anvil we use `--unlocked --sender` instead. `FOUNDRY_PROFILE=default`
+in front keeps a profile left in your shell (the extensions or fork one, say) from changing the build.
 
 Run: simulate, then broadcast to anvil only, and read the addresses back
 
 ```bash
 clear
-forge script script/Deploy.s.sol:Deploy --rpc-url "$RPC_URL" --unlocked --sender "$SENDER" | tee "$WORK/dry-run.txt"
-forge script script/Deploy.s.sol:Deploy --rpc-url "$RPC_URL" --unlocked --sender "$SENDER" --broadcast --slow
+FOUNDRY_PROFILE=default forge script script/Deploy.s.sol:Deploy --rpc-url "$RPC_URL" --unlocked --sender "$SENDER" | tee "$WORK/dry-run.txt"
+FOUNDRY_PROFILE=default forge script script/Deploy.s.sol:Deploy --rpc-url "$RPC_URL" --unlocked --sender "$SENDER" --broadcast --slow
 export RECORD=broadcast/Deploy.s.sol/84532/run-latest.json
 addr() { jq -r --arg n "$1" '.transactions[] | select(.contractName == $n) | .contractAddress' "$RECORD"; }
 export REGISTRY="$(addr PopperRegistry)"
@@ -311,5 +321,10 @@ CI_REQUIRE_BUILD=1 node --test tools/readiness-pipeline.e2e.test.mjs
 - **What `target-probe` leaves open**: the items it marks `needs-operator`, among them forced inclusion, transaction
   ordering, full verifier gas and the economic parameters.
 - **Whether `--report` should be mandatory** for `pin-registry`. Today it is optional.
+- **Whether `--strict` should require `--deploy-tx`** in `verify-deployment`. Today a strict run without it still exits
+  0; the report says the creation was not checked (`deploy_tx` has `ok` null, `summary.creationChecked` is false), and
+  such a report cannot back a pin. A script that reads only the exit code does not see the difference.
+- **Which creation paths count.** The creation check knows a deployment made directly by a transaction or through the
+  standard CREATE2 factory. One made by a Safe or another factory fails it, even when honest.
 - **The human audits.** Two independent audits of the final bytecode are a release gate in the runbook. No tool here
   stands in for them.

@@ -52,7 +52,7 @@ export const LIMITS = Object.freeze([
   'A pass means: the code matches the local build of this repository, which is unaudited.',
   'Matching code says nothing about the tokens, the vault or the bond this instance points at, beyond the facts listed.',
   'The registry at --registry is itself not checked here, and every fact about a bond is that contract\'s own answer. Check it with tools/verify-deployment.mjs.',
-  'Runtime code does not prove which constructor deployed it: a hostile deployer can install the same code with other immutables or with storage written in advance (for example a pledge nobody made). This tool does not read the creation transaction.',
+  'Runtime code does not prove which constructor deployed it: a hostile deployer can install the same code with other immutables or with storage written in advance (for example a pledge nobody made). Only --deploy-tx rules that out, and only for an instance created directly by a transaction or through the standard CREATE2 factory.',
   'A bond that has not been falsified is never proof that its claim is true.',
 ]);
 

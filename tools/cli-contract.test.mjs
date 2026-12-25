@@ -25,6 +25,7 @@ const DEAD_RPC = 'http://127.0.0.1:9';
 const TOOLS = [
   { file: 'popper-keeper.mjs', usageArgs: ['--once'], failure: ['--rpc', DEAD_RPC, '--registry', REGISTRY, '--once'] },
   { file: 'deploy-plan.mjs', usageArgs: [], failure: ['--config', resolve(here, '../deploy/base-sepolia.example.json')] },
+  { file: 'deploy-plan-extensions.mjs', usageArgs: [], failure: ['--config', resolve(here, '../deploy/extensions.example.json')] },
   { file: 'target-probe.mjs', usageArgs: [] },
 ];
 

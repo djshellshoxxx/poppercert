@@ -261,7 +261,7 @@ Trimmed output of `terms`:
 Bond #12: ACTIVE (chain 31337, block 32)
 Terms:
   - The stake is slashable now. Starting to unbond does not end that: it stays slashable through UNBONDING (at least 14d 00h 00m) until settle actually executes.
-  - The claimant cannot cancel the bond or take the stake back early. The only way out is initiateUnbond (irreversible), waiting the unbonding period, then settle.
+  - The claimant cannot cancel the bond: there is no cancel function. The regular way to get the stake back is initiateUnbond (irreversible), the unbonding period, then settle. But the claimant is not barred from falsifying it. While the bond can be falsified, a claimant who can produce a valid proof can commit and reveal against its own bond (from its own or any other address) about 10 minutes after its commit, without waiting for unbonding. It gets the shares back as the falsifier and loses the slash fee and the burned tranche.
   - The protocol takes 10% of recognised vault yield as a fee.
   - If it is falsified, the protocol takes 3% of the shares as a fee and 0% of them is burned (this bond's tranche, at most 15%); the hunter gets the rest.
   - Payouts are vault shares, not the underlying asset. Turning shares into assets is a separate call to the vault, which may delay or refuse it.

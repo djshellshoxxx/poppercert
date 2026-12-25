@@ -30,8 +30,10 @@ surface is repository-local and unversioned until the owner decides otherwise.
 | `actions` | which calls are worth making on a bond now, with `cast` command text | reads, unsigned data |
 | `address` | address parsing and EIP-55 checksums | reads |
 | `blockAnchor` | derive an older block hash from a newer one you trust | reads |
+| `bondWatch` | what changed on a claimant's bonds between two looks (pure, you do the reads) | reads |
 | `bytes` | hex and byte helpers | reads |
 | `certCompare` | compare the proven facts of two certificates | reads |
+| `certEvidence` | from file contents to a finished verification report, as `popper-verify report` does | reads |
 | `certFormats` | pick the verifier for a certificate's format version | reads |
 | `certManifest` | build and check a list of certificates | reads |
 | `certReport` | lay a certificate verdict out as the four-part report | reads |
@@ -46,6 +48,7 @@ surface is repository-local and unversioned until the owner decides otherwise.
 | `copoolRead` | state of a `CoUnderwritingPool` and which calls are open to whom | reads |
 | `createTx` | the reads before `createBond`, then the approve and create transactions | reads, unsigned data |
 | `deadlines` | dates that matter for bonds and commits, with a JSON export | reads |
+| `deployReport` | whether a `verify-deployment` report may back a registry pin or be filed as evidence | reads |
 | `discover` | scan, filter and sort bonds | reads |
 | `extRead` | state and next steps of a `HuntPool` and its escrows | reads, unsigned data |
 | `extTxExport` | `HuntPool`, escrow and `CoUnderwritingPool` transactions, never a reveal | unsigned data |

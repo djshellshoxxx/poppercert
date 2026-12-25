@@ -295,7 +295,7 @@ SAME_STATE: the stored bond is identical at both blocks (time still passes: a re
 
 `SAME_STATE` exits 0. Everything else exits 1, `CHANGED` included. The hash of the current block comes from the node, so use two endpoints (`--rpc2`) when it matters.
 
-The report is about the certified block, so it stays `PROVEN` and exits 0 when the current state is `CHANGED`, `CLOSED` or `UNKNOWN`. Read its line 3 (`currentState.status` in the JSON). Only `IMPOSSIBLE` fails the report.
+The report is about the certified block, so it stays `PROVEN` and exits 0 when the current state is `CHANGED`, `CLOSED` or `UNKNOWN`. Read its line 3 (`currentState.status` in the JSON). Only `IMPOSSIBLE` fails the report. The report also carries how old that block was when it was checked (`currentState.ageSeconds`), how many endpoints were asked (`endpoints`) and codes for other warnings (`notes`). A block older than an hour or a single endpoint gets a warning, not another exit code. A current-state file that cannot belong to the certified bond is refused as `EVIDENCE_INVALID`.
 
 ### Certificate manifests
 
@@ -355,7 +355,7 @@ By default it certifies 5 blocks below the head. That distance is not finality. 
 | `PROVEN` | Proofs hold under your block hash and for your registry address. | Read sections 2 to 4. It is about one block. |
 | `UNKNOWN_REGISTRY` | Proofs hold, but no registry address was given. You get this from `popper-cert verify` without `--registry`, or from the library. | Pass `--registry` from your own source. |
 | `UNANCHORED` | The file only agrees with itself. No trusted block hash, which is also all `inspect` can say. | Pass `--block-hash`, an anchor, or `--rpc`. |
-| `INVALID` | Something does not hold. | Do not rely on the file. Read the code and class. |
+| `INVALID` | Something does not hold. | Do not rely on the file. Read the code and class. With class `TOOL_ERROR` the text output says `NOT CHECKED` instead: the input could not be read and nothing is known about the certificate. |
 | `ERROR` | Only `popper-cert verify --json`: it could not give a verdict (unreadable or unparsable file, RPC failure). | Not a pass. Fix the input or the node. |
 
 A `popper-verify report` whose evidence fails also has status `INVALID`, while `authenticity.status` still shows the result of the proof alone.

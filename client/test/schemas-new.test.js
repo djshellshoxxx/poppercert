@@ -20,7 +20,8 @@ import { buildUnsignedTx } from '../js/tx-export.js';
 import { CLAIM_KINDS } from '../js/tiers.js';
 import { STATE } from '../js/metrics.js';
 import { REGISTRY_ABI } from '../js/registry-abi.js';
-import { encode, selector } from '../js/abi.js';
+import { encode, selector, topic0 } from '../js/abi.js';
+import { EFFECT_EVENTS } from '../js/tx-status.js';
 import { hashCode } from '../js/registry.js';
 import { bigintToBytes, bytesToHex, utf8ToBytes } from '../js/bytes.js';
 import { keccak256Hex } from '../js/keccak.js';
@@ -449,7 +450,9 @@ test('track-record: state, result and error lines of popper-track --json', async
   const reg = REG.toLowerCase();
   const settle = buildUnsignedTx({ action: 'settle', chainId: 31337n, registry: reg, params: { bondId: '4' } });
   const tx = { hash, from: HUNTER, to: reg, value: '0x0', gas: '0x2dc6c0', input: settle.data, chainId: '0x7a69' };
-  const receipt = { transactionHash: hash, status: '0x1', blockNumber: '0x64', blockHash: block, from: HUNTER, to: reg, gasUsed: '0x5208', logs: [] };
+  const receipt = { transactionHash: hash, status: '0x1', blockNumber: '0x64', blockHash: block, from: HUNTER, to: reg, gasUsed: '0x5208',
+    // a settle counts as confirmed only with its own event from the registry in the receipt
+    logs: [{ address: reg, topics: [topic0(EFFECT_EVENTS.BondWithdrawn), '0x' + '4'.padStart(64, '0')] }] };
   let poll = 0;
   const client = {
     chainId: async () => {

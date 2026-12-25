@@ -34,7 +34,7 @@ export const GENERATORS = Object.freeze([
   { path: 'client/tools/gen-extensions-abi.mjs', needs: ['out-extensions'], fix: 'node client/tools/gen-extensions-abi.mjs' },
   { path: 'client/tools/verifier-codehashes.mjs', needs: ['out', 'out-extensions'], fix: 'node client/tools/verifier-codehashes.mjs --write' },
   { path: 'client/tools/gen-registry-code.mjs', needs: ['out'], fix: 'node client/tools/gen-registry-code.mjs --write' },
-  { path: 'client/tools/gen-interface.mjs', needs: ['out'], fix: 'node client/tools/gen-interface.mjs --write' },
+  { path: 'client/tools/gen-interface.mjs', needs: ['out', 'out-extensions'], fix: 'node client/tools/gen-interface.mjs --write' },
   { path: 'sdk/gen-surface.mjs', needs: [], fix: 'node sdk/gen-surface.mjs --write' },
   // Never suggest --write here: the manifest pins the frozen build, so a mismatch means the build is wrong, not the pin.
   { path: 'tools/build-manifest.mjs', needs: ['out'], fix: 'forge clean && forge build && node tools/build-manifest.mjs --check' },

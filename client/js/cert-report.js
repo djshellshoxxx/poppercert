@@ -166,10 +166,14 @@ function contradiction(status, changed, facts) {
   }
   if (changed.some((k) => BOND_RULES.fixed.includes(k))) return 'a field that is fixed at creation cannot change';
   if (state === STATE.UNBONDING && ['principalAssets', 'scdAccum', 'scdCheckpoint', 'unbondReadyAt'].some((k) => changed.includes(k))) return 'a field that is final once unbonding has started cannot change';
-  if (status === 'CLOSED') return changed.includes('state') ? null : 'an open bond cannot be CLOSED without a change of its state';
+  // closing writes the state and the closing time together (settle and the slash in the registry), so one without the other
+  // is not something the chain can show
+  if (status === 'CLOSED') return changed.includes('state') && changed.includes('closedAt') ? null : 'an open bond cannot be CLOSED without a change of its state and of its closing time';
   if (changed.includes('closedAt')) return 'a bond that is still open has no closing time';
   if (changed.includes('state') && state === STATE.UNBONDING) return 'unbonding cannot be undone';
+  // the only other change of state is initiateUnbond, which writes the state and the time unbonding ends together
   if (changed.includes('unbondReadyAt') && !changed.includes('state')) return 'unbonding cannot start without a change of the state';
+  if (changed.includes('state') && !changed.includes('unbondReadyAt')) return 'an open bond changes its state only by starting to unbond, which sets the time unbonding ends';
   return null;
 }
 

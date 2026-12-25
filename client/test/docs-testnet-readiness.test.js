@@ -267,7 +267,15 @@ test('what the guide says the planner prints is what it prints', () => {
     const r = spawnSync(process.execPath, [join(ROOT, 'tools/deploy-plan.mjs'), '--config', join(cwd, 'config.json')], { cwd, encoding: 'utf8', timeout: 60_000 });
     assert.equal(r.status, 0, r.stderr);
     const lines = r.stdout.split('\n').map((l) => l.trim());
-    assert.ok(lines.some((l) => l.startsWith('forge script ') && l.endsWith('--broadcast --slow')), 'broadcast command');
+    // both forge commands pin the build profile, and the guide's own forge commands do too
+    const forge = lines.filter((l) => l.includes('forge script '));
+    assert.equal(forge.length, 2);
+    for (const l of forge) assert.ok(l.startsWith('FOUNDRY_PROFILE=default forge script '), l);
+    assert.ok(forge.some((l) => l.endsWith('--broadcast --slow')), 'broadcast command');
+    for (const [l] of DOC.matchAll(/^.*forge script .*$/gm)) assert.match(l, /FOUNDRY_PROFILE=default forge script /, l);
+    // the unset line the guide tells you to paste is the planner's, word for word
+    const unset = lines.find((l) => l.startsWith('unset '));
+    assert.ok(unset && DOC.includes(`\n${unset}\n`), 'the unset line of the planner');
     const verify = lines.find((l) => l.startsWith(VERIFY));
     for (const part of ['--deploy-tx "$DEPLOY_TX"', '--fee-sink-kind ', '> deployment-report.json']) assert.ok(verify.includes(part), part);
     assert.ok(lines.some((l) => l.startsWith('node client/tools/pin-registry.mjs ') && l.includes('--report deployment-report.json')));
