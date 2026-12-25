@@ -530,7 +530,7 @@ Required:
   --registry <0x...>           PopperRegistry address (EIP-55 enforced if mixed-case)
 
 Options:
-  --rpc2 <url>                 second independent RPC (different host); every read must agree byte for byte
+  --rpc2 <url>                 second independent RPC (different host); every read of the registry must agree byte for byte
   --chain <id>                 expected chain id, decimal or 0x hex (exit 1 on mismatch); the cast commands carry the chain id
   --from-id <n>, --to-id <n>   bond id range to scan (default 1..bondCount; at most 5000 bonds)
   --accounts <a,b,..>          addresses YOU sign for: lists their withdrawShares / withdrawEth credits and, for bonds they
@@ -548,6 +548,11 @@ Options:
                                chain id the endpoint reports, to review and sign somewhere else
   --json                       NDJSON, one record per line (a usage error is one {"ok":false,"error":..} line)
   --help, -h                   this text
+
+A vault is a contract the bond creator chose. When a read that runs its code (slashableAssets, convertToShares, previewWithdraw)
+fails with a node error, does not decode or differs between the endpoints, that bond is listed as NOT CHECKED (record type
+notChecked) without the actions that depend on that answer; the scan goes on and still exits 0. A node error or a difference on the registry's own
+storage, and any transport failure, ends the scan.
 
 Printed commands use a placeholder RPC (https://rpc.example.org) and `--account <keystore>`; substitute your own and review each
 one: this tool never broadcasts. Exit codes: 0 = scan done, 1 = runtime / RPC / disagreement error, 2 = usage error.
@@ -598,7 +603,8 @@ no sending.
 
 Common options:
   --rpc <url>          https JSON-RPC endpoint (plain http only for localhost / 127.0.0.1)
-  --rpc2 <url>         a second endpoint on another host; any disagreement is an error
+  --rpc2 <url>         a second endpoint on another host. If the two differ about the registry, a contract's code or a
+                       log, that is an error; if only a pool's own answers differ, that pool is NOT CHECKED
   --chain <id>         the chain id you expect
   --max-range <n>      block span of one log request (scan and commits, default 2000)
   --json               one JSON line on stdout

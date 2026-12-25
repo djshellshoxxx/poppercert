@@ -356,8 +356,12 @@ jobs:
       - name: Install JS dependencies (lockfile, no scripts)
         run: npm ci --ignore-scripts --no-audit --no-fund
 
+      # The second build is for the registered-pages run, which deploys the extension contracts too (about 10 s).
       - name: Build contracts for local Anvil E2E seed
-        run: forge build
+        run: |
+          set -euo pipefail
+          forge build
+          FOUNDRY_PROFILE=extensions forge build
 
       - name: Install pinned playwright-core (out of repo, uses preinstalled Chrome)
         run: |
@@ -375,9 +379,9 @@ jobs:
           test -n "$CHROME_BIN"
           CHROME_EXECUTABLE_PATH="$CHROME_BIN" node client/e2e/e2e.mjs /tmp/popper-client-e2e.png
 
-      # The pages registered in client/js/routes.js (account, deadlines, discover, prepare, create, extensions): values
-      # against the node, unsigned exports against the tools, a lying second endpoint, keyboard and a 390 px screen, and
-      # a check that nothing was sent. About one minute.
+      # The pages registered in client/js/routes.js (account, deadlines, discover, prepare, create, extensions, verify):
+      # values against the node, real extension contracts and a real certificate, unsigned exports against the tools, a
+      # lying second endpoint, keyboard and a 390 px screen, and a check that nothing was sent. About one minute.
       - name: Run the registered pages in Chrome against local Anvil
         env:
           PLAYWRIGHT_MODULE: /tmp/pw-e2e/node_modules/playwright-core

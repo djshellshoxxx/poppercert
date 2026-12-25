@@ -18,6 +18,7 @@ Shapes for the files PopperCert tools write and read, so you can check a file wi
 | `safe-batch.schema.json` | Safe Transaction Builder batch | `popper-tx export --safe`, `popper-ext-tx export --safe`, `popper-bond preflight --safe-out`, the client | the Safe app |
 | `watcher-record.schema.json` | one NDJSON line | `watch-bonds --json` | your scripts |
 | `keeper-record.schema.json` | one NDJSON line | `popper-keeper --json` | your scripts |
+| `pool-keeper-record.schema.json` | one JSON line: a pool scan, a co-underwriting scan or a commit lookup | `popper-pool-keeper --json` | your scripts |
 | `deployment-report.schema.json` | deployment check report | `verify-deployment --json` | you, your CI, `pin-registry --report`, `deploy-evidence` |
 | `target-probe-report.schema.json` | chain evidence record | `target-probe --json` | you, `deploy-evidence` |
 | `deploy-config.schema.json` | deployment config | you (see `deploy/README.md`) | `deploy-plan --config` |
@@ -46,7 +47,7 @@ In the verification report, `manifest` is the result of the manifest check and `
 
 In the deployment report, a check that was not made has `ok` null and `state` `not_checked`. That is not a pass: without `--deploy-tx` the row `deploy_tx` is such a check and `summary.creationChecked` is false.
 
-Any output that is not in the list has no schema here: for example `popper-anchor --json`, `popper-pool-keeper --json`, `popper-doctor --json`, `popper-config-check --json`, the Python verifier's `--json`, and `popper-ext-tx export`. The last one prints a transaction object with other `action` values, so `unsigned-tx.schema.json` rejects it (its Safe batch does pass `safe-batch.schema.json`).
+Any output that is not in the list has no schema here: for example `popper-anchor --json`, `popper-doctor --json`, `popper-config-check --json`, the Python verifier's `--json`, and `popper-ext-tx export`. The last one prints a transaction object with other `action` values, so `unsigned-tx.schema.json` rejects it (its Safe batch does pass `safe-batch.schema.json`).
 
 The three backup files marked **secret** must stay private: never commit them, upload them, paste them or send them to an RPC.
 

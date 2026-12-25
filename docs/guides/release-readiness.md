@@ -228,8 +228,9 @@ Each was checked against the files named.
 
 - **Seven pages are new.** [routes.js](../../client/js/routes.js) registers `#/account`, `#/deadlines`, `#/discover`,
   `#/prepare`, `#/create`, `#/extensions` and `#/verify`, and [app.js](../../client/js/app.js) links them.
-  [routes-e2e.mjs](../../client/e2e/routes-e2e.mjs) opens them in Chrome against a local chain. For `#/extensions` and
-  `#/verify` it has only the general checks (title, keyboard, narrow screen, nothing sent), no check of the values shown. It prints two
+  [routes-e2e.mjs](../../client/e2e/routes-e2e.mjs) opens them in Chrome against a local chain. For `#/extensions` it
+  compares every value row, deadline and printed command with real pool, escrow, co-pool and gate contracts, and for
+  `#/verify` the report with a real certificate; text such as reasons and limits is not compared. It prints two
   `KNOWN GAP` lines: the exports on `#/account` and `#/prepare` warn that the registry has no checksum even when you gave
   one.
 - **There are two certificate pages.** `#/certificate` gives one verdict and can read the block hash from two endpoints.
