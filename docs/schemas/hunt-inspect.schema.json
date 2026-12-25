@@ -1,0 +1,534 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:hunt-inspect",
+  "title": "Popper hunt inspect",
+  "description": "The one JSON object of popper-hunt inspect --json (tools/popper-hunt.mjs), or its error line. claim.specHash is what the claimant committed to; metadata.reference is the claimant's own unverified text from the BondMetadata log, never fetched, and the status not_found never means there is none. predicate describes one block and says nothing about whether a reveal gets through. Passing this schema means the file is well formed, it is NOT verification: nothing is read from the chain again, and a bond that has not been falsified is never proof that its claim is true.",
+  "$defs": {
+    "bond": {
+      "type": "object",
+      "required": [
+        "id",
+        "state",
+        "claimant",
+        "vault",
+        "verifier",
+        "verifierName",
+        "tier",
+        "claimKind",
+        "verifierCodeMatch",
+        "asset",
+        "symbol",
+        "decimals",
+        "slashableAssets",
+        "hunterPayout",
+        "commitDepositWei",
+        "challenged",
+        "unbondReadyAt",
+        "validateClaim",
+        "blocked",
+        "unchecked",
+        "flags"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,77}$",
+          "maxLength": 78
+        },
+        "state": {
+          "enum": [
+            "NONE",
+            "ACTIVE",
+            "UNBONDING",
+            "FALSIFIED",
+            "WITHDRAWN"
+          ]
+        },
+        "claimant": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "vault": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "verifier": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "verifierName": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "tier": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "claimKind": {
+          "enum": [
+            "canary",
+            "keyCompromise",
+            "signedRelease",
+            "onChainInvariant",
+            "registrySolvency",
+            "unknown"
+          ]
+        },
+        "verifierCodeMatch": {
+          "enum": [
+            "yes",
+            "no",
+            "unknown"
+          ]
+        },
+        "asset": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "symbol": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "decimals": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "slashableAssets": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "anyOf": [
+                {
+                  "const": "unknown"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+                  "maxLength": 78
+                }
+              ]
+            }
+          ]
+        },
+        "hunterPayout": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "anyOf": [
+                {
+                  "const": "unknown"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+                  "maxLength": 78
+                }
+              ]
+            }
+          ]
+        },
+        "commitDepositWei": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        },
+        "challenged": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "unbondReadyAt": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+              "maxLength": 78
+            }
+          ]
+        },
+        "validateClaim": {
+          "enum": [
+            true,
+            false,
+            "not checked"
+          ]
+        },
+        "blocked": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unchecked": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "flags": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "level",
+              "code"
+            ],
+            "properties": {
+              "level": {
+                "type": "string"
+              },
+              "code": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "inspect": {
+      "type": "object",
+      "required": [
+        "ok",
+        "command",
+        "registry",
+        "chainId",
+        "block",
+        "blockTimestamp",
+        "sources",
+        "crossCheck",
+        "warnings",
+        "bond",
+        "claim",
+        "metadata",
+        "predicate",
+        "timeline",
+        "holdbackWarning",
+        "nextSteps",
+        "notice"
+      ],
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "command": {
+          "const": "inspect"
+        },
+        "registry": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "chainId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,77}$",
+          "maxLength": 78
+        },
+        "block": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        },
+        "blockTimestamp": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        },
+        "sources": {
+          "type": "integer"
+        },
+        "crossCheck": {
+          "type": "string"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "bond": {
+          "$ref": "#/$defs/bond"
+        },
+        "claim": {
+          "type": "object",
+          "required": [
+            "claimParams",
+            "rows",
+            "decodeError",
+            "caveat",
+            "specHash",
+            "verifyDocCommand"
+          ],
+          "properties": {
+            "claimParams": {
+              "type": "string"
+            },
+            "rows": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 2,
+                "maxItems": 2
+              }
+            },
+            "decodeError": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            },
+            "caveat": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            },
+            "specHash": {
+              "type": "string",
+              "pattern": "^0x[0-9a-fA-F]{64}$"
+            },
+            "verifyDocCommand": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "metadata": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "required": [
+                "status",
+                "reference",
+                "block",
+                "fromBlock",
+                "toBlock",
+                "note"
+              ],
+              "properties": {
+                "status": {
+                  "enum": [
+                    "found",
+                    "not_found",
+                    "not_checked"
+                  ]
+                },
+                "reference": {
+                  "anyOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "type": "string",
+                      "maxLength": 4096
+                    }
+                  ]
+                },
+                "block": {
+                  "anyOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+                      "maxLength": 78
+                    }
+                  ]
+                },
+                "fromBlock": {
+                  "anyOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+                      "maxLength": 78
+                    }
+                  ]
+                },
+                "toBlock": {
+                  "anyOf": [
+                    {
+                      "type": "null"
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+                      "maxLength": 78
+                    }
+                  ]
+                },
+                "note": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
+        },
+        "predicate": {
+          "enum": [
+            "violated",
+            "holds",
+            "not checked",
+            null
+          ]
+        },
+        "timeline": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "label",
+              "status",
+              "time",
+              "countdown",
+              "notes"
+            ],
+            "properties": {
+              "label": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "time": {
+                "type": "string"
+              },
+              "countdown": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              },
+              "notes": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "holdbackWarning": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "nextSteps": {
+          "type": "object",
+          "required": [
+            "text",
+            "commands"
+          ],
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "commands": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "notice": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "error": {
+      "type": "object",
+      "required": [
+        "ok",
+        "error",
+        "notice"
+      ],
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "error": {
+          "type": "string"
+        },
+        "notice": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/inspect"
+    },
+    {
+      "$ref": "#/$defs/error"
+    }
+  ]
+}

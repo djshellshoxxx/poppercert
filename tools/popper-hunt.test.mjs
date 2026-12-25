@@ -11,7 +11,8 @@ import { parseArgs as witnessArgs, validateConfig as witnessConfig } from './sol
 import { RpcClient } from '../client/js/rpc.js';
 import { fakeNode, REG, VERIFIER, word, strWord } from '../client/test/helpers/fake-node.js';
 import { hashCode } from '../client/js/registry.js';
-import { selector, encode } from '../client/js/abi.js';
+import { selector, encode, topic0 } from '../client/js/abi.js';
+import { EFFECT_EVENTS } from '../client/js/tx-status.js';
 import { REGISTRY_ABI, VERIFIER_ABI } from '../client/js/registry-abi.js';
 import { toChecksumAddress } from '../client/js/address.js';
 import { bytesToHex } from '../client/js/bytes.js';
@@ -20,7 +21,7 @@ const REGISTRY = toChecksumAddress(REG);
 const RPC1 = 'https://rpc-one.example';
 const RPC2 = 'https://rpc-two.example';
 const NOW = 100 + 86400 * 3;
-const ALLOWED = new Set(['eth_chainId', 'eth_getBlockByNumber', 'eth_getCode', 'eth_call']);
+const ALLOWED = new Set(['eth_chainId', 'eth_getBlockByNumber', 'eth_getCode', 'eth_call']); // inspect --metadata adds eth_getLogs
 const SEL_FALSIFIED = selector({ name: 'isFalsified', inputs: [{ type: 'bytes' }, { type: 'bytes' }] });
 const SEL_SLASHABLE = selector(REGISTRY_ABI.find((f) => f.name === 'slashableAssets'));
 const SEL_GETBOND = selector(REGISTRY_ABI.find((f) => f.name === 'getBond'));
@@ -67,11 +68,15 @@ const BONDS = {
  * fakeNode plus: per-verifier code, isFalsified answers ('true' | 'false' | 'revert' | 'error' | 'junk'), slashableAssets ok=false
  * per bond id, and a log of every request.
  */
-function node({ log = [], predicate = 'false', vaultBroken = [], bonds = BONDS, bondCount = 9, ...opts } = {}) {
+function node({ log = [], predicate = 'false', vaultBroken = [], bonds = BONDS, bondCount = 9, logs = null, ...opts } = {}) {
   const base = fakeNode({ bondOverridesById: bonds, consts: { bondCount }, ...opts });
   const inner = base.fetch;
   const answer = async (url, r) => {
     const reply = (result) => ({ jsonrpc: '2.0', id: r.id, result });
+    if (r.method === 'eth_getLogs' && logs) {
+      const got = logs(r.params[0]);
+      return got && got.error ? { jsonrpc: '2.0', id: r.id, error: got.error } : reply(got);
+    }
     if (r.method === 'eth_getCode' && CODE.has(r.params[0])) return reply(CODE.get(r.params[0]));
     if (r.method === 'eth_call') {
       const { data } = r.params[0];
@@ -244,7 +249,7 @@ test('more than the cap is cut and said so, read in batches', async () => {
   const log = [];
   const r = await run(['list', ...NET], { nodes: { [RPC1]: node({ log, bondCount: MAX_BONDS + 3, bonds: {} }) } });
   assert.equal(r.code, 0, r.err);
-  assert.match(r.out, new RegExp(`LIST CUT: .*--from-id ${MAX_BONDS + 1} `));
+  assert.match(r.out, new RegExp(`LIST CUT: .*may be missing.*--from-id ${MAX_BONDS + 1} `));
   const reads = (req) => (Array.isArray(req) ? req : [req]).filter((q) => q.method === 'eth_call' && q.params[0].data.startsWith(SEL_GETBOND));
   for (const req of log) assert.ok(reads(req).length <= BATCH_SIZE);
   const ids = new Set(log.flatMap(reads).map((q) => BigInt('0x' + q.params[0].data.slice(10, 74))));
@@ -440,12 +445,251 @@ test('the text output says the payout is paid in vault shares', async () => {
   assert.match(r.out, /estimated hunter payout \(paid in vault shares\): /);
 });
 
+/* ------------------------------------------------------------------ list filters (claimant, vault, verifier) */
+
+const ALICE = toChecksumAddress('0x' + 'a1'.repeat(19) + 'b2');
+const VAULT2 = toChecksumAddress('0x' + 'b7'.repeat(19) + 'c8');
+const MINE = { ...BONDS, 2: bondFor(1, { claimant: ALICE.toLowerCase() }), 4: bondFor(3, { claimant: ALICE.toLowerCase(), vault: VAULT2.toLowerCase() }) };
+const bondReads = (log, sel) => calls(log).filter((r) => r.method === 'eth_call' && r.params[0].data.startsWith(sel)).map((r) => Number(BigInt('0x' + r.params[0].data.slice(10, 74))));
+
+test('list rows carry claimant, vault and verifier', async () => {
+  const row = (await list([], { nodes: { [RPC1]: node({ bonds: MINE }) } })).bonds[3];
+  assert.equal(row.claimant, ALICE);
+  assert.equal(row.vault, VAULT2);
+  assert.equal(row.verifier, toChecksumAddress(verifierOf(3)));
+});
+
+test('--claimant, --vault and --verifier are exact filters, in either letter case, applied before the per-bond reads', async () => {
+  const ids = async (extra, log = []) => (await list(extra, { nodes: { [RPC1]: node({ bonds: MINE, log }) } })).bonds.map((b) => b.id);
+  const log = [];
+  assert.deepEqual(await ids(['--claimant', ALICE], log), ['2', '4']);
+  assert.deepEqual([...new Set(bondReads(log, SEL_SLASHABLE))], [2, 4], 'only matching bonds get the vault reads');
+  assert.ok(!calls(log).some((r) => r.method === 'eth_call' && r.params[0].data.startsWith(SEL_FALSIFIED)));
+  assert.deepEqual(await ids(['--claimant', ALICE.toLowerCase()]), ['2', '4']);
+  assert.deepEqual(await ids(['--vault', VAULT2]), ['4']);
+  assert.deepEqual(await ids(['--verifier', verifierOf(0)]), ['1', '6', '8']);
+  assert.deepEqual(await ids(['--claimant', ALICE, '--vault', VAULT2]), ['4']);
+  assert.deepEqual(await ids(['--claimant', VAULT2]), []);
+  const none = [];
+  await ids(['--claimant', VAULT2], none);
+  assert.deepEqual(bondReads(none, SEL_SLASHABLE), []);
+});
+
+test('a bad checksum, a non-address or a filter on inspect is refused without echoing it', async () => {
+  const bad = ALICE.slice(0, 2) + ALICE.slice(2).replace(/[a-f]/, (c) => c.toUpperCase()).replace(/B2$/i, 'b2');
+  assert.notEqual(bad, ALICE);
+  for (const flag of ['--claimant', '--vault', '--verifier']) {
+    for (const value of [bad, '0x1234', 'ee'.repeat(32)]) {
+      const r = await run(['list', ...NET, flag, value]);
+      assert.equal(r.code, 2, flag + ' ' + value);
+      assert.ok(!r.err.includes(value));
+    }
+    assert.equal((await run(['inspect', '1', ...NET, flag, ALICE])).code, 2);
+  }
+});
+
+test('a filtered list that was cut says bonds may be missing', async () => {
+  const j = await list(['--claimant', ALICE], { nodes: { [RPC1]: node({ bondCount: MAX_BONDS + 3, bonds: {} }) } });
+  assert.equal(j.capped, true);
+  assert.match(j.warnings.join(), /may be missing/);
+});
+
+test('filtered list: endpoints that disagree on a non-matching bond are an error; an unreadable bond is not dropped silently', async () => {
+  const lie = { ...MINE, 1: bondFor(0, { claimant: ALICE.toLowerCase() }) };
+  const bad = await run(['list', ...NET, '--rpc2', RPC2, '--claimant', ALICE, '--json'], { nodes: { [RPC1]: node({ bonds: MINE }), [RPC2]: node({ bonds: lie }) } });
+  assert.equal(bad.code, 1);
+  assert.match(bad.err, /different data for bond #1/);
+  // a revert against a value is an answer too, exactly as in an unfiltered list
+  const reverts = node({ bonds: MINE });
+  const inner = reverts.fetch;
+  reverts.fetch = async (url, init) => {
+    const reqs = JSON.parse(init.body);
+    const res = await (await inner(url, init)).json();
+    const hide = (q, a) => (q.method === 'eth_call' && q.params[0].data === SEL_GETBOND + word(2).slice(2) ? { jsonrpc: '2.0', id: q.id, error: { code: 3, message: 'execution reverted', data: '0x' } } : a);
+    return new Response(JSON.stringify(Array.isArray(reqs) ? reqs.map((q) => hide(q, res.find((a) => a.id === q.id))) : hide(reqs, res)));
+  };
+  const hidden = await run(['list', ...NET, '--rpc2', RPC2, '--claimant', ALICE, '--json'], { nodes: { [RPC1]: node({ bonds: MINE }), [RPC2]: reverts } });
+  assert.equal(hidden.code, 1, hidden.out);
+  assert.match(hidden.err, /different data for bond #2/);
+  const j = await list(['--claimant', ALICE], { nodes: { [RPC1]: node({ failCalls: ['getBond'] }) } });
+  assert.equal(j.unreadable.length, 9);
+});
+
+/* ------------------------------------------------------------------ inspect: specHash and the metadata reference */
+
+const SPEC = b32('22');
+const META_TOPIC = topic0(EFFECT_EVENTS.BondMetadata);
+const idTopic = (id) => word(id);
+const metaData = (claimParams, uri) => bytesHex(['bytes', 'string'], [claimParams, uri]);
+const rawMetaData = (claimParams, uriHex) => bytesHex(['bytes', 'bytes'], [claimParams, uriHex]);
+const logAt = (block, data, extra = {}) => ({
+  address: REG, topics: [META_TOPIC, idTopic(1)], data, blockNumber: '0x' + block.toString(16), blockHash: b32('0b'), transactionHash: b32('0c'), logIndex: '0x0', removed: false, ...extra,
+});
+/** a log source holding `entries`; answers a filter the way a node does, and records it. */
+const logSource = (entries, seen = []) => (filter) => {
+  seen.push(filter);
+  return entries.filter((l) => BigInt(l.blockNumber) >= BigInt(filter.fromBlock) && BigInt(l.blockNumber) <= BigInt(filter.toBlock) && l.topics[1] === filter.topics[1]);
+};
+// block n has timestamp 80 + 10n, so createdAt (100) is block 2
+const blockOf = (n) => ({ number: '0x' + n.toString(16), hash: b32('0b'), timestamp: '0x' + (80n + 10n * n).toString(16) });
+const metaNode = (logs, extra = {}) => node({ logs, blockOf, ...extra });
+const meta = async (opts, extra = []) => {
+  const r = await run(['inspect', '1', ...NET, '--metadata', '--json', ...extra], opts);
+  assert.equal(r.code, 0, r.err);
+  return JSON.parse(r.out);
+};
+
+test('inspect always prints specHash and the command that checks a claim document against it', async () => {
+  const j = await inspect(1);
+  assert.equal(j.claim.specHash, SPEC);
+  assert.equal(j.claim.verifyDocCommand, `node tools/popper-claim-doc.mjs verify --doc <file> --text <file> --bond 1 --registry ${REGISTRY} --rpc https://rpc.example.org`);
+  assert.equal(j.metadata, null);
+  const r = await run(['inspect', '1', ...NET]);
+  assert.ok(r.out.includes(SPEC));
+  assert.ok(r.out.includes(j.claim.verifyDocCommand));
+  assert.match(r.out, /metadata reference: not read \(add --metadata\)/);
+});
+
+test('inspect --metadata finds the creation block by timestamp and reads the log filtered by bond id', async () => {
+  const seen = [];
+  const log = [];
+  const j = await meta({ nodes: { [RPC1]: metaNode(logSource([logAt(2n, metaData(PARAMS[0], 'ipfs://claim-text'))], seen), { log }) } });
+  assert.deepEqual([j.metadata.status, j.metadata.reference, j.metadata.block], ['found', 'ipfs://claim-text', '2']);
+  assert.equal(seen.length, 1);
+  assert.deepEqual(seen[0], { address: REG, fromBlock: '0x2', toBlock: '0x2', topics: [META_TOPIC, idTopic(1)] });
+  for (const r of calls(log)) assert.ok(ALLOWED.has(r.method) || r.method === 'eth_getLogs', r.method);
+  const text = await run(['inspect', '1', ...NET, '--metadata'], { nodes: { [RPC1]: metaNode(logSource([logAt(2n, metaData(PARAMS[0], 'ipfs://claim-text'))])) } });
+  assert.match(text.out, /claimant's own text, unverified, never fetched\): ipfs:\/\/claim-text/);
+});
+
+test('inspect --metadata --from-block scans from there, in capped chunks', async () => {
+  const seen = [];
+  const j = await meta({ nodes: { [RPC1]: metaNode(logSource([logAt(4100n, metaData(PARAMS[0], 'x'))], seen), { latest: 9000n }) } }, ['--from-block', '0']);
+  assert.equal(j.metadata.status, 'found');
+  assert.deepEqual(seen.map((f) => [Number(f.fromBlock), Number(f.toBlock)]), [[0, 1999], [2000, 3999], [4000, 5999]]);
+  const far = [];
+  const cut = await meta({ nodes: { [RPC1]: metaNode(logSource([], far), { latest: 5_000_000n }) } }, ['--from-block', '0']);
+  assert.equal(cut.metadata.status, 'not_checked');
+  assert.match(cut.metadata.note, /--from-block/);
+  assert.ok(far.length <= 500);
+});
+
+test('inspect --metadata: every block that shares the creation timestamp is searched', async () => {
+  // blocks 2, 3 and 4 all carry createdAt (100); the log is in the last of them
+  const shared = (n) => ({ ...blockOf(n), timestamp: '0x' + (n < 2n ? 80n + 10n * n : n <= 4n ? 100n : 70n + 10n * n).toString(16) });
+  const seen = [];
+  const j = await meta({ nodes: { [RPC1]: metaNode(logSource([logAt(4n, metaData(PARAMS[0], 'ipfs://late'))], seen), { blockOf: shared }) } });
+  assert.deepEqual([j.metadata.status, j.metadata.block], ['found', '4']);
+  assert.deepEqual(seen.map((f) => [f.fromBlock, f.toBlock]), [['0x2', '0x4']]);
+});
+
+test('inspect --metadata: a provider that caps the block span is asked for less; one without old blocks is "not checked"', async () => {
+  const source = logSource([logAt(4100n, metaData(PARAMS[0], 'ipfs://far'))]);
+  const capped = (f) => (BigInt(f.toBlock) - BigInt(f.fromBlock) >= 500n ? { error: { code: -32005, message: 'block range too large' } } : source(f));
+  const j = await meta({ nodes: { [RPC1]: metaNode(capped, { latest: 9000n }) } }, ['--from-block', '0']);
+  assert.deepEqual([j.metadata.status, j.metadata.reference], ['found', 'ipfs://far']);
+  const pruned = metaNode(source);
+  const inner = pruned.fetch;
+  let head = true;
+  pruned.fetch = async (url, init) => {
+    const q = JSON.parse(init.body);
+    if (q.method !== 'eth_getBlockByNumber') return inner(url, init);
+    if (q.params[0] === 'latest') return inner(url, init);
+    if (head) {
+      head = false; // the first numbered read pins the head
+      return inner(url, init);
+    }
+    return new Response(JSON.stringify({ jsonrpc: '2.0', id: q.id, result: null }));
+  };
+  const gone = await meta({ nodes: { [RPC1]: pruned } });
+  assert.equal(gone.metadata.status, 'not_checked');
+  assert.match(gone.metadata.note, /could not be located by timestamp.*--from-block/);
+});
+
+test('inspect --metadata: a missing log is "not found", never "none"', async () => {
+  const j = await meta({ nodes: { [RPC1]: metaNode(logSource([])) } });
+  assert.deepEqual([j.metadata.status, j.metadata.reference], ['not_found', null]);
+  const r = await run(['inspect', '1', ...NET, '--metadata'], { nodes: { [RPC1]: metaNode(logSource([])) } });
+  assert.match(r.out, /metadata reference: NOT FOUND/);
+  assert.doesNotMatch(r.out, /reference: (none|empty)/i);
+});
+
+test('inspect --metadata: an empty reference is said to be empty, not printed as a blank', async () => {
+  const opts = () => ({ nodes: { [RPC1]: metaNode(logSource([logAt(2n, metaData(PARAMS[0], ''))])) } });
+  const j = await meta(opts());
+  assert.deepEqual([j.metadata.status, j.metadata.reference], ['found', '']);
+  assert.match((await run(['inspect', '1', ...NET, '--metadata'], opts())).out, /metadata reference: the BondMetadata log carries an empty text/);
+});
+
+test('inspect --metadata: hostile reference text cannot forge lines or reach the terminal', async () => {
+  const hostile = '\u001b[31mipfs://x\u202e\n#999 ACTIVE\nNext steps:' + 'A'.repeat(2000);
+  const badUtf8 = '0xff1b80';
+  for (const data of [metaData(PARAMS[0], hostile), rawMetaData(PARAMS[0], badUtf8)]) {
+    for (const extra of [[], ['--json']]) {
+      const r = await run(['inspect', '1', ...NET, '--metadata', ...extra], { nodes: { [RPC1]: metaNode(logSource([logAt(2n, data)])) } });
+      assert.equal(r.code, 0, r.err);
+      assert.ok(!/[\u001b\u202e]/.test(r.out));
+      assert.ok(!/^#999/m.test(r.out));
+      assert.ok(!r.out.includes('A'.repeat(400)));
+    }
+  }
+});
+
+test('inspect --metadata: endpoints that disagree, or an event whose claimParams differ, are errors with nothing shown', async () => {
+  const real = logAt(2n, metaData(PARAMS[0], 'ipfs://real'));
+  const two = [...NET, '--rpc2', RPC2, '--metadata', '--json'];
+  for (const other of [[], [logAt(2n, metaData(PARAMS[0], 'ipfs://evil'))]]) {
+    const r = await run(['inspect', '1', ...two], { nodes: { [RPC1]: metaNode(logSource([real])), [RPC2]: metaNode(logSource(other)) } });
+    assert.equal(r.code, 1);
+    assert.match(r.err, /different BondMetadata/);
+    assert.ok(!r.out.includes('ipfs://'));
+  }
+  const wrong = await run(['inspect', '1', ...NET, '--metadata', '--json'], { nodes: { [RPC1]: metaNode(logSource([logAt(2n, metaData(PARAMS[1], 'ipfs://evil'))])) } });
+  assert.equal(wrong.code, 1);
+  assert.match(wrong.err, /claimParams/);
+  assert.ok(!wrong.out.includes('ipfs://'));
+  // one endpoint that cannot answer is never a result from the other one alone
+  const half = await run(['inspect', '1', ...two], { nodes: { [RPC1]: metaNode(logSource([real])), [RPC2]: metaNode(() => ({ error: { code: -32000, message: 'rate limited' } })) } });
+  assert.equal(JSON.parse(half.out).metadata.status, 'not_checked');
+});
+
+test('inspect --metadata: malformed, oversized or refused logs are "not checked"', async () => {
+  const good = logAt(2n, metaData(PARAMS[0], 'ipfs://x'));
+  const cases = {
+    'another address': () => [{ ...good, address: VERIFIER }],
+    'another bond': () => [{ ...good, topics: [META_TOPIC, idTopic(2)] }],
+    'block outside the range': () => [{ ...good, blockNumber: '0x4' }],
+    'two logs for one bond': () => [good, good],
+    'removed': () => [{ ...good, removed: true }],
+    'not an array': () => ({}),
+    'bad data': () => [{ ...good, data: '0x1234' }],
+    'refused': () => ({ error: { code: -32602, message: 'range too large' } }),
+    'oversized': () => [{ ...good, data: '0x' + '00'.repeat(3 * 1024 * 1024) }],
+  };
+  for (const [name, logs] of Object.entries(cases)) {
+    const n = metaNode(logs);
+    const real = new RpcClient(RPC1, { fetch: n.fetch }); // a real client, so its size limit applies
+    const j = await meta({ nodes: { [RPC1]: real } });
+    assert.equal(j.metadata.status, 'not_checked', name);
+    assert.equal(j.metadata.reference, null, name);
+  }
+});
+
+test('--metadata and --from-block usage', async () => {
+  for (const argv of [['list', ...NET, '--metadata'], ['list', ...NET, '--from-block', '1'], ['inspect', '1', ...NET, '--from-block', '1'],
+    ['inspect', '1', ...NET, '--metadata', '--from-block', '-1'], ['inspect', '1', ...NET, '--metadata', '--from-block', '0x10']]) {
+    assert.equal((await run(argv)).code, 2, argv.join(' '));
+  }
+});
+
 test('the imports this tool relies on still exist (sibling-owned modules)', async () => {
   const want = {
     '../client/js/sources.js': ['Sources', 'SourceDisagreement', 'hostKey', 'describeAge'],
     '../client/js/registry.js': ['RegistryReader', 'describeFailure'],
     '../client/js/assess.js': ['assessBond', 'assessRegistry'],
     '../client/js/claims.js': ['decodeClaim', 'claimCaveat'],
+    '../client/js/tx-status.js': ['EFFECT_EVENTS'],
+    './lib/invariant-check.mjs': ['checkInvariant'],
     './lib/cli-builders.mjs': ['PLACEHOLDER_RPC', 'holdbackWarning'],
   };
   for (const [path, names] of Object.entries(want)) {

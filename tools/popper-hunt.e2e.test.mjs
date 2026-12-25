@@ -72,6 +72,18 @@ test('popper-hunt live: lists the seeded bonds, checks the invariant both ways a
     assert.equal(by(7).hunterPayout, String((BigInt(by(7).slashableAssets) * 9700n + 9999n) / 10000n));
     assert.equal(hunt(['list', '--kind', 'canary']).bonds.length, 2);
 
+    // the metadata reference of bond 8, found by its creation timestamp and by an explicit block
+    for (const extra of [[], ['--from-block', '0']]) {
+      const eight = hunt(['inspect', '8', '--metadata', ...extra]);
+      assert.deepEqual([eight.metadata.status, eight.metadata.reference], ['found', 'ipfs://seed-local'], eight.metadata.note);
+      assert.match(eight.claim.specHash, /^0x[0-9a-f]{64}$/);
+    }
+    // the claimant and vault filters against real getBond answers
+    const mine = hunt(['list', '--claimant', by(7).claimant.toLowerCase()]);
+    assert.deepEqual(mine.bonds.map((b) => b.id), all.bonds.filter((b) => b.claimant === by(7).claimant).map((b) => b.id));
+    assert.deepEqual(hunt(['list', '--claimant', HUNTER]).bonds, []);
+    assert.ok(hunt(['list', '--vault', by(7).vault]).bonds.some((b) => b.id === '7'));
+
     assert.equal(hunt(['inspect', '10']).predicate, 'holds');
     cast('send', seed.vaultA, 'simulateLoss(uint256)', '2000000000000', '--private-key', PK_CLAIMANT);
     assert.equal(hunt(['inspect', '10']).predicate, 'violated');

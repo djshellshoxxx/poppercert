@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 // popper-hunt.mjs - READ-ONLY hunter discovery: which bonds can still be falsified, what they would pay, and what to do
-// next. It sends only eth_chainId, eth_getBlockByNumber, eth_getCode and eth_call. It never holds a key, signs, sends or
-// writes a file, and it takes no proof, salt or secret as input. The one isFalsified call it can make is `inspect` on an
-// onChainInvariant bond, with an EMPTY proof (that verifier ignores the proof, so nothing secret leaves). Every other claim
-// kind gets no isFalsified call at all: its proof must not reach an RPC before the reveal (design D23).
+// next. It sends only eth_chainId, eth_getBlockByNumber, eth_getCode and eth_call, plus eth_getLogs for `inspect
+// --metadata`. It never holds a key, signs, sends or writes a file, and it takes no proof, salt or secret as input. The one
+// isFalsified call it can make is `inspect` on an onChainInvariant bond, through lib/invariant-check.mjs, with an EMPTY
+// proof (that verifier ignores the proof, so nothing secret leaves). Every other claim kind gets no isFalsified call at
+// all: its proof must not reach an RPC before the reveal (design D23). The metadata reference is the claimant's own text:
+// it is sanitised, printed and never fetched.
 // Chain strings are sanitised before they are printed. A bond that has not been falsified is never proof that its claim is
 // true.
 // Exit codes: 0 = ok, 1 = runtime / RPC / disagreement / wrong chain / no such bond, 2 = usage error.
@@ -11,10 +13,13 @@
 
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
-import { RpcClient, RpcError, validateRpcUrl } from '../client/js/rpc.js';
+import { RpcClient, RpcError, validateRpcUrl, parseQuantity } from '../client/js/rpc.js';
 import { RegistryReader, describeFailure } from '../client/js/registry.js';
 import { Sources, SourceDisagreement, hostKey, describeAge } from '../client/js/sources.js';
-import { encodeCall, decodeOutputs } from '../client/js/abi.js';
+import { encodeCall, decodeOutputs, topic0 } from '../client/js/abi.js';
+import { REGISTRY_ABI } from '../client/js/registry-abi.js';
+import { EFFECT_EVENTS } from '../client/js/tx-status.js';
+import { hexToBytes, bytesToUtf8 } from '../client/js/bytes.js';
 import { parseAddress, toChecksumAddress, ZERO_ADDRESS } from '../client/js/address.js';
 import { parseChainId } from '../client/js/config.js';
 import { parseBondId, sanitizeLine, formatTimestamp, formatNative } from '../client/js/format.js';
@@ -25,6 +30,7 @@ import { decodeClaim, claimCaveat } from '../client/js/claims.js';
 import { deriveTimeline } from '../client/js/timeline.js';
 import { amountText } from '../client/js/display.js';
 import { PLACEHOLDER_RPC, holdbackWarning } from './lib/cli-builders.mjs';
+import { checkInvariant } from './lib/invariant-check.mjs';
 import { isMain } from './lib/is-main.mjs';
 
 const TIERS_URL = new URL('../client/tiers.json', import.meta.url);
@@ -36,13 +42,14 @@ export const AUDIT_LINE = 'In no audit wave: needs an owner decision before real
 
 const KINDS = Object.freeze([...CLAIM_KINDS, 'unknown']);
 
-const FN_IS_FALSIFIED = Object.freeze({
-  type: 'function',
-  name: 'isFalsified',
-  stateMutability: 'view',
-  inputs: [{ name: 'claimParams', type: 'bytes' }, { name: 'proof', type: 'bytes' }],
-  outputs: [{ name: '', type: 'bool' }],
-});
+export const MAX_LOG_SPAN = 2000n;
+export const MAX_LOG_REQUESTS = 500;
+const MAX_LOG_BYTES = 4 * 1024 * 1024; // a metadata reference has no on-chain length limit
+const MAX_REFERENCE_CHARS = 300;
+
+const FN_GET_BOND = REGISTRY_ABI.find((f) => f.name === 'getBond');
+const METADATA_TOPIC = topic0(EFFECT_EVENTS.BondMetadata);
+const FILTERS = Object.freeze(['claimant', 'vault', 'verifier']);
 
 export const USAGE = [
   'popper-hunt - read-only hunter discovery for a PopperRegistry. Never signs, sends or takes a secret.',
@@ -62,7 +69,16 @@ export const USAGE = [
   '  --from-id <n> --to-id <n>   bond id range (default: all)',
   `  --kind <kind>               one of ${KINDS.join(', ')}`,
   '  --include-closed            also list FALSIFIED and WITHDRAWN bonds (default: ACTIVE and UNBONDING only)',
+  '  --claimant <0x..>           only bonds of this claimant (exact address; mixed case must pass its checksum)',
+  '  --vault <0x..>              only bonds held in this vault',
+  '  --verifier <0x..>           only bonds using this verifier',
   `  At most ${MAX_BONDS} ids are read per run, ${BATCH_SIZE} at a time; the output says when the cap cut the list.`,
+  '',
+  'inspect only:',
+  '  --metadata                  also read the bond\'s metadata reference from its BondMetadata log (eth_getLogs)',
+  '  --from-block <n>            with --metadata: search from this block (at or before creation) instead of by timestamp',
+  `  The reference is the claimant's own unverified text and is never fetched. At most ${MAX_LOG_REQUESTS} log requests of up to ${MAX_LOG_SPAN} blocks.`,
+  '  "not found" means this search found no log; it does not show that there is no reference.',
   '',
   'inspect asks an onChainInvariant verifier isFalsified with an empty proof (nothing secret leaves). No other kind is asked:',
   'prepare and check its proof offline with popper-claim and popper-cli.',
@@ -87,10 +103,16 @@ const OPTIONS = {
   'to-id': { type: 'string' },
   kind: { type: 'string' },
   'include-closed': { type: 'boolean' },
+  claimant: { type: 'string' },
+  vault: { type: 'string' },
+  verifier: { type: 'string' },
+  metadata: { type: 'boolean' },
+  'from-block': { type: 'string' },
   json: { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 };
-const LIST_ONLY = ['from-id', 'to-id', 'kind', 'include-closed'];
+const LIST_ONLY = ['from-id', 'to-id', 'kind', 'include-closed', ...FILTERS];
+const INSPECT_ONLY = ['metadata', 'from-block'];
 
 /** Parse argv into {help} | {command, json, net..., bondId | range}. A value is never echoed. */
 function parseCli(argv) {
@@ -109,11 +131,24 @@ function parseCli(argv) {
   const [command, ...rest] = pos;
   if (command !== 'list' && command !== 'inspect') throw new UsageError('expected a command: list or inspect (see --help)');
   if (rest.length !== (command === 'inspect' ? 1 : 0)) throw new UsageError(command === 'inspect' ? 'inspect needs exactly one bond id' : 'list takes no positional argument');
-  const cfg = { command, json: !!f.json, includeClosed: !!f['include-closed'], kind: null, fromId: null, toId: null, chain: null, rpc2: null };
+  const cfg = { command, json: !!f.json, includeClosed: !!f['include-closed'], kind: null, fromId: null, toId: null, chain: null, rpc2: null, filters: [], metadata: !!f.metadata, fromBlock: null };
   if (command === 'inspect') {
     for (const n of LIST_ONLY) if (f[n] !== undefined) throw new UsageError(`--${n} is only valid for list`);
     cfg.bondId = parseBondId(rest[0].trim());
     if (cfg.bondId === null) throw new UsageError('the bond id must be a positive integer');
+    if (f['from-block'] !== undefined) {
+      if (!f.metadata) throw new UsageError('--from-block is only valid with --metadata');
+      if (!/^(0|[1-9][0-9]{0,17})$/.test(f['from-block'].trim())) throw new UsageError('--from-block must be a block number');
+      cfg.fromBlock = BigInt(f['from-block'].trim());
+    }
+  } else {
+    for (const n of INSPECT_ONLY) if (f[n] !== undefined) throw new UsageError(`--${n} is only valid for inspect`);
+  }
+  for (const n of FILTERS) {
+    if (f[n] === undefined) continue;
+    const a = parseAddress(f[n].trim());
+    if (!a.ok) throw new UsageError(`--${n}: ${a.error}`);
+    cfg.filters.push([n, a.address]);
   }
 
   if (f.registry === undefined) throw new UsageError('--registry is required');
@@ -232,6 +267,8 @@ function summarize(ctx, tiers, view) {
   return {
     id: view.id,
     state: stateName(b.state),
+    claimant: toChecksumAddress(b.claimant),
+    vault: toChecksumAddress(b.vault),
     verifier: toChecksumAddress(b.verifier),
     verifierName: entry ? sanitizeLine(entry.name, 80) : null,
     tier: entry && entry.tier ? sanitizeLine(entry.tier, 120) : null,
@@ -259,6 +296,7 @@ function summaryLines(s) {
   const validated = s.validateClaim === 'not checked' ? 'not checked' : s.validateClaim ? 'true' : 'false';
   const out = [
     `#${s.id} ${s.state}  kind ${s.claimKind}  verifier ${s.verifier} (${s.verifierName ?? 'not in the trust list'})`,
+    `    claimant ${s.claimant}; vault ${s.vault}`,
     `    tier: ${s.tier ?? 'none listed'}; verifier code matches creation codehash: ${s.verifierCodeMatch}; validateClaim: ${validated}`,
     `    slashable: ${s.money(s.slashableAssets)}; estimated hunter payout (paid in vault shares): ${s.money(s.hunterPayout)}`,
     `    commit deposit: ${formatNative(s.commitDepositWei)}; challenged: ${yesNo}; unbondReadyAt: ${s.unbondReadyAt === null ? 'not unbonding' : formatTimestamp(s.unbondReadyAt)}`,
@@ -286,6 +324,45 @@ async function loadViews(ctx, tiers, ids) {
   }
 }
 
+/**
+ * The filters, answered from getBond alone so a bond that does not match costs no token, vault or verifier read. Every
+ * endpoint is asked and must return the same bytes: one that lies about a claimant must not be able to hide a bond.
+ */
+async function matchFilters(cfg, ctx, ids) {
+  let got;
+  try {
+    got = await Promise.all(ctx.sources.active.map((r) => r.rpc.ethCallBatch(ids.map((id) => ({ to: r.registry, data: encodeCall(FN_GET_BOND, [id]) })), r.tag)));
+  } catch (e) {
+    if (!(e instanceof RpcError && e.kind === 'size')) throw e;
+    if (ids.length === 1) return { match: [], unread: ids };
+    const half = Math.ceil(ids.length / 2);
+    const [a, b] = [await matchFilters(cfg, ctx, ids.slice(0, half)), await matchFilters(cfg, ctx, ids.slice(half))];
+    return { match: [...a.match, ...b.match], unread: [...a.unread, ...b.unread] };
+  }
+  const match = [];
+  const unread = [];
+  ids.forEach((id, i) => {
+    const answers = got.map((g) => g[i]);
+    // a transport or node error says nothing about the chain; a revert is an answer, and must be the same everywhere
+    if (answers.some((x) => !x.ok && x.error.kind !== 'revert')) return unread.push(id);
+    const said = answers.map((x) => (x.ok ? x.data.toLowerCase() : 'revert'));
+    if (said.some((x) => x !== said[0])) {
+      throw new SourceDisagreement(`the RPC endpoints returned different data for bond #${id}: one of them is wrong or lying`);
+    }
+    if (!answers[0].ok) return unread.push(id);
+    let bond;
+    try {
+      [bond] = decodeOutputs(FN_GET_BOND, answers[0].data);
+    } catch (_) {
+      return unread.push(id);
+    }
+    if (bond.state === STATE.NONE) return unread.push(id);
+    if (cfg.filters.every(([name, address]) => bond[name].toLowerCase() === address)) match.push(id);
+    return undefined;
+  });
+  return { match, unread };
+}
+
 async function runList(cfg, env, tiers, ctx) {
   const count = ctx.info.bondCount;
   if (typeof count !== 'bigint') throw new CliError('bondCount could not be read from the registry; retry');
@@ -301,7 +378,14 @@ async function runList(cfg, env, tiers, ctx) {
   for (let start = from; start <= to; start += BigInt(BATCH_SIZE)) {
     const ids = [];
     for (let id = start; id <= to && ids.length < BATCH_SIZE; id++) ids.push(id);
-    const views = await loadViews(ctx, tiers, ids);
+    let wanted = ids;
+    if (cfg.filters.length) {
+      const { match, unread } = await matchFilters(cfg, ctx, ids);
+      unreadable.push(...unread);
+      scanned += ids.length - match.length;
+      wanted = match;
+    }
+    const views = wanted.length ? await loadViews(ctx, tiers, wanted) : [];
     for (const view of views) {
       scanned++;
       // NONE inside 1..bondCount is not a real answer: report it as unread rather than skip it.
@@ -320,36 +404,117 @@ async function runList(cfg, env, tiers, ctx) {
   for (const s of bonds) lines.push(...summaryLines(s));
   if (unreadable.length) lines.push(`NOT CHECKED: ${unreadable.length} bond(s) could not be read: ${unreadable.slice(0, 20).join(', ')}${unreadable.length > 20 ? ', ...' : ''}`);
   const nextFromId = capped ? to + 1n : null;
-  if (capped) lines.push(`LIST CUT: only ${MAX_BONDS} ids are read per run. Run again with --from-id ${nextFromId} for the rest.`);
+  const cut = capped ? `only ${MAX_BONDS} ids are read per run, so bonds may be missing from this list. Run again with --from-id ${nextFromId} for the rest.` : null;
+  if (cut) lines.push(`LIST CUT: ${cut}`);
   return {
+    warnings: cut ? [`list cut: ${cut}`] : [],
     data: { bondCount: count, range: { from, to }, scanned, capped, nextFromId, unreadable, bonds: bonds.map(({ money, ...s }) => s) },
     lines,
   };
 }
 
-/* ------------------------------------------------------------------ inspect */
+/* ------------------------------------------------------------------ inspect: the metadata reference */
+
+/** The first block whose timestamp satisfies `after`, or head + 1. Block timestamps never decrease. */
+async function firstBlock(rpc, head, after) {
+  let lo = 0n;
+  let hi = head + 1n;
+  while (lo < hi) {
+    const mid = (lo + hi) / 2n;
+    const block = await rpc.blockAt('0x' + mid.toString(16));
+    if (after(block.timestamp)) hi = mid;
+    else lo = mid + 1n;
+  }
+  return lo;
+}
+
+/** One endpoint's eth_getLogs answer, checked against what was asked; anything else is a malformed answer. */
+function checkedLogs(raw, registry, idTopic, from, to) {
+  const bad = () => new RpcError('shape', 'eth_getLogs returned something that was not asked for');
+  if (!Array.isArray(raw) || raw.length > 1) throw bad();
+  return raw.map((l) => {
+    if (!l || l.removed === true || typeof l.address !== 'string' || l.address.toLowerCase() !== registry) throw bad();
+    if (!Array.isArray(l.topics) || l.topics.length !== 2 || String(l.topics[0]).toLowerCase() !== METADATA_TOPIC || String(l.topics[1]).toLowerCase() !== idTopic) throw bad();
+    const block = parseQuantity(l.blockNumber, 'log block number');
+    if (block < from || block > to || typeof l.data !== 'string') throw bad();
+    return { block, data: l.data.toLowerCase(), index: String(l.logIndex) };
+  });
+}
 
 /**
- * The state-only predicate check: isFalsified(claimParams, 0x) at the pinned block on every endpoint. Call ONLY for
- * onChainInvariant, and only while the bonded verifier code is still there.
- * @returns {Promise<'violated'|'holds'|'not checked'>}
+ * The BondMetadata log of one bond. `status` is found, not_found (this search saw no log, which does not show there is
+ * none) or not_checked. Endpoints that differ, or an event whose claimParams are not the stored ones, are errors.
  */
-async function checkPredicate(ctx, bond) {
-  const data = encodeCall(FN_IS_FALSIFIED, [bond.claimParams, '0x']);
-  const answers = await Promise.all(ctx.sources.active.map(async (r) => {
+async function readMetadata(cfg, ctx, bond, bondId) {
+  const out = (status, note, extra = {}) => ({ status, reference: null, block: null, fromBlock: null, toBlock: null, note, ...extra });
+  const retry = 'pass --from-block <n> with a block at or just before the creation of the bond';
+  const head = ctx.info.block.number;
+  const registry = cfg.registry.toLowerCase();
+  const idTopic = '0x' + bondId.toString(16).padStart(64, '0');
+
+  let from = cfg.fromBlock;
+  let to = head;
+  if (from === null) {
     try {
-      const raw = await r.rpc.ethCall(bond.verifier, data, r.tag);
-      return decodeOutputs(FN_IS_FALSIFIED, raw)[0] ? 'violated' : 'holds';
+      const rpc = ctx.sources.primary.rpc;
+      from = await firstBlock(rpc, head, (t) => t >= bond.createdAt);
+      to = await firstBlock(rpc, head, (t) => t > bond.createdAt) - 1n;
     } catch (e) {
-      // Transport and node errors say nothing about the chain; a revert or bad return data is that endpoint's answer.
-      if (e instanceof RpcError && e.kind !== 'revert') return 'transient';
-      return 'not checked';
+      if (!(e instanceof RpcError)) throw e;
+      return out('not_checked', `the creation block could not be located by timestamp (the node may not serve old blocks): ${retry}`);
     }
-  }));
-  if (answers.includes('transient')) return 'not checked';
-  if (answers.some((a) => a !== answers[0])) throw new CliError('the RPC endpoints returned different answers to isFalsified: one of them is wrong or lying');
-  return answers[0];
+  }
+  const range = { fromBlock: from, toBlock: to };
+  if (to < from) return out('not_found', `no block in the search range: ${retry}`);
+
+  let span = MAX_LOG_SPAN;
+  let requests = 0;
+  for (let start = from; start <= to;) {
+    const end = start + span - 1n < to ? start + span - 1n : to;
+    if (++requests > MAX_LOG_REQUESTS) return out('not_checked', `the range is too long to search: ${retry}`, range);
+    const filter = { address: registry, fromBlock: '0x' + start.toString(16), toBlock: '0x' + end.toString(16), topics: [METADATA_TOPIC, idTopic] };
+    let answers;
+    try {
+      answers = await Promise.all(ctx.sources.active.map(async (r) => checkedLogs(await r.rpc.request('eth_getLogs', [filter], { maxResponseBytes: MAX_LOG_BYTES }), registry, idTopic, start, end)));
+    } catch (e) {
+      if (!(e instanceof RpcError)) throw e;
+      // providers cap the block span or the response size in their own ways: ask for less until one block is left
+      if (end > start && ['size', 'rpc', 'http', 'revert'].includes(e.kind)) {
+        span = (end - start + 1n) / 2n;
+        continue;
+      }
+      return out('not_checked', `the logs could not be read (${e.kind === 'size' ? 'the response is over the size limit' : 'RPC error'})`, range);
+    }
+    const key = (logs) => logs.map((l) => `${l.block}:${l.index}:${l.data}`).join();
+    if (answers.some((a) => key(a) !== key(answers[0]))) throw new SourceDisagreement('the RPC endpoints returned different BondMetadata logs: one of them is wrong or lying');
+    if (answers[0].length) {
+      const [log] = answers[0];
+      let claimParams;
+      let uri;
+      try {
+        // the reference is decoded as bytes: it is arbitrary chain data, not necessarily valid text
+        const [params, raw] = decodeOutputs({ outputs: [{ type: 'bytes' }, { type: 'bytes' }] }, log.data);
+        claimParams = params.toLowerCase();
+        uri = bytesToUtf8(hexToBytes(raw, MAX_LOG_BYTES));
+      } catch (_) {
+        return out('not_checked', 'the BondMetadata log could not be decoded', range);
+      }
+      if (claimParams !== bond.claimParams.toLowerCase()) throw new CliError('the BondMetadata log carries other claimParams than the bond stores: the RPC is wrong or lying');
+      return out('found', 'the claimant\'s own text, unverified, never fetched', { ...range, block: log.block, reference: sanitizeLine(uri, MAX_REFERENCE_CHARS) });
+    }
+    start = end + 1n;
+  }
+  return out('not_found', `no BondMetadata log for this bond in blocks ${from}..${to}. That does not show there is no reference: ${retry}`, range);
 }
+
+function metadataLine(metadata) {
+  if (metadata === null) return 'metadata reference: not read (add --metadata)';
+  if (metadata.status === 'found' && metadata.reference === '') return 'metadata reference: the BondMetadata log carries an empty text';
+  if (metadata.status === 'found') return `metadata reference (${metadata.note}): ${metadata.reference}`;
+  return `metadata reference: ${metadata.status === 'not_found' ? 'NOT FOUND' : 'NOT CHECKED'}: ${metadata.note}`;
+}
+
+/* ------------------------------------------------------------------ inspect */
 
 const PREDICATE_TEXT = Object.freeze({
   violated: 'predicate violated now (falsifiable now, though any mature commit can race)',
@@ -426,7 +591,10 @@ async function runInspect(cfg, env, tiers, ctx) {
     rows: decoded && decoded.ok ? decoded.rows.map(([k, v]) => [sanitizeLine(k, 60), sanitizeLine(v, 4200)]) : [],
     decodeError: decoded === null ? 'no decoder for this verifier' : decoded.ok ? null : sanitizeLine(decoded.error, 200),
     caveat: claimCaveat(s.claimKind),
+    specHash: b.specHash,
+    verifyDocCommand: `node tools/popper-claim-doc.mjs verify --doc <file> --text <file> --bond ${s.id} --registry ${cfg.registry} --rpc ${PLACEHOLDER_RPC}`,
   };
+  const metadata = cfg.metadata ? await readMetadata(cfg, ctx, b, cfg.bondId) : null;
 
   const timeline = deriveTimeline(b, ctx.info.block.timestamp, {
     challenged: view.challenged,
@@ -436,10 +604,11 @@ async function runInspect(cfg, env, tiers, ctx) {
   const holdback = isOpen(b) ? holdbackWarning(b, ctx.info.block.timestamp, ctx.info.commitMaturity ?? undefined) : null;
 
   let predicate = null;
+  let predicateReason = null;
   if (s.claimKind === 'onChainInvariant' && isOpen(b)) {
-    // The verifier also answers false for a claim it cannot evaluate: that is not "the predicate holds".
-    const evaluable = s.verifierCodeMatch === 'yes' && s.validateClaim !== false && view.claim?.targetCodeMatches !== false;
-    predicate = evaluable ? await checkPredicate(ctx, b) : 'not checked';
+    const checked = await checkInvariant(ctx.sources, cfg.registry, b, { tiers });
+    predicate = checked.state === 'not_checked' ? 'not checked' : checked.state;
+    predicateReason = checked.state === 'violated' ? null : checked.reason;
   }
   const next = nextSteps(cfg, ctx, s, decoded);
   const warnings = [];
@@ -449,10 +618,13 @@ async function runInspect(cfg, env, tiers, ctx) {
   const lines = summaryLines(s);
   lines.push('', 'Claim:', `    claimParams ${claim.claimParams}`);
   for (const [k, v] of claim.rows) lines.push(`    ${k}: ${v}`);
+  lines.push(`    specHash ${claim.specHash}`);
+  lines.push(`    check a claim document against it: ${claim.verifyDocCommand}`);
+  lines.push(`    ${metadataLine(metadata)}`);
   if (claim.decodeError) lines.push(`    not decoded: ${claim.decodeError}`);
   if (claim.caveat) lines.push(`    caveat: ${claim.caveat}`);
   if (predicate !== null) {
-    lines.push(`    predicate check: ${PREDICATE_TEXT[predicate]}`);
+    lines.push(`    predicate check: ${PREDICATE_TEXT[predicate]}${predicateReason ? ': ' + predicateReason : ''}`);
     lines.push('    (a simulation at the pinned block, not acceptance by the registry)');
   }
   for (const f of assessBond(tiers, ctx.info.chainId, view, { forcedInclusionSeconds: ctx.forcedInclusionSeconds }).flags) lines.push(`    [${f.level}] ${f.code}: ${sanitizeLine(f.text, 400)}`);
@@ -467,7 +639,7 @@ async function runInspect(cfg, env, tiers, ctx) {
   for (const c of next.commands) lines.push(`    ${c}`);
 
   return {
-    data: { bond: summary, claim, predicate, timeline, holdbackWarning: holdback, nextSteps: next },
+    data: { bond: summary, claim, metadata, predicate, timeline, holdbackWarning: holdback, nextSteps: next },
     lines,
     warnings,
   };
