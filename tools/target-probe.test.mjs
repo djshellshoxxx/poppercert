@@ -10,7 +10,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   runProbe, formatReport, parseCli, staticcallProbe, headroomLimit, PRECOMPILE_CASES, OPERATOR_ITEMS,
-  CONTROL_PROBE, PUSH0_PROBE, BASELINE_PROBE, L1_BLOCK_PREDEPLOY, main, InputError,
+  CONTROL_PROBE, PUSH0_PROBE, BASELINE_PROBE, L1_BLOCK_PREDEPLOY, main, InputError, itemsConfirmed,
 } from './target-probe.mjs';
 import { RpcClient } from '../client/js/rpc.js';
 import { encode } from '../client/js/abi.js';
@@ -353,6 +353,41 @@ test('a dead or dropped second endpoint is not reported as an independent source
     assert.match(formatReport(r), /Sources: .*b\.example\/\.\.\. \(unusable\) \(single source\)/);
   }
   assert.equal((await run(mocks())).independentSources, true);
+});
+
+test('an endpoint that refuses eth_call is no second source, although it pins the same block', async () => {
+  const refuses = (method) => (method === 'eth_call' ? { error: { code: -32601, message: 'method not found' } } : undefined);
+  const r = await run(mocks({ b: refuses }), { chain: '31337' });
+  assert.deepEqual([r.ok, r.exitCode], [true, 0], formatReport(r));
+  is(r, 'rpc.pin', 'confirmed', 'pass');
+  for (const id of ['opcode.push0', 'precompile.ecadd.valid', 'gas.bn254-budget']) is(r, id, 'single-source', 'pass');
+  assert.equal(r.independentSources, false);
+  assert.match(formatReport(r), /\(single source\)/);
+  assert.match(formatReport(r), new RegExp(`${r.counts['single-source']} result\\(s\\) come from one endpoint only`));
+
+  // One unanswered engine call is enough, and so is one unanswered read of an account or a registry.
+  const rate = { error: { code: -32005, message: 'limit exceeded' } };
+  assert.equal((await run(mocks({ b: onData(caseData('ecadd.valid'), rate) }))).independentSources, false);
+  const target = '0x' + '33'.repeat(20);
+  const noCode = (method, params) => (method === 'eth_getCode' && params[0] === target ? rate : undefined);
+  const account = await run(mocks({ b: noCode }), { accounts: [target] });
+  is(account, 'account.0.delegation', 'single-source', 'pass');
+  assert.equal(account.independentSources, false);
+  const code = (method, params) => (method === 'eth_getCode' && params[0] === target ? { result: '0x6001' } : undefined);
+  const registry = await run(mocks({ a: code, b: noCode }), { registry: target });
+  is(registry, 'registry.code', 'single-source', 'info');
+  assert.equal(registry.independentSources, false);
+  assert.equal((await run(mocks({ a: code, b: code }), { registry: target })).independentSources, true);
+});
+
+test('the operator value for the reveal window does not make a probe single-source', async () => {
+  const r = await run(mocks(), { forcedInclusionS: '43200', forcedInclusionSource: 'rollup config' });
+  is(r, 'inclusion.reveal-window', 'single-source', 'pass');
+  assert.equal(r.independentSources, true);
+  assert.doesNotMatch(formatReport(r), /single source|one endpoint only/);
+  assert.equal(itemsConfirmed(r.items), true);
+  assert.equal(itemsConfirmed([]), false);
+  assert.equal(itemsConfirmed(r.items.map(({ status, ...i }) => i)), false);
 });
 
 test('a reorg of the pinned block during the run fails', async () => {

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:target-probe-report",
   "title": "target-probe --json evidence record",
-  "description": "The evidence record printed by target-probe --json (tools/target-probe.mjs: runProbe at line 663, record at line 749). The top level and block are closed; items stay open because each check attaches its own evidence members (readings, value, gas and so on). Passing this schema means the file is well formed, it is NOT verification; it records what your RPC endpoints answered; items with result \"open\" are still open gates, and ok true with exit code 0 never means the target is cleared for deployment.",
+  "description": "The evidence record printed by target-probe --json (runProbe in tools/target-probe.mjs). The top level and block are closed; items stay open because each check attaches its own evidence members (readings, value, gas and so on). Passing this schema means the file is well formed, it is NOT verification; it records what your RPC endpoints answered; items with result \"open\" are still open gates, and ok true with exit code 0 never means the target is cleared for deployment.",
   "$defs": {
     "hash": {
       "type": "string",
@@ -87,6 +87,7 @@
       }
     },
     "independentSources": {
+      "description": "True only when two endpoints on different hosts pinned the same block and both gave every passed opcode.*, precompile.* and gas.* item and every vault.*, registry.* and account.* read. Reports of older versions could say true when the second endpoint had answered none of those, so look at the status of the items.",
       "type": "boolean"
     },
     "items": {

@@ -1,9 +1,9 @@
 // deploy-evidence.test.mjs - the evidence bundle: happy path, every kind of tampering, content cross-checks and the
-// refusal of secrets. Temp directories only, no network, no Foundry.
+// refusal of secrets. Temp directories only, no network, no Foundry. Every key, proof and salt here is a made-up test value.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,8 +11,20 @@ import { main, USAGE } from './deploy-evidence.mjs';
 import {
   addEvidence, bundleStatus, DECISIONS, headOf, initBundle, nodeFs, recordHashOf, ROLES, secretProblem, SECRET_SCHEMAS, verifyBundle,
 } from './lib/evidence-chain.mjs';
+import { encodeCall } from '../client/js/abi.js';
+import { utf8ToBytes } from '../client/js/bytes.js';
 import { buildCommitBackup } from '../client/js/commit.js';
 import { buildCanaryBackup } from '../client/js/claim-build.js';
+import { REQUIRED_DEPLOYMENT_CHECKS } from '../client/js/deploy-report.js';
+import { extFunction, HUNT_ESCROW_ABI } from '../client/js/ext-tx-export.js';
+import { HUNT_COMMIT_ESCROW_CREATION_CODE, HUNT_POOL_ABI } from '../client/js/extensions-abi.js';
+import { keccak256Hex } from '../client/js/keccak.js';
+import { RpcClient } from '../client/js/rpc.js';
+import { buildUnsignedTx } from '../client/js/tx-export.js';
+import { buildReveal } from './lib/cli-builders.mjs';
+import { runProbe } from './target-probe.mjs';
+import { verifyDeployment } from './verify-deployment.mjs';
+import { main as verifyExtensionMain } from './verify-extension.mjs';
 
 const COMMIT = '0123456789abcdef0123456789abcdef01234567';
 const REG = '0x1111111111111111111111111111111111111111';
@@ -42,14 +54,19 @@ async function run(...argv) {
 }
 
 const report = (over = {}, summary = {}) => ({
-  ok: true, strictOk: true, exitCode: 0, passed: 6, failed: 0, warnings: [],
-  summary: { registry: REG, sources: 2, chainId: '84532', block: '1', blockHash: '0x' + H64, registryCodehash: '0x' + H64, ...summary },
-  checks: ['rpc_agreement', 'registry_bytecode', 'verifier_bytecodes', 'proxy_and_delegation', 'forbidden_opcodes', 'constants_and_immutables']
-    .map((id) => ({ id, ok: true, detail: 'fine', ...(id === 'verifier_bytecodes' ? { verifiers: VERIFIERS.map((name) => ({ name })) } : {}) })),
+  ok: true, strictOk: true, exitCode: 0, passed: REQUIRED_DEPLOYMENT_CHECKS.length, failed: 0, notChecked: 0, warnings: [],
+  summary: {
+    registry: REG, sources: 2, rpcHosts: ['a.example', 'b.example'], chainId: '84532', block: '1', blockHash: '0x' + H64, registryCodehash: '0x' + H64,
+    artifacts: { pinned: true }, creationChecked: true, ...summary,
+  },
+  checks: REQUIRED_DEPLOYMENT_CHECKS
+    .map((id) => ({ id, ok: true, state: 'passed', detail: 'fine', ...(id === 'verifier_bytecodes' ? { verifiers: VERIFIERS.map((name) => ({ name })) } : {}) })),
   ...over,
 });
+const measured = (id, over = {}) => ({ id, status: 'confirmed', result: 'pass', detail: 'fine', ...over });
+const PROBE_ITEMS = [measured('opcode.push0'), measured('precompile.ecadd.valid'), measured('gas.bn254-budget'), measured('econ.fee-sink', { status: 'needs-operator', result: 'open' })];
 const probe = (over = {}) => ({
-  tool: 'target-probe', chainId: '84532', sources: ['a', 'b'], independentSources: true, items: [{ id: 'x', result: 'pass' }, { id: 'y', result: 'open' }], ok: true, exitCode: 0, ...over,
+  tool: 'target-probe', chainId: '84532', sources: ['a', 'b'], independentSources: true, items: PROBE_ITEMS, ok: true, exitCode: 0, ...over,
 });
 
 const header = { commit: COMMIT, chainId: '84532', registry: REG };
@@ -192,9 +209,9 @@ test('deployment and probe reports are cross-checked on add and again on verify'
     ['deployment-report', report({}, { chainId: '8453' }), /different chain id/],
     ['deployment-report', report({}, { registry: '0x2222222222222222222222222222222222222222' }), /different registry/],
     ['deployment-report', report({ strictOk: false }), /strictOk is not true/],
-    ['deployment-report', report({ warnings: ['single RPC'] }), /contradicts/],
-    ['deployment-report', report({ checks: [] }), /missing or failed/],
-    ['deployment-report', report({}, { sources: 1 }), /two RPC sources/],
+    ['deployment-report', report({ warnings: ['single RPC'] }), /it has warnings/],
+    ['deployment-report', report({ checks: [] }), /does not list the required check/],
+    ['deployment-report', report({}, { sources: 1 }), /two independent sources/],
     ['deployment-report', 'strictOk: true', /not valid JSON/],
     ['deployment-report', JSON.stringify(report()).replace('"strictOk":true', '"strictOk":false,"strictOk":true'), /duplicate JSON key/],
     ['target-probe-report', probe({ chainId: '1' }), /different chain id/],
@@ -417,4 +434,334 @@ test('a single-source probe report is kept on record but does not count towards 
   assert.equal(two.row.state, 'evidence present');
   assert.equal(two.j.probeSingleSource, 3);
   assert.doesNotMatch((await run('status', '--dir', s.dir)).out, /rerun|single-source/i);
+});
+
+/* ------------------------------------------------------------------ deployment reports: one shared validator */
+
+const withCheck = (id, over) => {
+  const r = report();
+  Object.assign(r.checks.find((c) => c.id === id), over);
+  return r;
+};
+const without = (id) => report({ checks: report().checks.filter((c) => c.id !== id) });
+
+/** Put a file under a role it would be refused for, with a consistent chain, as an older version could have done. */
+function force(s, role, content) {
+  addEvidence(s.dir, 'note', s.file(content, 'json'));
+  const m = manifestOf(s.dir);
+  const r = m.records.at(-1);
+  const path = r.path.replace('-note', '-' + role);
+  renameSync(join(s.dir, r.path), join(s.dir, path));
+  Object.assign(r, { role, path });
+  r.recordHash = recordHashOf(r);
+  m.head = headOf(m.header, m.records);
+  saveManifest(s.dir, m);
+}
+
+test('a deployment report is judged by the validator the registry pin uses, for every required check', (t) => {
+  const s = scratch(t);
+  initBundle(s.dir, header);
+  const refuse = (r, why) => assert.throws(() => addEvidence(s.dir, 'deployment-report', s.file(r, 'json')), why);
+  for (const id of REQUIRED_DEPLOYMENT_CHECKS) {
+    refuse(without(id), new RegExp(`does not list the required check ${id}`));
+    refuse(withCheck(id, { ok: false, state: 'failed' }), /failed check/);
+  }
+  refuse(report({}, { artifacts: { pinned: false } }), /not the pinned build/);
+  refuse(report({}, { artifacts: undefined }), /not the pinned build/);
+  refuse(report({}, { rpcHosts: ['a.example', 'A.example'] }), /two independent sources/);
+  assert.equal(manifestOf(s.dir).records.length, 0);
+  addEvidence(s.dir, 'deployment-report', s.file(report(), 'json'));
+});
+
+test('a report without a checked creation transaction is not evidence, and status says why in fixed words', async (t) => {
+  const real = await verifyDeployment({ rpc: 'https://one.example', registry: REG, mkClient: (u) => new RpcClient(u, { fetch: async () => { throw new Error('offline'); } }) });
+  const row = JSON.parse(JSON.stringify(real.checks.find((c) => c.id === 'deploy_tx'))); // as the real tool writes it
+  assert.equal(row.state, 'not_checked');
+  for (const [content, why] of [[withCheck('deploy_tx', row), /the creation transaction was not checked/], [without('deploy_tx'), /does not list the required check deploy_tx/]]) {
+    const s = scratch(t);
+    initBundle(s.dir, header);
+    assert.throws(() => addEvidence(s.dir, 'deployment-report', s.file(content, 'json')), why);
+    force(s, 'deployment-report', content);
+    const human = await run('status', '--dir', s.dir);
+    assert.equal(human.code, 1);
+    assert.match(human.out, why);
+    const j = JSON.parse((await run('status', '--dir', s.dir, '--json')).out);
+    assert.match(j.problems.find((p) => p.kind === 'content').detail, why);
+    assert.ok(j.decisions.every((d) => d.state === 'open'));
+  }
+});
+
+/* ------------------------------------------------------------------ unmined reveals */
+
+const PROOF = '0x' + 'c0ffee77'.repeat(12);
+const SALT = '0x' + '5a17'.repeat(16);
+const NONCE = '0x' + '07'.repeat(32);
+const TX = '0x' + 'ab'.repeat(32);
+const revealTx = (proof = PROOF) => buildUnsignedTx({ action: 'revealAndFalsify', chainId: 84532n, registry: REG, params: { bondId: '2', proof, salt: SALT } });
+const REVEAL_DATA = {
+  registry: revealTx().data,
+  HuntPool: encodeCall(extFunction(HUNT_POOL_ABI, 'revealAndFalsify'), [NONCE, PROOF, SALT]),
+  HuntCommitEscrow: encodeCall(extFunction(HUNT_ESCROW_ABI, 'revealAndFalsify'), [PROOF, SALT]),
+};
+const CASTS = {
+  registry: buildReveal({ registry: REG, bondId: 2n, proofHex: PROOF, salt: SALT })[0].command,
+  HuntPool: `cast send ${REG} "revealAndFalsify(bytes32,bytes,bytes32)" ${NONCE} ${PROOF} ${SALT} --gas-limit 700000`,
+  HuntCommitEscrow: `cast send ${REG} 'revealAndFalsify(bytes,bytes32)' ${PROOF} ${SALT}`,
+};
+const problem = (v) => secretProblem(Buffer.from(typeof v === 'string' ? v : JSON.stringify(v)));
+const refused = (v, label) => {
+  const why = problem(v);
+  assert.match(String(why), /"secret": true|revealAndFalsify call with a literal|private key, salt, proof/, label);
+  for (const leak of [PROOF, SALT, NONCE]) assert.ok(!why.includes(leak.slice(2, 14)), label);
+};
+const fine = (v, label) => assert.equal(problem(v), null, label);
+
+test('add refuses the unsigned reveal popper-tx writes, raw and escaped inside a log, and never echoes it', async (t) => {
+  const tx = revealTx();
+  assert.equal(tx.secret, true);
+  const s = scratch(t);
+  initBundle(s.dir, header);
+  for (const content of [JSON.stringify(tx, null, 2), 'wrote ' + JSON.stringify(JSON.stringify(tx)) + '\n', JSON.stringify({ steps: [{ out: JSON.stringify(tx) }] })]) {
+    const r = await run('add', '--dir', s.dir, '--role', 'note', s.file(content), '--json');
+    assert.equal(r.code, 1);
+    assert.match(JSON.parse(r.out).error, /refused: it holds JSON marked "secret": true.*Nothing was copied/);
+    for (const leak of [PROOF, SALT]) assert.ok(!(r.out + r.err).includes(leak.slice(2, 14)));
+  }
+  assert.deepEqual(readdirSync(join(s.dir, 'evidence')), []);
+  const bare = await run('add', '--dir', s.dir, '--role', 'note', s.file(REVEAL_DATA.registry), '--json');
+  assert.match(JSON.parse(bare.out).error, /Only a mined reveal is public: it is let through when the same record carries its transaction hash or receipt/);
+});
+
+test('a "secret": true member is refused at any depth, even next to a transaction hash', () => {
+  for (const v of [
+    { secret: true }, { a: [{ b: { secret: true } }] }, { hash: TX, secret: true }, '{"secret" : true, "secret": false}', '{"\\u0073ecret":true}',
+    'log: ' + JSON.stringify(JSON.stringify({ a: { secret: true } })), 'log: ' + JSON.stringify(JSON.stringify(JSON.stringify({ secret: true }))),
+    { log: '{"\\u0073ecret":true}' }, { log: JSON.stringify({ log: '{"\\u0073ecret":true}' }) },
+  ]) refused(v, JSON.stringify(v));
+  for (const v of [{ secret: false }, { secret: 'true' }, { secretive: true }, { ok: true, out: 'x.json', secret: false }, 'the secret: true story']) fine(v, JSON.stringify(v));
+  fine(buildUnsignedTx({ action: 'settle', chainId: 84532n, registry: REG, params: { bondId: '2' } }), 'an unsigned transaction without a secret');
+});
+
+test('bare reveal calldata and literal cast commands are refused for all three contracts', () => {
+  for (const [who, data] of Object.entries(REVEAL_DATA)) {
+    const args = data.slice(10);
+    for (const v of [data, data.toUpperCase().replace('0X', '0x'), data.slice(2), `data: ${data}\n`, { to: REG, data }, { hash: null, transaction: { input: data } },
+      'x ' + JSON.stringify(JSON.stringify({ data })), `cast send ${REG} ${data}`, `cast calldata-decode x ${data}`,
+      '0x6a761202' + '00'.repeat(64) + data.slice(2) + '00'.repeat(40), // wrapped in another call
+      data.slice(0, 10) + args.slice(0, args.length - 128), // cut off
+    ]) refused(v, `${who}: ${JSON.stringify(v).slice(0, 60)}`);
+  }
+  for (const [who, cmd] of Object.entries(CASTS)) {
+    const wrapped = cmd.replaceAll(' 0x', ' \\\n  0x');
+    for (const v of [cmd, wrapped, cmd.replace(/"/g, "'"), { command: cmd }, { log: wrapped }, 'log ' + JSON.stringify(wrapped), cmd.replace('(', '( ').replace(/,/g, ', '),
+      cmd.replace(SALT, '"$SALT"'), cmd.replace(PROOF, '"$PROOF_HEX"'), cmd.replace(`${REG} `, `${REG} --legacy `), cmd.replace(PROOF, '--legacy ' + PROOF),
+      { argv: cmd.replace(/["']/g, '').split(' ') }, Buffer.from(cmd, 'utf16le').toString('latin1')]) refused(v, `${who}: ${JSON.stringify(v).slice(0, 80)}`);
+  }
+  refused(CASTS.registry.replace('revealAndFalsify(uint256,bytes,bytes32)', 'revealAndFalsify(uint256 bondId, bytes proof, bytes32 salt)'), 'named inputs');
+});
+
+test('placeholders, selectors on their own and contract code are fine', () => {
+  const backup = buildReveal({ registry: REG, bondId: 2n, proofHex: PROOF, salt: SALT, backupPath: '/tmp/backup.json' })[0].command;
+  for (const v of [
+    backup, { command: backup },
+    'cast send "$REGISTRY" "revealAndFalsify(uint256,bytes,bytes32)" 2 "$PROOF_HEX" "$SALT" \\\n  --gas-limit 500000 --rpc-url "$RPC_URL"\n',
+    `cast send ${REG} "revealAndFalsify(uint256,bytes,bytes32)" 0x02 "$PROOF_HEX" "$SALT" --from ${REG}`,
+    `cast send ${REG} "revealAndFalsify(bytes32,bytes,bytes32)" ${NONCE} "$PROOF_HEX" "$SALT"\ncast tx ${TX}`,
+    `cast send ${REG} --gas-limit 500000 "revealAndFalsify(bytes32,bytes,bytes32)" --gas-limit 500000 ${NONCE} "$PROOF_HEX" "$SALT"`,
+    `cast send 0x1111 "revealAndFalsify(uint256,bytes,bytes32)" 1 0x<proof> 0x<salt>`,
+    'Dry-run Bond #2 revealAndFalsify (500000 gas)',
+    Object.fromEntries(Object.entries(REVEAL_DATA).map(([k, d]) => [k, d.slice(0, 10)])),
+    { bytecode: HUNT_COMMIT_ESCROW_CREATION_CODE }, // carries the escrow's and the registry's selector
+    { transactions: [{ hash: null, transaction: { input: HUNT_COMMIT_ESCROW_CREATION_CODE } }] },
+  ]) fine(v, JSON.stringify(v).slice(0, 100));
+  for (const who of ['registry', 'HuntCommitEscrow']) assert.ok(HUNT_COMMIT_ESCROW_CREATION_CODE.includes(REVEAL_DATA[who].slice(2, 10)), who + ' selector is the compiled one');
+});
+
+test('a mined reveal is public: the record has to carry its own transaction hash or receipt', () => {
+  const input = REVEAL_DATA.registry;
+  const castOutput = `\nblockHash               0x${'cd'.repeat(32)}\nblockNumber             7\nstatus                  1 (success)\ntransactionHash         ${TX}\ntransactionIndex        0\n`;
+  const broadcast = (hash) => ({
+    transactions: [
+      { hash: TX, transactionType: 'CALL', function: 'commitChallenge(uint256,bytes32)', transaction: { from: REG, to: REG, input: '0x12345678' } },
+      { hash, transactionType: 'CALL', function: 'revealAndFalsify(uint256,bytes,bytes32)', arguments: ['2', PROOF, SALT], transaction: { from: REG, to: REG, input } },
+    ],
+    receipts: [{ status: '0x1', transactionHash: TX, logs: [] }],
+    commit: 'abc1234',
+  });
+  const mined = [
+    broadcast(TX), // forge run-latest.json
+    { hash: TX, input, blockNumber: '0x7' }, // eth_getTransactionByHash
+    { jsonrpc: '2.0', id: 1, result: { hash: TX, input } },
+    { receipt: { transactionHash: TX, status: '0x1' }, data: input },
+    { txHash: TX, result: { type: 'CALL', input: '0x', calls: [{ type: 'CALL', input }] } }, // a trace
+    `${CASTS.registry}\n${castOutput}`,
+    `cast send ${REG} ${input}\n${castOutput}`,
+    `${CASTS.registry} --json\n${JSON.stringify({ status: '0x1', transactionHash: TX })}\n`,
+    `from                 ${REG}\nhash                 ${TX}\ninput                ${input}\nnonce                3\n`, // cast tx
+    `mined ${JSON.stringify({ hash: TX, input })}\n`,
+    `reveal tx ${TX} input ${input}\n`,
+  ];
+  for (const v of mined) fine(v, JSON.stringify(v).slice(0, 120));
+
+  const notMined = [
+    broadcast(null), broadcast(undefined), broadcast('0x12'),
+    [{ hash: TX, input: '0x' }, { input }], // the hash of a neighbour
+    { commit: { hash: TX }, reveal: { data: input } },
+    { hash: TX, steps: [{ data: input }] },
+    { commitTxHash: TX, data: input }, { commitHash: TX, data: input }, { blockHash: TX, input },
+    { receipt: null, data: input }, { receipt: { status: '0x1' }, data: input },
+    `cast send ${REG} "commitChallenge(uint256,bytes32)" 2 ${NONCE}\n${castOutput}\n${CASTS.registry}\n`,
+    `${CASTS.registry}\ncast send ${REG} "settle(uint256)" 2\n${castOutput}`,
+    `${CASTS.registry.replace('cast send', 'cast call')}\n${castOutput}`,
+    `${CASTS.registry}\nblockHash ${TX}\n`,
+    `commit tx hash: ${TX}\nreveal data: ${input}\n`, `reveal data: ${input}\ncommit tx ${TX}\n`, `commit tx ${TX} reveal ${input}`,
+    `${castOutput}\nnext: ${input}\n`,
+    `${JSON.stringify([{ hash: TX, input: '0x' }, { input }])}\ndone\n`,
+    `${CASTS.registry}\n${castOutput}\n${CASTS.registry.replace(REG, '0x' + '22'.repeat(20))}\n`,
+    `{"hash":"${TX}","input":"${input}","input":"0x"}\n{"data":"${input}"}`,
+  ];
+  for (const v of notMined) refused(v, JSON.stringify(v).slice(0, 160));
+});
+
+test('every way cast accepts to write the signature and the options is seen', () => {
+  const sig = 'revealAndFalsify(uint256,bytes,bytes32)';
+  const cast = (s, args) => `cast send ${REG} "${s}" ${args}`;
+  for (const v of [
+    cast('revealAndFalsify(uint,bytes,bytes32)', `2 ${PROOF} ${SALT}`),
+    cast('revealAndFalsify(uint256 id, bytes calldata proof, bytes32 salt)', `2 ${PROOF} ${SALT}`),
+    cast('function revealAndFalsify(uint256 id, bytes memory proof, bytes32 salt) external', `2 ${PROOF} ${SALT}`),
+    cast(sig, `--rpc-url "http://127.0.0.1:8545/?a=1&b=2" 2 ${PROOF} ${SALT}`),
+    cast(sig, `2 "$PROOF_HEX" --rpc-url=http://127.0.0.1:8545 ${SALT}`),
+    cast(sig, `2 "$PROOF_HEX" -i ${SALT}`),
+    ...['-k', '-l', '-t', '--curl', '--disable-block-gas-limit'].map((o) => cast(sig, `2 "$PROOF_HEX" ${o} ${SALT}`)), // switches, they take no value
+  ]) refused(v, v);
+  fine(`${cast(sig, '2 "$PROOF_HEX" "$SALT"')} && cast tx ${TX}`, 'the next command is not an argument');
+  fine(`${cast(sig, '2 "$PROOF_HEX" "$SALT"')} | tee ${TX}`, 'neither is a pipe');
+});
+
+test('JSON inside a line of a log vouches only for the reveal it holds', () => {
+  const data = REVEAL_DATA.registry;
+  const neighbour = JSON.stringify({ commit: { hash: TX }, reveal: { data } });
+  const own = JSON.stringify({ hash: TX, input: data });
+  for (const v of [
+    `reveal ${data} {"gas":1}`, `reveal ${data} []`, `${own} then ${data}`, `then ${data} after ${own}`,
+    `${JSON.stringify({ transactionHash: TX })} then ${data}`,
+    `[info] ${neighbour}`, `${neighbour} (3 ms)`, `[info] ${JSON.stringify(neighbour)}`, `[info] ${JSON.stringify([{ hash: TX }, { data }])} (3 ms)`,
+  ]) refused(v, v.slice(0, 80));
+  for (const v of [`[info] ${own}`, `${own} (3 ms)`, `[info] ${JSON.stringify(own)}`, `${own}\n${own}\n`]) fine(v, v.slice(0, 80));
+});
+
+test('the keys of a JSON object and escaped letters are read too', () => {
+  refused({ [REVEAL_DATA.registry]: '0x' }, 'calldata as a key');
+  fine({ hash: TX, [REVEAL_DATA.registry]: '0x' }, 'the same in a mined record');
+  for (const v of ['['.repeat(70) + '{"\\u0073ecret":true}' + ']'.repeat(70), '{"x":1}\n{"\\u0073ecret":true}\n', '{"a":1,"a":2,"\\u0073ecret":true}']) refused(v, v.slice(-40));
+});
+
+test('the reveal check stays fast on repetitive input', { timeout: 60_000 }, () => {
+  const lib = new URL('./lib/evidence-chain.mjs', import.meta.url).href;
+  for (const [unit, line] of [['revealAndFalsify(bytes,bytes32) ', ''], ['c80cc12d ', ''], [REVEAL_DATA.registry + ' ', 'transactionHash ' + TX + ' '], ['\\\n', ''], ['tx ', ''], ['\\', '"secret']]) {
+    const code = `const { secretProblem } = await import(${JSON.stringify(lib)}); const u = ${JSON.stringify(unit)}; secretProblem(Buffer.from(${JSON.stringify(line)} + u.repeat(Math.floor(4e6 / u.length))));`;
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], { timeout: 20_000 });
+    assert.equal(r.status, 0, JSON.stringify(unit.slice(0, 40)));
+  }
+});
+
+/* ------------------------------------------------------------------ probe reports already on file */
+
+test('a probe report whose items were not confirmed by both endpoints does not count, whatever its own flag says', (t) => {
+  const counted = (items) => {
+    const s = scratch(t);
+    initBundle(s.dir, header);
+    addEvidence(s.dir, 'target-probe-report', s.file(probe({ items }), 'json'));
+    const st = bundleStatus(s.dir);
+    const have = !st.decisions.find((d) => d.id === 'target-compatibility').missing.some((m) => m.role === 'target-probe-report');
+    assert.equal(st.probeSingleSource, have ? 0 : 1);
+    return have;
+  };
+  const plus = (...items) => counted([...PROBE_ITEMS, ...items]);
+  assert.equal(plus(), true);
+  assert.equal(plus(measured('inclusion.reveal-window', { status: 'single-source' })), true, 'the operator gave that value');
+  assert.equal(plus(measured('registry.code', { result: 'info' }), measured('vault.0.gas.asset'), measured('account.0.delegation')), true);
+  assert.equal(plus(measured('vault.0.proxy-slots', { status: 'needs-operator', result: 'open' })), true, 'open items measure nothing');
+  for (const id of ['opcode.create-call', 'precompile.ecrecover.valid', 'gas.ecrecover-budget', 'vault.0.gas.asset', 'account.0.delegation']) {
+    assert.equal(plus(measured(id, { status: 'single-source' })), false, id);
+  }
+  for (const id of ['registry.code', 'vault.0.code', 'account.0.balance']) assert.equal(plus(measured(id, { status: 'single-source', result: 'info' })), false, id);
+  assert.equal(counted(PROBE_ITEMS.map(({ status, ...i }) => i)), false, 'an old report without statuses');
+  assert.equal(counted([{ id: 'x', result: 'pass' }]), false);
+  assert.equal(counted(PROBE_ITEMS.slice(1)), false, 'no engine result at all');
+});
+
+test('the real probe against dead endpoints has failed items, so it can not be filed', async (t) => {
+  const r = await runProbe({ rpc: 'https://a.example', rpc2: 'https://b.example', window: 2, mkClient: (u) => new RpcClient(u, { fetch: async () => { throw new Error('offline'); } }) });
+  assert.deepEqual([r.ok, r.independentSources], [false, false]);
+  const s = scratch(t);
+  initBundle(s.dir, header);
+  assert.throws(() => addEvidence(s.dir, 'target-probe-report', s.file({ ...r, chainId: '84532' }, 'json')), /failed items/);
+});
+
+/* ------------------------------------------------------------------ extension reports */
+
+/** The real verify-extension on a stand-in PopperTrustGate build (it has no immutables) and a scripted node. */
+async function extensionReport(root, { strict = true, live, chain = 84532, registry = REG } = {}) {
+  const code = '0x5f3560e01c00';
+  const source = '// stand-in';
+  mkdirSync(join(root, 'extensions'), { recursive: true });
+  mkdirSync(join(root, 'out-extensions', 'PopperTrustGate.sol'), { recursive: true });
+  writeFileSync(join(root, 'extensions', 'PopperTrustGate.sol'), source);
+  writeFileSync(join(root, 'out-extensions', 'PopperTrustGate.sol', 'PopperTrustGate.json'), JSON.stringify({
+    abi: [], deployedBytecode: { object: code, immutableReferences: {} },
+    metadata: { compiler: { version: 'test' }, settings: { compilationTarget: { 'extensions/PopperTrustGate.sol': 'PopperTrustGate' } }, sources: { 'extensions/PopperTrustGate.sol': { keccak256: keccak256Hex(utf8ToBytes(source)) } } },
+  }));
+  const one = (r) => ({
+    jsonrpc: '2.0', id: r.id,
+    result: r.method === 'eth_chainId' ? '0x' + chain.toString(16) : r.method === 'eth_getBlockByNumber' ? { number: '0x64', hash: '0x' + H64, timestamp: '0x3e8' } : live ?? code,
+  });
+  const out = [];
+  await verifyExtensionMain(['--kind', 'trust-gate', '--address', '0x' + 'a1'.repeat(20), '--registry', registry, '--rpc', 'https://one.example', '--rpc2', 'https://two.example',
+    '--chain', String(chain), ...(strict ? ['--strict'] : []), '--json'], {
+    root, writeOut: (l) => out.push(l), writeErr: () => {},
+    mkClient: (u) => new RpcClient(u, { fetch: async (_u, init) => { const b = JSON.parse(init.body); return new Response(JSON.stringify(Array.isArray(b) ? b.map(one) : one(b))); } }),
+  });
+  return JSON.parse(out[0]);
+}
+
+test('extension-report: only an ok, strict report for this chain and registry, listed by status for information', async (t) => {
+  const s = scratch(t);
+  initBundle(s.dir, header);
+  const build = join(s.root, 'build');
+  const good = await extensionReport(build);
+  assert.equal(good.ok, true, JSON.stringify(good));
+  const cases = [
+    [await extensionReport(build, { live: '0x' }), /the report is not ok/],
+    [await extensionReport(build, { strict: false }), /not made with --strict/],
+    [await extensionReport(build, { chain: 1 }), /different chain id/],
+    [await extensionReport(build, { registry: '0x' + '22'.repeat(20) }), /different registry/],
+    [{ ok: false, error: 'x' }, /the report is not ok/],
+    [{ ...good, extra: 1 }, /not a verify-extension/],
+    [report(), /not a verify-extension/],
+    [[], /not a verify-extension/],
+    ['nope', /not valid JSON/],
+    [JSON.stringify(good).replace('"ok":true', '"ok":false,"ok":true'), /duplicate JSON key/],
+    [{ ...good, warnings: ['x'] }, /contradicts/], [{ ...good, strictOk: false }, /contradicts/], [{ ...good, exitCode: 1 }, /contradicts/],
+    [{ ...good, checks: [] }, /contradicts/], [{ ...good, checks: [{ ...good.checks[0], ok: false }] }, /contradicts/],
+    [{ ...good, summary: { ...good.summary, rpcHosts: ['a', 'a'] } }, /contradicts/],
+    [{ ...good, summary: { ...good.summary, chainId: null } }, /different chain id/],
+  ];
+  for (const [content, why] of cases) assert.throws(() => addEvidence(s.dir, 'extension-report', s.file(content, 'json')), why);
+  const before = await run('status', '--dir', s.dir);
+  assert.doesNotMatch(before.out, /extension-report/);
+  const r = await run('add', '--dir', s.dir, '--role', 'extension-report', s.file(good, 'json'));
+  assert.equal(r.code, 0, r.err);
+  const j = JSON.parse((await run('status', '--dir', s.dir, '--json')).out);
+  assert.deepEqual(j.optional, [{ role: 'extension-report', have: 1 }]);
+  assert.ok(j.decisions.every((d) => d.state === 'open' && !d.missing.some((m) => m.role === 'extension-report')));
+  assert.match((await run('status', '--dir', s.dir)).out, /optional +extension-report: 1 on file, for information only/);
+
+  const bare = scratch(t);
+  initBundle(bare.dir, { commit: COMMIT, chainId: '84532' });
+  assert.throws(() => addEvidence(bare.dir, 'extension-report', bare.file(good, 'json')), /no registry/);
+  force(bare, 'extension-report', good);
+  assert.deepEqual(kinds(verifyBundle(bare.dir)), ['content']);
+  assert.ok(!DECISIONS.some((d) => d.needs.some((n) => n.role === 'extension-report')));
 });

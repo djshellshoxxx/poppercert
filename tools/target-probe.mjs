@@ -14,7 +14,8 @@
 // Item status: confirmed (two independent endpoints gave the same answer) | single-source | disagree | unsupported |
 // needs-operator (a read-only probe cannot settle it, or it could not be read). Item result: pass | fail | info | open
 // ("open" means not evaluated). The exit code is 0 only if no item has result "fail": "open" items are still open gates,
-// so exit 0 never means the target is cleared for deployment.
+// so exit 0 never means the target is cleared for deployment. independentSources is true only when both endpoints also gave
+// every engine, precompile, gas, vault, registry and account result (itemsConfirmed): one that refuses eth_call is no source.
 //
 // Contract-level checks of a deployed registry (bytecode, immutables, constants, proxy slots) belong to
 // tools/verify-deployment.mjs and are referenced here, not repeated.
@@ -587,6 +588,22 @@ async function vaultItems(probe, vault, i, canRunInit) {
   }
 }
 
+const ENGINE_ITEMS = ['opcode.', 'precompile.', 'gas.'];
+const STATE_ITEMS = ['vault.', 'registry.', 'account.'];
+
+/**
+ * Whether two independent endpoints stand behind what a report says about the target: every engine, precompile and gas item
+ * that passed, and every vault, registry and account read, was confirmed by both. Such a read has the result "info" where it
+ * is a fact and not a check. Open items measure nothing, and inclusion.reveal-window is exempt because its value is the
+ * operator's. False when an engine group has no passed item or an item has no status, as in an edited or foreign report.
+ */
+export function itemsConfirmed(items) {
+  const measured = (prefixes, results) => items.filter((i) => results.includes(i.result) && prefixes.some((p) => String(i.id).startsWith(p)));
+  return items.every((i) => typeof i.status === 'string')
+    && ENGINE_ITEMS.every((p) => measured([p], ['pass']).length > 0)
+    && [...measured(ENGINE_ITEMS, ['pass']), ...measured(STATE_ITEMS, ['pass', 'info'])].every((i) => i.status === 'confirmed');
+}
+
 /** Everything a read-only probe cannot settle, listed so that it is never silently missing from the evidence. */
 export const OPERATOR_ITEMS = Object.freeze([
   ['opcode.deployment', 'whether deployment of the registry succeeds on the target (init and runtime code): only a deployment or dry run shows it'],
@@ -766,7 +783,7 @@ export async function runProbe(options) {
     chainId: chain ? chain.chainId.toString() : null,
     block: chain ? chain.block : null,
     sources: configured.map((ep) => ep.label + (chain && !usable(ep) ? ' (unusable)' : '')),
-    independentSources: independent && configured.every((ep) => usable(ep) && ep.block.hash),
+    independentSources: independent && configured.every((ep) => usable(ep) && !!ep.block.hash) && itemsConfirmed(probe.items),
     items: probe.items,
     counts,
     ok,
@@ -785,6 +802,8 @@ export function formatReport(r) {
   for (const i of r.items) lines.push(`${i.status.padEnd(15)} ${i.result.padEnd(6)} ${i.id.padEnd(34)} ${i.detail}`);
   const open = r.items.filter((i) => i.result === 'open').length;
   const failed = r.items.filter((i) => i.result === 'fail').length;
+  const alone = r.items.filter((i) => i.status === 'single-source' && i.id !== 'inclusion.reveal-window').length;
+  if (alone) lines.push('', `${alone} result(s) come from one endpoint only.`);
   lines.push('', `${failed} failed, ${open} open (not settled by this probe). ${r.ok ? 'No failed item' : 'FAILED'}; this is evidence, not a clearance.`);
   return lines.join('\n');
 }

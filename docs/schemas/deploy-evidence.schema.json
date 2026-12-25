@@ -75,12 +75,13 @@
               "rehearsal-record",
               "owner-confirmation",
               "counsel-signoff",
+              "extension-report",
               "note"
             ]
           },
           "path": {
             "type": "string",
-            "pattern": "^evidence/[0-9]{4}-(?:build-check|ci-results|review-resolution|target-probe-report|target-traces|fork-observations|dry-run-log|operator-approval|broadcast-receipts|source-verification|deployment-report|codehash-check|pin-check|client-verdict|audit-freeze-log|audit-report|soak-report|rehearsal-record|owner-confirmation|counsel-signoff|note)(?:\\.[a-z0-9]{1,8})?$",
+            "pattern": "^evidence/[0-9]{4}-(?:build-check|ci-results|review-resolution|target-probe-report|target-traces|fork-observations|dry-run-log|operator-approval|broadcast-receipts|source-verification|deployment-report|codehash-check|pin-check|client-verdict|audit-freeze-log|audit-report|soak-report|rehearsal-record|owner-confirmation|counsel-signoff|extension-report|note)(?:\\.[a-z0-9]{1,8})?$",
             "maxLength": 64
           },
           "sha256": {

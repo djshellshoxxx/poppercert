@@ -26,13 +26,20 @@ export const USAGE = [
   ...ROLES.map((r) => '  ' + r),
   '',
   'deployment-report: verify-deployment --strict --json output with strictOk true, same chain id and registry as the',
-  '  bundle (so the bundle needs --registry at init), covering all four Phase-1 verifiers.',
+  '  bundle (so the bundle needs --registry at init), covering all four Phase-1 verifiers. The creation transaction has',
+  '  to be checked too: a report whose deploy_tx row is missing or not_checked is refused.',
   'target-probe-report: target-probe --json output for the same chain id with no failed item. A report made from a',
-  '  single RPC source is kept, but status does not count it: probe with --rpc and --rpc2 on different hosts.',
+  '  single RPC source is kept, but status does not count it: probe with --rpc and --rpc2 on different hosts. One engine,',
+  '  gas, vault, registry or account result that only one endpoint gave is enough to make it single-source.',
+  'extension-report: verify-extension --strict --json output that is ok, same chain id and registry as the bundle.',
+  '  Optional: status lists it, no decision asks for it. trust-gate and solvency-falsifier are bound to no registry, so',
+  '  there the registry is only the one the check was started with.',
   'A failed or unrelated report can still be kept under the role "note".',
   '',
   'add refuses files that look like they hold secrets or API keys. That check reads plain text only and can miss things,',
   'so look at every file before you add it. Files cannot be removed: start a new bundle instead.',
+  'It refuses JSON marked "secret": true, and a revealAndFalsify call with a literal proof or salt unless the same record',
+  'carries the transaction hash or receipt, because a mined reveal is public.',
   '"evidence present" means a file is on record, not that its content is right. Closing a gate is an operator decision.',
   'A bond that has not been falsified is never proof that its claim is true.',
   '',
@@ -94,13 +101,15 @@ function run(command, flags, files) {
   }
   const s = bundleStatus(flags.dir);
   const text = [...headerLines(s), ''];
-  if (!s.ok) text.push(`The bundle does not verify (${s.problems.length} problem(s), run verify), so every decision is open.`, '');
+  if (!s.ok) text.push(`The bundle does not verify (${s.problems.length} problem(s), run verify), so every decision is open.`,
+    ...s.problems.filter((p) => p.kind === 'content' || p.kind === 'secret').map(problemLine), '');
   for (const d of s.decisions) {
     const missing = d.missing.map((m) => (m.need > 1 ? `${m.role} (${m.have} of ${m.need})` : m.role)).join(', ');
     text.push(`${d.state.padEnd(16)} ${d.title}${missing ? ': missing ' + missing : ''}`);
   }
+  for (const o of s.optional.filter((x) => x.have)) text.push(`${'optional'.padEnd(16)} ${o.role}: ${o.have} on file, for information only`);
   if (s.probeSingleSource && s.decisions.some((d) => d.missing.some((m) => m.role === 'target-probe-report'))) {
-    text.push('', `${s.probeSingleSource} target probe report(s) are single-source, so they are on record but do not count. Rerun`,
+    text.push('', `${s.probeSingleSource} target probe report(s) are single-source (one endpoint gave a result alone), so they are on record but do not count. Rerun`,
       'node tools/target-probe.mjs --rpc <url> --rpc2 <url> --json with two independent endpoints (different hosts) and add it.');
   }
   if (s.probeOpenItems) text.push('', `The target probe report(s) still list ${s.probeOpenItems} open item(s).`);
@@ -108,7 +117,7 @@ function run(command, flags, files) {
     'was a local imitation.', CLOSING);
   return {
     code: s.ok ? 0 : 1,
-    json: { header: s.header, head: s.head, decisions: s.decisions, probeOpenItems: s.probeOpenItems, probeSingleSource: s.probeSingleSource, problems: s.problems, note: CLOSING },
+    json: { header: s.header, head: s.head, decisions: s.decisions, optional: s.optional, probeOpenItems: s.probeOpenItems, probeSingleSource: s.probeSingleSource, problems: s.problems, note: CLOSING },
     text,
   };
 }

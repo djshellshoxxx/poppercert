@@ -9,15 +9,21 @@
 
 import { createHash } from 'node:crypto';
 import {
-  closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, renameSync,
+  closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync,
   unlinkSync, writeFileSync,
 } from 'node:fs';
 import { extname, join } from 'node:path';
+import { selector } from '../../client/js/abi.js';
 import { parseAddress } from '../../client/js/address.js';
+import { deploymentReportProblem } from '../../client/js/deploy-report.js';
+import { extFunction, HUNT_ESCROW_ABI } from '../../client/js/ext-tx-export.js';
+import { HUNT_POOL_ABI } from '../../client/js/extensions-abi.js';
+import { validate } from '../../client/js/json-schema.js';
+import { WRITE_ABI } from '../../client/js/tx-export.js';
 import { HUNT_BACKUP_SCHEMA } from '../popper-pools.mjs';
+import { itemsConfirmed } from '../target-probe.mjs';
 import { CANARY_BACKUP_SCHEMA } from '../../client/js/claim-build.js';
 import { buildCommitBackup } from '../../client/js/commit.js';
-import { PHASE1_VERIFIERS } from '../../client/tools/phase1.mjs';
 
 export const FORMAT = 'popper-deploy-evidence/v1';
 export const MAX_FILE_BYTES = 16 * 1024 * 1024;
@@ -42,8 +48,12 @@ export const ROLES = Object.freeze([
   'audit-freeze-log', 'audit-report',
   'soak-report', 'rehearsal-record',
   'owner-confirmation', 'counsel-signoff',
+  'extension-report',
   'note',
 ]);
+
+/** Roles that status lists for information only: no row of DECISIONS asks for them. */
+export const OPTIONAL_ROLES = Object.freeze(['extension-report']);
 
 const need = (role, count = 1) => Object.freeze({ role, count });
 
@@ -209,6 +219,155 @@ function textProblem(text) {
   return null;
 }
 
+/* ---- reveals: calldata or a cast command that carries the proof and the salt in clear */
+
+// The flag unsigned transaction exports carry (client/js/tx-export.js), also when the JSON sits escaped inside a log line.
+const SECRET_FLAG = /["']secret\\*["']\s*:\s*true\b/i;
+/** Letters written as \\u0073 are undone first: text that is no strict JSON (a log, nesting too deep) is not parsed.
+ * The lookbehind keeps a long run of backslashes linear. */
+const hasSecretFlag = (text) => SECRET_FLAG.test(text.replace(/(?<!\\)\\+u00([2-7][0-9a-f])/gi, (_, h) => String.fromCharCode(parseInt(h, 16))));
+const SECRET_FLAG_PROBLEM = 'it holds JSON marked "secret": true (an unsigned reveal, for example)';
+const REVEAL_PROBLEM = 'it holds a revealAndFalsify call with a literal proof or salt. Only a mined reveal is public: it is let through '
+  + 'when the same record carries its transaction hash or receipt';
+
+const REVEALS = [WRITE_ABI.revealAndFalsify, extFunction(HUNT_POOL_ABI, 'revealAndFalsify'), extFunction(HUNT_ESCROW_ABI, 'revealAndFalsify')]
+  .map(({ name, inputs, ...rest }) => {
+    const proofAt = inputs.findIndex((i) => i.type === 'bytes');
+    if (proofAt < 0) throw new Error('a revealAndFalsify ABI entry has no bytes input');
+    return {
+      id: selector({ ...rest, name, inputs }).slice(2),
+      words: inputs.length,
+      proofAt,
+      hasLead: proofAt > 0, // the bond id or the commit nonce, both public
+      // cast also takes "uint", a data location and parameter names
+      signature: `${name}\\s*\\(\\s*${inputs.map((i) => `${i.type.replace(/^uint256$/, 'uint(?:256)?')}(?:\\s+\\w+){0,2}`).join('\\s*,\\s*')}\\s*\\)`,
+    };
+  });
+const REVEAL_RE = new RegExp(`(${REVEALS.map((r) => r.id).join('|')})|${REVEALS.map((r) => `(${r.signature})`).join('|')}`, 'gi');
+const COMMAND = /(?:^|[\s$`("'])(?:cast|forge|node|anvil)\s+[a-z]/i;
+const SENDS = /\bcast\s+(?:send|publish)\b/i;
+// Options followed by a value of their own: not --name=value, and not switches such as -i, -l, -t or --curl.
+const VALUE_FLAG = /^(?!--(?:curl|disable-.*)$)--?(?:[^=]*(?:gas|value|nonce|chain|fee|price|confirmations|timeout|url|account|from|block|keystore|password|key|index|path|auth|jwt|hash)[^=]*|[a-gjm-prsuw-z])$/i;
+// What cast itself prints for a mined transaction, on a line of its own or as JSON.
+const HASH_LINE = /(?:^[ \t]*(?:transactionHash|hash)[ \t]+|transactionHash\\*["']\s*:\s*\\*["'])0x[0-9a-f]{64}(?![0-9a-f])/im;
+// In prose or as name=value. A quoted JSON member speaks only for its own object, which is parsed instead.
+const HASH_SAME_LINE = /(?<!commit\w*[ _-]?)\b(?:transaction|tx)(?:[ _-]?hash)?[\s:=/]{1,8}\\*["']?0x[0-9a-f]{64}(?![0-9a-f])/i;
+const HASH_KEYS = ['hash', 'transactionHash', 'txHash', 'transaction_hash', 'tx_hash'];
+const isHash = (v) => typeof v === 'string' && /^0x[0-9a-f]{64}$/i.test(v);
+
+/** Whether the hex at `at` (a reveal selector) is followed by arguments: at the start of a value always, inside longer hex only in the exact ABI layout. */
+function isRevealCalldata(text, at, r) {
+  const args = /^[0-9a-f]*/i.exec(text.slice(at + 8, at + 8 + 64 * (r.words + 1)))[0];
+  if (args.length < 64 * r.words) return false;
+  if (at === 0 || !/[0-9a-f]/i.test(text[at - 1])) return true;
+  const word = (i) => args.slice(64 * i, 64 * (i + 1));
+  return word(r.proofAt).toLowerCase() === (32 * r.words).toString(16).padStart(64, '0') && /^0{56}[0-9a-f]{8}$/i.test(word(r.words));
+}
+
+/** Whether the words after a reveal signature hold a literal proof or salt. Placeholders such as "$PROOF_HEX" are fine. */
+function hasLiteralArguments(text, from, to, r) {
+  const rest = text.slice(from, Math.min(to, from + 300_000));
+  const end = rest.search(/(?<!\\\r?)(?:\n|\\n)|;|&&|\s[|&]/);
+  const words = (end < 0 ? rest : rest.slice(0, end)).split(/[\s"'`\\,()[\]]+/).filter((w) => w && w !== 'n');
+  let lead = r.hasLead;
+  for (let i = 0; i < words.length; i++) {
+    if (/^-/.test(words[i])) {
+      if (VALUE_FLAG.test(words[i])) i += 1;
+      continue;
+    }
+    const literal = /^(?:0x(?:[0-9a-f]{2})+|[0-9a-f]{64,})$/i.test(words[i]);
+    if (literal && !(lead && words[i].length <= 66)) return true;
+    lead = false;
+  }
+  return false;
+}
+
+/**
+ * Whether the lines around a reveal in plain text are the record of that same mined transaction. When in doubt, no.
+ * Returns the index up to which that holds (the end of the JSON value or of the line), or -1.
+ */
+function minedInText(text, at, previous, next) {
+  let start = text.lastIndexOf('\n', at - 1) + 1;
+  for (let n = 0; n < 50 && start > 0 && /\\\r?$/.test(text.slice(Math.max(0, start - 3), start - 1)); n++) start = text.lastIndexOf('\n', start - 2) + 1;
+  const eol = text.indexOf('\n', at);
+  const end = eol < 0 ? text.length : eol;
+  const line = text.slice(start, end);
+  const after = eol < 0 || eol > next ? '' : text.slice(eol + 1, next);
+  const until = (re) => { const i = after.search(re); return i < 0 ? after : after.slice(0, i); };
+  if (COMMAND.test(line.slice(0, 4000))) {
+    return SENDS.test(line.slice(0, 4000)) && HASH_LINE.test(until(/^.*(?:^|[\s$`("'])(?:cast|forge|node|anvil)\s+[a-z]/im)) ? end : -1;
+  }
+  // JSON on the line, with or without a log prefix or suffix, or written as one JSON string. It speaks only for what it holds.
+  for (const [open, close] of ['[]', '{}', '""']) {
+    const from = line.indexOf(open);
+    const to = line.lastIndexOf(close) + 1;
+    if (from < 0 || start + from >= at || start + to <= at) continue;
+    try { return revealIn(parseStrictJson(line.slice(from, to)), false) === null ? start + to : -1; } catch (_) { /* not JSON */ }
+  }
+  if (HASH_SAME_LINE.test(line)) return end;
+  const own = (s) => s.split(/\r?\n/).filter((l) => /^[ \t]*(?:transactionHash|hash)[ \t]/i.test(l)).join('\n');
+  const before = text.slice(Math.max(previous, start - 4000), start).split(/\r?\n[ \t]*\r?\n/).at(-1);
+  return HASH_LINE.test(own(before) + '\n' + own(until(/^[ \t]*\r?$|^.*(?:^|[\s$`("'])(?:cast|forge|node|anvil)\s+[a-z]/im))) ? end : -1;
+}
+
+/** A reveal in plain text (or in one string of a JSON file) that is not shown to be mined. */
+function revealInText(text, mined) {
+  if (hasSecretFlag(text)) return SECRET_FLAG_PROBLEM;
+  if (mined) return null;
+  const hits = [];
+  const found = [...text.matchAll(REVEAL_RE)];
+  for (const [i, m] of found.entries()) {
+    const r = m[1] ? REVEALS.find((x) => x.id === m[1].toLowerCase()) : REVEALS[m.slice(2).findIndex((g) => g !== undefined)];
+    if (m[1] ? isRevealCalldata(text, m.index, r) : hasLiteralArguments(text, m.index + m[0].length, found[i + 1]?.index ?? text.length, r)) hits.push(m.index);
+  }
+  let checkedTo = -1; // one verdict per JSON value or line of text is enough
+  for (let i = 0; i < hits.length; i++) {
+    if (hits[i] < checkedTo) continue;
+    checkedTo = minedInText(text, hits[i], i ? hits[i - 1] : 0, hits[i + 1] ?? text.length);
+    if (checkedTo < 0) return REVEAL_PROBLEM;
+  }
+  return null;
+}
+
+/**
+ * The same for parsed JSON. `mined` = this object, or the one it is a member of, names a transaction hash or holds a receipt.
+ * Neighbours in a list do not count (the commit next to a reveal says nothing about it), and neither does a null hash.
+ */
+function revealIn(node, mined) {
+  if (typeof node === 'string') {
+    if (/^\s*[[{"]/.test(node)) {
+      try { return revealIn(parseStrictJson(node), mined); } catch (_) { /* plain text */ }
+    }
+    return revealInText(node, mined);
+  }
+  if (node === null || typeof node !== 'object') return null;
+  if (Array.isArray(node)) {
+    // an argument vector: ["cast", "send", ...]
+    if (!mined && node.length > 1 && node.every((x) => typeof x === 'string') && revealInText(node.join(' ').replace(/\n/g, ' '), false)) return REVEAL_PROBLEM;
+    for (const x of node) {
+      const why = revealIn(x, mined);
+      if (why) return why;
+    }
+    return null;
+  }
+  if (node.secret === true) return SECRET_FLAG_PROBLEM;
+  const named = HASH_KEYS.filter((k) => Object.hasOwn(node, k));
+  const here = named.length ? named.some((k) => isHash(node[k])) : mined || (!!node.receipt && isHash(node.receipt.transactionHash));
+  for (const [key, x] of Object.entries(node)) {
+    // Items of a list are records of their own, except the nested calls of one trace.
+    const why = revealIn(key, here) ?? revealIn(x, here && !(Array.isArray(x) && key !== 'calls' && x.some((y) => y !== null && typeof y === 'object')));
+    if (why) return why;
+  }
+  return null;
+}
+
+function revealProblem(text) {
+  if (hasSecretFlag(text)) return SECRET_FLAG_PROBLEM; // also catches the first of two duplicate keys
+  let parsed;
+  try { parsed = parseStrictJson(text); } catch (_) { return revealInText(text, false); }
+  return revealIn(parsed, false);
+}
+
 // gzip, zip, xz, zstd, bzip2, 7z.
 const ARCHIVE_MAGIC = [[0x1f, 0x8b], [0x50, 0x4b, 0x03], [0xfd, 0x37, 0x7a, 0x58, 0x5a], [0x28, 0xb5, 0x2f, 0xfd], [0x42, 0x5a, 0x68], [0x37, 0x7a, 0xbc, 0xaf]];
 
@@ -228,27 +387,38 @@ export function secretProblem(bytes) {
     const why = textProblem(view);
     if (why) return why;
   }
+  for (const view of bytes.includes(0) ? [text, text.replace(/\0/g, '')] : [text]) {
+    const why = revealProblem(view);
+    if (why) return why;
+  }
   return null;
 }
 
 /* ------------------------------------------------------------------ content checks for machine formats */
 
 const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
-const DEPLOY_CHECKS = ['rpc_agreement', 'registry_bytecode', 'verifier_bytecodes', 'proxy_and_delegation', 'forbidden_opcodes', 'constants_and_immutables'];
+const NO_REGISTRY = 'the bundle header has no registry, so the report cannot be matched to one (init the bundle with --registry)';
 
-function deploymentReportProblem(r, header) {
-  if (!isObj(r) || !isObj(r.summary) || !Array.isArray(r.checks) || !Array.isArray(r.warnings)) return 'not a verify-deployment --json report';
-  if (r.strictOk !== true) return 'strictOk is not true';
-  if (r.ok !== true || r.exitCode !== 0 || r.failed !== 0 || r.warnings.length !== 0) return 'the report contradicts its own strictOk';
-  if (!DEPLOY_CHECKS.every((id) => r.checks.some((c) => c?.id === id)) || !r.checks.every((c) => c?.ok === true)) return 'a verification check is missing or failed';
-  const listed = r.checks.find((c) => c.id === 'verifier_bytecodes').verifiers;
-  if (!Array.isArray(listed) || !PHASE1_VERIFIERS.every((p) => listed.some((v) => v?.name === p.name))) {
-    return 'the report does not cover all four Phase-1 verifiers';
+/** client/js/deploy-report.js decides, so evidence and a registry pin ask for the same report. */
+const deploymentProblem = (r, header) => (header.registry ? deploymentReportProblem(r, header) : NO_REGISTRY);
+
+let extensionSchema = null;
+function extensionReportProblem(r, header) {
+  try {
+    extensionSchema ??= JSON.parse(readFileSync(new URL('../../docs/schemas/extension-report.schema.json', import.meta.url), 'utf8'));
+  } catch (_) {
+    return 'docs/schemas/extension-report.schema.json could not be read, so the report was not checked';
   }
-  if (r.summary.sources !== 2) return 'the report did not use two RPC sources';
-  if (String(r.summary.chainId) !== header.chainId) return 'the report is for a different chain id than the bundle';
-  if (!header.registry) return 'the bundle header has no registry, so the report cannot be matched to one (init the bundle with --registry)';
-  if (String(r.summary.registry).toLowerCase() !== header.registry.toLowerCase()) return 'the report is for a different registry than the bundle';
+  if (!validate(extensionSchema, r).ok) return 'not a verify-extension --json report';
+  if (r.strict !== true) return r.ok === true ? 'the report was not made with --strict' : 'the report is not ok';
+  if (r.ok !== true) return 'the report is not ok';
+  const { summary, checks } = r;
+  if (r.strictOk !== true || r.checksPassed !== true || r.exitCode !== 0 || r.warnings.length !== 0 || checks.length === 0
+    || !checks.every((c) => c.ok) || new Set(summary.rpcHosts.map((h) => h.toLowerCase())).size !== 2) return 'the report contradicts its own result';
+  if (summary.chainId !== header.chainId) return 'the report is for a different chain id than the bundle';
+  if (!header.registry) return NO_REGISTRY;
+  // For kinds that are bound to no registry this is only what the operator passed as --registry.
+  if (summary.registry.toLowerCase() !== header.registry.toLowerCase()) return 'the report is for a different registry than the bundle';
   return null;
 }
 
@@ -259,7 +429,9 @@ function targetProbeProblem(r, header) {
   return null;
 }
 
-const CONTENT_CHECKS = { 'deployment-report': deploymentReportProblem, 'target-probe-report': targetProbeProblem };
+const CONTENT_CHECKS = {
+  'deployment-report': deploymentProblem, 'target-probe-report': targetProbeProblem, 'extension-report': extensionReportProblem,
+};
 
 /** Why a file of a known machine format does not fit this bundle, or null (also null for free-form roles). */
 export function contentProblem(role, bytes, header) {
@@ -450,7 +622,9 @@ export function addEvidence(dir, role, source, { fs = nodeFs } = {}) {
 
 /**
  * Which readiness rows have their evidence on file. A bundle that does not verify counts for nothing. A target probe report
- * made from a single RPC source (independentSources not true) stays on record but does not count: probeSingleSource says how many.
+ * made from a single RPC source stays on record but does not count: probeSingleSource says how many. Its own flag is not
+ * enough, because older versions of the probe set it when the second endpoint had answered none of the engine checks.
+ * `optional` counts the files under OPTIONAL_ROLES, which no row asks for.
  */
 export function bundleStatus(dir, { fs = nodeFs } = {}) {
   const v = verifyBundle(dir, { fs });
@@ -461,7 +635,7 @@ export function bundleStatus(dir, { fs = nodeFs } = {}) {
     for (const r of v.records.filter((x) => x.role === 'target-probe-report')) {
       const probe = parseStrictJson(fs.readFile(join(dir, r.path), MAX_FILE_BYTES).toString('utf8'));
       probeOpenItems += probe.items.filter((i) => i.result === 'open').length;
-      if (probe.independentSources !== true) {
+      if (probe.independentSources !== true || !itemsConfirmed(probe.items)) {
         probeSingleSource += 1;
         uncounted.add(r.sha256);
       }
@@ -475,5 +649,6 @@ export function bundleStatus(dir, { fs = nodeFs } = {}) {
     }
     return { id: d.id, title: d.title, state: missing.length ? 'open' : 'evidence present', missing };
   });
-  return { ...v, decisions, probeOpenItems, probeSingleSource };
+  const optional = OPTIONAL_ROLES.map((role) => ({ role, have: v.ok ? v.records.filter((r) => r.role === role).length : 0 }));
+  return { ...v, decisions, optional, probeOpenItems, probeSingleSource };
 }
