@@ -1,7 +1,8 @@
 # Lifecycles, timing and boundaries
 
-State machines and call sequences of `PopperRegistry`, drawn from the frozen source. What each step asks you to trust is in
-[trust-model.md](trust-model.md). Every number here is compared with `src/` by
+State machines and call sequences of `PopperRegistry`, drawn from the frozen source, and of two extension contracts,
+[a hunt pool](#a-hunt-pool-call-by-call) and [a co-underwriting pool](#a-co-underwriting-pool). What each step asks you to trust is
+in [trust-model.md](trust-model.md). The numbers here are compared with the source by
 [docs-lifecycles.test.js](../../client/test/docs-lifecycles.test.js).
 
 "now" is always `block.timestamp`, in seconds. The registry never uses block numbers.
@@ -232,6 +233,161 @@ The block's finality, anything that happened later, and the truth of the claim a
 `popper-cert verify`. Verifying with `--block-hash` needs no network. `popper-verify report` and the client page
 `#/certificate` run the same verifier, and [the certificate guide](certificate-verification.md) walks through them. More on this in
 [the trust model](trust-model.md#i-verify-a-certificate).
+
+## A hunt pool, call by call
+
+[HuntPool.sol](../../extensions/HuntPool.sol) collects a side bounty for one bond. Each commit made through it gets its own
+[HuntCommitEscrow](../../extensions/HuntCommitEscrow.sol), and that escrow is the hunter the registry sees.
+
+```mermaid
+sequenceDiagram
+    actor P as Pledger
+    actor H as Hunter
+    participant T as BOUNTY_TOKEN
+    participant Pool as HuntPool
+    participant E as HuntCommitEscrow
+    participant R as PopperRegistry
+    actor K as Anyone
+    Note over Pool: OPEN until DEADLINE, while there is no winner and the bond is open
+    P->>T: approve(pool, amount)
+    P->>Pool: pledge(amount)
+    Pool->>T: transferFrom(pledger, pool, amount)
+    H->>H: compute the escrow address and commitHash offline
+    H->>Pool: commitChallenge(commitNonce, commitHash)
+    Note over H,Pool: the value sent is the exact commit deposit of the bond, at or before DEADLINE
+    Pool->>E: create the escrow for this committer and nonce
+    Pool->>E: commit(commitHash)
+    E->>R: commitChallenge(bondId, commitHash)
+    Note over Pool: holdUntil now covers the reveal window of this commit
+    Note over H,R: wait at least COMMIT_MATURITY, keep the proof secret
+    alt the first successful reveal is one through the pool, inside the commit window
+        H->>Pool: revealAndFalsify(commitNonce, proof, salt)
+        Pool->>E: revealAndFalsify(proof, salt)
+        E->>R: revealAndFalsify(bondId, proof, salt)
+        Note over Pool: WON, the escrow is credited with the shares and the deposit, nothing is transferred yet
+        H->>Pool: claimBounty(to)
+        Pool->>T: transfer(to, amount)
+        H->>Pool: claimRegistryShares(to, amount)
+        Pool->>E: withdrawShares(vault, to, amount)
+        E->>R: withdrawShares(vault, to, amount)
+        H->>Pool: withdrawEth(commitNonce, to, amount)
+        Pool->>E: withdrawEth(to, amount)
+        E->>R: withdrawEth(to, amount)
+    else nobody wins through the pool
+        Note over Pool: HOLD after DEADLINE while a commit may still be revealed
+        Note over Pool: REFUND once the bond closed elsewhere, or once holdUntil has passed after DEADLINE or a verifier change
+        P->>Pool: refundPledge(to)
+        Pool->>T: transfer(to, amount)
+        opt the commit of this hunter was never revealed
+            K->>Pool: resolveCommit(committer, commitNonce)
+            Pool->>R: resolveCommit(bondId, hunter, commitHash)
+            alt the bond closed in the window of this commit, or the verifier code changed
+                Note over R: deposit credited to the escrow
+                H->>Pool: withdrawEth(commitNonce, to, amount)
+                Pool->>E: withdrawEth(to, amount)
+                E->>R: withdrawEth(to, amount)
+            else the window passed and neither happened
+                Note over R: deposit burned, nothing to withdraw
+            end
+        end
+    end
+```
+
+The contract stores `winner` and `holdUntil`, not a phase. The phase names are those of the read model `HUNT_PHASES` in
+[ext-read.js](../../client/js/ext-read.js):
+
+| Phase | When | What still works |
+|---|---|---|
+| `OPEN` | no winner, the bond is open, the verifier code is unchanged, now <= `DEADLINE` | `pledge`, `commitChallenge`, `revealAndFalsify` |
+| `HOLD` | no winner, the bond is open, now <= `holdUntil`, and `DEADLINE` has passed or the verifier code changed | `revealAndFalsify` for a commit inside its window, unless the verifier code changed |
+| `REFUND` | no winner, and either the bond closed, or now > `holdUntil` and also `DEADLINE` has passed or the verifier code changed | `refundPledge` |
+| `WON` | `winner` is set | `claimBounty` once, `claimRegistryShares` |
+| `UNKNOWN` | the read model could not read something it needs | nothing should be decided from this view |
+| `INCONSISTENT` | the answers contradict each other or the registry | do not use this pool |
+
+- The boundaries are strict: at now = `DEADLINE` a pledge or commit still gets in, and a refund on an open bond with an unchanged
+  verifier needs a later second than both `DEADLINE` and `holdUntil`.
+- `holdUntil` is at most `DEADLINE + COMMIT_MATURITY + REVEAL_WINDOW`. A reveal after `DEADLINE` is fine while the commit is
+  inside its own window.
+- `resolveCommit` and `withdrawEth` do not depend on the phase. They follow [the refund rule of the commit](#the-commit), so
+  they work after a win too, for the other hunters. The owner of an escrow may also call its `withdrawEth` directly.
+- `claimBounty` reverts when nothing was pledged.
+
+What the diagram does not show:
+
+- Who can front-run what. Commit-reveal does not remove sequencer censorship, transaction-ordering risk or state-only verifier
+  front-running. A reveal publishes the proof, and the first valid one wins, through this pool or straight on the registry. In
+  the second case the pool has no winner and the pledges can be refunded.
+- That the winner may be the bond's own claimant. With an insider-provable claim the claimant can falsify it from another address
+  and collect the pledges.
+- That one commit posted just before `DEADLINE` can delay every refund on an open bond to the end of its window, for the price of
+  gas and the deposit.
+- What a look-alike can fake. A look-alike contract can answer every getter like a `HuntPool` and still keep the pledges, or make
+  a commit that can never be revealed. Check the code first, as in [the extensions guide](extensions-guide.md#check-an-instance-first).
+- Tokens that charge a transfer fee or rebase are not supported, and a token or vault that blocks transfers delays the claims.
+- The extension contracts are not audited: a human audit is planned for them and has not happened. A bond that has not been
+  falsified is never proof that its claim is true.
+
+## A co-underwriting pool
+
+[CoUnderwritingPool.sol](../../extensions/CoUnderwritingPool.sol) posts one bond with the money of a sponsor and of underwriters.
+The pool itself is the claimant of that bond. The states are the contract's `PoolState`, the same list as `COPOOL_STATES` in
+[copool-read.js](../../client/js/copool-read.js). A note lists the calls that leave the state as it is.
+
+```mermaid
+stateDiagram-v2
+    [*] --> FUNDING: constructor (funding deadline at most MAX_FUNDING_PERIOD ahead)
+    note right of FUNDING
+        fundSponsor (sponsor only, now <= FUNDING_DEADLINE)
+        underwrite (anyone, now <= FUNDING_DEADLINE, up to MAX_UNDERWRITER_ASSETS)
+        withdrawUnderwriting (own stake only, also after the deadline until canceled)
+    end note
+    FUNDING --> BONDED: launchBond (sponsor only, now <= FUNDING_DEADLINE, minimums met, pinned claim)
+    FUNDING --> CANCELED: cancelFunding (anyone, now > FUNDING_DEADLINE)
+    BONDED --> UNBONDING: initiateUnbond (bond still open, sponsor at any time, anyone once now >= launchedAt + TERM_SECONDS)
+    BONDED --> SETTLED_FALSIFIED: finalize (anyone, the bond was falsified)
+    UNBONDING --> SETTLED_FALSIFIED: finalize (anyone, the bond was falsified)
+    UNBONDING --> SETTLED_WITHDRAWN: finalize (anyone, the bond was settled, or now > unbondReadyAt and now > holdUntil)
+    note right of SETTLED_WITHDRAWN
+        claimUnderwriter (account with a stake, once)
+        claimSponsor (sponsor only, once)
+    end note
+    note right of SETTLED_FALSIFIED
+        claimUnderwriter (account with a stake, once)
+        claimSponsor (sponsor only, once)
+    end note
+    note right of CANCELED
+        claimUnderwriter (account with a stake, once)
+        claimSponsor (sponsor only, once)
+    end note
+```
+
+| At the end | `claimUnderwriter` pays | `claimSponsor` pays |
+|---|---|---|
+| `SETTLED_WITHDRAWN` | a part of the returned vault shares and of the premium | the remaining vault shares, and the premium if nobody underwrote |
+| `SETTLED_FALSIFIED` | a part of the premium only, the stake is gone | the premium if nobody underwrote, otherwise nothing |
+| `CANCELED` | the stake | the first loss and the premium |
+
+- The pool state is not the bond state. After a reveal falsifies the bond, the pool stays `BONDED` or `UNBONDING` until somebody
+  calls `finalize`.
+- `finalize` calls `settle` on the registry itself when the bond is ready and nobody has done that yet. Before that it reverts
+  and changes nothing. A commit made while the bond is unbonding can push `holdUntil` back.
+- There is no exit for an underwriter between `launchBond` and the end.
+
+What the diagram does not show:
+
+- Who can front-run what. `launchBond` does not check whether the claim is already false. A withdrawal saves you only if it is
+  mined before the launch, so a sponsor who sees it waiting can front-run it. In the other direction, a stake that is taken back
+  just before the launch makes the launch revert when `minUnderwritten` needs it, and with `minUnderwritten` at 0 a dust stake
+  can take the whole premium.
+- That a sponsor with an insider-provable claim can falsify the bond from another address and take back most of it, the
+  underwriters' money included.
+- What a look-alike can fake. A look-alike contract can report any state, any stake and any claim preview. Check the code first,
+  as in [the extensions guide](extensions-guide.md#check-an-instance-first).
+- That a paused or blocking vault delays `finalize` after a withdrawal, and with it every claim, the premium included.
+- Tokens that charge a transfer fee or rebase are not supported.
+- The extension contracts are not audited: a human audit is planned for them and has not happened. A bond that has not been
+  falsified is never proof that its claim is true.
 
 ## Every timing constant and bound
 

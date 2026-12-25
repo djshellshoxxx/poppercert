@@ -1,5 +1,5 @@
 // docs-lifecycles.test.js - docs/guides/trust-model.md and docs/guides/lifecycles.md against the code they describe: constants,
-// state names, source line references, links and the wording rules. Lives in client/test so that it also runs for pull requests that
+// state names, the calls in the diagrams, source line references, links and the wording rules. Lives in client/test so that it also runs for pull requests that
 // only touch documentation. Reads files only; needs no forge build. Licence: MIT.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -7,6 +7,10 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BOND_STATES } from '../js/storage-layout.js';
+import { COPOOL_STATES } from '../js/copool-read.js';
+import { HUNT_PHASES } from '../js/ext-read.js';
+import { CO_POOL_ABI, ERC20_ABI, HUNT_POOL_ABI } from '../js/extensions-abi.js';
+import { HUNT_ESCROW_ABI } from '../js/ext-tx-export.js';
 import * as certificate from '../js/certificate.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -46,6 +50,26 @@ for (const file of ['libraries/SafeCalls.sol', 'libraries/MerkleLib.sol', 'falsi
   for (const m of read(`src/${file}`).matchAll(/uint256 (?:public|internal) constant (\w+) = ([\d_]+);/g)) LIMITS.set(m[1], evaluate(m[2]));
 }
 const IMMUTABLES = [...REGISTRY.matchAll(/ public immutable (\w+);/g)].map((m) => m[1]);
+
+const EXTENSION_SOURCES = ['HuntPool', 'HuntCommitEscrow', 'CoUnderwritingPool'].map((name) => read(`extensions/${name}.sol`));
+const EXTENSION_NAMES = EXTENSION_SOURCES.flatMap((source) => [...constantsOf(source, ['public']).keys(), ...[...source.matchAll(/ public immutable (\w+);/g)].map((m) => m[1])]);
+
+/** The timing tables only: other sections have tables whose first cell is an upper-case name too. */
+const TIMING = LIFECYCLES.slice(LIFECYCLES.indexOf('\n## Every timing constant and bound'));
+
+/** The part of lifecycles.md under one `## ` heading. */
+function section(title) {
+  const from = LIFECYCLES.indexOf(`\n## ${title}\n`);
+  assert.ok(from >= 0, `there is no section "${title}"`);
+  const to = LIFECYCLES.indexOf('\n## ', from + 1);
+  return LIFECYCLES.slice(from, to < 0 ? undefined : to);
+}
+const diagramOf = (text) => {
+  const found = [...text.matchAll(/```mermaid\n([\s\S]*?)```/g)];
+  assert.equal(found.length, 1);
+  return found[0][1];
+};
+const changing = (abi) => abi.filter((x) => x.type === 'function' && !['view', 'pure'].includes(x.stateMutability));
 
 /** Rows of a table that start with a `NAME` cell, as arrays of trimmed cells. */
 const namedRows = (text) =>
@@ -122,7 +146,7 @@ test('the source parser reads the constants it should and refuses what it does n
 });
 
 test('lifecycles.md lists every public constant and every immutable of the registry, with the value in the source', () => {
-  const rows = namedRows(LIFECYCLES);
+  const rows = namedRows(TIMING);
   const seen = rows.map((r) => r[0].slice(1, -1));
   assert.equal(new Set(seen).size, seen.length, 'a name is listed twice');
   for (const name of [...CONSTANTS.keys(), ...IMMUTABLES]) assert.ok(seen.includes(name), `${name} is missing`);
@@ -136,7 +160,7 @@ test('lifecycles.md lists every public constant and every immutable of the regis
 });
 
 test('the wording next to a value in the constants table says the same as the value', () => {
-  const words = Object.fromEntries(namedRows(LIFECYCLES).filter((r) => r.length === 5).map((r) => [r[0].slice(1, -1), r[3]]));
+  const words = Object.fromEntries(namedRows(TIMING).filter((r) => r.length === 5).map((r) => [r[0].slice(1, -1), r[3]]));
   const has = (name, text) => assert.ok(words[name].startsWith(text), `${name}: expected the text to start with ${text}`);
   has('COMMIT_MATURITY', `${c('COMMIT_MATURITY') / 60n} minutes`);
   has('REVEAL_WINDOW', `${c('REVEAL_WINDOW') / 3600n} hours`);
@@ -162,7 +186,7 @@ test('every quantity in the text of both documents is derived from the source', 
 test('the constructor bounds in the immutables table are the ones the constructor checks', () => {
   const max = /maxCommitDeposit > type\(uint(\d+)\)\.max/.exec(REGISTRY);
   assert.ok(max && REGISTRY.includes('minCommitDeposit == 0 || maxCommitDeposit < minCommitDeposit') && REGISTRY.includes('feeSink == address(0)'));
-  const bound = Object.fromEntries(namedRows(LIFECYCLES).filter((row) => row.length === 4).map((row) => [row[0].slice(1, -1), row[1]]));
+  const bound = Object.fromEntries(namedRows(TIMING).filter((row) => row.length === 4).map((row) => [row[0].slice(1, -1), row[1]]));
   assert.equal(bound.MAX_COMMIT_DEPOSIT, `at least the minimum, at most 2^${max[1]} - 1`);
   assert.equal(bound.MIN_COMMIT_DEPOSIT, 'above 0');
   assert.equal(bound.FEE_SINK, 'not the zero address');
@@ -181,11 +205,12 @@ test('state names match BOND_STATES, and the bond diagram has exactly those stat
 });
 
 test('every upper-case name in the documents exists where it should', () => {
-  const plain = new Set(['SPEC', 'README']);
+  const plain = new Set(['SPEC', 'README', 'HUNT_PHASES', 'COPOOL_STATES']); // the last two are read model exports
   const specOnly = new Set(['CHALLENGED', 'COMMIT_MATURITY_BLOCKS', 'MIN_UNBOND_DELAY']); // quoted as names that the code does NOT have
   const spec = read('docs/SPEC.md');
   for (const name of specOnly) assert.ok(spec.includes(name) && !REGISTRY.includes(name), name);
-  const known = new Set([...BOND_STATES, ...CONSTANTS.keys(), ...LIMITS.keys(), ...IMMUTABLES, ...Object.keys(certificate.STATUS), ...plain, ...specOnly]);
+  const known = new Set([...BOND_STATES, ...CONSTANTS.keys(), ...LIMITS.keys(), ...IMMUTABLES, ...Object.keys(certificate.STATUS), ...plain, ...specOnly,
+    ...Object.keys(HUNT_PHASES), ...COPOOL_STATES, ...EXTENSION_NAMES]);
   for (const { path, text } of DOCS) {
     const all = text.replace(/\[[^\]]*\]\([^)]*#L\d+[^)]*\)/g, '').replace(/\]\([^)]*\)/g, ']');
     for (const [name] of all.matchAll(/\b[A-Z][A-Z0-9_]{3,}\b/g)) {
@@ -226,6 +251,145 @@ test('the tool commands in the documents exist', () => {
     }
   }
   for (const { text } of DOCS) for (const m of text.matchAll(/`(tools\/[\w./-]+)`/g)) assert.ok(existsSync(resolve(ROOT, m[1])), m[1]);
+});
+
+/* ------------------------------------------------------------------ the extension diagrams */
+
+test('the hunt pool sequence calls only functions that the receiving contract has, under their argument names', () => {
+  const diagram = diagramOf(section('A hunt pool, call by call'));
+  assert.match(diagram, /^sequenceDiagram\n/);
+  const names = new Map([...diagram.matchAll(/^\s*(?:participant|actor) (\w+) as (.+)$/gm)].map((m) => [m[1], m[2].trim()]));
+  const inputs = (abi) => new Map(changing(abi).map((f) => [f.name, f.inputs.map((i) => i.name)]));
+  // The registry's write functions are in no generated ABI, so they are read from its interface.
+  const registry = new Map([...read('src/interfaces/IPopperRegistry.sol').matchAll(/function (\w+)\(([^)]*)\)/g)]
+    .map((m) => [m[1], m[2].split(',').filter((a) => a.trim()).map((a) => a.trim().split(/\s+/).at(-1))]));
+  const receivers = new Map([['HuntPool', inputs(HUNT_POOL_ABI)], ['HuntCommitEscrow', inputs(HUNT_ESCROW_ABI)], ['PopperRegistry', registry]]);
+  // ERC-20 standard names: the generated ERC20_ABI carries approve but not the two transfers.
+  const token = new Set([...changing(ERC20_ABI).map((f) => f.name), 'transfer', 'transferFrom']);
+  const called = new Map();
+  let calls = 0;
+  for (const m of diagram.matchAll(/^\s*(\w+)-{1,2}>>(\w+): (\w+)\(([^)]*)\)/gm)) {
+    const [, , to, fn, args] = m;
+    const receiver = names.get(to);
+    assert.ok(receiver, `${to} is not a declared participant`);
+    calls++;
+    if (receiver === 'BOUNTY_TOKEN') {
+      assert.ok(token.has(fn), `${fn} is not an ERC-20 call`);
+      continue;
+    }
+    const abi = receivers.get(receiver);
+    assert.ok(abi, `${receiver} takes no calls in this diagram`);
+    assert.ok(abi.has(fn), `${receiver} has no function ${fn}`);
+    assert.deepEqual(args.split(',').map((a) => a.trim()).filter(Boolean), abi.get(fn), `${receiver}.${fn}: argument names`);
+    if (!called.has(receiver)) called.set(receiver, new Set());
+    called.get(receiver).add(fn);
+  }
+  assert.ok(calls >= 20);
+  // Nothing with a "(" after an arrow escaped the pattern above.
+  assert.equal(calls, [...diagram.matchAll(/>>\w+: \w+\(/g)].length);
+  assert.deepEqual([...called.get('HuntPool')].sort(), changing(HUNT_POOL_ABI).map((f) => f.name).sort(), 'a pool call is missing from the diagram');
+});
+
+test('the hunt pool phases are the ones of the read model, in the diagram and in the table', () => {
+  const text = section('A hunt pool, call by call');
+  const rows = [...text.matchAll(/^\| `([A-Z]+)` \|/gm)].map((m) => m[1]);
+  assert.deepEqual([...rows].sort(), Object.keys(HUNT_PHASES).sort());
+  const noted = new Set([...diagramOf(text).matchAll(/\b[A-Z]{3,}\b/g)].map((m) => m[0]).filter((w) => w !== 'DEADLINE'));
+  assert.deepEqual([...noted].sort(), ['HOLD', 'OPEN', 'REFUND', 'WON']);
+  for (const phase of noted) assert.ok(Object.hasOwn(HUNT_PHASES, phase), phase);
+});
+
+const SPONSOR_ONLY = 'if (msg.sender != SPONSOR) revert NotSponsor();';
+const BEFORE_DEADLINE = 'if (block.timestamp > FUNDING_DEADLINE) revert DeadlinePassed();';
+/** Label of each co-pool call, then the code in CoUnderwritingPool.sol that makes it true. */
+const PRECONDITIONS = {
+  fundSponsor: ['sponsor only, now <= FUNDING_DEADLINE', SPONSOR_ONLY, BEFORE_DEADLINE],
+  underwrite: ['anyone, now <= FUNDING_DEADLINE, up to MAX_UNDERWRITER_ASSETS', BEFORE_DEADLINE, 'if (newTotalUnderwritten > MAX_UNDERWRITER_ASSETS) revert CapExceeded();'],
+  withdrawUnderwriting: ['own stake only, also after the deadline until canceled', 'uint256 stake = underwrites[msg.sender]; if (assets > stake) revert', 'if (state != PoolState.FUNDING) revert'],
+  launchBond: ['sponsor only, now <= FUNDING_DEADLINE, minimums met, pinned claim', SPONSOR_ONLY, BEFORE_DEADLINE, 'firstLoss < MIN_FIRST_LOSS', 'premiumAssets < MIN_PREMIUM', 'totalUnderwritten < minUnderwritten', 'keccak256(claimParams) != CLAIM_PARAMS_HASH'],
+  cancelFunding: ['anyone, now > FUNDING_DEADLINE', 'if (block.timestamp <= FUNDING_DEADLINE) revert FundingActive();'],
+  initiateUnbond: ['bond still open, sponsor at any time, anyone once now >= launchedAt + TERM_SECONDS', 'if (msg.sender != SPONSOR && block.timestamp < uint256(launchedAt) + uint256(TERM_SECONDS)) {', 'REGISTRY.initiateUnbond(bondId);'],
+  finalize: ['anyone, the bond was falsified', 'if (b.state == IPopperRegistry.BondState.FALSIFIED) { state = PoolState.SETTLED_FALSIFIED;'],
+  'finalize, withdrawn': ['anyone, the bond was settled, or now > unbondReadyAt and now > holdUntil', 'block.timestamp > b.unbondReadyAt && block.timestamp > b.holdUntil', 'if (b.state == IPopperRegistry.BondState.WITHDRAWN) { state = PoolState.SETTLED_WITHDRAWN;'],
+  claimUnderwriter: ['account with a stake, once', 'if (stake == 0) revert NothingToClaim();', 'if (claimed[msg.sender]) revert AlreadyClaimed();'],
+  claimSponsor: ['sponsor only, once', SPONSOR_ONLY, 'if (sponsorClaimed) revert AlreadyClaimed();'],
+};
+
+test('no state diagram has two arrows between the same states: Mermaid draws only one of several self-transitions', () => {
+  for (const [, diagram] of LIFECYCLES.matchAll(/```mermaid\nstateDiagram-v2\n([\s\S]*?)```/g)) {
+    const pairs = [...diagram.matchAll(/^\s*(\S+) --> ([^\s:]+)/gm)].map((m) => `${m[1]} ${m[2]}`);
+    assert.ok(pairs.length > 0);
+    assert.deepEqual(pairs.filter((p, i) => pairs.indexOf(p) !== i), []);
+  }
+});
+
+test('the hunt pool diagram lets a hunter withdraw only a deposit that was credited, not one that was burned', () => {
+  const lost = diagramOf(section('A hunt pool, call by call')).split('else nobody wins through the pool\n')[1];
+  const branches = /\n( +)alt ([^\n]+)\n([\s\S]*?)\n\1else ([^\n]+)\n([\s\S]*?)\n\1end\n/.exec(lost);
+  assert.ok(branches, 'the two outcomes of resolveCommit are not told apart');
+  const [whole, , when, credited, otherwise, burned] = branches;
+  assert.equal(when, 'the bond closed in the window of this commit, or the verifier code changed');
+  assert.match(credited, /credited to the escrow[\s\S]*withdrawEth\(commitNonce, to, amount\)/);
+  assert.equal(otherwise, 'the window passed and neither happened');
+  assert.match(burned, /deposit burned/);
+  assert.doesNotMatch(burned + lost.replace(whole, ''), /withdrawEth/);
+});
+
+test('the co-underwriting state diagram has the states of the read model and the transitions of the contract', () => {
+  const diagram = diagramOf(section('A co-underwriting pool'));
+  assert.match(diagram, /^stateDiagram-v2\n/);
+  const arrows = [...diagram.matchAll(/^\s*(\S+) --> (\S+): (\w+)(.*)$/gm)].map((m) => ({ from: m[1], to: m[2], fn: m[3], rest: m[4].trim() }));
+  assert.equal(arrows.length, [...diagram.matchAll(/-->/g)].length, 'a transition has no label');
+  // Calls that leave the state as it is stand in a note, one per line. They are treated as arrows from the state to itself below.
+  const notes = [...diagram.matchAll(/^ {4}note right of (\w+)\n([\s\S]*?)^ {4}end note$/gm)];
+  assert.equal(notes.length, [...diagram.matchAll(/note /g)].length);
+  for (const [, at, lines] of notes) {
+    for (const line of lines.trim().split('\n')) {
+      const m = /^\s*(\w+) (\(.+\))$/.exec(line);
+      assert.ok(m, `${at}: ${line}`);
+      arrows.push({ from: at, to: at, fn: m[1], rest: m[2] });
+    }
+  }
+  const used = new Set(arrows.flatMap((a) => [a.from, a.to]).filter((s) => s !== '[*]'));
+  assert.deepEqual([...used].sort(), [...COPOOL_STATES].sort());
+  const pool = EXTENSION_SOURCES[2];
+  const body = (fn) => new RegExp(`\\n    function ${fn}\\([\\s\\S]*?\\n    \\}\\n`).exec(pool)?.[0];
+  const functions = new Set(changing(CO_POOL_ABI).map((f) => f.name));
+  for (const { from, to, fn, rest } of arrows) {
+    if (from === '[*]') {
+      assert.deepEqual([to, fn], ['FUNDING', 'constructor']);
+      continue;
+    }
+    assert.ok(functions.has(fn), `CoUnderwritingPool has no function ${fn}`);
+    assert.match(rest, /^\(.+\)$/, `${from} --> ${to}: ${fn} has no precondition`);
+    if (from !== to) assert.ok(body(fn).includes(`state = PoolState.${to}`), `${fn} does not set ${to}`);
+    else assert.ok(!/\bstate = /.test(body(fn)), `${fn} changes the state`);
+    // The precondition on the label: exactly this text, and the checks it stands for are in the function.
+    const [text, ...checks] = PRECONDITIONS[to === 'SETTLED_WITHDRAWN' && fn === 'finalize' ? 'finalize, withdrawn' : fn];
+    assert.equal(rest, `(${text})`, `${from} --> ${to}: ${fn}`);
+    for (const check of checks) assert.ok(body(fn).replace(/\s+/g, ' ').includes(check), `${fn} does not check: ${check}`);
+  }
+  // Exactly these: the set follows the state checks in the contract.
+  const claims = ['SETTLED_WITHDRAWN', 'SETTLED_FALSIFIED', 'CANCELED'].flatMap((s) => [`${s} ${s} claimUnderwriter`, `${s} ${s} claimSponsor`]);
+  assert.deepEqual(arrows.filter((a) => a.from !== '[*]').map((a) => `${a.from} ${a.to} ${a.fn}`).sort(), [
+    'FUNDING FUNDING fundSponsor', 'FUNDING FUNDING underwrite', 'FUNDING FUNDING withdrawUnderwriting',
+    'FUNDING BONDED launchBond', 'FUNDING CANCELED cancelFunding', 'BONDED UNBONDING initiateUnbond',
+    'BONDED SETTLED_FALSIFIED finalize', 'UNBONDING SETTLED_FALSIFIED finalize', 'UNBONDING SETTLED_WITHDRAWN finalize', ...claims,
+  ].sort());
+  assert.deepEqual([...new Set(arrows.map((a) => a.fn))].filter((f) => f !== 'constructor').sort(), [...functions].sort());
+});
+
+test('each extension diagram says what it does not show', () => {
+  for (const title of ['A hunt pool, call by call', 'A co-underwriting pool']) {
+    const text = section(title);
+    const after = text.slice(text.lastIndexOf('```'));
+    const list = prose(after.slice(after.indexOf('does not show'))).replace(/\s+/g, ' ');
+    assert.ok(after.includes('does not show'), title);
+    assert.match(list, /front-run/, title);
+    assert.match(list, /look-alike/, title);
+    assert.match(list, /not audited: a human audit is planned for (it|them) and has not happened/, title);
+    assert.match(list, /never proof that (its|the) claim is true/, title);
+  }
 });
 
 /* ------------------------------------------------------------------ links */
@@ -356,6 +520,6 @@ test('the statements a reader must not miss are there', () => {
   assert.match(life, /`CHALLENGED` is a state/);
   // Shape only: a fence that is left open or a semicolon in a message breaks the rendering on GitHub.
   const diagrams = [...LIFECYCLES.matchAll(/```mermaid\n([\s\S]*?)```/g)].map((m) => m[1]);
-  assert.equal(diagrams.length, 5);
+  assert.equal(diagrams.length, 7);
   for (const d of diagrams) assert.ok(/^(stateDiagram-v2|sequenceDiagram)\n/.test(d) && !/[;#]/.test(d));
 });
