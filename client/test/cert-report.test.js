@@ -6,8 +6,10 @@ import { readFileSync } from 'node:fs';
 import * as certificate from '../js/certificate.js';
 import * as tiersModule from '../js/tiers.js';
 import * as claims from '../js/claims.js';
-import { EVIDENCE_INPUTS, FAILURE_CLASS, REPORT_FORMAT, ReportError, buildReport, classifyFailure, errorVerdict, verifyForReport } from '../js/cert-report.js';
+import { CURRENT_NOTES, CURRENT_STALE_SECONDS, EVIDENCE_INPUTS, FAILURE_CLASS, REPORT_FORMAT, ReportError, buildReport, classifyFailure, errorVerdict, verifyForReport } from '../js/cert-report.js';
 import { bigintToBytes, bytesToHex } from '../js/bytes.js';
+import { BOND_LAYOUT } from '../js/storage-layout.js';
+import { BOND_RULES, COMPARE_STATUS, compareProven } from '../js/cert-compare.js';
 import { REGISTRY, VAULT, VERIFIER, makeBond, makeChain } from './helpers/fake-chain.js';
 
 const { STATUS, CLAIM_STATEMENT, buildCertificate, certificateSlots, parseCertificate } = certificate;
@@ -161,8 +163,11 @@ test('registry code, current state and anchor inputs are accepted in their exact
   assert.ok(r.warnings.some((w) => /registry code check failed/.test(w)));
   r = reportOf(make(), { registryCodeCheck: { status: 'MISMATCH', code: 'CODE_HASH', immutables: null } });
   assert.match(r.failure.message, /does not have the code hash/);
-  r = reportOf(make(), { current: { status: 'CLOSED', changed: ['state', 'closedAt'], blockNumber: 200n, blockHash: HASH } });
-  assert.deepEqual(r.currentState, { status: 'CLOSED', changed: ['state', 'closedAt'], blockNumber: '200', blockHash: HASH });
+  const closed = { status: 'CLOSED', changed: ['state', 'closedAt'], blockNumber: 200n, blockHash: HASH };
+  r = reportOf(make(), { current: closed });
+  assert.deepEqual(r.currentState, { ...closed, blockNumber: '200', ageSeconds: null, endpoints: null, notes: [] });
+  r = reportOf(make(), { current: { ...closed, ageSeconds: 7, endpoints: 2, notes: ['SETTLEABLE', 'FUTURE_TIMESTAMP'] } });
+  assert.deepEqual(r.currentState, { ...closed, blockNumber: '200', ageSeconds: '7', endpoints: '2', notes: ['FUTURE_TIMESTAMP', 'SETTLEABLE'] });
   r = reportOf(make(), { current: { status: 'UNKNOWN', changed: [], blockNumber: null, blockHash: null } });
   assert.equal(r.currentState.status, 'UNKNOWN');
   assert.ok(r.warnings.some((w) => /could not be checked/.test(w)));
@@ -190,6 +195,10 @@ test('hostile optional inputs are refused, never ignored', () => {
     { current: { ...cur, blockNumber: null } },
     { current: { ...cur, blockHash: '0x1' } },
     { current: { status: 'SAME_STATE' } },
+    ...[-1, 1.5, 'x', '01', {}].map((ageSeconds) => ({ current: { ...cur, blockNumber: 200, ageSeconds } })),
+    ...[0, 3, '1', '2', true].map((endpoints) => ({ current: { ...cur, blockNumber: 200, endpoints } })),
+    ...['OTHER', ['FINE'], ['OTHER', 'OTHER'], new Array(1), [null]].map((notes) => ({ current: { ...cur, blockNumber: 200, notes } })),
+    { current: { status: 'UNKNOWN', changed: [], blockNumber: null, blockHash: null, ageSeconds: 5 } }, // the age of no block
     { anchor: { kind: 'MAGIC' } },
     { anchor: { kind: 'PARENT_CHAIN' } },
     { anchor: { kind: 'RPC', url: 'x' } },
@@ -223,7 +232,6 @@ test('optional inputs that contradict themselves or the certified block (100) ar
   for (const opts of bads) assert.throws(() => reportOf(make(), opts), ReportError, JSON.stringify(opts));
   const goods = [
     cur({ blockNumber: 100, blockHash: certified }),
-    cur({ status: 'CLOSED' }), // it was closed already
     anchor('PARENT_CHAIN', 100, 0),
     anchor('HISTORY_CONTRACT', 130, 30),
   ];
@@ -292,4 +300,91 @@ test('matching registry code never stands in for the registry address, and v1 me
     'registryCode', 'anchor', 'manifest', 'evidenceProblems', 'warnings', 'failure',
   ]);
   assert.equal(JSON.stringify(r), JSON.stringify(reportOf(make(), { registryCodeCheck })));
+});
+
+const OPEN = makeBond();
+const UNBONDING = makeBond({ state: 2n, unbondReadyAt: 5_000n });
+const FALSIFIED = makeBond({ state: 3n, closedAt: 1_900n, shares: 0n });
+const WITHDRAWN = makeBond({ state: 4n, unbondReadyAt: 1_800n, closedAt: 1_900n, shares: 0n });
+
+test('a current state that cannot follow from the proven bond is refused', () => {
+  const certified = make().trust.trustedBlockHash;
+  const cases = [
+    ['closed, yet the same open state', FALSIFIED, 'SAME_STATE', []],
+    ['closed, yet the same open state', WITHDRAWN, 'SAME_STATE', []],
+    ['closed, yet open and changed', WITHDRAWN, 'CHANGED', ['shares']],
+    ['closed, yet only the code changed under an open bond', FALSIFIED, 'CHANGED', ['verifierCodeHash']],
+    ...['shares', 'state', 'closedAt', 'claimant'].map((k) => ['closed bonds have no writes left', WITHDRAWN, 'CLOSED', [k]]),
+    ...BOND_RULES.fixed.flatMap((k) => [['fixed at creation', OPEN, 'CHANGED', [k]], ['fixed at creation', OPEN, 'CLOSED', ['state', 'closedAt', k]]]),
+    ['not a Bond member', OPEN, 'CHANGED', ['foo']],
+    ['not a Bond member', OPEN, 'IMPOSSIBLE', ['foo']],
+    ['named twice', OPEN, 'CHANGED', ['shares', 'shares']],
+    ['open before, closed now, and the state did not change', OPEN, 'CLOSED', []],
+    ['open before, closed now, and the state did not change', OPEN, 'CLOSED', ['shares', 'closedAt']],
+    ['still open, yet closed at some time', OPEN, 'CHANGED', ['closedAt']],
+    ['unbonding started without a new state', OPEN, 'CHANGED', ['unbondReadyAt']],
+    ['unbonding cannot be undone', UNBONDING, 'CHANGED', ['state']],
+    ...['principalAssets', 'scdAccum', 'scdCheckpoint', 'unbondReadyAt'].flatMap((k) => [['set once unbonding started', UNBONDING, 'CHANGED', [k]], ['set once unbonding started', UNBONDING, 'CLOSED', ['state', 'closedAt', k]]]),
+  ];
+  for (const [why, bond, status, changed] of cases) {
+    const current = { status, changed, blockNumber: 105, blockHash: HASH };
+    assert.throws(() => reportOf(make({ bond }), { current }), ReportError, `${why}: ${status} ${changed}`);
+  }
+  // one block hash with two block numbers
+  for (const [status, changed] of [['SAME_STATE', []], ['CHANGED', ['shares']], ['CLOSED', ['state', 'closedAt']]]) {
+    assert.throws(() => reportOf(make(), { current: { status, changed, blockNumber: 105, blockHash: certified } }), /another height/, status);
+  }
+  // a file without the vault cannot tell that the vault changed
+  const vaultCode = { status: 'CHANGED', changed: ['vaultCodeHash'], blockNumber: 105, blockHash: HASH };
+  assert.equal(reportOf(make(), { current: vaultCode }).ok, true);
+  assert.throws(() => reportOf(make({ vault: false }), { current: vaultCode }), ReportError);
+});
+
+test('every result compareProven really gives for a pair of bonds is accepted', () => {
+  const provenOf = (bond, at = {}) => {
+    const m = make({ bond, ...at });
+    return { m, proven: verifyForReport(m.cert, m.trust).proven };
+  };
+  const later = { number: 200n, timestamp: 9_000n };
+  const NEW_CODE = { codes: { [VERIFIER]: '0x' + '77'.repeat(32), [VAULT]: '0x' + '78'.repeat(32) } };
+  const grown = { ...OPEN, shares: OPEN.shares * 2n, principalAssets: OPEN.principalAssets * 2n, scdAccum: OPEN.scdAccum + 10n ** 18n, scdCheckpoint: OPEN.scdCheckpoint + 1n };
+  const pairs = [
+    ['SAME_STATE', OPEN, OPEN], ['SAME_STATE', UNBONDING, UNBONDING], ['CHANGED', OPEN, grown], ['CHANGED', OPEN, OPEN, NEW_CODE], ['CHANGED', UNBONDING, { ...UNBONDING, shares: 1n }],
+    ['CHANGED', OPEN, { ...grown, state: 2n, unbondReadyAt: 9_500n }],
+    ['CLOSED', OPEN, { ...grown, state: 3n, closedAt: 8_000n, shares: 0n }], ['CLOSED', OPEN, { ...grown, state: 4n, unbondReadyAt: 7_000n, closedAt: 8_000n, shares: 0n }],
+    ['CLOSED', UNBONDING, { ...UNBONDING, state: 4n, closedAt: 8_000n, shares: 0n }],
+    ['CLOSED', FALSIFIED, FALSIFIED], ['CLOSED', WITHDRAWN, WITHDRAWN], ['CLOSED', WITHDRAWN, WITHDRAWN, NEW_CODE],
+    ['IMPOSSIBLE', OPEN, { ...OPEN, specHash: HASH, claimant: VAULT }], ['IMPOSSIBLE', WITHDRAWN, OPEN], ['IMPOSSIBLE', UNBONDING, OPEN],
+  ];
+  const seen = new Set();
+  for (const [i, [status, before, after, codes = {}]] of pairs.entries()) {
+    const old = provenOf(before);
+    const { proven } = provenOf(after, { ...later, ...codes });
+    const result = compareProven(old.proven, proven);
+    assert.equal(result.status, status, `pair ${i}: ${result.reason}`);
+    seen.add(status);
+    const r = reportOf(old.m, { current: { status, changed: result.changed, blockNumber: proven.block.number, blockHash: proven.block.hash, ageSeconds: 5, endpoints: 2 } });
+    assert.deepEqual([r.currentState.status, r.currentState.changed, r.ok], [status, result.changed, status !== 'IMPOSSIBLE'], `pair ${i}`);
+  }
+  assert.deepEqual([...seen].sort(), Object.values(COMPARE_STATUS).sort());
+  assert.ok(BOND_LAYOUT.members.length > 20 && BOND_RULES.fixed.length > 5, 'the lists this check borrows are still there');
+});
+
+test('the caveats of a current state come out as fixed warnings; they never change the verdict', () => {
+  const warned = (over, re) => {
+    const r = reportOf(make(), { current: { status: 'SAME_STATE', changed: [], blockNumber: 200, blockHash: HASH, ageSeconds: 5, endpoints: 2, ...over } });
+    assert.deepEqual([r.ok, r.failure], [true, null]);
+    return r.warnings.some((w) => re.test(w));
+  };
+  const stale = /was \d+ seconds old when it was checked/;
+  assert.equal(CURRENT_STALE_SECONDS, 3600);
+  assert.deepEqual([warned({ ageSeconds: 3600 }, stale), warned({ ageSeconds: 3601 }, stale)], [false, true]);
+  assert.deepEqual([warned({ endpoints: 2 }, /one endpoint only/), warned({ endpoints: 1 }, /one endpoint only/)], [false, true]);
+  assert.ok(warned({ ageSeconds: null }, /age .*not known/) && warned({ endpoints: undefined }, /how many endpoints/));
+  assert.ok(!warned({}, /not known|endpoint|age /));
+  const quiet = reportOf(make(), { current: { status: 'SAME_STATE', changed: [], blockNumber: 200, blockHash: HASH, ageSeconds: 5, endpoints: 2 } }).warnings;
+  for (const note of CURRENT_NOTES) {
+    const r = reportOf(make(), { current: { status: 'SAME_STATE', changed: [], blockNumber: 200, blockHash: HASH, ageSeconds: 5, endpoints: 2, notes: [note] } });
+    assert.equal(r.warnings.length, quiet.length + 1, note);
+  }
 });

@@ -1,8 +1,9 @@
 // cert-manifest.js - "popper-certificate-manifest/v1": which certificates were listed together. Pure, no I/O.
 //
 // {format, chainId, registry, entries: [{bondId, blockNumber, blockHash, certificateId}]}, all values strings, entries sorted by
-// (bondId, blockNumber) and unique. No file names or paths: a certificate is found by its id. The manifest id is keccak256 of
-// the canonical JSON (certificate.js), which is the exported file byte for byte.
+// (bondId, blockNumber) and unique. A certificateId occurs once too: it covers the bond id and the block, so the same id under
+// two entries is always false. No file names or paths: a certificate is found by its id. The manifest id is keccak256 of the
+// canonical JSON (certificate.js), which is the exported file byte for byte.
 //
 // A manifest is only as good as the place the reader got its id from: AUTHENTIC means the file matches an id the reader
 // supplied, and nothing else. It says which certificates were listed together, never that a claim is true. There are no
@@ -65,13 +66,14 @@ const order = (a, b) => {
   return x < 0n ? -1 : x > 0n ? 1 : 0;
 };
 
-/** Strict schema check: exact fields, sorted unique entries, size caps. Throws ManifestError, returns the manifest. */
+/** Strict schema check: exact fields, sorted unique entries, unique certificate ids, size caps. Throws ManifestError, returns the manifest. */
 export function readManifest(m) {
   exactShape(m, 'manifest', ['chainId', 'entries', 'format', 'registry']);
   if (m.format !== MANIFEST_FORMAT) fail('SCHEMA', `format must be ${MANIFEST_FORMAT}`);
   if (!isDec(m.chainId, 64) || m.chainId === '0') fail('SCHEMA', 'chainId must be a positive decimal string');
   if (!isLowerHex(m.registry, 20)) fail('SCHEMA', 'registry must be a lower-case 0x address');
   if (!Array.isArray(m.entries) || m.entries.length === 0 || m.entries.length > MAX_ENTRIES) fail('SCHEMA', `entries must be a list of 1 to ${MAX_ENTRIES}`);
+  const ids = new Set();
   m.entries.forEach((e, i) => {
     const where = `entries[${i}]`;
     exactShape(e, where, ['bondId', 'blockHash', 'blockNumber', 'certificateId']);
@@ -79,6 +81,8 @@ export function readManifest(m) {
     if (!isDec(e.blockNumber, 64)) fail('SCHEMA', `${where}.blockNumber must be a decimal string`);
     if (!isLowerHex(e.blockHash, 32) || !isLowerHex(e.certificateId, 32)) fail('SCHEMA', `${where} hashes must be 32 bytes of lower-case 0x hex`);
     if (i > 0 && order(m.entries[i - 1], e) >= 0) fail('SCHEMA', 'entries must be sorted by bondId then blockNumber, one per bond and block');
+    if (ids.has(e.certificateId)) fail('SCHEMA', `${where} lists a certificate id more than once: one certificate is about one bond at one block`);
+    ids.add(e.certificateId);
   });
   return m;
 }

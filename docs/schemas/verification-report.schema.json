@@ -124,13 +124,21 @@
       "oneOf": [
         { "$ref": "#/$defs/notChecked" },
         {
+          "$comment": "ageSeconds, endpoints and notes are always written now. They are not required, because reports made before they were added do not have them.",
           "type": "object",
           "required": ["status", "changed", "blockNumber", "blockHash"],
           "properties": {
             "status": { "enum": ["SAME_STATE", "CHANGED", "CLOSED", "IMPOSSIBLE", "UNKNOWN"] },
             "changed": { "type": "array", "maxItems": 32, "items": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9]{0,39}$" } },
             "blockNumber": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/dec" }] },
-            "blockHash": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/hash" }] }
+            "blockHash": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/hash" }] },
+            "ageSeconds": { "$comment": "Age of that block when it was checked, not now. null: not known.", "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/dec" }] },
+            "endpoints": { "$comment": "How many RPC endpoints were asked. null: not known.", "enum": ["1", "2", null] },
+            "notes": {
+              "type": "array",
+              "maxItems": 5,
+              "items": { "enum": ["FUTURE_TIMESTAMP", "VERIFIER_CODE_CHANGED", "COMMIT_PENDING", "SETTLEABLE", "OTHER"] }
+            }
           },
           "additionalProperties": false
         }

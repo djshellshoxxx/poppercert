@@ -105,6 +105,29 @@ test('report: an unreadable file is TOOL_ERROR, and the path is not echoed', asy
   assert.ok(!(r.out + r.err).includes('secretpath'));
 });
 
+test('a file that could not be looked at is NOT CHECKED in the text, not INVALID; the JSON and the exit code stay', async () => {
+  for (const [argv, files] of [
+    [['report', 'gone', ...trust(A)], {}], [['inspect', 'gone'], {}],
+    [['report', 'c.json', ...trust(A), '--tiers', 'gone'], { 'c.json': A.text }],
+  ]) {
+    const { code, r, text } = await both(argv, files);
+    assert.deepEqual([code, r.ok, r.status, r.authenticity.status, r.failure.class], [1, false, 'INVALID', 'INVALID', 'TOOL_ERROR']);
+    assert.match(text, /^NOT CHECKED: cannot .* \[FILE\]\nclass: TOOL_ERROR\n1\. authenticity: NOT CHECKED\. /);
+    assert.ok(!/INVALID|Nothing in this file/.test(text), text);
+  }
+  // a file that was read and is bad keeps the old words
+  assert.match((await run(['inspect', 'c'], { c: '{}' })).out, /^INVALID: [^]*NOT established\. Nothing in this file should be relied on/);
+});
+
+test('inspect --json is the report object, never PROVEN and never ok, with the exit code of inspect', async () => {
+  const { code, r, json } = await both(['inspect', 'c.json'], { 'c.json': A.text });
+  assert.equal(json.trim().split('\n').length, 1);
+  assert.deepEqual([code, r.format, r.ok, r.status, r.failure, r.historicalState.basis], [0, 'popper-verification-report/v1', false, 'UNANCHORED', null, 'claimed']);
+  assert.ok(!json.includes('"PROVEN"'));
+  const bad = await both(['inspect', 'c.json'], { 'c.json': edit(A, (c) => (c.block.timestamp = '1')) });
+  assert.deepEqual([bad.code, bad.r.status, bad.r.failure.class], [1, 'INVALID', 'PROOF_INVALID']);
+});
+
 test('report --tiers labels the verifier; a bad tiers file is a tool error that quotes nothing', async () => {
   const cert = JSON.parse(A.text);
   const plain = (await json(A, A.text, ['--json'])).report;
@@ -179,7 +202,7 @@ test('a posted commit: the reveal deadline is shown, but never as a chance when 
 
 test('usage errors are exit 2 and never echo a value', async () => {
   const bad = [
-    [], ['verify', 'c.json'], ['inspect'], ['inspect', 'a', 'b'], ['inspect', 'c.json', '--json'], ['inspect', ''],
+    [], ['verify', 'c.json'], ['inspect'], ['inspect', 'a', 'b'], ['inspect', 'c.json', '--json', '--json'], ['inspect', ''],
     ['report', 'c.json'], ['report', 'c.json', '--registry', A.registry], ['report', 'c.json', ...trust(A), '--rpc', 'http://127.0.0.1:1'],
     ['report', 'c.json', ...trust(A), '--private-key', 'secretvalue'], ['report', 'c.json', ...trust(A), '--private-key=secretvalue'],
     ['report', 'c.json', ...trust(A), '--json', '--json'], ['report', 'c.json', ...trust(A), '--block-hash', A.blockHash],
@@ -235,8 +258,7 @@ const needsBuild = { skip: !existsSync(ARTIFACT) && !process.env.CI_REQUIRE_BUIL
 const word = (s) => bytesToHex(bigintToBytes(s, 32));
 
 /** A certificate at block 100 with five newer blocks on top, and every piece of evidence for it. */
-function scene({ code = '0x6001', bondId = 1n } = {}) {
-  const bond = makeBond();
+function scene({ code = '0x6001', bondId = 1n, bond = makeBond() } = {}) {
   const chain = makeChain({ bonds: { 1: bond, 2: makeBond() }, codes: { [REGISTRY]: keccak256Hex(hexToBytes(code)) } });
   const cert = buildCertificate({
     chainId: 31337n, registry: REGISTRY, bondId, block: chain.block,
@@ -284,7 +306,7 @@ test('all evidence together: every section filled, one line each, after the four
   assert.deepEqual([r.ok, r.status, r.failure, r.evidenceProblems], [true, 'PROVEN', null, []]);
   assert.deepEqual(r.registryCode, { status: 'MATCH', code: null, immutables: { feeSink: '0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed', minCommitDeposit: '5', maxCommitDeposit: '9' } });
   assert.deepEqual(r.anchor, { kind: 'PARENT_CHAIN', fromNumber: '105', fromHash: s.trusted, depth: '5' });
-  assert.deepEqual(r.currentState, { status: 'SAME_STATE', changed: [], blockNumber: '105', blockHash: s.trusted });
+  assert.deepEqual(r.currentState, { status: 'SAME_STATE', changed: [], blockNumber: '105', blockHash: s.trusted, ageSeconds: '3', endpoints: '1', notes: [] });
   assert.deepEqual(r.manifest, { status: 'LISTED', manifestId: s.id, code: null });
   assert.equal(r.claim.status, 'NOT_PROVEN');
   const order = ['PROVEN chain state', '1. authenticity', '2. historical state', '3. current state: SAME_STATE', '4. truth of the claim: never proven', CLAIM_STATEMENT, 'optional evidence:', '   registry code ', '   anchor ', '   current ', '   manifest ', 'warnings:'].map((x) => text.indexOf(x));
@@ -293,6 +315,7 @@ test('all evidence together: every section filled, one line each, after the four
   assert.match(text, /registry code .*That build is unaudited\./);
   // same inputs, other file names and flag order: the same bytes
   const renamed = { x1: s.files.c, x2: s.files.code, x3: s.files.a, x4: s.files.now, x5: s.files.m };
+  assert.deepEqual([digest(first), digest(text)], RECORDED_FULL);
   const again = await run(['report', '--json', '--manifest-id', s.id, '--manifest', 'x5', '--current', 'x4', 'x1', '--trusted-hash', s.trusted, '--anchor', 'x3', '--registry-code', 'x2', '--registry', REGISTRY], renamed);
   assert.equal(again.out, first);
 });
@@ -370,11 +393,12 @@ test('current: every status is reported, only IMPOSSIBLE fails the report', asyn
     const v = JSON.parse(SCENE.files.now);
     Object.assign(v.current, { status, ...over });
     Object.assign(v.currentState, { status, ...over });
+    if (over.blockNumber === null) v.currentState.ageSeconds = null;
     v.ok = status === 'SAME_STATE';
     return JSON.stringify(v).replaceAll(SCENE.trusted, block);
   };
   for (const [status, over, exit] of [
-    ['SAME_STATE', {}, 0], ['CHANGED', { changed: ['shares'] }, 0], ['CLOSED', { changed: ['state'] }, 0],
+    ['SAME_STATE', {}, 0], ['CHANGED', { changed: ['shares'] }, 0], ['CLOSED', { changed: ['state', 'closedAt'] }, 0],
     ['UNKNOWN', { blockNumber: null, blockHash: null }, 0], ['IMPOSSIBLE', {}, 1],
   ]) {
     const x = await both([...byHash(), '--current', 'now'], { ...SCENE.files, now: withStatus(status, over) });
@@ -414,6 +438,60 @@ test('current: a file for another certificate, an error output or a damaged file
   }
 });
 
+test('current: a result that cannot belong to the proven bond is EVIDENCE_INVALID', async () => {
+  const closed = scene({ bond: makeBond({ state: 4n, unbondReadyAt: 1_800n, closedAt: 1_900n, shares: 0n }) });
+  const cases = [
+    [closed, 'SAME_STATE', []], [closed, 'CHANGED', ['shares']], [closed, 'CLOSED', ['shares']],
+    [SCENE, 'CHANGED', ['claimant']], [SCENE, 'CHANGED', ['foo']], [SCENE, 'CLOSED', []], [SCENE, 'SAME_STATE', [], SCENE.hash],
+  ];
+  const withResult = (s, status, changed, blockHash = s.trusted) => {
+    const v = JSON.parse(s.files.now);
+    for (const o of [v.current, v.currentState]) Object.assign(o, { status, changed, blockHash });
+    return { ...s.files, now: JSON.stringify({ ...v, ok: status === 'SAME_STATE' }) };
+  };
+  for (const [s, ...result] of cases) {
+    const x = await both([...byHash(s), '--current', 'now'], withResult(s, ...result));
+    assert.deepEqual([x.code, x.r.failure?.class, x.r.currentState.status, x.r.authenticity.status], [1, 'EVIDENCE_INVALID', 'NOT_CHECKED', 'PROVEN'], result.join());
+  }
+  for (const changed of [[], ['verifierCodeHash']]) assert.equal((await both([...byHash(closed), '--current', 'now'], withResult(closed, 'CLOSED', changed))).code, 0);
+});
+
+test('current: its age, its endpoints and its warnings reach the report in fixed words, no text of the file does', async () => {
+  const mod = (fn) => {
+    const v = JSON.parse(SCENE.files.now);
+    fn(v);
+    return { ...SCENE.files, now: JSON.stringify(v) };
+  };
+  const argv = [...byHash(), '--current', 'now'];
+  let x = await both(argv, mod((v) => {
+    v.currentState.ageSeconds = 9_999_999;
+    v.warnings = ['the current block is 9999999 seconds old: the endpoint may be behind', 'one endpoint only, not cross-checked', 'secretvalue'];
+  }));
+  assert.deepEqual([x.code, x.r.currentState.ageSeconds, x.r.currentState.endpoints, x.r.currentState.notes], [0, '9999999', '1', ['OTHER']]);
+  assert.match(x.text, /3\. current state: SAME_STATE at block 105\. That block was 9999999 seconds old when it was checked\. One endpoint was asked, nothing cross-checked it\. This part trusts/);
+  assert.match(x.text, /warnings:[^]*9999999 seconds old when it was checked[^]*one endpoint only/);
+  assert.match(x.text, /a warning this tool does not know/);
+  assert.ok(!(x.json + x.text).includes('secretvalue'));
+
+  // a warning that says something else than the member it belongs to is not taken as covered by that member
+  x = await both(argv, mod((v) => Object.assign(v, { endpoints: 2, warnings: ['one endpoint only, not cross-checked', 'the current block is 77777 seconds old: the endpoint may be behind'] })));
+  assert.deepEqual(x.r.currentState.notes, ['OTHER']);
+  // the age of a block from the future is not shown as fresh
+  x = await both(argv, mod((v) => Object.assign(v, { warnings: ['the current block has a timestamp in the future: its age says nothing'] })));
+  assert.deepEqual(x.r.currentState.notes, ['FUTURE_TIMESTAMP']);
+  assert.ok(!/seconds old/.test(x.text), x.text);
+
+  for (const fn of [
+    (v) => (v.endpoints = 3), (v) => (v.endpoints = '1'), (v) => (v.endpoints = null), (v) => (v.currentState.ageSeconds = -1), (v) => (v.currentState.ageSeconds = 'secretvalue'),
+    (v) => (v.currentState.ageSeconds = 1.5), (v) => delete v.currentState.ageSeconds, (v) => (v.currentState.extra = 1), (v) => (v.current.ageSeconds = 3),
+    (v) => (v.warnings = 'secretvalue'), (v) => (v.warnings = [5]), (v) => (v.warnings = new Array(99).fill('x')),
+  ]) {
+    x = await both(argv, mod(fn));
+    assert.deepEqual([x.code, x.r.failure?.code, x.r.currentState.status], [1, 'EVIDENCE_FORMAT', 'NOT_CHECKED'], String(fn));
+    assert.ok(!(x.json + x.text).includes('secretvalue'));
+  }
+});
+
 test('current: a block that is not on the chain the anchor proved is a fork, also below the trusted head', async () => {
   const at = (blockNumber, blockHash) => {
     const v = JSON.parse(SCENE.files.now);
@@ -425,6 +503,11 @@ test('current: a block that is not on the chain the anchor proved is a fork, als
     const x = await both(argv, at(number, HASH));
     assert.deepEqual([x.code, x.r.failure?.class, x.r.currentState.status, x.r.authenticity.status], [1, 'EVIDENCE_INVALID', 'NOT_CHECKED', 'PROVEN'], number);
     assert.match(x.r.failure.message, /fork/);
+  }
+  // the hash of one of its blocks under another number, also above the trusted head
+  for (const [number, hash] of [['106', SCENE.trusted], ['104', SCENE.trusted], ['106', keccak256Hex(hexToBytes(SCENE.headers[3]))], ['200', SCENE.hash]]) {
+    const x = await both(argv, at(number, hash));
+    assert.deepEqual([x.code, x.r.failure?.code, x.r.currentState.status], [1, 'EVIDENCE_FORMAT', 'NOT_CHECKED'], number);
   }
   // the real blocks of that chain are fine, and above the trusted head the anchor says nothing
   assert.equal((await both(argv, at('103', keccak256Hex(hexToBytes(SCENE.headers[2]))))).code, 0);
@@ -454,6 +537,14 @@ test('manifest: listed, not listed, not authentic, and a file that is no manifes
   // the right listing under an id the reader did not name is not listed anywhere
   x = await both([...byHash(), '--manifest', 'm', '--manifest-id', HASH], SCENE.files);
   assert.deepEqual([x.code, x.r.manifest, x.r.failure.code], [1, { status: 'NOT_AUTHENTIC', manifestId: SCENE.id, code: 'MANIFEST_ID' }, 'MANIFEST_NOT_AUTHENTIC']);
+
+  // one certificate id under two bonds: malformed, not LISTED or NOT_LISTED depending on which entry comes first
+  const { entries: [entry], ...rest } = JSON.parse(SCENE.files.m);
+  for (const entries of [[entry, { ...entry, bondId: '2' }], [{ ...entry, blockNumber: '99' }, entry]]) {
+    const m = canonicalJson({ ...rest, entries });
+    x = await both([...byHash(), '--manifest', 'm', '--manifest-id', keccak256Hex(new TextEncoder().encode(m))], { ...SCENE.files, m });
+    assert.deepEqual([x.code, x.r.failure?.code, x.r.manifest], [1, 'EVIDENCE_FORMAT', { status: 'NOT_CHECKED' }], x.text);
+  }
 
   for (const m of ['{secretvalue', '{}', SCENE.files.m.replace('"entries":', '"entries":[],"entries":')]) {
     x = await both([...byHash(), ...manifestFlags()], { ...SCENE.files, m });
@@ -499,4 +590,164 @@ test('a certificate that fails is never rescued by evidence: its own failure is 
     assert.deepEqual(x.r.evidenceProblems.map((p) => [p.input, p.status]), [['registry-code', 'NOT_EVALUATED'], ['current', 'NOT_EVALUATED'], ['manifest', 'NOT_EVALUATED']]);
     assert.match(x.text, /^INVALID: /);
   }
+});
+
+/* ------------------------------------------------------------------ recorded output */
+
+// Exit code, digest of the --json bytes and digest of the text for a fixed set of inputs, recorded before the evidence handling
+// moved to client/js/cert-evidence.js. The wording of the claim statement belongs to certificate.js and is taken out first.
+// A deliberate change of the output has to change exactly the lines it means to change: the failure message prints the new line.
+const digest = (s) => keccak256Hex(new TextEncoder().encode(s.replaceAll(CLAIM_STATEMENT, '<statement>'))).slice(2, 34);
+
+function recordedCases() {
+  const cases = [];
+  const f = SCENE.files;
+  const add = (name, argv, files = f) => cases.push([name, argv, files]);
+  for (const e of corpus) {
+    add(`corpus ${e.name}`, ['report', 'c', ...trust(e)], { c: e.text });
+    add(`inspect ${e.name}`, ['inspect', 'c'], { c: e.text });
+  }
+  const now = (over, ok = false) => {
+    const v = JSON.parse(f.now);
+    Object.assign(v.current, over);
+    Object.assign(v.currentState, over);
+    if (over.blockNumber === null) v.currentState.ageSeconds = null;
+    return { ...f, now: JSON.stringify({ ...v, ok }) };
+  };
+  const tampered = JSON.parse(f.c);
+  tampered.registryProof.storageProof[3].value = word(12345n);
+  const other = scene({ bondId: 2n });
+  const without = (name) => Object.fromEntries(Object.entries(f).filter(([k]) => k !== name));
+  const all = ['--registry-code', 'code', '--current', 'now', ...manifestFlags()];
+  add('plain', byHash());
+  add('chain matched', [...byHash(), '--chain', '31337']);
+  add('chain wrong', [...byHash(), '--chain', '1', ...all]);
+  add('wrong hash', ['report', 'c', '--registry', REGISTRY, '--block-hash', HASH, ...all]);
+  add('certificate missing', [...byHash(), ...all], without('c'));
+  add('certificate junk', [...byHash(), ...all], { ...f, c: '{' });
+  add('certificate tampered', [...byAnchor(), ...all], { ...f, c: canonicalJson(tampered) });
+  add('tiers missing', [...byHash(), '--tiers', 'none', ...all]);
+  add('tiers duplicate key', [...byHash(), '--tiers', 't'], { ...f, t: '{"version":1,"version":1}' });
+  add('code mismatch', [...byHash(), '--registry-code', 'code']);
+  add('code junk', [...byHash(), '--registry-code', 'code'], { ...f, code: 'xyz' });
+  add('code missing', [...byHash(), '--registry-code', 'none']);
+  add('anchor', byAnchor());
+  add('anchor short', byAnchor(), { ...f, a: canonicalJson(buildAnchor({ chainId: 31337n, headers: SCENE.headers.slice(0, 4) })) });
+  add('anchor of another chain', [...byAnchor(), ...all], { ...f, a: canonicalJson(buildAnchor({ chainId: 1n, headers: SCENE.headers })) });
+  add('anchor from another block', byAnchor(), { ...f, a: canonicalJson(buildAnchor({ chainId: 31337n, headers: SCENE.headers.slice(1) })) });
+  add('anchor junk', byAnchor(), { ...f, a: '[' });
+  add('anchor missing', [...byAnchor(), ...all], without('a'));
+  add('current same', [...byHash(), '--current', 'now']);
+  add('current changed', [...byHash(), '--current', 'now'], now({ status: 'CHANGED', changed: ['shares'] }));
+  add('current closed', [...byHash(), '--current', 'now'], now({ status: 'CLOSED', changed: ['state', 'closedAt'] }));
+  add('current impossible', [...byHash(), '--current', 'now'], now({ status: 'IMPOSSIBLE' }));
+  add('current unknown', [...byHash(), '--current', 'now'], now({ status: 'UNKNOWN', blockNumber: null, blockHash: null }));
+  add('current of another bond', [...byHash(), '--current', 'now'], { ...f, now: other.files.now });
+  add('current fork', [...byAnchor(), '--current', 'now'], now({ blockNumber: '103', blockHash: HASH }, true));
+  add('current before the certificate', [...byHash(), '--current', 'now'], now({ blockNumber: '99' }, true));
+  add('current junk', [...byHash(), '--current', 'now'], { ...f, now: 'null' });
+  add('current error output', [...byHash(), '--current', 'now'], { ...f, now: '{"ok":false,"error":"x"}' });
+  add('manifest listed', [...byHash(), ...manifestFlags()]);
+  add('manifest wrong id', [...byHash(), '--manifest', 'm', '--manifest-id', HASH]);
+  add('manifest of another bond', [...byHash(), ...manifestFlags(other)], { ...f, m: other.files.m });
+  add('manifest junk', [...byHash(), ...manifestFlags()], { ...f, m: '{}' });
+  add('all evidence, one unusable', [...byAnchor(), ...all], { ...f, code: '', now: '' });
+  return cases;
+}
+
+/** The one case that needs the frozen build: a registry code MATCH together with everything else. */
+const RECORDED_FULL = ['cea31c138c4ccd59a1eb760f20ac337d', 'ae2488c8d565f452b7f0263ca6a6d1b5'];
+
+const RECORDED = {
+  'corpus header15-ACTIVE-claim20-vault': '0 3fd7b49abf5a15d8f34e9dd0483b7879 48191c2ee45e95d9043d77be316e0910',
+  'inspect header15-ACTIVE-claim20-vault': '0 - cfb60fa50e6b0957027bfeb6d6bab39b',
+  'corpus header15-UNBONDING-claim97-vault': '0 18d57310b1e62a7e2bd354b700d99de3 73237a1fd393d598ed70382ffa7104f4',
+  'inspect header15-UNBONDING-claim97-vault': '0 - cfcbb7875dc1464ca04bed50cdeeaf2e',
+  'corpus header15-FALSIFIED-claim20-novault': '0 b3f3c229525fa5d0ad0a7c68c7b0f0fe 19d5728d9a1e0cd6c998a8b1f6a8cb08',
+  'inspect header15-FALSIFIED-claim20-novault': '0 - 88731629de5d13e80b424f8d967c1488',
+  'corpus header15-WITHDRAWN-claim97-novault': '0 5228bd1b2593b643c9538472b6291a62 ca98f277944214f9e41786fb0cf3341a',
+  'inspect header15-WITHDRAWN-claim97-novault': '0 - 254db8653b4324c19b151ea7b9414f2a',
+  'corpus header16-ACTIVE-claim97-novault': '0 9529465642c0e08003cbaf4de7e51d44 0ee70b6962cbe356758899a79ddb5565',
+  'inspect header16-ACTIVE-claim97-novault': '0 - cc4828d001d17603f4dc7af77461bc8c',
+  'corpus header16-UNBONDING-claim20-novault': '0 48881fc742bd9dc0b7f8203cdb8f1795 5d0433321bced3d5fbad9a7e1eda9c18',
+  'inspect header16-UNBONDING-claim20-novault': '0 - 6fab11f83678519ef1eed383171ec563',
+  'corpus header16-FALSIFIED-claim97-vault': '0 75e90a627d7bbb06871a71327bb5fa7f e31395b90bf710fd1d165c15728af239',
+  'inspect header16-FALSIFIED-claim97-vault': '0 - 12c4f26a2dab340b88667df962a2f089',
+  'corpus header16-WITHDRAWN-claim20-vault': '0 4ab435570c1589d6621d2aa2c7d1e98b 36e2ecf4115315fe0837393c83b94ec0',
+  'inspect header16-WITHDRAWN-claim20-vault': '0 - fd270dc54404fec1f1fec7980105e96d',
+  'corpus header17-ACTIVE-claim20-vault': '0 b2cda94ff95955fba0a8a30f04cac791 5777e54b402ef6f43ff667d6a3c9a43d',
+  'inspect header17-ACTIVE-claim20-vault': '0 - 9f2b52e7a5695cf76ef2821225d6ad7d',
+  'corpus header17-UNBONDING-claim97-vault': '0 0f64fa0a3a71a1c3ca7966136df0cfd8 77b127356a358030cf7b1ef2bcae1091',
+  'inspect header17-UNBONDING-claim97-vault': '0 - ddc5f1948bda12adc320e8d1aee79c50',
+  'corpus header17-FALSIFIED-claim20-novault': '0 3a7a1e2e992f4f425f1e0620347726c5 38c22278de26ec3b130f3b1c4028da52',
+  'inspect header17-FALSIFIED-claim20-novault': '0 - e2088a5e4e8cdea2f9b285767528fa55',
+  'corpus header17-WITHDRAWN-claim97-novault': '0 54e3abcee2d611b60b53b3afe3992bf3 5dbc9ee411338013a42fa36a97b6040d',
+  'inspect header17-WITHDRAWN-claim97-novault': '0 - 53308483d420d3eb3e1dfe2a9fd3faca',
+  'corpus header20-ACTIVE-claim97-novault': '0 2800043f128220a6b19c5f0455e059fe e997b8e1d5d3288888a7589a57905d9c',
+  'inspect header20-ACTIVE-claim97-novault': '0 - 7b7f9736f45f115dab489f403658142e',
+  'corpus header20-UNBONDING-claim20-novault': '0 1aa4f085937cf0f3d80ee18a314a9c59 cd25ad95baad2873444dc325218b65d6',
+  'inspect header20-UNBONDING-claim20-novault': '0 - 3460a930b0a5d7a44e9a3bef627265c7',
+  'corpus header20-FALSIFIED-claim97-vault': '0 173c5f421295dfe5e6c1d561d2818189 747f6c9a8b4b079fa70d6313c5eac9c6',
+  'inspect header20-FALSIFIED-claim97-vault': '0 - 4c1f800ca08010623c6994f02f0dfc7f',
+  'corpus header20-WITHDRAWN-claim20-vault': '0 6ad3e23e5f5620a56795125a137a5233 e03fe1d76c4ce8707bc1471e7be97889',
+  'inspect header20-WITHDRAWN-claim20-vault': '0 - 66d60f31e183a3986859de9e7f68b20b',
+  'corpus header21-ACTIVE-claim20-vault': '0 fff6c953eb4a528a9cfe414bb3fae225 982d000d002ec02032e45eba1c5c40ab',
+  'inspect header21-ACTIVE-claim20-vault': '0 - 01c248f015df632d40a010a633f33847',
+  'corpus header21-UNBONDING-claim97-vault': '0 668e69f5148cb70c03060fc2f55e842e 27d9ff6e0eb03876c221ace8ea96426d',
+  'inspect header21-UNBONDING-claim97-vault': '0 - bec25bf3666eab81e18e4b77df2d4541',
+  'corpus header21-FALSIFIED-claim20-novault': '0 60f3ccd1c02b7e95d9098a13a92cc126 94956479730f22406dc7ac111245220d',
+  'inspect header21-FALSIFIED-claim20-novault': '0 - 637573e2a865fef492a783fa695c6042',
+  'corpus header21-WITHDRAWN-claim97-novault': '0 9520eaa2ac8f093705bc5ae46fe40c3e 87680a8682e5cf20c4f4e64263f18033',
+  'inspect header21-WITHDRAWN-claim97-novault': '0 - 6d88096e4739c51aa162a8efd5e02bc2',
+  'corpus anvil-seed-bond-10': '0 1a05535c97b23a92369c416b0b4261b7 2ddf07f4b061763fdc5a2b63961f0d5e',
+  'inspect anvil-seed-bond-10': '0 - 9ef06e011d5183b162b7f9fddb55e724',
+  'plain': '0 ec3e3d9c47d9188a8f2dbdb43f15ed08 0122d281326f5d2a9d71df3fdf108c7a',
+  'chain matched': '0 c00488f725aebec69a629b13d5d286e3 20116d21113b8c38a5fe95a07ea749fa',
+  'chain wrong': '1 e6e285d25767ff52f485c9e180be9da0 54fec6496d2a5893952493e837245300',
+  'wrong hash': '1 df288361393d49fa885e1b3940bc21de 389f573f12ae52a32d68c7dd20f77f54',
+  'certificate missing': '1 f1792e693067493a4b3e09ea83301081 059f066877bcf3e6c55a3839c0c27580',
+  'certificate junk': '1 91e00475e6fad65c33ec98548c95b7c1 fc252c1d5971529fdf14308fe85028d8',
+  'certificate tampered': '1 bd99a4f81b493b327d018f3fdd4fe460 d2eb1d939bccbc0ce78f950c862efd30',
+  'tiers missing': '1 5dffd262b83697a60150c080ea6515f9 9b359bd9e13af5220a7c1845a186d878',
+  'tiers duplicate key': '1 3c5551f8a7169c6c6298c23fd551db97 65f51caee8bbc068012c3348b255a1fb',
+  'code mismatch': '1 e3dceb741942a183c4dd4a6e93778d46 7906240ba2a3747f1677dc2fde908516',
+  'code junk': '1 97c6315e4c922f7b58b31f8a1794dcab 0d8a9a676e2453bfe67d7a97df9f959a',
+  'code missing': '1 fd1ee0a6087f0dbc07feca20b387aa5f 64b2930616b41813ccdb70e50eee6b68',
+  'anchor': '0 7eabd2e03bb6b1709176e4c03a45bca8 3662d2ad05b0c27dd0739936a354317c',
+  'anchor short': '1 3946283b9d9da74b7dcce365e9f38a7b fc41af24ba5f4f38c4fff0571c2c819b',
+  'anchor of another chain': '1 5e813e9dfe4f5feda5cb649e8a87dfc7 53e1ead9bafadab13a3604898c7d1b29',
+  'anchor from another block': '1 da352694917effb7ce007d4580437a7a 789508a07bca2b84853269222ae78b54',
+  'anchor junk': '1 2c67a2655dc10eb1136bfa63bbcee319 e6a0523be9ae5c473b5919b4fdecf675',
+  'anchor missing': '1 8e8720726eeb0c7413de2a96290f1eaa 9e23fc5b6fcc1032574459ce949bab86',
+  'current same': '0 1ebc3c3cb8fb6f235fa7d3a62a532171 5f9d974b3e6ad39df885da548f79a841',
+  'current changed': '0 7ef0aaadeb05eb7bd73cad1b30160a11 6340cbf80cd7a81878e1cbf9859b2bc4',
+  'current closed': '0 635a61321ec85d40c6a8c3f82c46cbff e0352a0d22982b933c8104c1a28cdc3c',
+  'current impossible': '1 263df6e95b3c9d879a1cf174b9ed760f 4f434273cebd2a6d6201780c2fcf26cf',
+  'current unknown': '0 b5efd9b09f2c387e705885286efd085c cef77a8b6b3705a420f102ef26f12a76',
+  'current of another bond': '1 5c1d60ff876f8456fb94d4339e65693e 3cbc33b9684b76fabffe5d44f7c850ce',
+  'current fork': '1 08db59936feb5b2e83d848806f6b7407 1f60edc72499972f990f1bd3a8112e4d',
+  'current before the certificate': '1 602535a7048991bf09d155056983e525 104c856c6c20778a3b3d4b0224c9633c',
+  'current junk': '1 0830782cd927fc86e9b76f3ce0eb90ac 1397c30f29de1bc845a79ddaeb7d6fec',
+  'current error output': '1 9c08bfa96d15902a86f1ecf29d277084 2c41316e52906760e999aaeee6d49454',
+  'manifest listed': '0 fa62f44bd304c59452aa16cb3be7c96a 8413961ed24fe3cba4462cfd30a172c8',
+  'manifest wrong id': '1 3a8e6daddb320f5facb67acdc2221dfc ae5caa2778481f2d1531292f997abd5f',
+  'manifest of another bond': '1 66f66b3abbd68aa6bf1caf6cf247cf5d de3c56a7637723d9b9f9c35d17683a6d',
+  'manifest junk': '1 755f63b4ba2058872ac92c3dc08852cd 9b6b3fe4dd8e6c6860bf21908d5dff69',
+  'all evidence, one unusable': '1 3bf3e21183112f0eecad1a61032b1289 a0c4c1897f6b7023250dde072c5a0c18',
+};
+
+test('the output for the corpus and for every kind of evidence is what was recorded', async () => {
+  const got = {};
+  for (const [name, argv, files] of recordedCases()) {
+    if (argv[0] === 'inspect') { // had no --json when this was recorded
+      const x = await run(argv, files);
+      got[name] = `${x.code} - ${digest(x.out)}`;
+      continue;
+    }
+    const x = await both(argv, files);
+    got[name] = `${x.code} ${digest(x.json)} ${digest(x.text)}`;
+  }
+  const lines = (o) => Object.entries(o).map(([k, v]) => `  '${k}': '${v}',`);
+  const old = new Set(lines(RECORDED));
+  assert.deepEqual(got, RECORDED, 'lines that differ:\n' + lines(got).filter((l) => !old.has(l)).join('\n'));
 });

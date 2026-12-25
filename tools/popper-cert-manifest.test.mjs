@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bigintToBytes, bytesToHex } from '../client/js/bytes.js';
-import { buildCertificate, canonicalJson, certificateSlots } from '../client/js/certificate.js';
+import { CLAIM_STATEMENT, buildCertificate, canonicalJson, certificateSlots } from '../client/js/certificate.js';
+import { MANIFEST_STATEMENT } from '../client/js/cert-manifest.js';
 import { REGISTRY, VAULT, VERIFIER, makeBond, makeChain } from '../client/test/helpers/fake-chain.js';
 import { main, parseBlockHashes, USAGE } from './popper-cert-manifest.mjs';
 
@@ -53,6 +54,22 @@ test('build writes a new 0600 canonical file without paths, and never overwrites
   assert.equal(again.code, 1);
   assert.match(again.err, /never overwritten/);
   assert.equal(readFileSync(MANIFEST, 'utf8'), text);
+});
+
+test('build and id take --json: one line with the manifest id, nothing else, and errors in the same shape', async () => {
+  await built;
+  const id = await idOf();
+  const want = { ok: true, manifestId: id, entries: 2, note: MANIFEST_STATEMENT, statement: CLAIM_STATEMENT };
+  const byId = await run(['id', MANIFEST, '--json']);
+  assert.deepEqual([byId.code, byId.err, byId.out], [0, '', JSON.stringify(want) + '\n']);
+  const second = join(dir, 'manifest-json.json');
+  const b = await run(['build', '--json', ...files, '--out', second]);
+  assert.deepEqual([b.code, b.err, JSON.parse(b.out)], [0, '', want]);
+  assert.equal(readFileSync(second, 'utf8'), readFileSync(MANIFEST, 'utf8'));
+  for (const argv of [['build', files[0], '--out', second, '--json'], ['id', files[0], '--json']]) {
+    const r = await run(argv);
+    assert.deepEqual([r.code, JSON.parse(r.out).ok, 'manifestId' in JSON.parse(r.out)], [1, false, false]);
+  }
 });
 
 test('verify: ok, human and --json, with the honest note', async () => {

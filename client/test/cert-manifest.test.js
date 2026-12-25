@@ -86,7 +86,7 @@ test('parse refuses duplicate keys, extra fields, bad order, wrong types, huge t
   for (const bondId of ['0', '01', '-1', '1.0', (1n << 256n).toString()]) {
     assert.throws(() => manifestId({ ...manifest, entries: [{ ...manifest.entries[0], bondId }] }), ManifestError, bondId);
   }
-  const many = (n) => ({ ...manifest, entries: Array.from({ length: n }, (_, i) => ({ ...manifest.entries[0], bondId: String(i + 1) })) });
+  const many = (n) => ({ ...manifest, entries: Array.from({ length: n }, (_, i) => ({ ...manifest.entries[0], bondId: String(i + 1), certificateId: '0x' + (i + 1).toString(16).padStart(64, '0') })) });
   assert.match(manifestId(parseManifest(canonicalJson(many(MAX_ENTRIES)))), /^0x/);
   assert.throws(() => parseManifest(canonicalJson(many(MAX_ENTRIES + 1))), (e) => e.code === 'SCHEMA');
 });
@@ -163,4 +163,17 @@ test('verify: a file that could not be parsed (null) has its own code and the ot
   // every listed file there, plus one unreadable one: still not ok
   const all = verifyManifest(manifest, [c1, c2, null], options);
   assert.deepEqual([all.ok, all.failures], [false, ['UNPARSABLE_FILE']]);
+});
+
+test('one certificate id under two entries is refused, whichever entry comes first', () => {
+  const [one, two] = buildManifest(a.list.slice(0, 2)).entries;
+  // a certificate id covers its bond and block, so only one of the two entries could be true
+  for (const entries of [[one, { ...two, certificateId: one.certificateId }], [{ ...one, certificateId: two.certificateId }, two]]) {
+    const m = { ...manifest, entries };
+    for (const f of [() => parseManifest(canonicalJson(m)), () => manifestId(m)]) {
+      assert.throws(f, (e) => e instanceof ManifestError && e.code === 'SCHEMA' && /more than once/.test(e.message));
+    }
+    const v = verifyManifest(m, a.list, trusted);
+    assert.deepEqual([v.status, v.ok, v.failures], ['INVALID', false, ['SCHEMA']]);
+  }
 });

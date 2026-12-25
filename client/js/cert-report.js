@@ -10,12 +10,18 @@
 // Two answers changed with it. authenticity and historicalState.basis now give the result of the block hash proof alone, so a
 // registry code MISMATCH no longer turns them around: read `status`, `ok` and `failure` for the report as a whole. And a current
 // state that is IMPOSSIBLE makes the report fail, where it used to be a warning only.
+//
+// Added later, again without renaming anything: currentState has ageSeconds, endpoints and notes (what the tool that looked at the
+// present said about its own look), and a current state that cannot follow from the certified bond is refused.
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
 import { CLAIM_STATEMENT, STATUS, VERDICT_FORMAT } from './certificate.js';
 import { verifyAnyVersion } from './cert-formats.js';
 import { phase1Verifier, classifyVerifier, claimKindForCodehash, EMPTY_TIERS } from './tiers.js';
 import { decodeClaim } from './claims.js';
+import { BOND_RULES } from './cert-compare.js';
+import { BOND_LAYOUT } from './storage-layout.js';
+import { STATE } from './metrics.js';
 import { isHexN } from './bytes.js';
 import { sanitizeLine } from './format.js';
 
@@ -130,29 +136,91 @@ function readRegistryCode(x) {
   return { status, code: x.code, immutables };
 }
 
-/** `block` is the certified block ({number, hash}), or null when the certificate gave no facts to compare with. */
-function readCurrent(x, block) {
-  if (x === undefined) return { status: 'NOT_CHECKED' };
-  exact(x, 'current', ['status', 'changed', 'blockNumber', 'blockHash']);
-  const status = oneOf(x.status, ['SAME_STATE', 'CHANGED', 'CLOSED', 'IMPOSSIBLE', 'UNKNOWN'], 'current.status');
-  if (!Array.isArray(x.changed) || x.changed.length > 32 || !Array.from(x.changed).every((n) => typeof n === 'string' && /^[A-Za-z][A-Za-z0-9]{0,39}$/.test(n))) {
-    bad('current.changed must be a list of field names');
+/** A block older than this, when the current state was read, gets a warning: the endpoint may have been behind. */
+export const CURRENT_STALE_SECONDS = 3600;
+
+const NOTE_TEXT = {
+  FUTURE_TIMESTAMP: 'The block used for the current state had a timestamp in the future when it was checked, so its age says nothing.',
+  VERIFIER_CODE_CHANGED: 'In the current state the verifier code differs from the code pinned at creation: the registry rejects every challenge.',
+  COMMIT_PENDING: 'In the current state a commit is posted and its reveal window is still open.',
+  SETTLEABLE: 'In the current state the unbonding period has passed: the bond can be settled by anyone.',
+  OTHER: 'The current state came with a warning this tool does not know. Read the warnings in the file it came from.',
+};
+/** What a look at the present can add to its result besides age and endpoints. Codes, so that no text of a file is passed on. */
+export const CURRENT_NOTES = Object.freeze(Object.keys(NOTE_TEXT));
+
+const BOND_MEMBERS = new Set(BOND_LAYOUT.members.map((m) => m.name));
+const CODE_HASHES = ['verifierCodeHash', 'vaultCodeHash'];
+
+/**
+ * Why SAME_STATE, CHANGED or CLOSED with these changes cannot follow from the certified bond, or null. The rules are those of
+ * compareProven (cert-compare.js) that names of fields can show a break of, with one exception that is let through: a new state
+ * without the time that is stored with it (unbondReadyAt under CHANGED, closedAt under CLOSED).
+ */
+function contradiction(status, changed, facts) {
+  const { state } = facts.bond;
+  if (changed.includes('vaultCodeHash') && facts.vault === null) return 'the certificate has no vault code to compare with';
+  if (state === STATE.FALSIFIED || state === STATE.WITHDRAWN) {
+    if (status !== 'CLOSED') return 'the certified bond is closed, so it can only be CLOSED now';
+    return changed.some((k) => BOND_MEMBERS.has(k)) ? 'nothing stored in a closed bond can change' : null;
   }
-  if (status === 'SAME_STATE' ? x.changed.length > 0 : status === 'CHANGED' && x.changed.length === 0) bad('current.changed contradicts current.status');
+  if (changed.some((k) => BOND_RULES.fixed.includes(k))) return 'a field that is fixed at creation cannot change';
+  if (state === STATE.UNBONDING && ['principalAssets', 'scdAccum', 'scdCheckpoint', 'unbondReadyAt'].some((k) => changed.includes(k))) return 'a field that is final once unbonding has started cannot change';
+  if (status === 'CLOSED') return changed.includes('state') ? null : 'an open bond cannot be CLOSED without a change of its state';
+  if (changed.includes('closedAt')) return 'a bond that is still open has no closing time';
+  if (changed.includes('state') && state === STATE.UNBONDING) return 'unbonding cannot be undone';
+  if (changed.includes('unbondReadyAt') && !changed.includes('state')) return 'unbonding cannot start without a change of the state';
+  return null;
+}
+
+/** `facts` is what the certificate says (proven or claimed), or null when it gave nothing to compare with. */
+function readCurrent(x, facts) {
+  if (x === undefined) return { status: 'NOT_CHECKED' };
+  exact(x, 'current', ['status', 'changed', 'blockNumber', 'blockHash'], ['ageSeconds', 'endpoints', 'notes']);
+  const status = oneOf(x.status, ['SAME_STATE', 'CHANGED', 'CLOSED', 'IMPOSSIBLE', 'UNKNOWN'], 'current.status');
+  const names = Array.isArray(x.changed) ? Array.from(x.changed) : [null];
+  if (names.some((n) => !BOND_MEMBERS.has(n) && !CODE_HASHES.includes(n)) || new Set(names).size !== names.length) {
+    bad('current.changed must be a list of different names of stored fields');
+  }
+  if (status === 'SAME_STATE' ? names.length > 0 : status === 'CHANGED' && names.length === 0) bad('current.changed contradicts current.status');
   const absent = (v) => status === 'UNKNOWN' && v === null; // a failed check has no block to name
+  const notes = x.notes === undefined ? [] : x.notes;
+  if (!Array.isArray(notes) || Array.from(notes).some((n) => !CURRENT_NOTES.includes(n)) || new Set(notes).size !== notes.length) bad('current.notes must be a list of different known codes');
   const out = {
     status,
-    changed: [...x.changed],
+    changed: names,
     blockNumber: absent(x.blockNumber) ? null : uint(x.blockNumber, 'current.blockNumber'),
     blockHash: absent(x.blockHash) ? null : hex(x.blockHash, 32, 'current.blockHash'),
+    ageSeconds: x.ageSeconds === undefined || x.ageSeconds === null ? null : uint(x.ageSeconds, 'current.ageSeconds'), // null: not known
+    endpoints: x.endpoints === undefined || x.endpoints === null ? null : String(oneOf(x.endpoints, [1, 2], 'current.endpoints')),
+    notes: CURRENT_NOTES.filter((n) => notes.includes(n)),
   };
+  if (out.blockNumber === null && out.ageSeconds !== null) bad('current.ageSeconds is given, but no block');
   // Only a state at the certified block or later is "current". IMPOSSIBLE is how a check reports that very contradiction.
-  if (block !== null && ['SAME_STATE', 'CHANGED', 'CLOSED'].includes(status)) {
-    if (BigInt(out.blockNumber) < block.number) bad('current.blockNumber is before the certified block');
-    if (BigInt(out.blockNumber) === block.number && out.blockHash !== block.hash) bad('current names another block at the certified height: that is a fork');
-    if (BigInt(out.blockNumber) === block.number && out.changed.length > 0) bad('current names a change within the certified block itself');
+  if (facts !== null && ['SAME_STATE', 'CHANGED', 'CLOSED'].includes(status)) {
+    const { block } = facts;
+    const number = BigInt(out.blockNumber);
+    if (number < block.number) bad('current.blockNumber is before the certified block');
+    if (number === block.number && out.blockHash !== block.hash) bad('current names another block at the certified height: that is a fork');
+    if (number !== block.number && out.blockHash === block.hash) bad('current names the certified block at another height');
+    if (number === block.number && out.changed.length > 0) bad('current names a change within the certified block itself');
+    const why = contradiction(status, out.changed, facts);
+    if (why !== null) bad(`current cannot belong to this bond: ${why}`);
   }
   return out;
+}
+
+/** What to say about how good that look at the present was. Fixed text around validated numbers. */
+function currentWarnings(c) {
+  if (c.status === 'NOT_CHECKED') return [];
+  const out = [];
+  if (c.blockNumber !== null) {
+    if (c.ageSeconds === null) out.push('The age of the block used for the current state is not known, so it may be old.');
+    else if (BigInt(c.ageSeconds) > BigInt(CURRENT_STALE_SECONDS)) out.push(`The block used for the current state was ${c.ageSeconds} seconds old when it was checked: the endpoint may have been behind.`);
+    if (c.endpoints === null) out.push('It is not known how many endpoints the current state was checked against.');
+    if (c.endpoints === '1') out.push('The current state comes from one endpoint only, not cross-checked.');
+  }
+  return [...out, ...c.notes.map((n) => NOTE_TEXT[n])];
 }
 
 const DERIVED_ANCHORS = ['PARENT_CHAIN', 'HISTORY_CONTRACT'];
@@ -297,7 +365,7 @@ export function buildReport(verdict, opts = {}) {
   const registryCode = readRegistryCode(opts.registryCodeCheck);
   const facts = verdict.proven ?? verdict.claimed;
   const certified = facts === null ? null : facts.block;
-  const current = readCurrent(opts.current, certified);
+  const current = readCurrent(opts.current, facts);
   const anchored = verdict.trust.blockHash === 'supplied';
   const anchor = readAnchor(opts.anchor, anchored, certified);
 
@@ -332,6 +400,7 @@ export function buildReport(verdict, opts = {}) {
   if (anchor.kind === 'RPC') warnings.push('The trusted block hash came from an RPC node, so you are trusting that node for it.');
   if (current.status === 'IMPOSSIBLE') warnings.push('The current state cannot follow from the certified one (a fork, a wrong node or a different contract).');
   if (current.status === 'UNKNOWN') warnings.push('The current state could not be checked.');
+  warnings.push(...currentWarnings(current));
   for (const p of evidenceProblems) warnings.push(`${p.status === 'UNUSABLE' ? 'Not used' : 'Not looked at'}, --${p.input}: ${p.message}`);
   for (const w of tiers.warnings) warnings.push(sanitizeLine(w, 200));
 

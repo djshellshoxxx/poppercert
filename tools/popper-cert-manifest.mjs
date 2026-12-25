@@ -26,8 +26,8 @@ export const USAGE = [
   'popper-cert-manifest - list certificates together, offline. No signatures, and nothing about whether a claim is true.',
   '',
   'Usage:',
-  '  node tools/popper-cert-manifest.mjs build <certificate files...> --out <new file>',
-  '  node tools/popper-cert-manifest.mjs id <manifest file>',
+  '  node tools/popper-cert-manifest.mjs build <certificate files...> --out <new file> [--json]',
+  '  node tools/popper-cert-manifest.mjs id <manifest file> [--json]',
   '  node tools/popper-cert-manifest.mjs verify <manifest file> <certificate files...> --manifest-id <0x..> --registry <0x..>',
   '       --block-hashes <file> [--chain <id>] [--json]',
   '',
@@ -36,6 +36,7 @@ export const USAGE = [
   '  --block-hashes <file>  one "number hash" pair per line: block hashes you trust, not copied from the certificates',
   '  --chain <id>           chain id you expect (default: the one the manifest names, which is only declared)',
   '  --out <file>           build writes here; an existing file is never overwritten',
+  '  --json                 one JSON line: for build and id {ok, manifestId, entries, ...}, for verify the verdict',
   '',
   'verify reports a certificate file that does not parse as UNPARSABLE_FILE and still checks the others; build stops at it.',
   '',
@@ -53,8 +54,8 @@ class ToolError extends Error {
 }
 
 const SPECS = {
-  build: { value: ['out'], bool: [], min: 1, max: MAX_ENTRIES },
-  id: { value: [], bool: [], min: 1, max: 1 },
+  build: { value: ['out'], bool: ['json'], min: 1, max: MAX_ENTRIES },
+  id: { value: [], bool: ['json'], min: 1, max: 1 },
   verify: { value: ['manifest-id', 'registry', 'block-hashes', 'chain'], bool: ['json'], min: 2, max: 2 * MAX_ENTRIES + 1 },
 };
 
@@ -155,6 +156,9 @@ export function parseBlockHashes(text) {
   return out;
 }
 
+/** What build and id say under --json. The id is only worth as much as the way it reaches the reader. */
+const summary = (manifest) => JSON.stringify({ ok: true, manifestId: manifestId(manifest), entries: manifest.entries.length, note: MANIFEST_STATEMENT, statement: CLAIM_STATEMENT });
+
 async function runBuild({ positionals, flags }, env) {
   if (flags.out === undefined) throw new UsageError('--out is required for "build"');
   const manifest = buildManifest(await loadCertificates(env, positionals));
@@ -164,12 +168,14 @@ async function runBuild({ positionals, flags }, env) {
     if (e?.code === 'EEXIST') throw new ToolError('--out already exists; it is never overwritten', 'FILE');
     throw new ToolError(`cannot write --out (${sanitizeLine(String(e?.code ?? 'error'), 20)})`, 'FILE');
   }
-  env.err([`manifest id  ${manifestId(manifest)}`, `entries      ${manifest.entries.length}`, MANIFEST_STATEMENT, NEEDS_OWNER].join('\n'));
+  if (flags.json) env.out(summary(manifest));
+  else env.err([`manifest id  ${manifestId(manifest)}`, `entries      ${manifest.entries.length}`, MANIFEST_STATEMENT, NEEDS_OWNER].join('\n'));
   return 0;
 }
 
-async function runId({ positionals }, env) {
-  env.out(manifestId(await loadManifest(env, positionals[0])));
+async function runId({ positionals, flags }, env) {
+  const manifest = await loadManifest(env, positionals[0]);
+  env.out(flags.json ? summary(manifest) : manifestId(manifest));
   return 0;
 }
 
