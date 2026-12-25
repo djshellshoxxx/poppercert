@@ -55,7 +55,7 @@ test('settle is strict on both timestamps, and says when a commit window is open
   const at = (over) => legality('settle', unbonding(over), NOW, {});
   assert.equal(at({ unbondReadyAt: NOW }).status, 'revert');
   assert.equal(at({ holdUntil: NOW }).status, 'revert');
-  assert.match(at({ holdUntil: NOW }).text, /^Would revert now, because .*NotYetWithdrawable/);
+  assert.match(at({ holdUntil: NOW }).text, /^Would revert at the block that was read, because .*NotYetWithdrawable/);
   assert.equal(at().status, 'allowed');
   assert.match(at({ challengeDeadline: NOW + 5n }).text, /commit window is still open/);
 });

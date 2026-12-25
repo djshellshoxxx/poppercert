@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { renderDeadlines, stopDeadlinesViews } from '../js/views-deadlines.js';
 import { RegistryReader, hashCode } from '../js/registry.js';
-import { Sources } from '../js/sources.js';
+import { Sources, SourceDisagreement } from '../js/sources.js';
 import { withFakeDom, textOf, findAll, fire } from './helpers/fake-dom.js';
 import { fakeNode, REG } from './helpers/fake-node.js';
 
@@ -342,5 +342,116 @@ test('two URLs on one host are one source: the page says so and the download doe
     assert.doesNotMatch(textOf(good), /same host/);
     await fire(forms(good)[0], 'submit');
     assert.equal((await captureDownload(download(good))).crossChecked, true);
+  });
+});
+
+/** A reader whose bond reads give nothing for `ids`, as a failed getBond does. */
+function unreadable(ctx, ids) {
+  const load = ctx.reader.loadBonds.bind(ctx.reader);
+  ctx.reader.loadBonds = async (want, o) => (await load(want, o)).map((v) => (ids.includes(v.id) ? { ...v, bond: null } : v));
+}
+const three = { ...GOOD, consts: { bondCount: 3 }, bondOverridesById: { 3: { state: 3n, closedAt: 200n } } };
+
+test('the download says what was read, what was not and what has no open deadline', async () => {
+  await withFakeDom(async () => {
+    for (const typed of ['', '1,2,3']) {
+      const { ctx } = await setup(three, three);
+      unreadable(ctx, [2n]);
+      const page = render(ctx);
+      byId(page, 'dl-bonds').value = typed;
+      await fire(forms(page)[0], 'submit');
+      const doc = await captureDownload(download(page));
+      assert.deepEqual(doc.covered, ['1', '3']);
+      assert.deepEqual(doc.noRows, ['3']);
+      assert.deepEqual(doc.notChecked.map((n) => n.bondId), ['2']);
+      assert.match(doc.notChecked[0].reason, /could not be read/);
+      assert.equal(doc.crossChecked, false);
+    }
+  });
+});
+
+test('unread ids stay in a download that only a commit lookup made possible, and go away with a new submit', async () => {
+  await withFakeDom(async () => {
+    const { ctx } = await setup(three, three);
+    const load = ctx.reader.loadBonds.bind(ctx.reader);
+    ctx.reader.loadBonds = async (want, o) => (want.length > 1 ? (await load(want, o)).map((v) => ({ ...v, bond: null })) : load(want, o));
+    const page = render(ctx);
+    await fire(forms(page)[0], 'submit');
+    assert.equal(download(page), undefined);
+    await commitLookup(page);
+    let doc = await captureDownload(download(page));
+    assert.deepEqual(doc.notChecked.map((n) => n.bondId), ['1', '2', '3']);
+    assert.deepEqual([doc.covered, doc.noRows], [[], []]);
+
+    // a whole read that fails leaves every requested bond unchecked too
+    ctx.reader.loadBonds = async (want, o) => {
+      if (want.length > 1) throw new Error('offline');
+      return load(want, o);
+    };
+    await fire(forms(page)[0], 'submit');
+    doc = await captureDownload(download(page));
+    assert.deepEqual(doc.notChecked.map((n) => n.bondId), ['1', '2', '3']);
+
+    byId(page, 'dl-bonds').value = 'x';
+    await fire(forms(page)[0], 'submit');
+    doc = await captureDownload(download(page));
+    for (const key of ['covered', 'notChecked', 'noRows']) assert.equal(key in doc, false, key);
+  });
+});
+
+test('ids that name no bond are listed as read with no open deadline', async () => {
+  await withFakeDom(async () => {
+    const { ctx } = await setup({ ...GOOD, bondOverridesById: { 9: { state: 0n } } }, { ...GOOD, bondOverridesById: { 9: { state: 0n } } });
+    const page = render(ctx);
+    byId(page, 'dl-bonds').value = '9';
+    await fire(forms(page)[0], 'submit');
+    await commitLookup(page);
+    const doc = await captureDownload(download(page));
+    assert.deepEqual([doc.covered, doc.noRows, doc.notChecked], [['9'], ['9'], []]);
+  });
+});
+
+test('a disagreement found by a superseded read still reaches the status panel, and draws nothing', async () => {
+  for (const [method, n] of [['loadBonds', 0], ['getCommit', 1]]) {
+    await withFakeDom(async () => {
+      const { ctx, disagreements } = await setup();
+      let release;
+      ctx.reader[method] = () => new Promise((_, reject) => { release = () => reject(new SourceDisagreement('the endpoints differ')); });
+      const page = render(ctx);
+      byId(page, 'dl-hunter').value = HUNTER;
+      byId(page, 'dl-hash').value = HASH;
+      const pending = fire(forms(page)[n], 'submit');
+      while (!release) await new Promise((r) => setImmediate(r));
+      stopDeadlinesViews();
+      release();
+      await pending;
+      assert.equal(disagreements(), 1, method);
+      assert.equal(textOf(byId(page, n ? 'dl-commit-out' : 'dl-bond-out')), '', method);
+      assert.doesNotMatch(textOf(page), /disagree/i, method);
+    });
+  }
+});
+
+test('rows of a session that a superseded read turned red later are not offered as a cross-checked file', async () => {
+  await withFakeDom(async () => {
+    const { ctx, disagreements } = await setup(three, three);
+    const load = ctx.reader.loadBonds.bind(ctx.reader);
+    let release;
+    ctx.reader.loadBonds = (ids, o) => (ids[0] === 2n
+      ? new Promise((_, reject) => { release = () => { ctx.reader._red('BOND_DISAGREE', 'the endpoints differ'); reject(new SourceDisagreement('the endpoints differ')); }; })
+      : load(ids, o));
+    const page = render(ctx);
+    byId(page, 'dl-bonds').value = '2';
+    const old = fire(forms(page)[0], 'submit');
+    byId(page, 'dl-bonds').value = '1';
+    await fire(forms(page)[0], 'submit');
+    assert.equal((await captureDownload(download(page))).crossChecked, true);
+    release();
+    await old;
+    assert.equal(disagreements(), 1);
+    let doc = null;
+    try { doc = await captureDownload(download(page)); } catch { /* nothing was saved */ }
+    assert.equal(doc, null);
+    assert.match(byId(page, 'dl-live').text, /Download failed: the endpoints differ/);
   });
 });

@@ -1,7 +1,8 @@
 // views-account.js - the account ledger page: ETH credits and vault share credits the registry holds for a typed address,
 // each with an unsigned withdrawal export. Logic lives in account.js; everything reaches the DOM through dom.js (text nodes
 // only). Read-only: no key, no wallet, nothing is signed or sent. The typed address is kept in memory only. It also owns
-// registryNotice(), what these extra pages say when the registry behind the connection is not one this client can vouch for.
+// registryNotice(), what these extra pages say when the registry behind the connection is not one this client can vouch for,
+// and sourceNotices(), what the prepare and discover pages say when their reads are not cross-checked.
 // Typed fields need nothing here to survive "Refresh from chain": app.js inputCarry takes any field with an id, once it
 // draws this page through routes.js (the withdrawal forms are built after a lookup, so what was typed there is lost).
 // Licence: MIT.
@@ -9,7 +10,7 @@
 import { el, setChildren, chip } from './dom.js';
 import { formatNative, rawUnits, sanitizeLine } from './format.js';
 import { describeFailure } from './registry.js';
-import { SourceDisagreement } from './sources.js';
+import { SourceDisagreement, hostKey } from './sources.js';
 import { registryReadFlags } from './status.js';
 import { toChecksumAddress } from './address.js';
 import { BURN_ADDRESS } from './actions.js';
@@ -51,6 +52,23 @@ export function registryNotice(ctx) {
   return null;
 }
 
+/**
+ * The amber banners for reads that are not cross-checked, worded as on the create page. Nothing for a red session: the
+ * caller shows the disagreement itself.
+ * @returns {Element[]}
+ */
+export function sourceNotices(ctx) {
+  const { agreement, active } = ctx.reader;
+  if (agreement?.level === 'red') return [];
+  const endpoints = active ? active.length : 1;
+  const texts = [];
+  if (endpoints < 2) texts.push('One RPC endpoint only: these reads are not cross-checked.');
+  else if (agreement?.level !== 'ok') texts.push(sanitizeLine(agreement?.text || 'The connection could not be fully cross-checked.', 300));
+  const { rpc, rpc2 } = ctx.settings ?? {};
+  if (endpoints > 1 && rpc2 && hostKey(rpc) === hostKey(rpc2)) texts.push('Both RPC URLs are on the same host: that is one source, so these reads are not cross-checked.');
+  return texts.map((t) => banner('amber', t));
+}
+
 /** One withdrawal form. Editing a field throws away the panel built from the old values. */
 function withdrawForm(ctx, { kind, n, credit, vault, account }) {
   const toIn = el('input', { id: `acct-to-${n}`, type: 'text', autocomplete: 'off', spellcheck: 'false', value: account });
@@ -69,7 +87,7 @@ function withdrawForm(ctx, { kind, n, credit, vault, account }) {
     try {
       const want = ctx.settings.chainId;
       if (want !== null && want !== undefined && BigInt(want) !== ctx.info.chainId) throw new Error('The connected chain id does not match the settings; reconnect first.');
-      const tx = buildWithdrawal({ kind, chainId: ctx.info.chainId, registry: ctx.settings.registry, credit, vault, to: toIn.value, amount: amountIn.value });
+      const tx = buildWithdrawal({ kind, chainId: ctx.info.chainId, registry: toChecksumAddress(ctx.settings.registry), credit, vault, to: toIn.value, amount: amountIn.value });
       setChildren(panel, txExportPanel(tx));
       status.textContent = 'Unsigned transaction built. It must be signed by ' + account + '.';
     } catch (e) {
@@ -193,10 +211,11 @@ export function renderAccount(ctx, opts = {}) {
       );
       live.textContent = unknown ? 'Done, but some credits could not be read. They are shown as UNKNOWN.' : 'Done.';
     } catch (e) {
+      // The endpoints disagreeing is a fact about the session: report it even when this answer is no longer wanted.
+      if (e instanceof SourceDisagreement && typeof ctx.onDisagreement === 'function') ctx.onDisagreement();
       if (mine !== generation) return;
       setChildren(out);
       if (e instanceof SourceDisagreement) {
-        if (typeof ctx.onDisagreement === 'function') ctx.onDisagreement();
         setChildren(out, el('div', { class: 'banner banner-red', role: 'alert' }, chip('RPC DISAGREE', 'red'), ' ' + describeFailure(e),
           ' Fix the RPC endpoints in the settings and connect again.'));
         live.textContent = 'Nothing is shown: the two RPC endpoints disagree.';

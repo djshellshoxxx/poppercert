@@ -347,3 +347,47 @@ test('a failed load says what to do next, and the page says it sends nothing', a
     assert.equal(findAll(page, (n) => n.tag === 'table').length, 0);
   });
 });
+
+test('one endpoint, one host or an agreement that is not ok is said by the coverage line, matches or not', async () => {
+  const banners = (page) => findAll(page, (n) => (n.attrs.class || '').includes('disc-sources')).map(textOf).join(' ');
+  const single = /One RPC endpoint only: these reads are not cross-checked\./;
+  await withFakeDom(async () => {
+    const one = await setup();
+    const page = renderDiscover(one.ctx);
+    await click(page, 'Scan newest bonds');
+    assert.match(banners(page), single);
+    byId(page, 'disc-query').value = 'no such bond';
+    fire(byId(page, 'disc-query'), 'input');
+    assert.match(textOf(page), /No scanned bond matches/);
+    assert.match(banners(page), single);
+
+    const two = await setup({ b: {} });
+    const both = renderDiscover(two.ctx);
+    await click(both, 'Scan newest bonds');
+    assert.equal(banners(both), '');
+
+    const same = renderDiscover({ ...two.ctx, settings: { rpc: 'https://one.example/a', rpc2: 'https://one.example/b' } });
+    await click(same, 'Scan newest bonds');
+    assert.match(banners(same), /Both RPC URLs are on the same host/);
+
+    two.ctx.reader.agreement = { level: 'amber', code: 'PARTIAL_CHECK', text: 'some values could not be compared' };
+    await click(both, 'Scan newest bonds');
+    assert.match(banners(both), /some values could not be compared/);
+  });
+});
+
+test('a scan that ends in a session another read turned red shows none of its bonds', async () => {
+  await withFakeDom(async () => {
+    const { ctx } = await setup({ b: {} });
+    const load = ctx.reader.loadBonds.bind(ctx.reader);
+    ctx.reader.loadBonds = async (...args) => {
+      const views = await load(...args);
+      ctx.reader._red('BOND_DISAGREE', 'the endpoints differ');
+      return views;
+    };
+    const page = renderDiscover(ctx);
+    await click(page, 'Scan newest bonds');
+    assert.equal(findAll(page, (n) => n.tag === 'table').length, 0);
+    assert.match(textOf(page), /RPC SOURCES DISAGREE/);
+  });
+});

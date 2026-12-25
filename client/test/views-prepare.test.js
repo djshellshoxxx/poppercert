@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { withFakeDom, textOf, findAll, fire } from './helpers/fake-dom.js';
-import { fakeNode, REG, VAULT, VERIFIER, ASSET } from './helpers/fake-node.js';
+import { fakeNode, word, strWord, REG, VAULT, VERIFIER, ASSET } from './helpers/fake-node.js';
 import { renderPrepare, route, stopPrepareViews } from '../js/views-prepare.js';
 import { PREPARE_ACTIONS } from '../js/prepare.js';
 import { WRITE_ABI } from '../js/tx-export.js';
@@ -12,6 +12,7 @@ import { RegistryReader } from '../js/registry.js';
 import { Sources } from '../js/sources.js';
 import { RpcError } from '../js/rpc.js';
 import { inputCarry } from '../js/views.js';
+import { toChecksumAddress } from '../js/address.js';
 
 const CLAIMANT = '0x' + '01'.repeat(20);
 const OTHER = '0x' + '02'.repeat(20);
@@ -138,7 +139,7 @@ test('a static "would revert" also withholds it, with no simulation needed', asy
     tick(page, 'prep-simulate', false);
     await submit(page);
     assert.equal(panel(page), undefined);
-    assert.match(textOf(page), /Would revert now, because settle needs an UNBONDING bond/);
+    assert.match(textOf(page), /Would revert at the block that was read, because settle needs an UNBONDING bond/);
     assert.match(textOf(page), /Not simulated: simulation is switched off/);
   });
 });
@@ -484,5 +485,110 @@ test('a field keeps its element across actions, so a value restored into it is t
     assert.equal(byId(page, 'prep-bondId'), bond);
     assert.equal(bond.value, '3');
     assert.equal(bond.listeners.input.length, 1);
+  });
+});
+
+const SINGLE = /One RPC endpoint only: these reads are not cross-checked\./;
+const SAME_HOST = /Both RPC URLs are on the same host: that is one source/;
+const mixed = (a) => toChecksumAddress(a);
+const notes = (page) => findAll(page, (n) => n.attrs.role === 'note' || n.attrs.role === 'alert').map(textOf).join(' | ');
+
+test('checksummed typed input gets no checksum warning anywhere; a lower-case recipient still does', async () => {
+  await withFakeDom(async () => {
+    const registry = '0x' + 'ab'.repeat(20);
+    const to = '0x' + 'cd'.repeat(20);
+    const ctx = await context();
+    // the settings hold what validateSettings stores: lower case
+    const run = async (recipient) => {
+      const page = open({ ...ctx, settings: { ...ctx.settings, registry } }, 'withdrawEth');
+      type(page, { to: recipient, amount: '1' });
+      await submit(page);
+      assert.ok(panel(page));
+      return textOf(page);
+    };
+    const clean = await run(mixed(to));
+    assert.doesNotMatch(clean, /no EIP-55 checksum/);
+    assert.ok(clean.includes(mixed(registry)));
+    const lower = await run(to);
+    assert.match(lower, /no EIP-55 checksum/);
+    assert.doesNotMatch(lower, /Registry has no EIP-55 checksum/);
+  });
+});
+
+test('one endpoint, one host or an agreement that is not ok is said next to the verdict', async () => {
+  await withFakeDom(async () => {
+    const run = async (ctx) => {
+      const page = open(ctx, 'settle', '3');
+      await submit(page);
+      assert.ok(panel(page));
+      return notes(page);
+    };
+    const opts = { bondOverridesById: UNBONDING, decimals: word(6), symbol: strWord('mUSD') }; // a readable token: agreement ok
+    assert.match(await run(await context({ opts, single: true })), SINGLE);
+    const two = await run(await context({ opts }));
+    assert.doesNotMatch(two, /cross-checked/);
+    const ctx = await context({ opts });
+    const same = await run({ ...ctx, settings: { ...ctx.settings, rpc: 'https://one.example/a', rpc2: 'https://one.example/b' } });
+    assert.match(same, SAME_HOST);
+    assert.doesNotMatch(await run({ ...ctx, settings: { ...ctx.settings, rpc: 'https://rpc-a.example', rpc2: 'https://rpc-b.example' } }), SAME_HOST);
+    ctx.reader.agreement = { level: 'amber', code: 'PARTIAL_CHECK', text: 'some values could not be compared' };
+    assert.match(await run(ctx), /some values could not be compared/);
+  });
+});
+
+test('a "would revert" is a statement about the block that was read, and names the control that reads a newer one', async () => {
+  await withFakeDom(async () => {
+    const page = open(await context({ opts: { bondOverridesById: { 3: { state: 2n, unbondReadyAt: 10n ** 9n } } } }), 'settle', '3');
+    await submit(page);
+    const t = textOf(page);
+    assert.match(t, /Would revert at the block that was read, because settle needs chain time/);
+    assert.doesNotMatch(t, /revert now/);
+    assert.match(t, /Checking again reads the same block: press "Refresh from chain" to read a newer one\./);
+  });
+});
+
+test('unpinned reads are not described as reads of one block', async () => {
+  await withFakeDom(async () => {
+    const ctx = await context({ opts: { bondOverridesById: UNBONDING } });
+    const page = open({ ...ctx, info: { ...ctx.info, pinned: false } }, 'settle', '3');
+    await submit(page);
+    const t = textOf(page);
+    assert.doesNotMatch(t, /reads the same block|Checked against block/);
+    assert.match(t, /used the latest block, while times are compared with block 5;.*"Refresh from chain"/);
+  });
+});
+
+test('a disagreement found by a superseded read still reaches the status panel, and draws nothing', async () => {
+  await withFakeDom(async () => {
+    let release;
+    const ctx = await context({ opts: { bondOverridesById: UNBONDING }, sim: () => '0x', sim2: () => new Promise((r) => { release = r; }) });
+    const page = open(ctx, 'settle', '3');
+    const pending = submit(page);
+    while (!release) await new Promise((r) => setImmediate(r));
+    fire(byId(page, 'prep-bondId'), 'input');
+    release('0x01');
+    await pending;
+    assert.equal(ctx.reader.agreement.level, 'red');
+    assert.equal(ctx.disagreements(), 1);
+    assert.equal(textOf(byId(page, 'prep-out')), '');
+    assert.equal(byId(page, 'prep-live').text, '');
+  });
+});
+
+test('a session that an older read turned red while this one ran prepares nothing', async () => {
+  await withFakeDom(async () => {
+    const { reader, ...rest } = await context({ opts: { bondOverridesById: UNBONDING } });
+    const ctx = { ...rest, reader };
+    const load = reader.loadBonds.bind(reader);
+    reader.loadBonds = async (...args) => {
+      const views = await load(...args);
+      reader._red('BOND_DISAGREE', 'the endpoints differ on bond #2'); // what the superseded read of another bond does
+      return views;
+    };
+    const page = open(ctx, 'settle', '3');
+    tick(page, 'prep-simulate', false);
+    await submit(page);
+    assert.equal(panel(page), undefined);
+    assert.match(textOf(page), /the endpoints differ on bond #2 Nothing is prepared/);
   });
 });

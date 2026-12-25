@@ -70,8 +70,9 @@ export function renderDeadlines(ctx, opts = {}) {
     return true;
   };
 
-  // What the download holds: exactly the rows on screen.
+  // What the download holds: the rows on screen, and which bond ids the bond lookup did and did not read.
   let bondRows = [];
+  let bondReport = null; // {covered, notChecked}; null without a bond lookup
   let commitRows = [];
   let checked = { bonds: true, commit: true };
   // Only the newest submit of each form may write its answer.
@@ -98,9 +99,10 @@ export function renderDeadlines(ctx, opts = {}) {
     on: {
       click: () => {
         try {
+          assertAgreed(); // a superseded read can turn the session red while rows are on screen
           const rows = [...bondRows, ...commitRows];
-          const crossChecked = two() && (!bondRows.length || checked.bonds) && (!commitRows.length || checked.commit);
-          downloadJson('popper-deadlines.json', buildDeadlinesExport({ chainId: ctx.info.chainId, registry: ctx.settings.registry, block: ctx.info.block, crossChecked, rows }));
+          const crossChecked = two() && (!bondReport || checked.bonds) && (!commitRows.length || checked.commit);
+          downloadJson('popper-deadlines.json', buildDeadlinesExport({ chainId: ctx.info.chainId, registry: ctx.settings.registry, block: ctx.info.block, crossChecked, rows, ...bondReport }));
         } catch (e) {
           live.textContent = 'Download failed: ' + sanitizeLine(e.message, 200);
         }
@@ -116,16 +118,21 @@ export function renderDeadlines(ctx, opts = {}) {
     setChildren(exportOut, wanted ? saveBox : null);
   };
 
+  /** The endpoints disagreeing is a fact about the session: reported even when the answer is no longer wanted. */
+  const report = (e) => {
+    if (e instanceof SourceDisagreement && typeof ctx.onDisagreement === 'function') ctx.onDisagreement();
+  };
+
   /** A disagreement wipes everything on the page; any other failure only the part that asked. */
   const fail = (e, target) => {
     if (e instanceof SourceDisagreement) {
       seq.bonds++;
       seq.commit++;
       bondRows = [];
+      bondReport = null;
       commitRows = [];
       setChildren(bondOut);
       setChildren(commitOut);
-      if (typeof ctx.onDisagreement === 'function') ctx.onDisagreement();
       setChildren(target, el('div', { class: 'banner banner-red', role: 'alert' }, chip('RPC DISAGREE', 'red'), ' ' + describeFailure(e),
         ' Nothing is shown. Fix the RPC endpoints in the settings and connect again.'));
       live.textContent = 'Nothing is shown: the two RPC endpoints disagree.';
@@ -140,6 +147,7 @@ export function renderDeadlines(ctx, opts = {}) {
   const loadBonds = async () => {
     const stale = begin('bonds');
     bondRows = [];
+    bondReport = null;
     setChildren(bondOut);
     refreshExport();
     if (refused(bondOut)) return;
@@ -169,6 +177,10 @@ export function renderDeadlines(ctx, opts = {}) {
       const views = await ctx.reader.loadBonds(ids);
       if (stale()) return;
       assertAgreed();
+      const unread = (v) => !v.bond;
+      const partial = (v) => Array.isArray(v.unchecked) && (v.unchecked.includes('bond') || v.unchecked.includes('isChallenged'));
+      bondReport = { covered: views.filter((v) => !unread(v)).map((v) => v.id), notChecked: views.filter(unread).map((v) => v.id) };
+      checked.bonds = !views.some((v) => unread(v) || partial(v));
       if (views.length && views.every((v) => v.bond && v.bond.state === STATE.NONE)) {
         const which = views.map((v) => '#' + v.id).join(', ');
         const text = `No such bond: ${which} ${views.length > 1 ? 'do' : 'does'} not exist in this registry`
@@ -179,22 +191,18 @@ export function renderDeadlines(ctx, opts = {}) {
         return;
       }
       const notes = [];
-      let allChecked = true;
       for (const v of views) {
-        if (!v.bond) {
-          allChecked = false;
+        if (unread(v)) {
           notes.push(`Bond #${v.id}: could not be read, not checked.`);
           continue;
         }
-        if (Array.isArray(v.unchecked) && (v.unchecked.includes('bond') || v.unchecked.includes('isChallenged'))) {
-          allChecked = false;
+        if (partial(v)) {
           notes.push(`Bond #${v.id}: not cross-checked, one endpoint could not be read.`);
         }
         const d = bondDeadlines({ bondId: v.id, bond: v.bond, now: ctx.info.block.timestamp, challenged: v.challenged, revealWindow: ctx.info.revealWindow, commitMaturity: ctx.info.commitMaturity });
         bondRows.push(...d.rows);
         notes.push(...d.notes.map((n) => `Bond #${v.id}: ${n}`));
       }
-      checked.bonds = allChecked;
       setChildren(bondOut,
         coverage ? el('p', { class: 'muted', text: coverage }) : null,
         bondRows.length
@@ -207,7 +215,16 @@ export function renderDeadlines(ctx, opts = {}) {
       live.textContent = views.some((v) => !v.bond) ? 'Done, but some bonds could not be read: they are not checked.' : 'Done.';
       refreshExport();
     } catch (e) {
-      if (!stale()) fail(e, bondOut);
+      report(e);
+      if (stale()) return;
+      fail(e, bondOut);
+      if (!(e instanceof SourceDisagreement)) {
+        // nothing that was asked for was read; a download made possible by a commit lookup has to say so
+        bondRows = [];
+        bondReport = { covered: [], notChecked: ids };
+        checked.bonds = false;
+        refreshExport();
+      }
     }
   };
 
@@ -268,6 +285,7 @@ export function renderDeadlines(ctx, opts = {}) {
       live.textContent = 'Done.';
       refreshExport();
     } catch (e) {
+      report(e);
       if (!stale()) fail(e, commitOut);
     }
   };

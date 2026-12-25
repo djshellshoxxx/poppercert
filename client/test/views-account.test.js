@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import { renderAccount, stopAccountViews, registryNotice } from '../js/views-account.js';
 import { txExportPanel } from '../js/views-tx.js';
 import { BURN_ADDRESS } from '../js/actions.js';
+import { toChecksumAddress } from '../js/address.js';
+import { SourceDisagreement } from '../js/sources.js';
 import { CREDIT_ABI } from '../js/account.js';
 import { selector } from '../js/abi.js';
 import { RegistryReader } from '../js/registry.js';
@@ -282,4 +284,47 @@ test('the page says the export is unsigned and must be checked on the signing de
     assert.match(text, /nothing is signed or sent/);
     assert.match(text, /on the device that signs it/);
   });
+});
+
+test('checksummed typed input gets no checksum warning; a lower-case recipient still does', async () => {
+  await withFakeDom(async () => {
+    const registry = '0x' + 'ab'.repeat(20);
+    const to = '0x' + 'cd'.repeat(20);
+    const { ctx } = await setup([{ eth: 5n }, { eth: 5n }]);
+    const page = renderAccount({ ...ctx, settings: { ...ctx.settings, registry } }); // lower case, as validateSettings stores it
+    await lookup(page);
+    const build = async (recipient) => {
+      byId(page, 'acct-to-1').value = recipient;
+      fire(byId(page, 'acct-to-1'), 'input');
+      await fire(forms(page)[1], 'submit');
+      return textOf(page);
+    };
+    const clean = await build(toChecksumAddress(to));
+    assert.match(clean, /Unsigned transaction built/);
+    assert.doesNotMatch(clean, /no EIP-55 checksum/);
+    const lower = await build(to);
+    assert.match(lower, /no EIP-55 checksum/);
+    assert.doesNotMatch(lower, /Registry has no EIP-55 checksum/);
+  });
+});
+
+test('a disagreement found by a superseded lookup still reaches the status panel, and draws nothing', async () => {
+  for (const part of ['loadBonds', 'credits']) {
+    await withFakeDom(async () => {
+      const { ctx, disagreements } = await setup([{}, {}]);
+      let release;
+      const fail = () => new Promise((_, reject) => { release = () => reject(new SourceDisagreement('the endpoints differ')); });
+      if (part === 'loadBonds') ctx.reader.loadBonds = fail;
+      else ctx.reader._agreeCall = fail;
+      const page = renderAccount(ctx);
+      const pending = lookup(page);
+      while (!release) await new Promise((r) => setImmediate(r));
+      stopAccountViews();
+      release();
+      await pending;
+      assert.equal(disagreements(), 1, part);
+      assert.equal(textOf(byId(page, 'acct-out')), '', part);
+      assert.equal(byId(page, 'acct-live').text, 'Reading...', part);
+    });
+  }
 });

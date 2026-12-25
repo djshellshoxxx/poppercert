@@ -110,7 +110,7 @@ export const PREPARE_ACTIONS = Object.freeze({
 
 const SRC = 'src/PopperRegistry.sol:';
 const allowed = (text, line) => ({ status: 'allowed', text: `Allowed: ${text}`, source: line ? SRC + line : null });
-const revert = (why, line) => ({ status: 'revert', text: `Would revert now, because ${why}`, source: SRC + line });
+const revert = (why, line) => ({ status: 'revert', text: `Would revert at the block that was read, because ${why}`, source: SRC + line });
 const unknown = (why, line) => ({ status: 'unknown', text: `Not checked: ${why}`, source: line ? SRC + line : null });
 
 const sameAddress = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();

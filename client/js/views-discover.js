@@ -15,7 +15,7 @@ import { claimLoadOpts } from './tiers.js';
 import { describeFailure } from './registry.js';
 import { SourceDisagreement } from './sources.js';
 import { sanitizeLine } from './format.js';
-import { registryNotice } from './views-account.js';
+import { registryNotice, sourceNotices } from './views-account.js';
 import {
   scanBonds, mergeScans, filterBonds, isIncomplete, verifierKindOptions, DISCOVER_FLAG_FILTERS, DISCOVER_SORTS,
   DEFAULT_SCAN_CAP,
@@ -100,6 +100,7 @@ export function renderDiscover(ctx, opts = {}) {
 
   const status = el('p', { role: 'status', 'aria-live': 'polite', text: 'Nothing scanned yet. Press Scan newest bonds.' });
   const coverage = el('p', { class: 'muted disc-coverage', role: 'status', 'aria-live': 'polite' });
+  const sources = el('div', { class: 'disc-sources' });
   const problem = el('div', {});
   const out = el('div', {});
   const olderSlot = el('div', { class: 'actions' });
@@ -117,6 +118,7 @@ export function renderDiscover(ctx, opts = {}) {
   const vault = textInput('disc-vault', '0x address, exact');
 
   const drawCoverage = () => {
+    setChildren(sources, sourceNotices(ctx));
     const of = total === null ? 'an unknown number' : String(total);
     if (!result) {
       coverage.textContent = `Coverage: nothing scanned. Registry count${at}: ${of}.`;
@@ -234,6 +236,9 @@ export function renderDiscover(ctx, opts = {}) {
         loadOpts: claimLoadOpts(ctx.tiers),
       });
       if (pass === null || isStale()) return;
+      // A read of an earlier page may have turned the session red after this pass had been checked.
+      const { agreement } = ctx.reader;
+      if (agreement?.level === 'red') throw new SourceDisagreement(agreement.text, agreement);
       decorate(ctx, pass.views);
       result = older ? mergeScans(result, pass) : pass;
       status.textContent = `Scan finished: ${result.views.length} bond(s) read.`;
@@ -294,6 +299,7 @@ export function renderDiscover(ctx, opts = {}) {
     ),
     status,
     coverage,
+    sources,
     problem,
     heading,
     out,

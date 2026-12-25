@@ -12,6 +12,7 @@ export const EXPORT_SCHEMA = 'popper-deadlines/v1';
 /** Most bonds shown in one table. */
 export const MAX_DEADLINE_BONDS = 20;
 const MAX_DATE_SECONDS = 8_000_000_000_000n;
+const NOT_CHECKED_REASON = 'The bond could not be read, so its deadlines are not known.';
 
 /** UTC text, ISO text (null when out of Date range) and time remaining against `now` (chain time). */
 export function describeDeadline(at, now) {
@@ -81,9 +82,13 @@ export function commitDeadlines({ commit, bond = null, commitMaturity, revealWin
   };
 }
 
-/** The downloadable document. Integers are decimal strings; public chain data only. */
-export function buildDeadlinesExport({ chainId, registry, block, crossChecked, rows }) {
-  return {
+/**
+ * The downloadable document. Integers are decimal strings; public chain data only. `covered` (bond ids the bond lookup
+ * read) and `notChecked` (ids it asked for and could not read) are left out when there was no bond lookup. `noRows` is
+ * worked out here: the covered ids with no bond row, so that their absence from `deadlines` is not ambiguous.
+ */
+export function buildDeadlinesExport({ chainId, registry, block, crossChecked, rows, covered, notChecked }) {
+  const doc = {
     schema: EXPORT_SCHEMA,
     note: 'Computed against the block time shown, not your clock. This is not a reminder service, and later transactions can change these times. A bond that has not been falsified is not proof that its claim is true.',
     chainId: String(chainId),
@@ -96,4 +101,8 @@ export function buildDeadlinesExport({ chainId, registry, block, crossChecked, r
       return { scope: r.scope, bondId: r.bondId, key: r.key, label: r.label, unix: String(r.at), utc: d.iso, secondsRemaining: String(d.secondsRemaining), note: r.note };
     }),
   };
+  if (covered) doc.covered = covered.map(String);
+  if (notChecked) doc.notChecked = notChecked.map((id) => ({ bondId: String(id), reason: NOT_CHECKED_REASON }));
+  if (covered) doc.noRows = doc.covered.filter((id) => !rows.some((r) => r.scope === 'bond' && r.bondId === id));
+  return doc;
 }

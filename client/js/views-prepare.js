@@ -1,5 +1,5 @@
 // views-prepare.js - the #/prepare page: pick a lifecycle action, type its inputs, see whether the registry would accept
-// it now, optionally simulate it with eth_call, and get the UNSIGNED transaction (views-tx.js txExportPanel). This page
+// it at the block that was read, optionally simulate it with eth_call, and get the UNSIGNED transaction (views-tx.js txExportPanel). This page
 // never signs or sends and never asks for a key: every transaction is signed by the user in their own wallet. Editing any
 // field removes the transaction on screen. A field keeps its element for the life of the page, so that app.js inputCarry
 // (once it draws this page through routes.js) puts the action, the bond id and the signing address back after "Refresh
@@ -8,7 +8,7 @@
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
 import { el, setChildren } from './dom.js';
-import { parseAddress } from './address.js';
+import { parseAddress, toChecksumAddress } from './address.js';
 import { isHex } from './bytes.js';
 import { parseBondId, sanitizeLine } from './format.js';
 import { buildUnsignedTx } from './tx-export.js';
@@ -18,7 +18,7 @@ import { SourceDisagreement } from './sources.js';
 import { yieldLoadOpts } from './yield-reads.js';
 import { RpcError } from './rpc.js';
 import { PREPARE_ACTIONS, legality } from './prepare.js';
-import { registryNotice } from './views-account.js';
+import { registryNotice, sourceNotices } from './views-account.js';
 import { STATE } from './metrics.js';
 
 const DEFAULT_ACTION = 'settle';
@@ -217,7 +217,7 @@ export function renderPrepare(ctx, opts = {}) {
     let tx;
     let from = null;
     try {
-      tx = buildUnsignedTx({ action: name, chainId, registry: ctx.settings.registry, params: values });
+      tx = buildUnsignedTx({ action: name, chainId, registry: toChecksumAddress(ctx.settings.registry), params: values });
       const typedSigner = signer.value.trim();
       if (typedSigner) {
         const a = parseAddress(typedSigner);
@@ -247,10 +247,14 @@ export function renderPrepare(ctx, opts = {}) {
           sim.from = sender;
         }
       }
+      // An older read may have turned the session red after these reads had passed the check.
+      const { agreement } = ctx.reader;
+      if (agreement?.level === 'red') throw new SourceDisagreement(agreement.text, agreement);
     } catch (e) {
+      // The endpoints disagreeing is a fact about the session: report it even when this answer is no longer wanted.
+      if (isDisagreement(e) && ctx.onDisagreement) ctx.onDisagreement();
       if (mine !== generation) return undefined;
       if (isDisagreement(e)) {
-        if (ctx.onDisagreement) ctx.onDisagreement();
         return stopWith('red', sanitizeLine(e.message, 300) + ' Nothing is prepared. Fix the RPC endpoints and connect again.');
       }
       return stopWith('red', 'Could not prepare: ' + errorText(e) + '. Check your RPC endpoint and press Prepare again.');
@@ -270,7 +274,11 @@ export function renderPrepare(ctx, opts = {}) {
   const show = (tx, read, line, sim) => {
     const endpoints = ctx.reader.active ? ctx.reader.active.length : 1;
     const notes = [];
-    notes.push(el('p', { text: `Chain id ${tx.chainId}, from your connection. Checked against block ${ctx.info.block.number}; your transaction lands later and the state can change in between.` }));
+    const later = 'your transaction lands later and the state can change in between.';
+    notes.push(el('p', { text: `Chain id ${tx.chainId}, from your connection. ` + (ctx.info.pinned === false
+      ? `An endpoint could not serve a pinned block, so the reads used the latest block, while times are compared with block ${ctx.info.block.number}; ${later} Press "Refresh from chain" to compare with a newer time.`
+      : `Checked against block ${ctx.info.block.number}; ${later} Checking again reads the same block: press "Refresh from chain" to read a newer one.`) }));
+    notes.push(sourceNotices(ctx));
     if (read.problem) notes.push(banner('amber', 'Not checked: ' + read.problem + '. Check your RPC endpoint and press Prepare again before you sign.'));
     if (read.partial) notes.push(banner('amber', 'Part of this bond could not be cross-checked with the second endpoint.'));
     notes.push(banner(line.status === 'revert' ? 'red' : line.status === 'unknown' ? 'amber' : 'info', line.text + (line.source ? ` [${line.source}]` : '')));
