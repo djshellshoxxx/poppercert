@@ -62,6 +62,7 @@ broadcast command ends in `--broadcast --slow`, the verify command
 has `--deploy-tx "$DEPLOY_TX"` and `--fee-sink-kind`, sends its report to `deployment-report.json`, and the pin command
 reads that file with `--report`. You fill in `DEPLOY_TX`, the hash of the transaction whose receipt created the registry.
 The walk-through below types the same options by hand, with its own file names.
+`deploy-plan-extensions` prints the same `unset` line before its forge commands.
 
 ## Local rehearsal, step by step
 

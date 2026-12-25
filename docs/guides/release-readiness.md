@@ -112,7 +112,7 @@ owner's plan for which code a human audit would cover, not a result. The scope i
 **In no wave**, so each needs an owner decision before real use: `build-manifest.mjs`, `deploy-evidence.mjs`,
 `deploy-plan-extensions.mjs`, `popper-anchor.mjs`, `popper-backup.mjs`, `popper-bond.mjs`, `popper-cert-manifest.mjs`,
 `popper-claim-doc.mjs`, `popper-config-check.mjs`, `popper-doctor.mjs`, `popper-ext-tx.mjs`, `popper-hunt.mjs`,
-`popper-journal.mjs`, `popper-pool-keeper.mjs`, `popper-release.mjs`, `popper-track.mjs`, `popper-verify-current.mjs`,
+`popper-journal.mjs`, `popper-policy.mjs`, `popper-pool-keeper.mjs`, `popper-release.mjs`, `popper-track.mjs`, `popper-verify-current.mjs`,
 `popper-verify.mjs`, `popper.mjs` and `verify-extension.mjs`. Everything else not named under a wave is in none either, including
 `sdk/`, `examples/` and `tools/py/`.
 

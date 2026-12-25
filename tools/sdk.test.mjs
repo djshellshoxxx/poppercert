@@ -14,7 +14,7 @@ const NAMESPACES = [
   'certManifest', 'certReport', 'certificate', 'claimBuild', 'claimDoc', 'claims', 'codeCheck', 'commit', 'commitBackup',
   'conditions', 'copoolRead', 'createTx', 'deadlines', 'deployReport', 'discover', 'extRead', 'extTxExport', 'format',
   'huntJournal', 'jsonSchema', 'keccak', 'mpt', 'preflight', 'prepare', 'proofCheck', 'registry', 'registryCode',
-  'releaseManifest', 'rlp', 'rpc', 'sources', 'tiers', 'timeline', 'trustGateRead', 'txExport', 'txStatus',
+  'releaseManifest', 'rlp', 'rpc', 'sources', 'tiers', 'timeline', 'trustGateRead', 'trustPolicy', 'txExport', 'txStatus',
 ];
 // Names that look like signing or sending and do neither. sdk/README.md explains each; anything new fails the test.
 const LOOKS_LIKE_SIGNING = [

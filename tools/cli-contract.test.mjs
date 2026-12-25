@@ -27,6 +27,7 @@ const TOOLS = [
   { file: 'deploy-plan.mjs', usageArgs: [], failure: ['--config', resolve(here, '../deploy/base-sepolia.example.json')] },
   { file: 'deploy-plan-extensions.mjs', usageArgs: [], failure: ['--config', resolve(here, '../deploy/extensions.example.json')] },
   { file: 'target-probe.mjs', usageArgs: [] },
+  { file: 'popper-policy.mjs', usageArgs: ['pin'], failure: ['pin', '--registry', REGISTRY, '--bond', '1', '--rpc', DEAD_RPC] },
   // the two tools a deployment is judged by: a value typed after a wrong option must never come back in their output
   { file: 'verify-deployment.mjs', usageArgs: [] },
   { file: '../client/tools/pin-registry.mjs', usageArgs: [] },

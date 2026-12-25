@@ -471,6 +471,20 @@
     "policyWarnings",
     "validatePolicy"
   ],
+  "trustPolicy": [
+    "LOCAL_VERDICT_LIMIT",
+    "MAX_NOTE_CHARS",
+    "MAX_POLICY_FILE_BYTES",
+    "PIN_LIMIT",
+    "POLICY_FILE_FORMAT",
+    "TrustPolicyError",
+    "VAULT_ANSWER_NOTE",
+    "evaluatePolicyLocal",
+    "parsePolicyFile",
+    "policyFromBond",
+    "readBondForPolicy",
+    "serializePolicyFile"
+  ],
   "txExport": [
     "ACTION_GAS",
     "GAS_APPROVE",

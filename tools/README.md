@@ -26,13 +26,14 @@ human audit, whatever its row says below.
 | `popper-cert.mjs` | claimant, integrator | exports and verifies a bond certificate | `export` needs a node; `verify` and `id` can run offline | certificate with `--out` | 2 |
 | `popper-claim-doc.mjs` | claimant, reader | ties a claim text to a bond's specHash | offline, node only for `verify --bond` | claim document (`build`) | none |
 | `popper-claim.mjs` | claimant, hunter | builds claimParams, digests, manifests and proofs | offline, optional node for `claim` | proof, manifest and canary secret files | 2 |
-| `popper-config-check.mjs` | anyone holding an operator file | is a tiers, deploy config, backup, claim document, manifest, anchor or evidence bundle well formed | offline | no | none |
+| `popper-config-check.mjs` | anyone holding an operator file | is a tiers, deploy config, backup, claim document, manifest, anchor, trust policy or evidence bundle well formed | offline | no | none |
 | `popper-cli.mjs` | claimant, hunter, keeper | checks input and bond state, prints `cast` commands | optional node; `status` needs one | hunter commit backup | 2 |
 | `popper-doctor.mjs` | developer, deployer | is the checkout ready: Node, Foundry pin, locked dependencies, build output, generated files, frozen sources | offline; runs local `forge` and the generators' checks | no | none |
 | `popper-ext-tx.mjs` | pool users signing elsewhere | unsigned HuntPool, escrow and CoUnderwritingPool transaction or Safe batch (no reveal) | offline | the export with `--out` | none |
 | `popper-hunt.mjs` | hunter | which bonds are open (filter by claimant, vault or verifier), what they might pay, the claimant's unverified metadata reference, next step | node | no | none |
 | `popper-journal.mjs` | hunter | where your commitments stand, from their backup files, or from the event logs with `commits` | node; `verify` is offline | no | none |
 | `popper-keeper.mjs` | keeper | which calls are due now, printed as `cast` lines | node | no | 2 |
+| `popper-policy.mjs` | integrator | pins a `PopperTrustGate` policy to a bond, validates a policy file, decides it locally and compares an on-chain gate with `--gate` | node; `validate` is offline; `--gate` needs `out-extensions/` | policy file with `pin --out` | none |
 | `popper-pool-keeper.mjs` | pool keeper, pool users | which HuntPool and CoUnderwritingPool calls are due, where a HuntPool's commitments stand (no reveal) | node | no | none |
 | `popper-pools.mjs` | pool users, integrator | HuntPool, co-underwriting and trust gate commands and checks | optional node; `status` needs one | pool commit backup | 2 |
 | `popper-release.mjs` | release publisher | hashes artifacts into a release manifest, or checks them | offline | manifest (`create`) | none |

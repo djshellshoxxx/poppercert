@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:deploy-config",
   "title": "deploy-plan config",
-  "description": "The input of deploy-plan --config (tools/deploy-plan.mjs: known keys at line 30, buildPlan at line 48; see deploy/README.md). The tool refuses unknown keys, so this schema does too. Passing this schema means the file is well formed, it is NOT verification; buildPlan also checks the EIP-55 checksum, the zero address, positive chain id and deposit bounds, min not above max, the uint96 limit and the fixed bounds on Base chains. The committed example keeps a placeholder feeSink and fails on purpose until you replace it.",
+  "description": "The input of deploy-plan --config (tools/deploy-plan.mjs, KNOWN_KEYS and buildPlan; see deploy/README.md). The tool refuses unknown keys, so this schema does too. Passing this schema means the file is well formed, it is NOT verification; buildPlan also checks the EIP-55 checksum, the zero address, positive chain id and deposit bounds, min not above max, the uint96 limit and the fixed bounds on Base chains. The committed example keeps a placeholder feeSink and fails on purpose until you replace it.",
   "type": "object",
   "required": [
     "name",

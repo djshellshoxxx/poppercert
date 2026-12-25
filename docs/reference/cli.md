@@ -97,6 +97,8 @@ Usage: node tools/deploy-plan-extensions.mjs --config <file.json> [--target <nam
   --help            show this help
 Prints text only: no forge, no keys, no network. Chains other than 84532 and 31337 are refused.
 CoUnderwritingPool is not covered.
+Each plan starts with an unset line for the names the script reads and the build settings forge takes from the environment.
+Note: forge also reads a .env file in the project root and ~/.foundry/foundry.toml, which the unset line does not clear, and accepts the variable names in lower case too: make sure none of these sets a build setting.
 Exit: 0 config valid, 1 config invalid, 2 usage error or unreadable file.
 In no audit wave: needs an owner decision before real use.
 ```
@@ -368,6 +370,7 @@ Kinds:
   release-manifest   popper-release-manifest/v1
   cert-manifest      popper-certificate-manifest/v1 (the certificates themselves are not read)
   anchor             popper-block-anchor/v1: the headers link up to the hash the file itself declares, nothing more
+  trust-policy       popper-trust-policy/v1 for PopperTrustGate; legal but risky choices are warnings (no bond is looked at)
   evidence           a tools/deploy-evidence.mjs bundle directory (use deploy-evidence verify --head to detect a rewrite)
   schema             any JSON file against docs/schemas/<schema name>.schema.json: shape only, one JSON value per file
 
@@ -548,6 +551,39 @@ Options:
 
 Printed commands use a placeholder RPC (https://rpc.example.org) and `--account <keystore>`; substitute your own and review each
 one: this tool never broadcasts. Exit codes: 0 = scan done, 1 = runtime / RPC / disagreement error, 2 = usage error.
+```
+
+## tools/popper-policy.mjs
+
+```text
+popper-policy: make, check and apply a PopperTrustGate policy. Read-only: never signs or sends.
+
+Usage:
+  node tools/popper-policy.mjs pin --registry <0x..> --bond <id> --rpc <url> [--rpc2 <url>] [--chain <id>] [--out <new file>] [--json]
+  node tools/popper-policy.mjs validate --policy <file> [--json]
+  node tools/popper-policy.mjs check --policy <file> --registry <0x..> --bond <id> --rpc <url> [--rpc2 <url>] [--chain <id>]
+        [--gate <0x..>] [--json]
+
+pin: a popper-trust-policy/v1 file with the vault, verifier code hash, claim hash, spec hash and claimant of that bond. Every
+  threshold stays at its neutral value and is named in a warning: choose your own and edit the file. The pinned values only
+  equal this bond; that does not say that they are good, and another bond of that claimant with the same vault, verifier,
+  claim and spec passes too, whatever its stake. Without --out the file goes to stdout and the warnings to stderr.
+  An existing file is never overwritten.
+validate: offline. Says whether the file is a valid policy, with warnings about choices that are legal but probably a mistake.
+check: computes here what PopperTrustGate.evaluate returns, from registry reads at one block. The policy must be for this chain and
+  registry. With --gate the code at that address must first equal the local build (FOUNDRY_PROFILE=extensions forge build);
+  then the gate is asked at the same block, and an answer that differs from the local one in any bit fails.
+  With a minLiveSlashableAssets the result depends on what the bond's vault answers, and the bond's creator chose that vault.
+
+  --rpc2 is a second endpoint on another host. Without it nothing is cross-checked.
+
+Exit codes: 0 = ok, 1 = invalid policy, policy not met, gate refused or different, or a runtime error, 2 = usage.
+
+This is a statement about one bond at one block. It says nothing about whether the claim is true.
+The PopperTrustGate contract is not audited: a human audit is planned for it and has not happened. This tool is in no audit wave.
+The code at --registry is not checked here; node tools/verify-deployment.mjs does that.
+A bond that has not been falsified is never proof that its claim is true.
+In no audit wave: needs an owner decision before real use.
 ```
 
 ## tools/popper-pool-keeper.mjs

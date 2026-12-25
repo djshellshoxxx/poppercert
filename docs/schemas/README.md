@@ -37,6 +37,7 @@ Shapes for the files PopperCert tools write and read, so you can check a file wi
 | `deadlines-export.schema.json` | `popper-deadlines/v1` download; it says which bonds it covers and which were not checked | `buildDeadlinesExport` (`client/js/deadlines.js`) | you |
 | `bond-terms.schema.json` | one JSON line: the terms of one bond (`terms` only, not `preflight`, `mine` or `redeem`) | `popper-bond terms --json` | you, your scripts |
 | `tiers.schema.json` | `client/tiers.json`, the client trust lists, non-authoritative | you, `verifier-codehashes --write` | the client (`client/js/tiers.js`), `popper-config-check tiers` |
+| `trust-policy.schema.json` | `popper-trust-policy/v1`, a `PopperTrustGate` policy and the registry it was made for | `popper-policy pin`, or you by hand | `popper-policy validate` / `check`, `popper-config-check trust-policy` |
 | `deploy-extensions.schema.json` | extension deployment config | you (see `deploy/extensions.example.json`) | `deploy-plan-extensions --config`, `popper-config-check deploy-extensions` |
 | `verify-current-report.schema.json` | certificate against the bond as it is now | `popper-verify-current --json` | you, your scripts, `popper-verify report --current` |
 | `verification-report.schema.json` | `popper-verification-report/v1` | `popper-verify report --json`, `popper-verify inspect --json` | you, your scripts |

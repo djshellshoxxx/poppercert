@@ -15,6 +15,10 @@ what you deploy is the build `tools/build-manifest.mjs --check` compared. Foundr
 `~/.foundry/foundry.toml`, and reads the override names in lower case too. None of that is cleared: a `DEPLOY_SALT` or a
 build setting there survives the `unset`, so check the "deploy mode" line of the dry run and look at both files.
 
+`tools/deploy-plan-extensions.mjs` prints the same `unset` line for every target, next to the names its script reads, and
+pins the profile on each command (`extensions`, or `default` for the test vault). The same limits apply: a project `.env`
+file, `~/.foundry/foundry.toml` and the lower-case spellings of the names are not cleared.
+
 In CREATE2 mode a verifier already at its address is reused: the log says `reusing existing <Name> <address>` and the
 contract is not in `run-latest.json`. A registry already at its address stops the run.
 

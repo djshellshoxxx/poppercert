@@ -345,6 +345,8 @@ An underwriter whose pool was canceled uses `underwrite refund` in the same way.
 
 `gate check` reads the policy from a JSON file (`--policy`) or from flags, not both. Unset fields are no check, except `requireActive`, `requireUnchallenged` and `requireVerifierIntact`, which default to true. The tool warns when the vault, the verifier code or the claim is left open, and says nothing about an open spec hash, claimant or commit deposit.
 
+`gate check` does not compare the code at `--gate` with anything, so a look-alike that answers `(true, 0)` reads as a pass. `popper-policy` is the stricter path. `pin` writes a policy file from one bond, `validate` checks a file offline, and `check` works out the answer on your machine from registry reads at one block. With `--gate` it asks the on-chain gate only when the code there equals the local `PopperTrustGate` build, and an answer that differs from the local one in any bit is no verdict. A pinned policy also passes for another bond of the same claimant with the same vault, verifier, claim and spec, whatever its stake, so set the thresholds yourself. `node tools/popper-policy.mjs --help` has the details. It is in no audit wave.
+
 Deploy the gate, check it, create a bond to look at, and write a policy that pins the vault, the verifier code and the claim.
 
 ```sh
