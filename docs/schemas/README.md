@@ -34,10 +34,10 @@ Shapes for the files PopperCert tools write and read, so you can check a file wi
 | `deploy-evidence.schema.json` | `popper-deploy-evidence/v1`, the `manifest.json` of an evidence bundle | `deploy-evidence` | `deploy-evidence` |
 | `build-manifest.schema.json` | `popper-build-manifest/v1`, `deploy/build-manifest.json` | `build-manifest --write` | `build-manifest --check`, `verify-deployment --strict` |
 | `journal-record.schema.json` | one JSON line: a status, a list, a watch event, a `commits` answer or an error | `popper-journal --json` | your scripts |
-| `hunt-list.schema.json` | the hunt list (not `inspect`) | `popper-hunt list --json` | your scripts |
+| `hunt-list.schema.json` | the hunt list (not `inspect`), with `notChecked` for a bond whose vault or token answer failed, does not decode or is disputed | `popper-hunt list --json` | your scripts |
 | `hunt-inspect.schema.json` | one bond as `inspect` shows it, with `specHash` and the claimant's unverified metadata reference | `popper-hunt inspect --json` | your scripts |
 | `preflight-report.schema.json` | preflight report | `popper-bond preflight --json` | you, your scripts |
-| `bond-watch.schema.json` | one JSON line: the bond list, or a watch status, event, warning or error | `popper-bond mine --json` | you, your scripts |
+| `bond-watch.schema.json` | one JSON line: the bond list, or a watch status, event, warning, not-checked line or error | `popper-bond mine --json` | you, your scripts |
 | `extension-report.schema.json` | extension check report | `verify-extension --json` | you, your CI, `deploy-evidence` |
 | `track-record.schema.json` | `popper-track/v1`, one NDJSON line | `popper-track wait --json` | your scripts |
 | `deadlines-export.schema.json` | `popper-deadlines/v1` download; it says which bonds it covers and which were not checked | `buildDeadlinesExport` (`client/js/deadlines.js`) | you |
@@ -93,7 +93,7 @@ Most objects refuse unknown members. Exceptions, on purpose:
 - `watcher-record` and `keeper-record`: `args`, `enrichment`, `verifierInfo`, `constants` and `details` are only loosely checked.
 - `track-record`: the `args` of a call are a free map of strings. `preflight-report`: the decoded `claim` under `facts` is only loosely checked; `ok` means no blocker among the checks that could be made, and `coreNotRead` lists the core reads without a usable answer and is absent when none is missing. `extension-report`: `immutables` is a free map of strings.
 
-`journal-record` closes every object on purpose, so a proof, salt or digest member cannot slip into the journal output unnoticed. It does not look inside strings. A file the journal could not check is a `NOT_CHECKED` line under `watch` and an entry of `notChecked` under `list`, never a silent skip.
+`journal-record` closes every object on purpose, so a proof, salt or digest member cannot slip into the journal output unnoticed. It does not look inside strings. A file the journal could not check is a `NOT_CHECKED` line under `watch` and an entry of `notChecked` under `list`, never a silent skip. A bond whose vault or token answer failed, does not decode or differs between the endpoints is named the same way: a `notChecked` list in `status`, in a `list` entry and in `commits`, and a `NOT_CHECKED` line that carries that list under `watch`.
 
 For the backups, the schema describes what the producer writes. Readers differ on extra members, which the schemas reject: the backup loaders of `popper-cli`, `popper-pools`, `popper-tx` and the canary reader ignore them, while `client/js/commit-backup.js` (used by `popper-journal` and `popper-config-check`) refuses them for a commit backup.
 

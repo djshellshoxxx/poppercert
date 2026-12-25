@@ -946,20 +946,24 @@ test('mine --watch: a bond that is NOT CHECKED is said once until it clears, fir
   assert.match(text.out, /#2 ACTIVE {2}live value: not checked/);
 });
 
-test('mine --json fits its schema once the schema knows the two new places (a follow-up for its owner)', async () => {
+test('mine --json fits its schema, with and without a bond that was not checked', async () => {
   const load = (name) => JSON.parse(readFileSync(new URL(`../docs/schemas/${name}.schema.json`, import.meta.url), 'utf8'));
   const schema = load('bond-watch');
   const honest = await runMine(MINE('--json'), chainOf());
   assert.deepEqual(validate(schema, honest.json[0]).errors, [], 'without a gap the output is what the schema describes');
   assert.ok(!('notChecked' in honest.json[0]));
+  // the record is the one of the hunter listing: the two schemas must not drift apart
   const record = load('hunt-list').$defs.bondNotChecked;
-  schema.$defs.bondNotChecked = record;
-  schema.$defs.list.properties.notChecked = { type: 'array', items: { $ref: '#/$defs/bondNotChecked' }, minItems: 1 };
-  schema.$defs.notCheckedLine = { ...record, required: ['type', ...record.required], properties: { type: { const: 'notChecked' }, ...record.properties } };
-  if (!schema.oneOf.some((s) => s.$ref === '#/$defs/notCheckedLine')) schema.oneOf.push({ $ref: '#/$defs/notCheckedLine' });
-  const chain = () => chainOf({ failCalls: ['slashableAssets'] });
-  for (const l of [...(await runMine(MINE('--json'), chain())).json, ...(await runMine(MINE('--watch', '--json'), chain())).json]) {
-    assert.deepEqual(validate(schema, l).errors, [], JSON.stringify(l).slice(0, 80));
+  assert.deepEqual(schema.$defs.bondNotChecked, record);
+  const { description: _, ...line } = schema.$defs.notCheckedLine;
+  const { description: __, ...expected } = { ...record, required: ['type', ...record.required], properties: { type: { const: 'notChecked' }, ...record.properties } };
+  assert.deepEqual(line, expected);
+  // each answer a bond creator controls: the value of the stake, the asset of the vault, the token's decimals
+  for (const failed of ['slashableAssets', 'asset', 'decimals']) {
+    const chain = () => chainOf({ failCalls: [failed] });
+    const gaps = [...(await runMine(MINE('--json'), chain())).json, ...(await runMine(MINE('--watch', '--json'), chain())).json];
+    assert.ok(gaps.some((l) => Array.isArray(l.notChecked)) && gaps.some((l) => l.type === 'notChecked'), `${failed}: the run produced neither place, so nothing was checked`);
+    for (const l of gaps) assert.deepEqual(validate(schema, l).errors, [], `${failed}: ${JSON.stringify(l).slice(0, 80)}`);
   }
 });
 

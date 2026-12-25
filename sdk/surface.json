@@ -256,7 +256,8 @@
   "createTx": [
     "CreateError",
     "prepareCreate",
-    "readForCreate"
+    "readForCreate",
+    "readForDeposit"
   ],
   "deadlines": [
     "EXPORT_SCHEMA",

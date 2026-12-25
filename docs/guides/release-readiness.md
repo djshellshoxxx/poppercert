@@ -241,7 +241,8 @@ Each was checked against the files named.
   `popper-cert export` writes. For `#/extensions` it
   compares every value row, deadline and printed command with real pool, escrow, co-pool and gate contracts, and for
   `#/verify` the report with a real certificate; text such as reasons and limits is not compared. It also gives
-  `#/extensions` a pool with one byte more and a co-pool of a second registry, and both are refused.
+  `#/extensions` a pool with one byte more and a co-pool of a second registry, and both are refused. The claim rows are
+  compared with the claim decoded from what `cast` reads, and the commit rows with `cast` calls.
 - **There are three certificate pages.** `#/certificate` gives one verdict and can read the block hash from two endpoints.
   `#/verify` makes the four-part report from files, offline, with the JSON download. `#/export` makes a certificate
   from the connected endpoints, which need to serve `eth_getProof`. Whether to merge them is the owner's call. The app prints its "This view shows chain data as of block N" warning above `#/verify` too, although that
@@ -251,7 +252,9 @@ Each was checked against the files named.
   are open. It compares the code at the address with the unaudited build the client was generated from, and shows
   nothing when it differs or is bound to another registry. It does not check which constructor ran or storage written
   by another constructor (run `tools/verify-extension.mjs --deploy-tx`), and it exports no unsigned transaction file:
-  that is `tools/popper-ext-tx.mjs`.
+  that is `tools/popper-ext-tx.mjs`. For a hunt pool and a co-pool it shows the claim, decoded only for a verifier whose
+  code it knows. With an account and a commit nonce it shows the commit state, the reveal window, the ETH credit and the
+  escrow address check. It never takes a salt or a proof, and it does not judge a proof.
 - **`popper-cli.mjs` and `popper-pools.mjs` print `cast` commands only.** For unsigned registry transactions use
   `tools/popper-tx.mjs export`, and for `HuntPool`, its escrow and `CoUnderwritingPool` use `tools/popper-ext-tx.mjs`.
   `PopperTrustGate` needs none, it has only read functions.

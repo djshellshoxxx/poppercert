@@ -266,13 +266,20 @@ falsified is never proof that its claim is true. The [claimant](../docs/guides/c
 * Reads: one `HuntPool`, `HuntCommitEscrow`, `CoUnderwritingPool` or `PopperTrustGate` verdict, at one pinned block, with
   phase, amounts, deadlines and next actions. Before that it compares the code at the address with the unaudited build
   this client was generated from: other code, or code bound to another registry, shows no values and no next step. A
-  value that could not be read means no values are shown. An optional account address goes to your endpoints.
+  value that could not be read means no values are shown. An optional account address goes to your endpoints. For a hunt
+  pool and a co-pool it also shows what the bond claims: the kind and class of the verifier as far as the client knows
+  its code, and the decoded claim. An unknown or changed verifier decodes nothing. Before a co-pool is launched you can
+  type the claim parameters, which are checked against `CLAIM_PARAMS_HASH` before anything is decoded. With an account
+  and a commit nonce it shows that one commit of a hunt pool or escrow (state, reveal window, ETH credit) and checks the
+  escrow address three ways.
 * You can take: command lines to run yourself (`tools/popper-pools.mjs`, `tools/popper-ext-tx.mjs`,
   `tools/verify-extension.mjs`), with placeholders for what is yours. The page builds no transaction data, and a reveal
   is only named.
 * Not checked: which constructor ran and what it wrote into storage first. Matching code does not show that, so run the
-  `verify-extension` command the page prints. It takes no commit nonce, so it cannot look at one commit. The extension
-  contracts are not audited: a human audit is planned for them and has not happened.
+  `verify-extension` command the page prints. Whether a proof is right: a reveal that the time and the state allow can
+  still fail, and a failed reveal publishes the proof. The nonce field cannot tell a commit nonce (public once the commit
+  is mined) from a salt (secret until the reveal), so never type a salt or a proof there: it would go to your endpoints.
+  The extension contracts are not audited: a human audit is planned for them and has not happened.
 
 ### `#/verify`: verify a certificate
 

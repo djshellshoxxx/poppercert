@@ -219,6 +219,14 @@ mine: lists the bonds whose claimant is that address among the newest 200 bond i
   be seen before it is mined. A further commit inside an open window is not reported again. Share credits are kept per
   vault and address, not per bond, and are only read for vaults of the bonds listed. Watching does not protect the bond.
 
+  Vault and token answers belong to the creator of a bond. When slashableAssets, the vault asset or the token data of a bond
+  failed, does not decode or differs between the endpoints, the bond is named as NOT CHECKED with the reason (notChecked in
+  the JSON list, a line of type notChecked under --watch, once until it clears). Its live value is then "not checked"; state,
+  deadlines and next step come from what the registry itself stores. --claimant is decided from there too.
+  Such a bond does not change the exit code, which stays 0: a script has to read notChecked.
+
+Exit codes: 0 = ok, 1 = runtime/RPC/disagreement, a blocker or no transaction data, 2 = usage error.
+
 redeem: withdrawShares pays out vault SHARES, not the underlying asset. Redeeming at the vault turns them into assets.
 The vault may gate, delay or refuse it, the shares may be worth less than you expect, and ERC-4626 redeem has no minimum
 amount protection. Whether a vault helper belongs in claimant tooling at all is an open owner question.
@@ -507,6 +515,10 @@ list only:
   --verifier <0x..>           only bonds using this verifier
   At most 5000 ids are read per run, 100 at a time; the output says when the cap cut the list.
 
+  A bond whose slashableAssets, vault or token answer failed, does not decode or differs between the endpoints is not in the
+  list. It is named as NOT CHECKED with the reason and what the registry itself stores about it (notChecked in the JSON).
+  Every filter is decided from what the registry stores, so such a bond is named only when it matches them all.
+
 inspect only:
   --metadata                  also read the bond's metadata reference from its BondMetadata log (eth_getLogs)
   --from-block <n>            with --metadata: search from this block (at or before creation) instead of by timestamp
@@ -516,7 +528,8 @@ inspect only:
 inspect asks an onChainInvariant verifier isFalsified with an empty proof (nothing secret leaves). No other kind is asked:
 prepare and check its proof offline with popper-claim and popper-cli.
 Payouts are estimates at the pinned block and are paid in vault shares, not in the underlying asset.
-Exit codes: 0 = ok, 1 = runtime/RPC/disagreement/wrong chain/no such bond, 2 = usage error.
+Exit codes: 0 = ok, 1 = runtime/RPC/disagreement/wrong chain/no such bond, 2 = usage error. A list with NOT CHECKED or
+unreadable bonds is still 0: a script has to read notChecked and unreadable.
 
 A bond that has not been falsified is not evidence its claim is true; listed tiers are unaudited; commit-reveal does not remove sequencer censorship, ordering risk or state-only front-running.
 In no audit wave: needs an owner decision before real use.
@@ -542,10 +555,19 @@ PREDICATE_VIOLATED once per commit. It remembers nothing between runs. Ctrl-C st
 {"ok":false,"event":"NOT_CHECKED","file","error"} line, printed once and again if the problem comes back.
 For an onChainInvariant bond the journal asks the verifier whether the predicate is violated now. While it holds, the next step is to wait.
 PREDICATE_VIOLATED is printed again if the predicate held in between. It describes one block and does not say a reveal will get through.
+When the two endpoints answer isFalsified differently, the predicate of that bond is NOT CHECKED and the other backups go on.
 
 commits needs no backup: it reads the registry event logs from --from-block (at or before your first commit) and shows each commit that
 was mined up to --to-block (default: latest): bond, hash, deadlines, how it ended, and the resolveCommit command. At most 200 commits.
 The proof and the salt cannot be recovered from the chain. With a lost backup a commit can never be revealed: only resolveCommit remains. It returns the deposit if the bond closed inside the reveal window or its verifier code changed, and burns it after the window otherwise.
+
+Vault and token answers belong to the creator of a bond. When slashableAssets, the vault asset or the token data failed, does not decode
+or differs between the endpoints, the bond is named as NOT CHECKED with the reason (notChecked in the JSON of status, list and commits;
+{"event":"NOT_CHECKED","file","notChecked"} in watch, once until it clears). Phase, deadlines, events and next step do not use those answers.
+So watch neither prints nor repeats an event because of them, and it asks again on the next pass. The journal has no filter.
+
+Exit codes: 0 = ok, 1 = runtime/RPC/disagreement/bad input or a backup that could not be checked, 2 = usage error. A NOT CHECKED bond
+alone is still 0: a script has to read notChecked. A backup, or its commit or bond record, that could not be read stays 1.
 
 A bond that has not been falsified is never proof that its claim is true.
 

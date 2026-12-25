@@ -47,7 +47,7 @@ surface is repository-local and unversioned until the owner decides otherwise.
 | `commitBackup` | strict parser for a commit backup file (it holds a secret) | reads |
 | `conditions` | the conditions of a bond in plain sentences | reads |
 | `copoolRead` | state of a `CoUnderwritingPool` and which calls are open to whom | reads |
-| `createTx` | the reads before `createBond`, then the approve and create transactions | reads, unsigned data |
+| `createTx` | the reads before `createBond` or a top-up, then the approve and create transactions | reads, unsigned data |
 | `deadlines` | dates that matter for bonds and commits, with a JSON export | reads |
 | `deployReport` | whether a `verify-deployment` report may back a registry pin or be filed as evidence | reads |
 | `discover` | scan, filter and sort bonds | reads |

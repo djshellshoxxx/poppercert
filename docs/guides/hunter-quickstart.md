@@ -56,6 +56,8 @@ A bond that has not been falsified is not evidence its claim is true; listed tie
 
 `watch-bonds` prints one line per registry event, and without `--once` it keeps polling. Payouts are estimates at one block, paid in vault shares.
 
+The vault and the token of a bond are contracts its creator chose. When one of them gives no usable answer, or your two endpoints differ about it, `list` names the bond as `NOT CHECKED` with the reason and shows no value for it. The other bonds are listed as usual. `popper-journal` and `popper-bond mine` do the same.
+
 In the browser, the `#/discover` page of the [static client](../../client/README.md#the-newer-pages) scans bonds newest first with filters and links to each bond page. It only reads, and it says how far it got: bonds it has not scanned are unknown. It is in no audit wave and needs an owner decision before real use.
 
 ## 2. Look at the verifier and what it accepts

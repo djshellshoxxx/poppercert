@@ -26,7 +26,7 @@ import { hashCode } from '../js/registry.js';
 import { bigintToBytes, bytesToHex, utf8ToBytes } from '../js/bytes.js';
 import { keccak256Hex } from '../js/keccak.js';
 import { RpcClient } from '../js/rpc.js';
-import { fakeNode, word, REG, VAULT, VERIFIER } from './helpers/fake-node.js';
+import { fakeNode, word, strWord, REG, VAULT, VERIFIER } from './helpers/fake-node.js';
 import * as chainHelper from './helpers/fake-chain.js';
 
 import { main as anchorMain } from '../../tools/popper-anchor.mjs';
@@ -330,7 +330,8 @@ test('journal-record: status, list, verify, watch and error lines, none of them 
 
 test('hunt-list: popper-hunt list --json and its error line', async () => {
   const io = {
-    mkClient: () => fakeNode({ consts: { bondCount: 3 }, bondOverridesById: { 2: { state: 2n, unbondReadyAt: 10n ** 9n }, 3: { state: 3n, closedAt: 200n } } }),
+    // a token that answers decimals() and symbol(): without them every bond would be listed as not checked
+    mkClient: () => fakeNode({ decimals: word(6), symbol: strWord('mUSD'), consts: { bondCount: 3 }, bondOverridesById: { 2: { state: 2n, unbondReadyAt: 10n ** 9n }, 3: { state: 3n, closedAt: 200n } } }),
     readTiers: () => readFileSync(new URL('../tiers.json', import.meta.url), 'utf8'),
     now: () => BigInt(100 + 86400 * 3),
   };
