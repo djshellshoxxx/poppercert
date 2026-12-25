@@ -255,6 +255,8 @@ test('arguments: exactly one ledger, no value echo, --local-rpc needs a verifier
   assert.throws(() => validateConfig(parseArgs([...base, '--eth', '--rpc2', 'https://a.example/x'])), /same host/);
   assert.throws(() => parseArgs(['--rpc=https://x.example/KEY']), (e) => !e.message.includes('KEY'));
   assert.throws(() => parseArgs(['https://x.example/KEY']), (e) => !e.message.includes('KEY'));
+  assert.throws(() => parseArgs(['--' + 'ab'.repeat(32)]), (e) => e instanceof UsageError && !e.message.includes('abab'));
+  assert.throws(() => parseArgs(['--rcp']), /unknown argument: --rcp$/);
 });
 
 const short = () => ({ ...shareWorld(), vaultBalance: 700n });

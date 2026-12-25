@@ -49,7 +49,7 @@ export function renderStatusResult(r) {
   return el('div', { class: 'tx-result' },
     el('p', { class: 'tx-summary' }, chip(r.state.toUpperCase(), state), ' ', el('strong', { text: r.summary })),
     r.meaning.map((m) => el('p', { class: 'banner banner-info', text: m })),
-    r.revertReason ? el('p', { class: 'banner banner-red', text: 'Reason: ' + r.revertReason }) : null,
+    r.revertReason ? el('p', { class: 'banner banner-red', role: 'note', text: 'Reason: ' + r.revertReason }) : null,
     r.notes.map((n) => el('p', { class: 'banner banner-amber', role: 'note', text: n })),
     r.next ? el('p', {}, el('strong', { text: 'Next: ' }), r.next) : null,
     el('dl', { class: 'summary' },
@@ -136,7 +136,7 @@ export function renderTx(ctx, opts = {}) {
       shown = hash;
       setChildren(out, renderStatusResult(r),
         sameHost ? el('p', { class: 'banner banner-amber', role: 'note', text: 'The second RPC URL is on the same host as the first, so it is not used as a cross-check.' }) : null);
-      next = r.summary;
+      next = r.summary + (r.revertReason ? ` Reason: ${r.revertReason.replace(/\.$/, '')}.` : ''); // the banner in `out` is not announced
       next += r.final || r.state === 'wrong-chain' ? ' Final: not refreshing.' : again();
     } catch (e) {
       if (mine !== generation) return;
@@ -225,12 +225,18 @@ function exportBody(tx) {
  * the page until the user asks.
  */
 export function txExportPanel(actionTx) {
-  const body = el('div', {});
+  let body;
   if (actionTx.secret) {
-    const show = el('button', { type: 'button', text: 'Show secret reveal data', on: { click: () => setChildren(body, exportBody(actionTx)) } });
+    // The pressed button leaves the page: the focus moves to what it opened, and that is the announcement. The panel can stand in a live
+    // region (the commit lookup), which must not read the data out as well.
+    body = el('div', { role: 'group', 'aria-label': 'Secret reveal data', tabindex: -1, 'aria-live': 'off' });
+    const show = el('button', { type: 'button', text: 'Show secret reveal data', on: { click: () => {
+      setChildren(body, exportBody(actionTx));
+      body.focus();
+    } } });
     setChildren(body, el('div', { class: 'actions' }, show));
   } else {
-    setChildren(body, exportBody(actionTx));
+    body = exportBody(actionTx);
   }
   const link = el('a', { text: 'Transaction status' });
   link.setAttribute('href', '#/tx');

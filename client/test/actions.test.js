@@ -292,6 +292,9 @@ test('commitActions: refund is due, forfeit (burn) is optional housekeeping, liv
   const live = commitActions({ ...base, bond: bond(), nowSec: 2000n, verifierBroken: false });
   assert.equal(live.actions.length, 0);
   assert.equal(live.upcoming[0].atSec, deadline + 1n);
+  assert.match(live.upcoming[0].hunter, /^0x[0-9a-fA-F]{40}$/, 'it names the commit it is about');
+  assert.match(live.upcoming[0].commitHash, /^0x[0-9a-f]{64}$/);
+  assert.ok(live.upcoming[0].reason.includes(live.upcoming[0].commitHash));
 });
 
 import { toChecksumAddress as toChecksum } from '../js/address.js';

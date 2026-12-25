@@ -260,6 +260,7 @@ test('claimant form: commands pin the connected chain, the createBond transactio
       assert.equal(t.match(/ --chain 31337/g).length, 2, 'approve and createBond');
       assert.match(t, /Unsigned transaction: createBond/);
       assert.match(t, /collateral must be approved first/);
+      assert.match(t, /did not read the code at the vault and verifier addresses.*EIP-7702.*popper-cli\.mjs claimant create --rpc <url>/, 'what was not checked, and what checks it');
       assert.ok(!/Registry has no EIP-55 checksum/.test(t));
       const data = findAll(out, (n) => n.attrs.class === 'mono wrap tx-data')[0].text;
       assert.ok(data.includes(VAULT.slice(2).toLowerCase()) && data.includes(SPEC_HASH.slice(2)));

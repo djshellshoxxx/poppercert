@@ -19,9 +19,10 @@ import { bytesToHex, hexToBytes } from '../client/js/bytes.js';
 import { PLACEHOLDER_RPC } from '../client/js/claimant.js';
 import { REGISTRY_ABI } from '../client/js/registry-abi.js';
 import { STATE } from '../client/js/metrics.js';
+import { foundryTestEnv } from './lib/test-env.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const ENV = { ...process.env, PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}` };
+const ENV = foundryTestEnv();
 // Anvil's public default accounts (worthless outside a local node).
 const PK_CLAIMANT = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
 const PK_HUNTER = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d';

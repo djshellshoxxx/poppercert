@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { RegistryReader } from '../js/registry.js';
 import { Sources, assessConnection } from '../js/sources.js';
 import * as S from '../js/sources.js';
-import { assessRegistry } from '../js/assess.js';
+import { assessRegistry, assessBond } from '../js/assess.js';
 import { parseTiers } from '../js/tiers.js';
 import { fakeNode, word, strWord, REG, VAULT, VERIFIER } from './helpers/fake-node.js';
 
@@ -429,4 +429,19 @@ test('leftover c: a view with unchecked parts raises PARTIAL_CROSS_CHECK (amber)
   const [ok] = await s.loadBonds([1n]);
   ok.assess = assessBond(tiers, 31337n, ok);
   assert.ok(!ok.assess.flags.some((x) => x.code === 'PARTIAL_CROSS_CHECK'));
+});
+
+test('a part that the endpoints answered differently is a red flag of the bond with its own text, not "could not be read"', () => {
+  const tiers = parseTiers({ version: 1, registries: [], verifiers: [], vaults: [] });
+  const bond = { state: 1n, vault: VAULT, verifierCodehash: '0x' + '11'.repeat(32) };
+  const flags = (extra) => assessBond(tiers, 31337n, { bond, verifierCode: null, vaultCode: null, metrics: { liveKnown: false, drawdownBps: null }, ...extra }).flags;
+  const of = (list, code) => list.find((f) => f.code === code);
+  const both = flags({ unchecked: ['slashable', 'claim'], disputed: ['slashable'] });
+  assert.equal(of(both, 'ENDPOINTS_DIFFER').level, 'red');
+  assert.match(of(both, 'ENDPOINTS_DIFFER').text, /slashable not shown/);
+  assert.match(of(both, 'VAULT_VIEW_FAILED').text, /the two RPC endpoints report different values/);
+  assert.match(of(both, 'PARTIAL_CROSS_CHECK').text, /^NOT FULLY CROSS-CHECKED: claim of this bond/);
+  assert.equal(of(flags({ unchecked: ['token'], disputed: ['token'] }), 'PARTIAL_CROSS_CHECK'), undefined);
+  assert.equal(of(flags({ unchecked: ['token'] }), 'ENDPOINTS_DIFFER'), undefined);
+  assert.match(of(flags({}), 'VAULT_VIEW_FAILED').text, /the vault reverted on convertToAssets/);
 });

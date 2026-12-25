@@ -23,6 +23,7 @@ import { createServer as createNetServer } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isMain } from './lib/is-main.mjs';
 import { hexToBytes } from '../client/js/bytes.js';
 import { commitHashLocal, proofDigestOf } from '../client/js/commit.js';
 import { revealGasLimit } from '../client/js/claimant.js';
@@ -60,7 +61,9 @@ export function parseArgs(argv) {
       const v = argv[++i];
       if (v === undefined || v === '' || v.startsWith('--')) throw new UsageError(`missing value for ${a}`);
       out[a.slice(2)] = v;
-    } else throw new UsageError(`unknown argument: ${sanitizeLine(String(a).split('=')[0], 40)}`);
+    } else if (!String(a).startsWith('--')) throw new UsageError('unexpected argument (secrets are never accepted on the command line)');
+    // only what looks like a flag name is echoed: anything else may be a pasted secret
+    else throw new UsageError('unknown argument' + (/^--[a-z][a-z0-9-]{0,30}$/.test(a) ? `: ${a}` : ''));
   }
   if (out.host !== '127.0.0.1' && out.host !== 'localhost') {
     throw new UsageError('--host must be a loopback host (127.0.0.1 or localhost): this tool never talks to any other network');
@@ -298,9 +301,9 @@ export async function rehearse({ host = '127.0.0.1', log = () => {} } = {}) {
     const WATCH = join(REPO_ROOT, 'tools', 'watch-bonds.mjs');
     let watchArgs = [];
     /**
-     * Follow mode as the runbook runs it, its NDJSON kept in memory in place of the runbook's `tee` file. The watcher stops
-     * when its two endpoints disagree; on anvil they can while a block is being mined (one node answers before the block's
-     * state is in place), so it is then restarted from the same block, as the runbook says to after any stop.
+     * Follow mode as the runbook runs it, its NDJSON kept in memory in place of the runbook's `tee` file. The watcher asks
+     * again when its two endpoints differ for a moment (on anvil they can while a block is being mined). When a difference outlasts that,
+     * it exits and is restarted from the same block, as the loop in the runbook does.
      */
     const startWatcher = (extra) => {
       const records = [];
@@ -408,6 +411,9 @@ export async function rehearse({ host = '127.0.0.1', log = () => {} } = {}) {
     const deployTx = need(core.created, 'PopperRegistry').hash;
     watchArgs = ['--rpc', url, '--rpc2', url2, '--registry', registry, '--forced-inclusion-s', String(F_ASSUMED)];
     const receipt = await rpc('eth_getTransactionReceipt', [deployTx]);
+    const creation = JSON.parse(readFileSync(join(REPO_ROOT, 'out', 'PopperRegistry.sol', 'PopperRegistry.json'), 'utf8')).bytecode.object
+      + (await castOut('abi-encode', 'constructor(address,uint256,uint256)', feeSink, MIN_DEP, MAX_DEP)).slice(2);
+    assert((await rpc('eth_getTransactionByHash', [deployTx])).input === creation, 'the registry was not created from this build with the approved arguments');
     const deployBlock = BigInt(receipt.blockNumber);
     const block = await rpc('eth_getBlockByNumber', [receipt.blockNumber, false]);
     const codehash = async (a) => {
@@ -430,8 +436,8 @@ export async function rehearse({ host = '127.0.0.1', log = () => {} } = {}) {
       set(`${name} address & cast codehash`, `${verifier[name]} / ${h}`);
     }
     runbookNotes.push('Signing here uses anvil unlocked accounts (--unlocked --sender/--from) where the runbook uses --account or --ledger.',
-      'forge script is run with --slow here: without it, concurrent submission to anvil intermittently left a transaction queued and forge waiting. This is an anvil observation only.');
-    step('Step 2: wrong-chain guard refused, dry run sent nothing, Deploy.s.sol broadcast; verifier codehashes match client/tiers.json');
+      'forge script is run with --slow, as in the runbook: without it, forge 1.5.1 on anvil recorded transaction hashes under the wrong contract in run-latest.json, and sometimes left a transaction queued.');
+    step('Step 2: wrong-chain guard refused, dry run sent nothing, Deploy.s.sol broadcast; the creation input is this build plus the arguments; verifier codehashes match client/tiers.json');
 
     /* Step 3: strict verification */
     const verified = await run(process.execPath, [join(REPO_ROOT, 'tools', 'verify-deployment.mjs'), '--rpc', url, '--rpc2', url2, '--registry', registry,
@@ -670,6 +676,6 @@ export async function main(argv) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   main(process.argv.slice(2)).then((code) => void (process.exitCode = code));
 }

@@ -18,9 +18,10 @@ import { keccak256, keccak256Hex } from '../js/keccak.js';
 import { bytesToHex, hexToBytes, utf8ToBytes, concatBytes } from '../js/bytes.js';
 import { buildCanaryBackup } from '../js/claim-build.js';
 import { MAX_MERKLE_DEPTH } from '../js/release-manifest.js';
+import { foundryTestEnv } from '../../tools/lib/test-env.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const ENV = { ...process.env, PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}` };
+const ENV = foundryTestEnv();
 const artifact = (name, out = 'out') => join(root, out, `${name}.sol`, `${name}.json`);
 const VERIFIERS = {
   canary: artifact('CanaryPreimageFalsifier'),

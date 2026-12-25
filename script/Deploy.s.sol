@@ -28,7 +28,7 @@ import {OnChainInvariantFalsifier} from "../src/falsifiers/OnChainInvariantFalsi
 ///                               reused (logged, and absent from the broadcast file) if its codehash matches this
 ///                               build; other code there, or a registry already at its address, stops the run.
 ///      Signing: pass `--account <keystore>` or `--ledger`; never put a private key in the environment or in
-///      shell history. Dry run first: omit `--broadcast` (forge simulates against the RPC and prints everything).
+///      shell history. Dry run first: omit `--broadcast --slow` (forge simulates against the RPC and prints everything).
 ///      Nothing is read back from the chain after broadcasting, so confirm the deployed code yourself
 ///      (`cast codehash <registry> --rpc-url <url>` vs the value printed here) before pinning it.
 ///      Author: Popper protocol contributors. Licence: MIT.

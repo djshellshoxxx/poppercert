@@ -2,7 +2,8 @@
 // size-limited, shape-checked and hex-validated before anything else sees it. Read-only: the client issues only eth_chainId,
 // eth_call, eth_getBlockByNumber, eth_getCode and the two transaction reads confined to tx-status.js. Licence: MIT.
 
-import { isHex, isHexN } from './bytes.js';
+import { encode } from './abi.js';
+import { bytesToHex, hexToBytes, isHex, isHexN } from './bytes.js';
 import { sanitizeText } from './format.js';
 
 /** kind: url | network | timeout | aborted | http | size | shape | rpc | revert */
@@ -46,6 +47,86 @@ export function validateRpcUrl(input) {
   if (u.protocol === 'https:') return u;
   if (u.protocol === 'http:' && LOOPBACK.has(u.hostname)) return u;
   throw new RpcError('url', 'RPC URL must be https:// (plain http:// is allowed only for localhost / 127.0.0.1)');
+}
+
+/* ---------------------------------------------------------------- a node that quotes its own URL: the URL can hold an API key */
+
+const URL_HIDDEN = '[URL hidden]';
+const MAX_NODE_TEXT = 4096; // of a node's error text; at most 200 characters of it are kept
+const KEY_RUN = 8; // that many letters and digits in a row of the path or query are taken for a piece of a key
+const HIDDEN_REVERT = '0x08c379a0' + bytesToHex(encode([{ type: 'string' }], ['revert data hidden: it repeats the RPC URL'])).slice(2);
+
+/** Networks, parts of a path and names of parameters: a piece made of nothing else is no key, and node errors need these words ("base sepolia is not supported"). */
+const PUBLIC_WORD = new RegExp('^(?:ethereum|eth|mainnet|testnet|devnet|sepolia|holesky|hoodi|goerli|execution|consensus|base|optimism|arbitrum|polygon|gnosis|linea|scroll|'
+  + 'blockchain|chain|network|node|endpoint|archive|public|json|rpc|https?|wss?|evm|v[0-9]{1,2}|api|key|access|token|auth|project|id)+$');
+
+const pieces = (s) => s.split(/[^a-z0-9]+/).filter(Boolean);
+const plain = (s) => pieces(s).join('');
+
+/** Lower case, with percent-encoding undone (repeatedly: a proxy may encode an encoded URL again). Bytes above 0x7f need no care here. */
+function decodedLower(s) {
+  let out = s;
+  for (let i = 0; i < 5 && /%[0-9a-f]{2}/i.test(out); i++) out = out.replace(/%([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
+  return out.toLowerCase();
+}
+
+/**
+ * Does label `i` of a host name look like an API key? A run of 16 letters and digits does, or one of 10 that holds a digit. Never the last two
+ * labels: they are the registered domain, which says who the provider is. Takes the arguments of an array callback.
+ */
+export function isKeyLabel(label, i, labels) {
+  return i < labels.length - 2 && label.toLowerCase().split('-').some((p) => /^(?:[a-z0-9]{16,}|(?=.*\d)[a-z0-9]{10,})$/.test(p));
+}
+
+/** Which of `words` repeat a part of `url` that can be secret, or its host name? Returns their indexes. */
+function wordsOfUrl(words, url) {
+  const u = new URL(url);
+  const host = u.hostname.toLowerCase();
+  const parts = [u.pathname, u.search, u.hash].map(decodedLower);
+  const secrets = [...parts.flatMap((p) => p.split(/[/?&=#]+/)), ...host.split('.').filter(isKeyLabel)];
+  const runs = new Set();
+  for (const s of secrets) {
+    const letters = plain(s);
+    const inKey = pieces(s).flatMap((p) => Array(p.length).fill(!PUBLIC_WORD.test(p)));
+    for (let i = 0; i + KEY_RUN <= letters.length; i++) if (inKey.slice(i, i + KEY_RUN).includes(true)) runs.add(letters.slice(i, i + KEY_RUN));
+  }
+  const short = new Set(secrets.flatMap(pieces).filter((p) => p.length >= 4 && /\d/.test(p) && /[a-z]/.test(p) && !/^v\d+$/.test(p)));
+  const whole = parts.map((p) => pieces(p).join('/')).filter(Boolean);
+
+  const found = new Set();
+  let joined = ''; // all letters and digits of the text: a key that is broken up by spaces or invisible characters is found too
+  const owner = [];
+  words.forEach((word, w) => {
+    const text = decodedLower(word);
+    const own = pieces(text);
+    if (own.some((p) => short.has(p)) || (host.includes('.') && !LOOPBACK.has(host) && text.includes(host))
+      || (/[/?=]/.test(text) && whole.some((p) => `/${own.join('/')}/`.includes(`/${p}/`)))) found.add(w);
+    for (const c of plain(text)) owner.push(w);
+    joined += plain(text);
+  });
+  for (let i = 0; i + KEY_RUN <= joined.length; i++) {
+    if (runs.has(joined.slice(i, i + KEY_RUN))) for (let k = i; k < i + KEY_RUN; k++) found.add(owner[k]);
+  }
+  return found;
+}
+
+/**
+ * `text` of the node behind `url` with every word that repeats a part of that URL replaced by a marker, and with every other URL (behind a
+ * local proxy or a fork that is the upstream endpoint). All other words stay, so the message can still be read and classified.
+ */
+export function hideUrls(text, url) {
+  const raw = text.length > MAX_NODE_TEXT ? text.slice(0, MAX_NODE_TEXT).replace(/\S+$/, '') : text; // no half word: it may be half a key
+  const words = raw.split(/\s+/);
+  const gaps = raw.match(/\s+/g) ?? [];
+  const hidden = wordsOfUrl(words, url);
+  words.forEach((w, i) => /[a-z][a-z0-9+.-]*:(?:\\?\/){2}/.test(decodedLower(w)) && hidden.add(i));
+  return words.map((w, i) => (!hidden.has(i) ? w + (gaps[i] ?? '') : hidden.has(i + 1) ? '' : URL_HIDDEN + (gaps[i] ?? ''))).join('');
+}
+
+/** Does revert data repeat a part of the URL, as text or (a key can be hex) as its own digits? */
+function dataRepeatsUrl(data, url) {
+  const text = new TextDecoder('latin1').decode(hexToBytes(data));
+  return wordsOfUrl([data.slice(2)], url).size > 0 || wordsOfUrl(text.split(/\s+/), url).size > 0;
 }
 
 /** Parse a JSON-RPC quantity ("0x1f") to BigInt. Throws RpcError('shape'). */
@@ -166,20 +247,26 @@ export class RpcClient {
     }
   }
 
-  /** Validate one JSON-RPC response object against the id we sent; returns result or throws RpcError. */
-  _unwrap(obj, id) {
+  /**
+   * Validate one JSON-RPC response object against the id and method we sent; returns result or throws RpcError. This is the only place where text of
+   * the node enters an error: whatever a caller prints of it, the URL of the endpoint (its API key) is not in there.
+   */
+  _unwrap(obj, id, method) {
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new RpcError('shape', 'RPC response is not an object');
     if (obj.id !== id) throw new RpcError('shape', 'RPC response id mismatch');
     if (obj.error !== undefined && obj.error !== null) {
       const e = obj.error;
       if (typeof e !== 'object' || Array.isArray(e)) throw new RpcError('shape', 'malformed RPC error');
       const code = Number.isSafeInteger(e.code) ? e.code : null;
-      const msg = sanitizeText(typeof e.message === 'string' ? e.message : 'unknown error', 200);
+      const said = typeof e.message === 'string' ? e.message : 'unknown error';
+      const msg = sanitizeText(hideUrls(said, this.url), 200); // only for people: what the error means is read from its own words
       const data = typeof e.data === 'string' && isHex(e.data) && e.data.length <= 2 + 2 * 65536 ? e.data : null;
-      const reverted = code === 3
-        || (code === -32000 && /execution reverted|VM Exception while processing transaction: revert/i.test(msg))
-        || hasStandardRevertData(data);
-      throw new RpcError(reverted ? 'revert' : 'rpc', msg, { code, data });
+      // Only a call runs contract code. The same error to a header or code read means that the node did not answer it.
+      const reverted = method === 'eth_call' && (code === 3
+        || (code === -32000 && /execution reverted|VM Exception while processing transaction: revert/i.test(sanitizeText(said, 200)))
+        || hasStandardRevertData(data));
+      const repeats = data !== null && dataRepeatsUrl(data, this.url);
+      throw new RpcError(reverted ? 'revert' : 'rpc', msg, { code, data: repeats ? HIDDEN_REVERT : data });
     }
     if (!('result' in obj)) throw new RpcError('shape', 'RPC response has neither result nor error');
     return obj.result;
@@ -189,7 +276,7 @@ export class RpcClient {
   async request(method, params, { maxResponseBytes, signal } = {}) {
     const id = this.nextId++;
     const obj = await this._post({ jsonrpc: '2.0', id, method, params }, maxResponseBytes ?? this.maxBytes, signal);
-    return this._unwrap(obj, id);
+    return this._unwrap(obj, id, method);
   }
 
   /**
@@ -219,11 +306,11 @@ export class RpcClient {
             byId.set(r.id, r);
           }
         }
-        return ids.map((id) => {
+        return ids.map((id, i) => {
           const r = byId.get(id);
           if (!r) return { ok: false, error: new RpcError('shape', 'batch response missing an entry') };
           try {
-            return { ok: true, result: this._unwrap(r, id) };
+            return { ok: true, result: this._unwrap(r, id, calls[i].method) };
           } catch (e) {
             return { ok: false, error: e };
           }

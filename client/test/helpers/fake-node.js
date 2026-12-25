@@ -26,13 +26,13 @@ export function word(v) {
  * makes pinned-block reads fail ("header not found"); `validate` = 'true' | 'false' | 'revert' | 'error' for
  * validateClaim; `bondOverrides` patch the bond struct (every id); `bondOverridesById` {"2": {...}} patch one id only. `blockOf(n, tag)` replaces the whole block object an
  * eth_getBlockByNumber answers with (return null for "no such block"); `consts` patch the registry-level values
- * (bondCount, feeSink, minDeposit, maxDeposit). `failCalls` / `revertCalls` are lists of function names (registry, vault, token or verifier):
+ * (bondCount, feeSink, minDeposit, maxDeposit) and `live`, the value slashableAssets reports. `failCalls` / `revertCalls` are lists of function names (registry, vault, token or verifier):
  * every eth_call to that function answers with a node-side RPC error ("upstream timeout", a transient failure that says nothing about the
  * chain) or with a revert (the EVM's own deterministic answer), respectively. The three arrays are read at call time, so a test can
  * mutate them to make a node fail once and then recover.
  */
 export function fakeNode({ decimals, symbol, assetReverts = false, vaultAsset = ASSET, codeFails = false, latestOnly = false, validate = 'true', bondOverrides = {}, bondOverridesById = {}, commits = {}, latest = 5n, hashOf = defaultHash, chainIdHex = '0x7a69', url = 'https://rpc.example', timestamp = 100 + 86400 * 3, registryCode = '0x6001600101', blockOf = null, consts = {}, failCalls = [], revertCalls = [] }) {
-  const K = { bondCount: 1, feeSink: 7, minDeposit: 10n ** 15n, maxDeposit: 10n ** 18n, slashFeeBps: 300, yieldFeeBps: 1000, maxTrancheBps: 1500, ...consts };
+  const K = { bondCount: 1, feeSink: 7, minDeposit: 10n ** 15n, maxDeposit: 10n ** 18n, slashFeeBps: 300, yieldFeeBps: 1000, maxTrancheBps: 1500, live: 900_000, ...consts };
   const blobFor = (id) => bytesToHex(encode(getBond.outputs, [{
     claimant: '0x' + '01'.repeat(20), state: 1n, createdAt: 100n, unbondReadyAt: 0n, unbondingPeriod: 1209600n, holdUntil: 0n,
     challengeDeadline: 0n, scdCheckpoint: 100n, closedAt: 0n, lastSkimAt: 100n, trancheBps: 0n, vault: VAULT, verifier: VERIFIER,
@@ -81,7 +81,7 @@ export function fakeNode({ decimals, symbol, assetReverts = false, vaultAsset = 
         if (s === encodeSel(sel('getBond'))) return ok(blobFor(BigInt('0x' + data.slice(10, 74))));
         if (s === encodeSel(sel('getCommit'))) return ok(commitBlobFor(data));
         if (s === encodeSel(sel('survivalCapitalSeconds'))) return ok(word(86400 * 3 * 1_000_000));
-        if (s === encodeSel(sel('slashableAssets'))) return ok(word(1) + word(900_000).slice(2));
+        if (s === encodeSel(sel('slashableAssets'))) return ok(word(1) + word(K.live).slice(2));
         if (s === encodeSel(sel('isChallenged'))) return ok(word(0));
         if (s === encodeSel(sel('COMMIT_MATURITY'))) return ok(word(600));
         if (s === encodeSel(sel('REVEAL_WINDOW'))) return ok(word(86400));

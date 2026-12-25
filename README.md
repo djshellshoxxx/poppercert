@@ -37,8 +37,8 @@ Capital-Seconds*. There is no owner, proxy, pause switch, allowlist, oracle, gov
 | `tools/popper-cli.mjs` | non-custodial CLI: validates inputs, reads bond state, prints `cast` commands for claimant (create, topup, harvest, skim, unbond, settle, withdraw, sweep) and hunter (commit, reveal, resolve) flows; never signs or sends |
 | `tools/popper-claim.mjs` | encodes `claimParams` and proofs, raw signing digests and release manifest roots; never signs or sends |
 | `tools/popper-cert.mjs` | exports and verifies portable bond certificates (chain state of one bond at one block) |
-| `tools/popper-tx.mjs` | tracks a transaction, or exports an unsigned one (and a Safe batch) |
-| `tools/popper-pools.mjs` | reads `HuntPool`, `CoUnderwritingPool` and `PopperTrustGate` state and prints `cast` commands |
+| `tools/popper-tx.mjs` | tracks a transaction (exit code 0 only when it succeeded and is final), or exports an unsigned one (and a Safe batch) |
+| `tools/popper-pools.mjs` | reads `HuntPool`, `CoUnderwritingPool` and `PopperTrustGate` state and prints `cast` commands; does not verify their bytecode |
 | `tools/solvency-witness.mjs` | checks the registry's share or ETH ledger and builds a solvency proof on a shortfall |
 | `tools/target-probe.mjs` | read-only measurements on a target chain for the deployment checklist |
 | `tools/rehearse-local.mjs` | runs the runbook flow on a throwaway local anvil; not testnet evidence |
@@ -88,15 +88,59 @@ node tools/rehearse-local.mjs --out "$(mktemp -d)"                            # 
 
 Behaviour worth knowing:
 
+- Error texts of an RPC endpoint are shown with `[URL hidden]` where they quote its URL (path, query, a key-like
+  host label) or any other URL; the other words stay, also names of networks that the URL holds too. This finds plain and
+  percent-encoded text, not other encodings, and a key piece of fewer than 8 characters only when it stands alone and mixes
+  letters and digits. Where a host is shown, such a label reads `[hidden]`; the last two labels are always shown.
+- `popper-cli`, `popper-pools`, `popper-claim`, `popper-cert` and `popper-tx` never repeat an argument they do not know: it
+  may be a pasted secret. For an unknown flag the first four give the position, and the name if it is short.
+- The same five tools and `solvency-witness` can be piped into a reader that stops early (`... | head -1`): the rest of the
+  output is dropped and the exit code stays the one of the work.
 - `popper-cli hunter commit --rpc` checks the proof locally and refuses one that cannot falsify (`--force` overrides).
   With `--rpc`, `claimant create` and `hunter commit` also refuse `claimParams` for which the verifier's `validateClaim`
   returns false (`--force` overrides). Offline, or if the call cannot be read, this is only a warning.
-- `popper-cli hunter reveal` needs `--rpc` or an explicit `--offline`. Printed sends carry `--chain <id>` when the id is
-  known.
+- `popper-cli claimant create --rpc` refuses a verifier without code or with EIP-7702 delegated code, because `createBond`
+  reverts on both (`--force` overrides). It names the known verifier, or warns with the code hash of an unknown one. A
+  delegated vault is only a warning: the registry accepts it. `popper-claim claim --rpc --verifier` applies the same verifier
+  check without an override, and with `--rpc2` a second endpoint must give the same answers at the same block.
+- `popper-cli hunter reveal` and `popper-tx export revealAndFalsify` need `--rpc` (refuses a commit that is not revealable)
+  or an explicit `--offline`. From `--backup`, `hunter reveal` prints a command that reads the file with `jq`. Printed sends
+  carry `--chain <id>` when the id is known.
+- With `--rpc2` a disagreement is an error, except about the token data and the live value of a bond: contracts that its
+  creator chose answer those and could else block every commit and reveal. `popper-cli` and `popper-tx` then go on, warn that
+  the two endpoints differ, and list the parts under `disputed` in `--json`.
+- A commit mined at or after `unbondReadyAt` does not hold `settle()` back. With `--rpc`, `hunter commit` warns before the
+  deposit is spent, and both reveal paths warn when `settle()` can land first or less than 10 minutes are left: a reveal that
+  lands too late reverts and has still published the proof. At the deadline, by the later of the newest block and your own
+  clock, a reveal is refused (`--force` overrides).
+- `popper-tx status` exits 0 only when the transaction succeeded and has the wanted confirmations, 3 while it is not final
+  (pending, not found, reorged, too few confirmations, or not confirmed by both endpoints), 4 when it is final and failed, 1
+  on a runtime error, a disagreement, a wrong chain or a Safe transaction whose effect no event shows (always so for a
+  `skimYield` without a fee), 2 on a usage error, also for `--confirmations` above 256. `ok` in `--json` is true only with 0.
+- `popper-cert verify --json` always prints one JSON object. `INVALID` means that the input was read and is not a valid
+  certificate (also when it is not JSON), `ERROR` that there is no verdict (unreadable file, RPC failure, usage error).
 - In follow mode, `watch-bonds` also watches bonds that were already unbonding at startup (newest 5000; the `seed` record
   gives the count) and alerts when they enter the warning window. It reports `BLOCK_DATA_OMITTED`, reorg and capping alerts.
+  A node can answer "no logs" for a block it does not have yet, so every poll reads the newest 16 blocks again. `--once`
+  does not: end it 16 blocks below the head (`--to-block`) when the newest ones matter.
+  With `--rpc2` it shows nothing until both endpoints gave the same answer. When they differ (two honest ones can, for a
+  moment, near the head) it prints `ENDPOINTS_DIFFER` and asks both again, at most 5 times and 60 seconds until a poll is
+  confirmed by both, then exits 1 with `DISAGREEMENT`. A different chain id, registry code or protocol constant, a chain
+  split more than 16 blocks deep, and any difference with `--once` exit 1 at once.
+  A `heartbeat` means that the whole poll was read within 60 seconds and confirmed, except `BondMetadata` of a block
+  reported as `BLOCK_DATA_OMITTED`. A slower poll goes on, but prints `POLL_SLOW` every 60 seconds and no heartbeat; an
+  endpoint that only fails prints an `error` per poll and no heartbeat. So an event is printed at most 60 s + `--poll-ms`
+  (12 s) + 60 s after both endpoints have its block, or one of these records, a `HEAD_BEHIND` alert or the exit says that
+  something is wrong. The runbook has a restart loop and a staleness check.
 - `popper-keeper` retries transient RPC failures after one good scan; watch for repeated `error` records. It still exits 1
   on endpoint disagreement, a chain id mismatch, other HTTP 4xx and oversized replies.
+- `popper-pools hunt commit` and `hunt reveal` follow the same rules as `popper-cli`: a local proof check with `--rpc`, and a
+  reveal only with `--rpc` or an explicit `--offline`, from a backup that is a regular file (no pipe, no `/dev/stdin`, no
+  link that leads to one). With `--rpc`, `hunt commit` also warns before the deposit is spent when `settle()` can land first.
+- `popper-pools` refuses a `--to` that would revert or lose the payout (pool, registry, vault, token, commit escrow, burn
+  address; `--force` overrides). It does not verify the bytecode at `--pool` or `--gate`: take those addresses only from a
+  source you trust.
+- `popper-pools underwrite launch --rpc` refuses a verifier without code or with EIP-7702 delegated code (`--force` overrides).
 - `popper-pools underwrite launch` needs `--min-underwritten <n>`: the launch reverts if less is underwritten when it is
   mined. `0` accepts any amount and lets a dust deposit take the whole premium. `popper-pools underwrite withdraw` takes
   an underwriter's own stake back, only before the launch.
@@ -118,7 +162,7 @@ export MIN_COMMIT_DEPOSIT=...    # wei, per chain
 export MAX_COMMIT_DEPOSIT=...    # wei, per chain
 export EXPECTED_CHAIN_ID=...     # optional guard: reverts if RPC chain id mismatches
 forge script script/Deploy.s.sol --rpc-url "$RPC_URL"                         # simulation only
-forge script script/Deploy.s.sol --rpc-url "$RPC_URL" --account <keystore> --broadcast   # real
+forge script script/Deploy.s.sol --rpc-url "$RPC_URL" --account <keystore> --broadcast --slow   # real
 ```
 
 After `--broadcast`, verify the deployed bytecode, immutables, constants, zero proxy/delegation slots, and absence of

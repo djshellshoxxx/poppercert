@@ -21,11 +21,12 @@ import { bigintToBytes, bytesToHex } from '../client/js/bytes.js';
 import { MAX_CLAIM_PARAMS, STATUS, certificateId, parseCertificate, verifyCertificate } from '../client/js/certificate.js';
 import { bondStorage, makeBond } from '../client/test/helpers/fake-chain.js';
 import { main } from './popper-cert.mjs';
+import { foundryTestEnv } from './lib/test-env.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = join(ROOT, 'tools', 'popper-cert.mjs');
 const FIXTURE = join(ROOT, 'client', 'test', 'fixtures', 'certificate-anvil.json');
-const ENV = { ...process.env, PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}` };
+const ENV = foundryTestEnv();
 const fn = (name) => REGISTRY_ABI.find((i) => i.name === name);
 
 const freePort = () => new Promise((res, rej) => {

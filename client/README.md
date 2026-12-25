@@ -44,7 +44,9 @@ arrive via a URL are used for that visit but are **never saved automatically** (
 saved settings) and **never silently pre-filled**: each value taken from a link is marked "from link, not yet saved"
 until you press **Connect and save**. The page always shows which RPC hosts, registry and chain are in use. RPC URLs
 are displayed as origin only (`https://host/...`): provider URLs routinely carry the API key in the path or query, so
-those are never shown anywhere on the page or in the badge.
+those are never shown anywhere on the page or in the badge. A part of the host name that looks like a key is shown as
+`[hidden]`, except in the last two labels, which name the provider. If an endpoint quotes a URL in an error, the page shows
+`[URL hidden]` in its place (`js/rpc.js`).
 
 **RPCs that arrive in a link cap the verdict at amber.** Whoever wrote a link chose its RPC endpoints; two attacker-run
 endpoints that return identical fabricated data would otherwise look like "2 independent RPC endpoints agree". An RPC
@@ -70,20 +72,28 @@ the browser can detect that, so the connection verdict is **amber "single source
    loaded: chain id, registry runtime code, `bondCount`, `COMMIT_MATURITY`, `REVEAL_WINDOW`, `FEE_SINK`,
    `MIN_COMMIT_DEPOSIT`, `MAX_COMMIT_DEPOSIT`, `SLASH_FEE_BPS`, `YIELD_FEE_BPS`, `MAX_TRANCHE_BPS` and the full
    bond-state hash of the **last bond** (if there is one).
-   Any difference is red. **Only an answer can be a lie**: a read that *failed* with a transport or RPC error on either
+   Any difference is red, with one exception that is explained in point 4: what contracts chosen by the creator of that
+   bond answer. **Only an answer can be a lie**: a read that *failed* with a transport or RPC error on either
    endpoint (timeout, HTTP error, malformed envelope, a node-side error such as "rate limited" or "header not found";
    everything except an EVM revert) says nothing about the chain, so that value is amber "could not cross-check ...
    retry", never red. This covers the registry code fetch, each registry constant, and every read of the last bond (the
    bond struct, `survivalCapitalSeconds`, `slashableAssets`, `isChallenged`, the verifier and vault code fetches, the
-   vault's `asset()` and the token's `decimals()` / `symbol()`). An answer that differs is still red, a revert on one
+   vault's `asset()` and the token's `decimals()` / `symbol()`). When both endpoints fail to read nothing but the token,
+   because its contract returns too much data, runs out of gas or does not answer in time, the status line says so and
+   the verdict is not lowered: that is a fact about that bond. An answer that differs is still red, a revert on one
    endpoint against a value on the other included, and a part that could not be read never hides a difference in a part
    that was compared. The status line says what was compared: "headers, registry code and registry constants agree, and
    so does the last bond (#N); bond data is checked per bond when opened" (the last bond is not claimed when part of it
    could not be read). Per bond, when you open it, the two bond-state hashes must still be identical (point 4);
 4. every other bond is fetched from both when it is opened and compared by a keccak "bond-state hash" over all
-   decoded fields, vault values, code hashes and token info; any difference is red `SOURCES DISAGREE` and **nothing
-   from either endpoint is shown**. The comparison is per part (bond struct, survival capital, slashable assets,
-   challenged flag, verifier code, vault code, token info, claim check). A part that **differs** is red; a part one
+   decoded fields, vault values, code hashes and token info; a difference in anything the registry itself answers, or in
+   code, is red `SOURCES DISAGREE` and **nothing from either endpoint is shown**. The creator of a bond chooses its vault
+   and token, and such a contract can answer two honest endpoints differently (by the base fee a node shows in an
+   `eth_call`, for one), so a difference in the live vault value or in the token info is kept to that bond: neither value
+   is shown, the bond carries a red `ENDPOINTS_DIFFER` flag, and other bonds are not affected; if it is the last bond, the
+   connection is amber and names it. The bond list shows a red `RPC ENDPOINTS DIFFER` chip. The hunt and commit panels say it
+   in red and keep their commands, because the creator of a bond could else hide them at will. Token reads carry the same explicit gas on both endpoints. The comparison is per part (bond struct, survival capital, slashable assets,
+   challenged flag, verifier code, vault code, token info, claim check). A part that **differs** is red as above; a part one
    endpoint merely **failed to read** (timeout, HTTP error, node-side error, anything except an EVM revert) is amber
    `NOT CROSS-CHECKED` with the parts named, is **not cached**, and is read again the next time the bond (or the list
    page) is loaded. A transient failure can never turn a real disagreement green: parts that were read on both
@@ -143,14 +153,17 @@ Rendering the status stays a pure function of the connection state and `Date.now
   badge, and the 10% drawdown threshold lives in `assess.js` only). `test/badge.test.js` enumerates the table and scans
   `assess.js` for flags that are not in it; `test/chips.test.js` renders the list and detail views and compares every
   flag chip with the table and with the badge;
-* an unvetted vault (`UNVETTED VAULT`), a vault whose value cannot be read (`VAULT VALUE UNKNOWN`, red), token
-  metadata problems, missing or unreadable code, an unaudited verifier, a rejected claim, `INSIDER-PROVABLE` and
-  `FLIP-CONTESTABLE` verifiers and drawdowns are written into the text and never read as clean;
+* an unvetted vault (`UNVETTED VAULT`), a vault that is an account with EIP-7702 delegated code (`VAULT CODE IS DELEGATED`,
+  amber), a vault whose value cannot be read (`VAULT VALUE UNKNOWN`, red), token metadata problems, missing or
+  unreadable code, an unaudited verifier, a rejected claim, `INSIDER-PROVABLE` and `FLIP-CONTESTABLE` verifiers and
+  drawdowns are written into the text and never read as clean;
 * RPCs in the badge URL are chosen by whoever wrote the link: unless you saved them (the badge page shares your saved
   settings) or `tiers.json` `rpcs[]` lists them, the badge is at most amber and says `RPC from link`;
 * for an unvetted vault the badge prints **no token symbol and no formatted amount**, only raw units and the short
   asset address, because both come from the vault and the token;
-* one RPC endpoint is amber `single source`; stale data is amber; disagreeing endpoints are red and show nothing.
+* one RPC endpoint is amber `single source`; stale data is amber; disagreeing endpoints are red and show nothing. The
+  exception is a difference in the live value or the token info of the bond, which contracts chosen by its creator answer:
+  the badge is red, says `RPC ENDPOINTS DIFFER ABOUT THIS BOND`, and still shows what both endpoints agree on.
 * the bond detail view includes a collapsed **Embed verification badge** panel generating copyable relative path, HTML `<iframe>` embed, and Markdown link snippets (with `<your-static-mirror>` and placeholder public RPCs `https://rpc.example.org` / `https://rpc.example.net` — your saved/active RPC URLs are never embedded because provider URLs may contain API keys).
 
 ## Claim builder panel and release manifest
@@ -158,9 +171,12 @@ Rendering the status stays a pure function of the connection state and `Date.now
 The "Build the claim parameters" panel of `#/claimant` encodes `claimParams` for the four Phase-1 verifiers and for
 `RegistrySolvencyFalsifier`, then fills the form field. It makes **no request**. A manifest file is read in the page and
 never uploaded. A generated canary secret is never shown in the document; it leaves only through the download button, and
-the panel keeps a red notice while the filled-in hash belongs to a secret that was not downloaded. The panel names the
+the panel keeps a red notice while the filled-in hash belongs to a secret that was not downloaded. When the fields change
+or another secret is generated after a Build, the commands printed for the earlier claim are removed. The panel names the
 verifier contract the Verifier address field must point to: another verifier may accept the same bytes as a different
-claim. It does not ask the verifier `validateClaim` (`node tools/popper-claim.mjs claim ... --rpc` does).
+claim. It does not ask the verifier `validateClaim` (`node tools/popper-claim.mjs claim ... --rpc [--rpc2]` does). The page
+does not read the code at the vault and verifier addresses either; `node tools/popper-cli.mjs claimant create --rpc` does, and
+refuses a verifier that `createBond` would revert on (no code, or EIP-7702 delegated code).
 
 A `signedRelease` claim commits to the Merkle root of a release manifest:
 
@@ -280,17 +296,20 @@ Limits: the endpoint is trusted for the transaction content (the hash is not rec
 recognised by its calldata and events only, other wrappers show as unrecognised; "reorged after vanishing" is seen only
 within one page session. A succeeded commit is not a falsification, and a succeeded `createBond` does not make the claim
 true. `js/tx-export.js` builds the unsigned transaction (and Safe batch) used by `node tools/popper-tx.mjs export`; no
-Safe batch is made for a reveal, because a proposal would publish the proof.
+Safe batch is made for a reveal, because a proposal would publish the proof. `node tools/popper-tx.mjs status` prints the same
+states and exits 0 only for a success at the target, 3 while the result is not final, 4 when it is final and failed.
 
 ## Certificate page
 
-`#/certificate` (`js/views-cert.js`) checks a portable bond certificate file, made with `node tools/popper-cert.mjs export`,
-in the browser. The file is chosen or pasted and is not uploaded. It needs no connection. The expected registry address and
-the trusted block hash are typed by the reader or taken from the connection (the registry saved by you; a hash that two
-saved or allow-listed endpoints on different hosts agree on), and **never come from the file**. The verdict reads
-`PROVEN: CHAIN STATE`, `NOT PROVEN` (no registry address or no block hash given) or `INVALID`. A proven certificate shows
-what the registry stored about one bond at one block. It says nothing about later blocks, and it never means that the claim
-is true. The bond detail page prints the export command for that bond next to a link here.
+`#/certificate` (`js/views-cert.js`) checks a portable bond certificate file, made with `node tools/popper-cert.mjs
+export`, in the browser. The file is chosen or pasted and is not uploaded. It needs no connection. The expected registry
+address and the trusted block hash are typed by the reader or taken from the connection (the registry saved by you; a
+hash that two saved or allow-listed endpoints on different hosts agree on), and **never come from the file**. The verdict
+reads `PROVEN: CHAIN STATE`, `NOT PROVEN` (no registry address or no block hash given) or `INVALID`. A proven certificate
+shows what the registry stored about one bond at one block. It says nothing about later blocks, and it never means that
+the claim is true. For a FALSIFIED or WITHDRAWN bond the page says that the stored principal is no longer at stake
+(`js/cert-text.js`, the same words as `popper-cert verify`). The bond detail page prints the export command for that bond
+next to a link here.
 
 "Refresh from chain" keeps what you typed on the same page (hunt form, commit lookup, claimant form and claim builder, list
 filters, certificate inputs) as long as the registry and chain are the same. It is held in memory only; going to another
@@ -327,6 +346,9 @@ page is not covered.
   `convertToAssets(shares received)`, so for a vault that lies the principal is **influenced by the claimant**; for an
   unvetted vault the page says so, prints the asset address beside every amount (a token symbol is just a label chosen
   by whoever deployed the token) and never trusts a symbol it has not allow-listed.
+* Vault with EIP-7702 delegated code: amber `VAULT CODE IS DELEGATED`, also when `tiers.json` lists the vault (it lists the
+  address, not the code). The registry refuses such an account as a verifier, not as a vault; the holder of its key can
+  change the code at any time.
 * Token symbols are shown only if, after Unicode NFKC normalisation, they match `^[A-Za-z0-9._-]{1,12}$`; otherwise the
   short asset address is shown and the raw answer appears only as an escaped, length-capped excerpt. The token is the
   asset **pinned in the bond at creation** (`bond.asset`); a vault that now reports a different `asset()` is flagged.
@@ -385,14 +407,19 @@ amounts are `BigInt` with exact decimal string math; `Number` is never used for 
 ## The hunt panel: what the commit scheme stops, and what it does not
 
 Before it prints commands the panel (`js/views.js`) checks the proof **locally** against the bond's claim
-(`js/proof-check.js`, the same check `popper-cli hunter commit` runs). A local pass is not a promise: signatures are checked
-for shape, not recovered, and an on-chain predicate is not evaluated. A proof that the check finds bad gets no commands
-unless you tick the box that says you expect the reveal to fail, and a bond that cannot be revealed against at the block
-read gets none at all. Printed `cast send` commands sign with `--account <keystore>`, never a raw private key. The reveal
-command reads the proof and salt from your commitment backup file with `jq`: that keeps them out of the printed command and
-out of shell history, but not out of the process list while `cast` runs. The commit lookup on the same panel
+(`js/proof-check.js`, the same check `popper-cli hunter commit` runs). A local pass is not a promise: signatures are
+recovered and the signer is checked, but an on-chain predicate is not evaluated. A proof that the check finds bad, or
+that is a canary secret backup file in place of the secret, gets no commands unless you tick the box that says you expect
+the reveal to fail, and a bond that cannot be revealed against at the block read gets none at all. A commit mined at or
+after `unbondReadyAt` does not hold settlement open, so the panel warns when `settle()` could close the bond before a
+reveal. Printed `cast send` commands sign with `--account <keystore>`, never a raw private key. The reveal command reads
+the proof and salt from your commitment backup file with `jq`: that keeps them out of the printed command and out of
+shell history, but not out of the process list while `cast` runs. The commit lookup on the same panel
 (`js/views-commit.js`) refuses a value it knows to be your salt, proof or proofDigest, so a secret pasted into the commit
-hash field is not sent.
+hash field is not sent. For a live commit it warns when `settle()` can land before the reveal and when little time is
+left, in the words of `popper-cli hunter reveal` (`js/holdback.js`), because a reveal that lands too late reverts and has
+still published the proof. At the
+deadline, by the later of the block time and your own clock, it prints no reveal command and no export.
 
 The panel computes `proofDigest = keccak256(salt ++ proof)` (the 32 salt bytes first, then the raw proof bytes) and
 `commitHash = keccak256(abi.encode(keccak256("POPPER/Commit/v1"), chainid, registry, bondId, hunter, proofDigest, salt))`
@@ -593,7 +620,7 @@ tiers.json                    trust lists: 4 Phase-1 verifiers + §11b RegistryS
 js/keccak.js                  pure-JS Keccak-256 (0x01 padding, not NIST SHA3)
 js/abi.js                     generic ABI encoder/decoder driven by ABI JSON; hostile-input safe; describeRevert
 js/registry-abi.js            GENERATED subset of the ABI (tools/gen-abi.mjs)
-js/rpc.js                     fetch JSON-RPC: timeout, size cap, shape and hex validation, batch with fallback
+js/rpc.js                     fetch JSON-RPC: timeout, size cap, shape and hex validation, batch with fallback, URLs hidden in node errors
 js/registry.js                read-only registry access, local code hashing, token metadata, validateClaim
 js/sources.js                 two-endpoint cross-check (headers, constants, last bond), bond-state hash, data age, connection verdict
 js/tiers.js, assess.js        trust lists (pinning, hardcoded risk classes, rpcs[], RPC trust), matching; assess.js FLAGS = the one severity table
@@ -605,12 +632,14 @@ js/claim-build.js             pure encoders for claimParams, raw signing digests
 js/release-manifest.js        popper-release-manifest/v1 parser, canonical bytes, Merkle root and path
 js/proof-check.js             local, advisory check that a proof can falsify a claim
 js/views-cert.js              the #/certificate page
+js/cert-text.js               standing and principal wording shared with tools/popper-cert.mjs
 js/certificate.js             build and verify popper-certificate/v1 files (pure; also tools/popper-cert.mjs)
 js/rlp.js, mpt.js             RLP and Merkle-Patricia proof verification (EIP-1186) for certificates
 js/storage-layout.js          GENERATED registry storage layout (tools/gen-storage-layout.mjs)
 js/extensions-abi.js          GENERATED extension ABI (tools/gen-extensions-abi.mjs), used by tools/popper-pools.mjs
 js/tx-status.js, tx-export.js transaction tracking; unsigned transaction and Safe batch export
 js/actions.js, claimant.js    due actions; validation and cast command builders, gas limits
+js/holdback.js                does a commit hold settlement open, how long is a reveal safe (also popper-cli, popper-tx and popper-pools)
 js/commit-lookup.js           phase of an existing commit and its reveal / resolve commands
 js/commit.js                  local proofDigestOf / commitHashLocal (mirror the contract), throwaway cross-check vector, hunt input parsing
 js/dom.js, views.js, app.js   DOM builder (text nodes only), views, controller

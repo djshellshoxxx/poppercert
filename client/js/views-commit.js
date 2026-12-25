@@ -9,7 +9,8 @@
 import { el, chip, setChildren } from './dom.js';
 import { formatDuration, formatTimestamp, formatNative, rawUnits } from './format.js';
 import { toChecksumAddress } from './address.js';
-import { describeFailure, RegistryReader } from './registry.js';
+import { laterOf, revealWindowLeft, settleRaceWarning } from './holdback.js';
+import { describeFailure, endpointsDifferText, RegistryReader, uncheckedReads } from './registry.js';
 import { Sources, SourceDisagreement } from './sources.js';
 import { revealGasLimit } from './claimant.js';
 import { buildUnsignedTx } from './tx-export.js';
@@ -117,7 +118,8 @@ export async function atNewestBlock(ctx, read) {
   }
 }
 
-const wallClock = () => BigInt(Math.floor(Date.now() / 1000));
+/** This computer's time in seconds. */
+export const wallClock = () => BigInt(Math.floor(Date.now() / 1000));
 
 /** How far the block behind `info` is behind this clock in seconds (negative: ahead), or null when it has no usable time. */
 export const blockAge = (info) => (info && info.block ? blockSkewSeconds(info.block.timestamp, wallClock()) : null);
@@ -192,6 +194,9 @@ export function renderCommitLookup(ctx, preset = {}) {
   );
 }
 
+/** Follows endpointsDifferText where a hunter decides. The commands stay: whoever made the bond could else hide them at will. */
+export const PAYOUT_UNKNOWN = ' What a reveal would pay is unknown.';
+
 /** Everything shown for one answered lookup. `agreement` is null for a plain reader. */
 function resultLines({ ctx, preset, lk, info, chainId, agreement, commit, view }) {
   const lines = [el('div', { class: 'hunter-echo' },
@@ -209,6 +214,8 @@ function resultLines({ ctx, preset, lk, info, chainId, agreement, commit, view }
       lines.push(banner('amber', 'The newest block this RPC serves is ' + formatDuration(age) + ' behind your clock, so the chain may already be in a later phase. The endpoint may be lagging: compare with another one before acting.'));
     }
   }
+  const differ = endpointsDifferText(view);
+  if (differ) lines.push(banner('red', differ + PAYOUT_UNKNOWN));
   // Fail closed: without the bond state AND the verifier code, closedInWindow / verifierChanged are unknown, so no phase is claimed.
   if (exists && (!view || !view.bond || !view.verifierCode)) {
     lines.push(
@@ -227,7 +234,7 @@ function resultLines({ ctx, preset, lk, info, chainId, agreement, commit, view }
     nowSeconds: age !== null ? info.block.timestamp : wallClock(),
   });
 
-  const uncheckedCritical = exists && Array.isArray(view.unchecked) ? view.unchecked.filter((k) => k === 'bond' || k === 'verifierCode') : [];
+  const uncheckedCritical = exists ? uncheckedReads(agreement, view).map((k) => (k === 'registry constants' ? k + ' (named above)' : k)) : [];
   if (uncheckedCritical.length > 0) {
     lines.push(el('div', {
       class: 'banner banner-amber',
@@ -235,6 +242,13 @@ function resultLines({ ctx, preset, lk, info, chainId, agreement, commit, view }
       text: `NOT FULLY CROSS-CHECKED: ${uncheckedCritical.join(', ')} could not be read from one of the two RPC endpoints (transient RPC error), so this commit status was not cross-checked across both endpoints; retry before acting.`,
     }));
   }
+  // The end of the window is judged by the later of the block and this clock, with the rule and the words of the tools
+  // (tools/lib/reveal-rule.mjs). Said before the status, which is the one at the block.
+  const clock = wallClock();
+  const live = !ev.bondMismatch && (ev.status === 'MATURING' || ev.status === 'REVEALABLE');
+  const { over, short } = live && ev.status === 'REVEALABLE' ? revealWindowLeft({ deadline: ev.deadline, block: age === null ? null : info.block, wallClock: clock }) : { over: null, short: null };
+  const race = live && !over ? settleRaceWarning({ bond, status: ev.status, maturesAt: ev.maturesAt, deadline: ev.deadline, now: age === null ? clock : laterOf(info.block.timestamp, clock) }) : null;
+  if (over) lines.push(banner('red', `TOO LATE: ${over}.`));
   lines.push(el('div', {}, el('strong', { text: 'Commit status: ' }), chip(ev.status, COMMIT_STATUS_LEVEL[ev.status] || 'info'), ' ' + ev.summary));
   if (ev.bondMismatch) {
     lines.push(el('div', { class: 'banner banner-red', role: 'alert', text: 'BOND MISMATCH: this record belongs to bond #' + ev.bondId + ', not the bond #' + ev.typedBondId + ' you entered. No command is printed; check the bond id.' }));
@@ -248,7 +262,8 @@ function resultLines({ ctx, preset, lk, info, chainId, agreement, commit, view }
   const proof = mine ? mine.proof : null;
   const cmds = buildLookupCommands({ registry: ctx.settings.registry, evaluation: ev, hunter: lk.hunter, commitHash: lk.commitHash, chainId, claimParams, proof });
   const registry = toChecksumAddress(ctx.settings.registry);
-  if (cmds.reveal) {
+  for (const w of [race, short]) if (w) lines.push(banner('amber', w + '.'));
+  if (cmds.reveal && !over) {
     lines.push(
       el('p', { class: 'muted', text: 'Reveal (hunter only; the reveal publishes your proof, so send it through a private relay or private mempool where one is available). The command reads the proof and salt from the commitment backup JSON this page offered you; set the gas limit explicitly to ' + withCommas(revealGasLimit({ proof, claimParams })) + ' and sign with your own foundry keystore:' }),
       commandBlock(cmds.reveal),
@@ -257,7 +272,8 @@ function resultLines({ ctx, preset, lk, info, chainId, agreement, commit, view }
       lines.push(exportDetails('Unsigned reveal transaction (contains your proof and salt)',
         () => buildUnsignedTx({ action: 'revealAndFalsify', chainId, registry, params: { bondId: ev.bondId, proof, salt: mine.salt, claimParams } })));
     } else {
-      lines.push(el('p', { class: 'muted', text: 'This limit covers a proof of up to 1 KiB. For a larger one let the tool compute it from your backup file: node tools/popper-cli.mjs hunter reveal --backup <file> --rpc <url>. For an unsigned transaction use node tools/popper-tx.mjs export revealAndFalsify with the same file.' }));
+      lines.push(el('p', { class: 'muted', text: 'This limit covers a proof of up to 1 KiB. For a larger one let the tool compute it from your backup file: node tools/popper-cli.mjs hunter reveal --backup <file> --rpc <url>. '
+        + `For an unsigned transaction: node tools/popper-tx.mjs export revealAndFalsify --registry ${registry} --chain ${chainId} --backup <file> --out <new file> --rpc <url>` }));
     }
   }
   if (cmds.resolve) {
@@ -267,6 +283,6 @@ function resultLines({ ctx, preset, lk, info, chainId, agreement, commit, view }
       exportDetails('Unsigned resolve transaction', () => buildUnsignedTx({ action: 'resolveCommit', chainId, registry, params: { bondId: ev.bondId, hunter: lk.hunterChecksum, commitHash: lk.commitHash } })),
     );
   }
-  if (cmds.reveal || cmds.resolve) lines.push(el('p', { class: 'muted', text: 'Replace <keystore> with the name of your foundry keystore (cast wallet import) and the placeholder RPC URL with your own endpoint. This page holds no key and signs nothing.' }));
+  if ((cmds.reveal && !over) || cmds.resolve) lines.push(el('p', { class: 'muted', text: 'Replace <keystore> with the name of your foundry keystore (cast wallet import) and the placeholder RPC URL with your own endpoint. This page holds no key and signs nothing.' }));
   return lines;
 }

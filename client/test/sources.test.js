@@ -2,11 +2,19 @@
 // (amber), data age, and the overall connection verdict (finding 4).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { RegistryReader, hashCode, BlockMismatchError } from '../js/registry.js';
 import { RpcClient, RpcError } from '../js/rpc.js';
 import { Sources, SourceDisagreement, MAX_BLOCK_SKEW, describeAge, assessConnection, viewDigest, infoDigest, hostKey, STALE_SECONDS, RPC_FROM_LINK_TEXT, compareViews } from '../js/sources.js';
-import { assessRegistry } from '../js/assess.js';
+import { assessRegistry, assessBond } from '../js/assess.js';
 import { parseTiers } from '../js/tiers.js';
+import { encodeCall } from '../js/abi.js';
+import { REGISTRY_ABI } from '../js/registry-abi.js';
+import { toChecksumAddress } from '../js/address.js';
+import { commitHashLocal, proofDigestOf } from '../js/commit.js';
+import { main as popperCli } from '../../tools/popper-cli.mjs';
 import { fakeNode, word, strWord, REG } from './helpers/fake-node.js';
 
 const tokens = { decimals: word(6), symbol: strWord('mUSD') };
@@ -99,6 +107,22 @@ test('a second endpoint that is down degrades to an AMBER single source; a faili
   const verdict = assessConnection({ info, settings: { chainId: 31337n }, regAssess: { known: true }, rpcClass: [], nowSeconds: NOW });
   assert.equal(verdict.level, 'amber');
   await assert.rejects(new Sources([dead, reader()]).connect(), /./);
+});
+
+test('a second endpoint that answers a header or code read with a revert error has failed to answer: amber with its own words, never an answer that differs', async () => {
+  for (const [method, code, shown] of [['eth_getBlockByNumber', 'SECOND_RPC_FAILED', /quota used up/], ['eth_getCode', 'PARTIAL_CHECK', /registry code could not be fetched from the second endpoint/]]) {
+    const b = reader({ url: 'https://rpc-b.example' });
+    const { fetch } = b.rpc;
+    b.rpc.fetch = async (url, init) => {
+      const one = (r) => (r.method === method ? { jsonrpc: '2.0', id: r.id, error: { code: 3, message: 'quota used up' } } : null);
+      const req = JSON.parse(init.body);
+      const answers = [].concat(await (await fetch(url, init)).json()).map((r, i) => one([].concat(req)[i]) ?? r);
+      return new Response(JSON.stringify(Array.isArray(req) ? answers : answers[0]));
+    };
+    const { agreement } = await new Sources([reader(), b]).connect();
+    assert.deepEqual([agreement.level, agreement.code], ['amber', code], agreement.text);
+    assert.match(agreement.text, shown);
+  }
 });
 
 test('commitHashOnChain requires both endpoints to agree', async () => {
@@ -413,3 +437,267 @@ test('L8: compareViews distinguishes non-transient revert vs decode failures as 
   assert.deepEqual(compareViews(rev, { ...base, errorKinds: { slashableAssets: 'revert' } }).differing, []);
 });
 
+
+/* ------------------------------------------------------------------ Q5: the creator of a bond chooses the contracts that answer the token reads */
+
+const HOSTILE = '0x' + '66'.repeat(20);
+const SEL_DECIMALS = '0x313ce567';
+/**
+ * Two (or one) endpoints over a 3-bond registry in which bond `at` (the newest) is denominated in HOSTILE. `answers[i]` says how that token
+ * answers decimals() and symbol() on endpoint i: 'huge' (more than an RpcClient reads), 'never', [decimals word, symbol], an Error (the message
+ * of a node-side error), or a function of the call object that returns one of the last two.
+ */
+function hostilePair(answers, extra = [], at = 3) {
+  return answers.map((answer, i) => {
+    const node = fakeNode({ ...tokens, url: `https://rpc-${i}.example`, consts: { bondCount: 3 }, bondOverridesById: { [at]: { asset: HOSTILE } }, ...extra[i] });
+    const { fetch } = node;
+    if (answer === 'never') node.timeoutMs = 30;
+    node.fetch = async (url, init) => {
+      const calls = [].concat(JSON.parse(init.body));
+      if (!calls.some((c) => c.method === 'eth_call' && c.params[0].to === HOSTILE)) return fetch(url, init);
+      if (answer === 'never') return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(new Error('aborted'))));
+      const reply = (c) => {
+        const a = answer === 'huge' ? ['0x' + '00'.repeat(1_100_000), '0x' + '00'.repeat(1_100_000)] : typeof answer === 'function' ? answer(c.params[0]) : answer;
+        return a instanceof Error ? { error: { code: -32000, message: a.message } } : { result: c.params[0].data === SEL_DECIMALS ? a[0] : a[1] };
+      };
+      return new Response(JSON.stringify(calls.map((c) => ({ jsonrpc: '2.0', id: c.id, ...reply(c) }))));
+    };
+    return new RegistryReader(node, REG);
+  });
+}
+
+const verdictOf = (info) => assessConnection({ info, settings: { chainId: 31337n, rpc2: 'x' }, regAssess: { known: true }, rpcClass: SAVED2, nowSeconds: NOW + 1n });
+
+test('Q5: a token that answers with too much data, never, or not at all affects its own bond only (two endpoints)', async () => {
+  for (const [answer, why] of [['huge', /too large/], ['never', /did not answer/], [new Error('EVM error OutOfGas'), /decimals\(\) failed; symbol\(\) failed/]]) {
+    const s = new Sources(hostilePair([answer, answer]));
+    const info = await s.connect();
+    // connected to BOTH endpoints; the newest bond was compared as far as it can be, and the text says what was not
+    assert.equal(info.sources, 2, String(answer));
+    assert.equal(s.active.length, 2, String(answer));
+    // everything the registry answers agrees, and neither endpoint can read that token: a fact about bond #3, not about this connection
+    assert.deepEqual([info.agreement.level, info.agreement.code, info.agreement.caveats], ['ok', 'AGREE', ['LAST_BOND_UNAVAILABLE']], info.agreement.text);
+    assert.match(info.agreement.text, /the last bond \(#3\) could not be fully cross-checked: token could not be read from either endpoint/);
+    assert.match(info.agreement.text, /contract that the creator of that bond chose/);
+    assert.equal(info.lastBond, null);
+    assert.doesNotMatch(info.agreement.text, /so does the last bond/);
+    assert.deepEqual([verdictOf(info).level, verdictOf(info).reasons], ['green', []]);
+    // a list page that contains it: the other bonds are complete and fully compared, and the bad one says what is missing
+    const [one, two, bad] = await s.loadBonds([1n, 2n, 3n]);
+    for (const x of [one, two]) assert.deepEqual([x.unchecked, x.token.symbol, x.token.decimals, x.tokenProblem], [[], 'mUSD', 6, null]);
+    assert.equal(bad.bond.principalAssets, 1_000_000n);
+    assert.deepEqual(bad.unchecked, ['token']);
+    assert.deepEqual([bad.token.asset, bad.token.symbol, bad.token.decimals], [HOSTILE, null, null]);
+    assert.match(bad.tokenProblem, /^Token metadata problem: .* - amounts shown in raw units$/);
+    assert.match(bad.tokenProblem, why);
+    assert.equal(s.agreement.level, 'ok', 'loading it does not turn the session red');
+  }
+});
+
+test('Q5: with one endpoint a page that contains such a bond still loads', async () => {
+  for (const answer of ['huge', 'never']) {
+    const s = new Sources(hostilePair([answer]));
+    assert.equal((await s.connect()).agreement.level, 'single');
+    const views = await s.loadBonds([1n, 2n, 3n]);
+    assert.deepEqual(views.map((v) => v.token.symbol), ['mUSD', 'mUSD', null], answer);
+    assert.match(views[2].tokenProblem, /amounts shown in raw units/);
+  }
+});
+
+test('Q5: a token that neither endpoint can read lowers the verdict when the nodes, and not the contract, are the reason', async () => {
+  // how geth and revm word a call that its contract ended; a node-side failure or a mix of both stays amber
+  const halts = ['out of gas', 'err: out of gas (supplied gas 530000)', 'EVM error MemoryOOG', 'invalid opcode: INVALID', 'EVM error InvalidFEOpcode', 'invalid jump destination', 'EVM error StackUnderflow', 'stack limit reached 1024 (1023)', 'return data out of bounds'];
+  for (const m of halts) assert.equal((await new Sources(hostilePair([new Error(m), 'huge'])).connect()).agreement.level, 'ok', m);
+  for (const m of ['upstream timeout', 'rate limited', 'header not found', 'missing trie node', 'internal error']) {
+    for (const pair of [[new Error(m), new Error(m)], [new Error(m), 'huge'], ['never', new Error(m)]]) {
+      const info = await new Sources(hostilePair(pair)).connect();
+      assert.deepEqual([info.agreement.level, info.agreement.caveats, verdictOf(info).level], ['amber', ['LAST_BOND_UNAVAILABLE'], 'amber'], m);
+      assert.match(info.agreement.text, /from either endpoint \(network or RPC error\); retry/);
+      assert.doesNotMatch(info.agreement.text, /creator/);
+    }
+  }
+  // the token is not the only thing that was not compared
+  const info = await new Sources(hostilePair(['huge', 'huge'], [{ failCalls: ['isChallenged'] }, {}])).connect();
+  assert.deepEqual([info.agreement.level, info.agreement.caveats], ['amber', ['LAST_BOND_UNAVAILABLE']]);
+  assert.match(info.agreement.text, /challenged, token could not be read from either endpoint \(network or RPC error\); retry/);
+});
+
+test('Q5: every token read asks for the same gas on both endpoints, so a token cannot answer by the gas cap of a node', async () => {
+  const caps = [50_000_000, 10_000_000];
+  const by = (limit) => caps.map((cap) => ({ gas }) => (Math.min(gas === undefined ? cap : Number(gas), cap) > limit ? [word(6), strWord('AAA')] : [word(18), strWord('BBB')]));
+  for (const limit of [20_000_000, 100_000]) {
+    const readers = hostilePair(by(limit));
+    const seen = [];
+    for (const { rpc } of readers) {
+      const { fetch } = rpc;
+      rpc.fetch = (url, init) => (seen.push(...[].concat(JSON.parse(init.body)).filter((c) => c.method === 'eth_call').map((c) => c.params[0])), fetch(url, init));
+    }
+    const s = new Sources(readers);
+    const info = await s.connect();
+    assert.deepEqual([info.agreement.level, info.agreement.caveats, info.lastBond.id], ['ok', [], 3n], info.agreement.text);
+    assert.deepEqual((await s.loadBonds([1n, 2n, 3n])).map((v) => [v.unchecked, v.disputed]), [[[], []], [[], []], [[], []]]);
+    const token = seen.filter((c) => c.to !== REG); // vault.asset(), decimals(), symbol()
+    assert.ok(token.length >= 6);
+    assert.deepEqual([...new Set(token.map((c) => c.gas))], ['0x81650']);
+    assert.ok(seen.filter((c) => c.to === REG).every((c) => c.gas === undefined), 'the registry is read as before');
+  }
+});
+
+test('Q5: a difference in the newest bond is still found: in what the registry says, whatever its token does', async () => {
+  const lie = { consts: { bondCount: 3 }, bondOverridesById: { 3: { asset: HOSTILE, principalAssets: 1n } } };
+  for (const answers of [['huge', 'huge'], [[word(6), strWord('AAA')], [word(6), strWord('BBB')]]]) {
+    for (const extra of [[{}, lie], [lie, {}]]) {
+      const s = new Sources(hostilePair(answers, extra));
+      const info = await s.connect();
+      assert.deepEqual([info.agreement.level, info.agreement.code, info.stateHash], ['red', 'LAST_BOND_DISAGREE', null]);
+      assert.match(info.agreement.text, /: bond(, token)? differ .* nothing is shown/);
+      await assert.rejects(s.loadBonds([1n]), SourceDisagreement);
+    }
+  }
+  assert.equal((await new Sources(hostilePair([[word(6), strWord('AAA')], [word(6), strWord('AAA')]])).connect()).agreement.level, 'ok');
+});
+
+test('Q5: an endpoint that alone cannot read a token is not believed, not called a liar, and the creator of the bond is not blamed', async () => {
+  const good = [word(6), strWord('AAA')];
+  for (const [answers, side] of [[[good, 'huge'], 'second'], [['huge', good], 'first'], [[good, 'never'], 'second'], [[new Error('out of gas'), good], 'first']]) {
+    const s = new Sources(hostilePair(answers));
+    const info = await s.connect();
+    assert.deepEqual([info.agreement.level, info.agreement.caveats, info.sources], ['amber', ['LAST_BOND_UNAVAILABLE'], 2]);
+    assert.match(info.agreement.text, new RegExp(`token could not be read from the ${side} endpoint \\(network or RPC error\\); retry`));
+    assert.doesNotMatch(info.agreement.text, /creator/);
+    const [v] = await s.loadBonds([3n]);
+    assert.deepEqual([v.unchecked, v.disputed], [['token'], []]);
+  }
+});
+
+test('Q5: a token that answers each endpoint differently is disputed for its own bond, reported, and costs nobody another bond', async () => {
+  const cases = [
+    [[word(6), strWord('AAA')], [word(6), strWord('BBB')], 'symbol()'],
+    [[word(6), strWord('AAA')], [word(18), strWord('AAA')], 'decimals()'],
+    [[word(6), strWord('AAA')], [word(18), strWord('BBB')], 'decimals(), symbol()'],
+  ];
+  for (const [first, second, names] of cases) {
+    // newest bond: seen at connect. The connection says so, keeps both endpoints and is not red
+    const s = new Sources(hostilePair([first, second]));
+    const info = await s.connect();
+    assert.deepEqual([info.agreement.level, info.agreement.code, info.agreement.caveats, info.sources], ['amber', 'PARTIAL_CHECK', ['LAST_BOND_DISPUTED'], 2]);
+    assert.match(info.agreement.text, /they differ about the last bond \(#3\): token \(.*one endpoint is wrong or lying\).* other bonds are not affected/);
+    assert.equal(info.lastBond, null);
+    assert.equal(verdictOf(info).level, 'amber');
+    // older bond: nothing to see at connect, found when the page is loaded
+    const old = new Sources(hostilePair([first, second], [], 2));
+    assert.equal((await old.connect()).agreement.level, 'ok');
+    for (const [src, at] of [[s, 3], [old, 2]]) {
+      const views = await src.loadBonds([1n, 2n, 3n]);
+      for (const v of views.filter((x) => x.id !== BigInt(at))) assert.deepEqual([v.unchecked, v.disputed, v.token.symbol, v.token.decimals, v.tokenProblem], [[], [], 'mUSD', 6, null]);
+      const bad = views[at - 1];
+      assert.deepEqual([bad.unchecked, bad.disputed], [['token'], ['token']]);
+      assert.equal(bad.bond.principalAssets, 1_000_000n);
+      assert.equal(bad.slashable.assets, 900_000n);
+      // the value of neither endpoint is shown, only the asset pinned in the bond, and the text says that they differ
+      assert.deepEqual([bad.token.asset, bad.token.vaultAsset, bad.token.decimals, bad.token.symbol, bad.token.symbolRaw], [HOSTILE, null, null, null, null]);
+      assert.equal(bad.tokenProblem, bad.token.problem);
+      assert.ok(bad.tokenProblem.startsWith(`Token metadata problem: the two RPC endpoints differ about ${names} (`), bad.tokenProblem);
+      assert.match(bad.tokenProblem, /one endpoint is wrong or lying\) - amounts shown in raw units$/);
+      assert.equal(bad.stateHash, viewDigest(bad), 'the hash is of what is shown');
+      const flags = assessBond(parseTiers({ version: 1, registries: [], verifiers: [], vaults: [] }), 31337n, bad).flags.map((f) => f.code);
+      assert.ok(flags.includes('TOKEN_METADATA'), flags.join());
+      assert.notEqual(src.agreement.level, 'red');
+      assert.equal((await src.loadBonds([1n]))[0].token.symbol, 'mUSD');
+    }
+  }
+  // vault.asset() likewise
+  const [a, b] = hostilePair([cases[0][0], cases[0][0]], [{}, { vaultAsset: '0x' + '77'.repeat(20) }]);
+  const s = new Sources([a, b]);
+  await s.connect();
+  assert.match((await s.loadBonds([1n]))[0].tokenProblem, /differ about vault\.asset\(\) \(/);
+});
+
+/** Two endpoints whose node shows a contract another base fee: the vault of bond `at` reports `values[i]` through slashableAssets on endpoint i. */
+function vaultPair(values, at, extra = []) {
+  return values.map((value, i) => {
+    const node = fakeNode({ ...tokens, url: `https://rpc-${i}.example`, consts: { bondCount: 3 }, ...extra[i] });
+    const { fetch } = node;
+    const call = encodeCall(REGISTRY_ABI.find((f) => f.name === 'slashableAssets'), [BigInt(at)]);
+    node.fetch = async (url, init) => {
+      const calls = JSON.parse(init.body);
+      const replies = await (await fetch(url, init)).json();
+      if (!Array.isArray(calls)) return new Response(JSON.stringify(replies));
+      return new Response(JSON.stringify(replies.map((r, k) => (calls[k].method === 'eth_call' && calls[k].params[0].data === call && r.result ? { ...r, result: value } : r))));
+    };
+    return new RegistryReader(node, REG);
+  });
+}
+
+test('Q5: a vault that reports another value to each endpoint is disputed for its own bond too: its live value is unknown, never a guess', async () => {
+  const value = (ok, assets) => word(ok) + word(assets).slice(2);
+  for (const values of [[value(1, 900_000), value(1, 2)], [value(1, 900_000), value(0, 0)], [value(0, 0), value(1, 900_000)]]) {
+    for (const at of [3, 2]) {
+      const s = new Sources(vaultPair(values, at));
+      const info = await s.connect();
+      assert.deepEqual([info.agreement.level, info.agreement.caveats], at === 3 ? ['amber', ['LAST_BOND_DISPUTED']] : ['ok', []]);
+      const views = await s.loadBonds([1n, 2n, 3n], { yieldReads: { yieldFeeBps: 1000n } });
+      for (const v of views.filter((x) => x.id !== BigInt(at))) assert.deepEqual([v.unchecked, v.slashable, v.metrics.liveKnown], [[], { ok: true, assets: 900_000n }, true]);
+      const bad = views[at - 1];
+      assert.deepEqual([bad.unchecked, bad.disputed, bad.slashable, bad.metrics.liveKnown, bad.metrics.drawdownBps, 'yieldReads' in bad], [['slashable'], ['slashable'], null, false, null, false]);
+      assert.match(bad.errors.join(), /^slashableAssets: the two RPC endpoints differ \(.*one endpoint is wrong or lying\)$/);
+      assert.equal(bad.token.symbol, 'mUSD');
+      const flags = assessBond(parseTiers({ version: 1, registries: [], verifiers: [], vaults: [] }), 31337n, bad).flags;
+      assert.equal(flags.find((f) => f.code === 'VAULT_VIEW_FAILED').level, 'red');
+      assert.notEqual(s.agreement.level, 'red');
+    }
+  }
+  // the registry itself never answers differently: a revert on one endpoint only, or a difference in any other part, is red as before
+  for (const bad of [{ revertCalls: ['slashableAssets'] }, { revertCalls: ['survivalCapitalSeconds'] }, { bondOverridesById: { 3: { shares: 6n } } }]) {
+    const info = await new Sources(vaultPair([value(1, 900_000), value(1, 2)], bad.bondOverridesById ? 3 : 2, [{}, bad])).connect();
+    assert.deepEqual([info.agreement.level, info.agreement.code], ['red', 'LAST_BOND_DISAGREE']);
+  }
+});
+
+test('Q5: popper-cli with --rpc2: a reveal of another bond, and of the disputed bond itself, still works; a difference in a bond does not pass', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'popper-creator-parts-'));
+  try {
+    const proof = new TextEncoder().encode('proof bytes');
+    writeFileSync(join(dir, 'proof'), proof);
+    const [hunter, salt] = [toChecksumAddress('0x' + '12'.repeat(20)), '0x' + '34'.repeat(32)];
+    const run = async (bondId, answers, bad = {}) => {
+      const hash = commitHashLocal({ chainId: 31337n, registry: REG, bondId, hunter, proofDigest: proofDigestOf(proof, salt), salt });
+      const chain = { commits: { [hash]: { bondId, deposit: 1n, committedAt: NOW - 700n } }, bondOverrides: { verifierCodehash: hashCode('0x60016000').hash } };
+      const nodes = hostilePair(answers, [chain, { ...chain, ...bad }]).map((r) => r.rpc);
+      const [out, err] = [[], []];
+      const argv = ['hunter', 'reveal', '--bond', String(bondId), '--hunter', hunter, '--proof-file', join(dir, 'proof'), '--salt', salt, '--registry', REG, '--rpc', 'https://rpc-0.example', '--rpc2', 'https://rpc-1.example'];
+      const code = await popperCli(argv, { writeOut: (l) => out.push(l), writeErr: (l) => err.push(l), now: () => Number(NOW) * 1000, mkClient: (u) => nodes[u.includes('rpc-0') ? 0 : 1] });
+      return { code, out: out.join('\n'), err: err.join('\n') };
+    };
+    const [aaa, bbb] = [[word(6), strWord('AAA')], [word(18), strWord('BBB')]];
+    for (const answers of [[aaa, aaa], [aaa, bbb], ['huge', 'huge']]) {
+      for (const bondId of [1n, 3n]) {
+        const r = await run(bondId, answers);
+        assert.deepEqual([r.code, r.err], [0, ''], bondId + ' ' + r.err);
+        assert.match(r.out, /revealAndFalsify/);
+      }
+    }
+    assert.match((await run(1n, [aaa, bbb])).out, /they differ about the last bond \(#3\): token/);
+    const lie = await run(1n, [aaa, bbb], { bondOverridesById: { 3: { asset: HOSTILE, principalAssets: 1n } } });
+    assert.equal(lie.code, 1);
+    assert.match(lie.err, /different data for the last bond \(#3\)/);
+    assert.doesNotMatch(lie.out, /revealAndFalsify/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Q5: only the token reads are kept apart: a registry read that is too large, or a programming error, still fails the load', async () => {
+  const [a] = hostilePair(['huge']);
+  const s = new Sources([a]);
+  await s.connect();
+  const { fetch } = a.rpc;
+  a.rpc.fetch = async (url, init) => ([].concat(JSON.parse(init.body)).some((c) => c.params[0].to === REG) ? new Response('['.padEnd(3 << 20)) : fetch(url, init));
+  await assert.rejects(s.loadBonds([1n]), (e) => e instanceof RpcError && e.kind === 'size');
+  a.rpc.fetch = fetch;
+  assert.equal((await s.loadBonds([1n]))[0].token.symbol, 'mUSD');
+  a.tokenInfo = async () => {
+    throw new TypeError('bug');
+  };
+  await assert.rejects(s.loadBonds([1n]), TypeError);
+});

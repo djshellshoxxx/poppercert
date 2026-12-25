@@ -47,13 +47,11 @@ import { STATE } from '../client/js/metrics.js';
 import { toChecksumAddress } from '../client/js/address.js';
 import { bytesToHex, bigintToBytes, utf8ToBytes } from '../client/js/bytes.js';
 import { keccak256 } from '../client/js/keccak.js';
+import { foundryTestEnv } from './lib/test-env.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(here, '..');
-const ENV = {
-  ...process.env,
-  PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}`,
-};
+const ENV = foundryTestEnv();
 
 const PK_CLAIMANT = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
 const REG_ADDR = '0x5FbDB2315678afecb367f032d93F642f64180aa3';
@@ -405,6 +403,40 @@ test('parseArgs & validateConfig: rejects invalid flags/addresses/schemes, harde
   assert.match(helpLines.join('\n'), /Follow mode also watches bonds already UNBONDING at startup[^]*only their number/);
   assert.equal(await main(['--unknown-flag'], { writeOut: () => {}, writeErr: (l) => errLines.push(l) }), 2);
   assert.match(errLines.join('\n'), /unknown argument/);
+});
+
+test('an unknown argument is named by its position and a short flag name at most, and an endpoint host is not printed', async () => {
+  const secret = 'k3y-PASTED-by-mistake';
+  const lower = 'abcdefghijklmnopqrstuvwxyz'; // passes for a flag name but for its length
+  for (const [argv, message] of [
+    [['--once', secret], 'unknown argument at position 2'],
+    [['--rpc', 'https://a.example', lower], 'unknown argument at position 3'],
+    [['-k'], 'unknown argument at position 1'],
+    [['-' + secret], 'unknown argument at position 1'],
+    [[''], 'unknown argument at position 1'],
+    [['--'], 'unknown argument at position 1'],
+    [['--' + secret], 'unknown argument at position 1'],
+    [['--' + lower], 'unknown argument at position 1'],
+    [['--' + lower + '=1'], 'unknown argument at position 1'],
+    [['--once', '--api-key=' + secret], 'unknown argument: --api-key (position 2)'],
+    [['--rpc=' + secret], 'unknown argument: --rpc (position 1)'],
+    [['--from-blok', '5'], 'unknown argument: --from-blok (position 1)'],
+    [['--https://a.example/' + secret], 'unknown argument at position 1'],
+    [['--rpc\u0000' + secret], 'unknown argument at position 1'],
+  ]) {
+    assert.throws(() => parseArgs(argv), (e) => e.message === message, `${JSON.stringify(argv)} must say: ${message}`);
+    const printed = [];
+    const io = { writeOut: (l) => printed.push(l), writeErr: (l) => printed.push(l) };
+    assert.equal(await main(argv, io), 2);
+    assert.equal(await main([...argv, '--json'], io), 2);
+    assert.ok(!printed.join('\n').includes(secret) && !printed.join('\n').includes(lower), printed.join('\n'));
+  }
+  // some providers put the key into the host name
+  const printed = [];
+  const io = { writeOut: (l) => printed.push(l), writeErr: (l) => printed.push(l) };
+  assert.equal(await main(['--rpc', 'https://s3cretkey.base.example/a', '--rpc2', 'https://S3cretKey.base.example/b', '--registry', REG_ADDR], io), 2);
+  assert.match(printed.join('\n'), /--rpc2 shares the same host as --rpc: two URLs on the same host are one source/);
+  assert.doesNotMatch(printed.join('\n'), /s3cretkey/i);
 });
 
 /* ------------------------------------------------------------------ 2. Event ABI parity, decoding & URI sanitization */
@@ -1230,28 +1262,25 @@ test('two-RPC cross-check & M-2 integrity: raw constant mismatch, log blockHash 
     (e) => e instanceof DisagreementError && e.kind === 'bond_state',
   );
 
-  // slashableAssets mismatch
+  // slashableAssets: a different VALUE comes from the vault, which the creator of the bond chose. It is withheld and does not end the scan;
+  // a registry that reverts on one endpoint only does.
+  const slashSays = (answer) => ({
+    mkClient: (u) =>
+      makeMockClient(u, u.includes('b.example') ? { ...baseEnrichState, ethCall: (tx) => (String(tx.data).toLowerCase().startsWith(slashableSel) ? answer() : baseEnrichState.ethCall(tx)) } : baseEnrichState),
+  });
+  const pair = { rpc: 'https://a.example', rpc2: 'https://b.example', registry: REG_ADDR, fromBlock: 10n, once: true };
+  for (const said of [[true, 9999n], [false, 0n]]) {
+    const records = [];
+    await watchBonds(pair, { ...slashSays(() => bytesToHex(encode(fnSlashable.outputs, said))), onRecord: (r) => records.push(r) });
+    const events = records.filter((r) => r.type === 'event');
+    assert.equal(events.length, 1);
+    assert.ok(events[0].alerts.includes('LIVE_VALUE_DISPUTED'));
+    const e = events[0].enrichment;
+    assert.deepEqual([e.slashableAssetsOk, e.slashableAssets, e.hunterNetAssets, e.feeAssets, e.trancheAssets], [false, null, null, null, null], 'neither value is shown');
+    assert.equal(e.shares, 1000n, 'what the registry answers was compared and stays');
+  }
   await assert.rejects(
-    watchBonds(
-      { rpc: 'https://a.example', rpc2: 'https://b.example', registry: REG_ADDR, fromBlock: 10n, once: true },
-      {
-        mkClient: (u) =>
-          makeMockClient(
-            u,
-            u.includes('b.example')
-              ? {
-                  ...baseEnrichState,
-                  ethCall: (tx) => {
-                    const sel = String(tx.data).toLowerCase().slice(0, 10);
-                    if (sel === getBondSel) return mkBond(1000n);
-                    if (sel === slashableSel) return bytesToHex(encode(fnSlashable.outputs, [true, 9999n]));
-                    return undefined;
-                  },
-                }
-              : baseEnrichState,
-          ),
-      },
-    ),
+    watchBonds(pair, slashSays(() => ({ error: { code: 3, message: 'execution reverted', data: '0x' } }))),
     (e) => e instanceof DisagreementError && e.kind === 'bond_state',
   );
 
@@ -1368,7 +1397,8 @@ test('streaming mode (H-4, L-5): quiet-heartbeats, standalone UNBONDING_SOON + V
   const recsLoud = [];
   const resLoud = await watchBonds(
     { rpc: 'https://rpc-stream.example', registry: REG_ADDR, fromBlock: 10n, pollMs: 250, once: false, quietHeartbeats: false },
-    { mkClient: (u) => makeMockClient(u, mkState(true)), onRecord: (r) => recsLoud.push(r), maxPolls: 4 },
+    // maxReorgDepth 0: this test pins the cursor, so the newest blocks are not read again (WD15 covers that)
+    { mkClient: (u) => makeMockClient(u, mkState(true)), onRecord: (r) => recsLoud.push(r), maxPolls: 4, maxReorgDepth: 0n },
   );
 
   // H-4: transient enrichment failure on poll 2 emitted RPC_ERROR, did NOT trigger false reorg, and advanced cursor cleanly (10, 11, 12, 13)
@@ -2152,7 +2182,15 @@ const fnAbi = (name) => REGISTRY_ABI.find((f) => f.type === 'function' && f.name
 function mkChain({ head, time = 1_000_000n, bonds = new Map() }) {
   const chain = { head, time, forkFrom: null, logs: [], bonds, requests: [], failLogs: null };
   chain.hashOf = (n) => bytesToHex(keccak256(utf8ToBytes(`${chain.forkFrom !== null && n >= chain.forkFrom ? 'fork' : 'main'}:${n}`)));
-  chain.log = (name, args, block, logIndex = 0) => ({ block, make: () => makeRawLog(name, args, { blockNumber: '0x' + block.toString(16), blockHash: chain.hashOf(block), logIndex: '0x' + logIndex.toString(16) }) });
+  chain.log = (name, args, block, logIndex = 0) => {
+    let made = null; // encoded once per fork: the oversized ones take seconds
+    const make = () => {
+      const blockHash = chain.hashOf(block);
+      if (!made || made.blockHash !== blockHash) made = makeRawLog(name, args, { blockNumber: '0x' + block.toString(16), blockHash, logIndex: '0x' + logIndex.toString(16) });
+      return made;
+    };
+    return { block, make };
+  };
   const tuple = (b) => ({
     claimant: ADDR_A, state: b.state, createdAt: 1_000n, unbondReadyAt: b.readyAt, unbondingPeriod: 1_209_600n, holdUntil: 0n,
     challengeDeadline: 0n, scdCheckpoint: 1_000n, closedAt: 0n, lastSkimAt: 1_000n, trancheBps: 500n, vault: ADDR_B, verifier: ADDR_C,
@@ -2317,7 +2355,8 @@ test('W6: a lagging node on the same chain reports HEAD_BEHIND, not a reorg, and
   const { records } = await follow(chain, [101n, 103n, 101n, 104n].map((n) => () => void (chain.head = n)), { hooks: { enrich: false } });
   assert.equal(alertsNamed(records, 'REORG_DETECTED').length, 0);
   assert.equal(alertsNamed(records, 'HEAD_BEHIND').length, 2);
-  assert.deepEqual(chain.requests, [[102n, 102n], [103n, 103n], [104n, 104n]]);
+  // no request while the head is behind; the later ones read block 102 again (WD15), and a rewind would go to 86
+  assert.deepEqual(chain.requests, [[102n, 102n], [102n, 103n], [102n, 104n]]);
 });
 
 test('W3: follow mode seeds bonds that were already UNBONDING before the start block', async () => {
@@ -2352,7 +2391,8 @@ test('W4: a transient error during the backfill is retried; when retries run out
   chain.failLogs = (from) => (from === 4n && failures-- > 0 ? limited : null);
   const rawConfig = { rpc: 'https://a.example', registry: REG_ADDR, fromBlock: 0n, maxRange: 4, once: true };
   const records = [];
-  const hooks = { mkClient: chain.mkClient, onRecord: (r) => records.push(r), enrich: false, retryBaseMs: 1 };
+  // maxReorgDepth 0: the whole chain is shorter than the reorg window, and a resume block lies below that (WD17 covers it)
+  const hooks = { mkClient: chain.mkClient, onRecord: (r) => records.push(r), enrich: false, retryBaseMs: 1, maxReorgDepth: 0n };
   await watchBonds(rawConfig, hooks);
   assert.equal(eventsNamed(records, 'BondWithdrawn').length, 2);
   assert.equal(records.filter((r) => r.type === 'error' && r.transient).length, 1);
@@ -2365,7 +2405,7 @@ test('W4: a transient error during the backfill is retried; when retries run out
   // Follow mode keeps what it has and resumes from the same block on the next poll.
   let down = true;
   chain.failLogs = (from) => (down && from === 4n ? limited : null);
-  const run = await follow(chain, [() => void (down = false)], { rawConfig: { fromBlock: 0n, maxRange: 4 }, hooks: { enrich: false } });
+  const run = await follow(chain, [() => void (down = false)], { rawConfig: { fromBlock: 0n, maxRange: 4 }, hooks: { enrich: false, maxReorgDepth: 0n } });
   assert.ok(run.records.some((r) => r.type === 'error' && r.resumeFromBlock === 4n));
   assert.deepEqual(eventsNamed(run.records, 'BondWithdrawn').map((e) => e.bondId), [1n, 2n]);
 });
@@ -2451,7 +2491,7 @@ test('W1: a one-off quota or size error on a one-block poll does not drop that b
         chain.logs = [chain.log('BondMetadata', { bondId: 7n, claimParams: '0x', uri: 'u' }, 101n)];
       },
       () => void (chain.head = 102n),
-    ], { hooks: { enrich: false } });
+    ], { hooks: { enrich: false, maxReorgDepth: 0n } }); // 0: a later poll does not get a second chance at the block
     assert.equal(alertsNamed(run.records, 'BLOCK_DATA_OMITTED').length, 0, message);
     assert.deepEqual(eventsNamed(run.records, 'BondMetadata').map((e) => e.bondId), [7n], message);
   }
@@ -2522,4 +2562,775 @@ test('W7: an abort cancels a log response that never finishes', async () => {
   const result = await watchBonds({ rpc: 'https://a.example', registry: REG_ADDR, fromBlock: 0n, pollMs: 250 }, { mkClient, signal: ctl.signal, enrich: false });
   assert.ok(Date.now() - t0 < 5_000);
   assert.equal(result.resumeFromBlock, 0n);
+});
+
+/* ------------------------------------------------------------------ 9. Two endpoints that differ: re-read, bounded, never trusted alone */
+
+const SEL = Object.fromEntries(['bondCount', 'getBond', 'slashableAssets', 'SLASH_FEE_BPS'].map((n) => [n, selector(fnAbi(n))]));
+const DEPLOYED = REG_ADDR.toLowerCase();
+const callOf = (req) => (req.method === 'eth_call' ? Object.keys(SEL).find((n) => req.params[0].data.startsWith(SEL[n])) : null);
+const numberOf = (tag) => (tag === 'latest' ? null : BigInt(tag));
+
+/**
+ * Follow mode with two endpoints over one chain. `lie(req, result)` rewrites what the second endpoint answers: a value,
+ * `{ error }`, `HANG` (never answers), undefined for the truth, or a promise of one of these; `lieA` does the same for the
+ * first. After every heartbeat the next step runs; the watcher is stopped after the last one. Returns the records and the
+ * error it ended with, if any.
+ */
+const HANG = Symbol('hang');
+async function followPair(chain, { lie = () => undefined, lieA = null, steps = [], rawConfig = {}, hooks = {}, onRecord = () => {} } = {}) {
+  const records = [];
+  const ctl = new AbortController();
+  const mkClient = (u) => {
+    const c = chain.mkClient(u);
+    const say = u.includes('b.example') ? lie : lieA;
+    if (!say) return c;
+    const send = c.fetch;
+    c.fetch = async (url, init) => {
+      const reqs = [].concat(JSON.parse(init.body));
+      const honest = await (await send(url, init)).json();
+      const out = [];
+      for (const [i, res] of [].concat(honest).entries()) {
+        const said = await say(reqs[i], res.result);
+        if (said === HANG) await new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(new Error('aborted'))));
+        out.push(said === undefined ? res : { jsonrpc: '2.0', id: res.id, ...(said && said.error ? said : { result: said }) });
+      }
+      return new Response(JSON.stringify(Array.isArray(honest) ? out : out[0]));
+    };
+    return c;
+  };
+  let result = null;
+  let error = null;
+  try {
+    result = await watchBonds(
+      { rpc: 'https://a.example', rpc2: 'https://b.example', registry: REG_ADDR, pollMs: 250, ...rawConfig },
+      {
+        mkClient,
+        signal: ctl.signal,
+        retryBaseMs: 1,
+        rereadDelaysMs: [1, 1, 1, 1, 1],
+        maxPolls: 80, // a watcher that never prints a heartbeat would run forever
+        warn: () => {},
+        onRecord: (r) => {
+          records.push(r);
+          onRecord(r, ctl);
+          if (r.type !== 'heartbeat') return;
+          if (steps.length > 0) steps.shift()();
+          else ctl.abort();
+        },
+        ...hooks,
+      },
+    );
+  } catch (e) {
+    error = e;
+  }
+  return { records, result, error };
+}
+
+const READY_AT = 3_000_000n;
+/** One bond that starts unbonding in block 102 (step 1); block 103 follows (step 2). */
+function unbondingChain() {
+  const chain = mkChain({ head: 101n, bonds: new Map([[1n, { state: STATE.ACTIVE, readyAt: 0n }]]) });
+  const steps = [
+    () => {
+      chain.head = 102n;
+      chain.logs = [chain.log('UnbondingStarted', { bondId: 1n, readyAt: READY_AT }, 102n)];
+      chain.bonds.set(1n, { state: STATE.UNBONDING, readyAt: READY_AT });
+    },
+    () => void (chain.head = 103n),
+  ];
+  return { chain, steps };
+}
+
+const flip = (hex) => hex.slice(0, -1) + (hex.endsWith('0') ? '1' : '0');
+const ahead = (n) => ({ number: '0x' + n.toString(16), timestamp: '0xf4240', hash: HASH_1 });
+/** Answers near the head that two honest endpoints can give differently for a moment, by the kind the watcher reports. */
+const HEAD_DIFFERENCES = [
+  ['bond_state', 'getBond answered from the next block', (req, r) => (callOf(req) === 'getBond' && numberOf(req.params[1]) === 102n ? flip(r) : undefined)],
+  ['bond_state', 'getBond reverts on one side', (req) => (callOf(req) === 'getBond' && numberOf(req.params[1]) === 102n ? { error: { code: 3, message: 'execution reverted' } } : undefined)],
+  ['verifier_code', 'verifier code not there yet', (req) => (req.method === 'eth_getCode' && req.params[0].toLowerCase() === ADDR_C && numberOf(req.params[1]) === 102n ? '0x' : undefined)],
+  ['logs', 'a backend one block behind returns no logs', (req) => (req.method === 'eth_getLogs' && numberOf(req.params[0].toBlock) === 102n ? [] : undefined)],
+  ['block_hash', 'a one-block reorg seen by one endpoint only', (req, r) => (req.params[0] === '0x66' ? { ...r, hash: HASH_1 } : undefined)],
+  ['block_timestamp', 'the same with another timestamp', (req, r) => (req.params[0] === '0x66' ? { ...r, hash: HASH_1, timestamp: '0x1' } : undefined)],
+  ['head_skew', 'one endpoint is 13 blocks ahead', (req, r) => (req.params[0] === 'latest' && BigInt(r.number) === 102n ? ahead(115n) : undefined)],
+];
+
+test('WD1: a difference that lasts one or two reads is reported, re-read, and that block is still delivered exactly once', async () => {
+  for (const [kind, name, wrong] of HEAD_DIFFERENCES) {
+    for (const times of [1, 2]) {
+      const label = `${name} x${times}`;
+      const { chain, steps } = unbondingChain();
+      let left = times;
+      const lie = (req, r) => {
+        const said = left > 0 ? wrong(req, r) : undefined;
+        if (said !== undefined) left--;
+        return said;
+      };
+      const { records, error, result } = await followPair(chain, { lie, steps });
+      assert.equal(error, null, `${label}: ${error && error.message}`);
+      const events = eventsNamed(records, 'UnbondingStarted');
+      assert.equal(events.length, 1, label);
+      assert.equal(events[0].enrichment.state, 'UNBONDING', label);
+      assert.equal(events[0].enrichment.shares, 10_000n, `${label}: the event carries the answer both gave`);
+      const notices = alertsNamed(records, 'ENDPOINTS_DIFFER');
+      assert.deepEqual(notices.map((n) => [n.kind, n.reread, n.maxRereads, n.transient]), Array.from({ length: times }, (_, i) => [kind, i + 1, 5, true]), label);
+      assert.ok(records.indexOf(notices.at(-1)) < records.indexOf(events[0]), `${label}: nothing is printed before both agree`);
+      assert.equal(records.filter((r) => r.type === 'heartbeat').at(-1).blockNumber, 103n, label);
+      assert.equal(result.trackedUnbondingCount, 1, label);
+    }
+  }
+});
+
+test('WD2: a difference that persists ends with the same DISAGREEMENT after 5 re-reads, and nothing from it is printed', async () => {
+  for (const [kind, name, wrong] of HEAD_DIFFERENCES) {
+    const { chain, steps } = unbondingChain();
+    const { records, error } = await followPair(chain, { lie: wrong, steps });
+    assert.ok(error instanceof DisagreementError, `${name}: ${error && error.stack}`);
+    assert.equal(error.kind, kind, name);
+    assert.deepEqual(alertsNamed(records, 'ENDPOINTS_DIFFER').map((n) => n.reread), [1, 2, 3, 4, 5], name);
+    assert.equal(eventsNamed(records, 'UnbondingStarted').length, 0, name);
+    assert.ok(records.filter((r) => r.type === 'heartbeat').every((h) => h.blockNumber === 101n), `${name}: no heartbeat for an unconfirmed block`);
+    assert.ok([85n, 86n].includes(error.resumeFromBlock), `${name}: the last agreed head (101 or 102) minus the reorg window (16)`);
+  }
+});
+
+test('WD3: the bound is also a time limit: an endpoint that differs and then hangs or fails cannot stretch it', async () => {
+  assert.equal(DEFAULTS.rereadDelaysMs.length, 5);
+  assert.ok(DEFAULTS.rereadDelaysMs.reduce((a, b) => a + b, 0) < DEFAULTS.maxRereadMs);
+  assert.equal(DEFAULTS.maxRereadMs, 60_000);
+  for (const after of [HANG, { error: { code: -32000, message: 'header not found' } }]) {
+    const { chain, steps } = unbondingChain();
+    let first = true;
+    const lie = (req, r) => {
+      if (callOf(req) !== 'getBond' || numberOf(req.params[1]) !== 102n) return undefined;
+      const said = first ? flip(r) : after;
+      first = false;
+      return said;
+    };
+    let t0 = 0;
+    const { error, records } = await followPair(chain, { lie, steps, hooks: { maxRereadMs: 400 }, onRecord: (r) => void (r.alert === 'ENDPOINTS_DIFFER' && !t0 && (t0 = Date.now())) });
+    assert.ok(error instanceof DisagreementError && error.kind === 'bond_state', String(error));
+    assert.ok(Date.now() - t0 < 1_500, 'the 12 s request timeout does not add to the limit');
+    assert.equal(eventsNamed(records, 'UnbondingStarted').length, 0);
+  }
+});
+
+test('WD4: lying, telling the truth and failing in turn never keeps the watcher running without confirmed scans', async () => {
+  // (a) one lie, then an RPC error that ends the poll before it is confirmed, over and over
+  {
+    const { chain, steps } = unbondingChain();
+    let n = 0;
+    let polls = 0;
+    const lie = (req, r) => {
+      if (req.method === 'eth_chainId') polls++;
+      if (req.method === 'eth_getBlockByNumber' && req.params[0] === '0x66') return n++ % 2 === 0 ? { ...r, hash: HASH_1 } : undefined;
+      return req.method === 'eth_getLogs' && req.params[0].toBlock === '0x66' ? { error: { code: -32000, message: 'busy' } } : undefined;
+    };
+    const { records, error } = await followPair(chain, { lie, steps, hooks: { maxPolls: 40 } });
+    assert.ok(error instanceof DisagreementError && error.kind === 'block_hash', String(error));
+    assert.equal(alertsNamed(records, 'ENDPOINTS_DIFFER').length, 5, 'the allowance is not refilled by an unconfirmed poll');
+    assert.ok(polls <= 20, `${polls} head reads`);
+  }
+  // (b) every poll: one lie about the head, corrected, a confirmed scan, then the read behind UNBONDING_SOON fails
+  {
+    const chain = mkChain({ head: 101n, bonds: new Map([[1n, { state: STATE.UNBONDING, readyAt: READY_AT }]]) });
+    let n = 0;
+    const lie = (req, r) => {
+      if (chain.head === 101n) return undefined;
+      if (req.params[0] === '0x66') return n++ % 2 === 0 ? { ...r, hash: HASH_1 } : undefined;
+      return callOf(req) === 'getBond' ? { error: { code: -32000, message: 'busy' } } : undefined;
+    };
+    const steps = [
+      () => {
+        chain.head = 102n;
+        chain.time = READY_AT - 100n;
+      },
+    ];
+    const { records, error } = await followPair(chain, { lie, steps, hooks: { maxPolls: 30 } });
+    assert.ok(error instanceof DisagreementError && error.kind === 'block_hash', String(error));
+    assert.equal(alertsNamed(records, 'ENDPOINTS_DIFFER').length, 5, 'a poll whose alert check failed does not refill the allowance');
+    assert.ok(records.filter((r) => r.type === 'heartbeat').every((h) => h.blockNumber === 101n), 'and prints no heartbeat');
+    assert.equal(alertsNamed(records, 'UNBONDING_SOON').length, 0);
+  }
+  // (c) every read is a lie first and the truth on the re-read: it runs on, each poll confirmed by both, alerts on time
+  {
+    const chain = mkChain({ head: 101n, bonds: new Map([[1n, { state: STATE.UNBONDING, readyAt: READY_AT }]]) });
+    const asked = new Set();
+    const lie = (req, r) => {
+      const key = JSON.stringify([req.method, req.params]);
+      if (callOf(req) !== 'getBond' && req.method !== 'eth_getLogs') return undefined;
+      if (asked.has(key)) return undefined;
+      asked.add(key);
+      return req.method === 'eth_getLogs' ? [makeRawLog('BondWithdrawn', { bondId: 9n, claimantShares: 1n }, { blockNumber: req.params[0].toBlock })] : flip(r);
+    };
+    const steps = Array.from({ length: 6 }, (_, i) => () => {
+      chain.head = 102n + BigInt(i);
+      if (i === 3) chain.time = READY_AT - 100n;
+    });
+    const { records, error } = await followPair(chain, { lie, steps });
+    assert.equal(error, null, String(error));
+    assert.deepEqual(alertsNamed(records, 'UNBONDING_SOON').map((a) => a.blockNumber), [105n]);
+    assert.equal(eventsNamed(records, 'BondWithdrawn').length, 0, 'the invented event is never shown');
+    assert.ok(alertsNamed(records, 'ENDPOINTS_DIFFER').length >= 7, 'every re-read is reported');
+  }
+});
+
+test('WD5: differences in immutable facts still end the watcher at once', async () => {
+  const cases = [
+    ['chain_id', 'chain id changes mid-run', (req) => (req.method === 'eth_chainId' ? '0x1' : undefined), 102n],
+    ['registry_code', 'registry code', (req) => (req.method === 'eth_getCode' && req.params[0].toLowerCase() === DEPLOYED ? '0x' : undefined), 0n],
+    ['constant', 'protocol constant', (req, r) => (callOf(req) === 'SLASH_FEE_BPS' ? flip(r) : undefined), 0n],
+    ['block_hash', 'another chain from below the reorg window on', (req, r) => (req.method === 'eth_getBlockByNumber' ? { ...r, hash: HASH_1 } : undefined), 102n],
+    ['block_hash', 'no block hashes at all', (req, r) => (req.method === 'eth_getBlockByNumber' ? { ...r, hash: null } : undefined), 102n],
+    ['block_timestamp', 'one block hash with two timestamps', (req, r) => (req.method === 'eth_getBlockByNumber' && BigInt(r.number) === 102n ? { ...r, timestamp: '0x1' } : undefined), 102n],
+  ];
+  for (const [kind, name, wrong, from] of cases) {
+    const { chain, steps } = unbondingChain();
+    const { records, error } = await followPair(chain, { lie: (req, r) => (chain.head >= from ? wrong(req, r) : undefined), steps });
+    assert.ok(error instanceof DisagreementError, `${name}: ${error && error.stack}`);
+    assert.equal(error.kind, kind, name);
+    assert.equal(alertsNamed(records, 'ENDPOINTS_DIFFER').length, 0, name);
+  }
+});
+
+test('WD6: state read while both endpoints switch to another fork is dropped, and the new fork is delivered once', async () => {
+  const { chain, steps } = unbondingChain();
+  let switched = false;
+  const lie = (req) => {
+    if (callOf(req) === 'slashableAssets' && chain.head === 102n && !switched) {
+      switched = true;
+      chain.forkFrom = 102n; // from the next request on, both endpoints have the replacing block 102
+    }
+    return undefined;
+  };
+  const { records, error } = await followPair(chain, { lie, steps });
+  assert.equal(error, null, String(error));
+  const events = eventsNamed(records, 'UnbondingStarted');
+  assert.deepEqual(events.map((e) => e.blockHash), [chain.hashOf(102n)]);
+  assert.ok(records.some((r) => r.type === 'error' && r.transient && /block 102 was replaced/.test(r.message)));
+});
+
+test('WD7: the seed treats a revert against a value as a difference and does not give up on an unreadable answer', async () => {
+  const bonds = () => new Map([[1n, { state: STATE.UNBONDING, readyAt: 1_000_100n }]]);
+  const revert = { error: { code: 3, message: 'execution reverted' } };
+  const oneSided = await followPair(mkChain({ head: 101n, bonds: bonds() }), { lie: (req) => (callOf(req) === 'bondCount' ? revert : undefined) });
+  assert.ok(oneSided.error instanceof DisagreementError && oneSided.error.kind === 'bond_state', String(oneSided.error));
+
+  let left = 1;
+  const garbage = await followPair(mkChain({ head: 101n, bonds: bonds() }), { lie: (req) => (callOf(req) === 'bondCount' && left-- > 0 ? 'not hex' : undefined) });
+  assert.equal(garbage.error, null, String(garbage.error));
+  assert.deepEqual(alertsNamed(garbage.records, 'UNBONDING_SEED_FAILED').map((a) => a.transient), [true]);
+  assert.deepEqual(alertsNamed(garbage.records, 'UNBONDING_SOON').map((a) => a.bondId), [1n]);
+});
+
+test('WD21: a vault that answers each endpoint differently cannot stop or blind the watch over any bond', async () => {
+  const { chain, steps } = unbondingChain();
+  chain.bonds.set(2n, { state: STATE.UNBONDING, readyAt: READY_AT });
+  const lie = (req, r) => (callOf(req) === 'slashableAssets' && req.params[0].data.endsWith('1') ? flip(r) : undefined); // bond 1 only, for ever
+  steps.push(() => {
+    chain.head = 104n;
+    chain.time = READY_AT - 100n;
+  });
+  const { records, error } = await followPair(chain, { lie, steps });
+  assert.equal(error, null, String(error));
+  assert.equal(alertsNamed(records, 'ENDPOINTS_DIFFER').length, 0, 'it costs no re-read, so it cannot use up the allowance');
+  const [started] = eventsNamed(records, 'UnbondingStarted');
+  assert.deepEqual([started.alerts.includes('LIVE_VALUE_DISPUTED'), started.enrichment.slashableAssets], [true, null]);
+  const soon = alertsNamed(records, 'UNBONDING_SOON');
+  assert.deepEqual(soon.map((a) => [a.bondId, a.alerts.includes('LIVE_VALUE_DISPUTED'), a.hunterNetAssets === null]).sort(), [[1n, true, true], [2n, false, false]]);
+  assert.equal(records.filter((r) => r.type === 'heartbeat').at(-1).blockNumber, 104n);
+});
+
+test('WD8: a stop signal during a re-read shuts down cleanly and says where to resume', async () => {
+  const { chain, steps } = unbondingChain();
+  const run = await followPair(chain, {
+    lie: HEAD_DIFFERENCES[0][2],
+    steps,
+    hooks: { rereadDelaysMs: [30_000] },
+    onRecord: (r, ctl) => void (r.alert === 'ENDPOINTS_DIFFER' && setTimeout(() => ctl.abort(), 5)),
+  });
+  assert.equal(run.error, null, String(run.error));
+  assert.equal(run.result.resumeFromBlock, 86n, 'block 102 was not printed, and may be replaced before the restart');
+});
+
+test('WD9: after a DISAGREEMENT exit, a restart from the deploy block or from resumeFromBlock replays what was missed', async () => {
+  const { chain, steps } = unbondingChain();
+  chain.bonds.set(2n, { state: STATE.ACTIVE, readyAt: 0n });
+  const first = await followPair(chain, { lie: HEAD_DIFFERENCES[0][2], steps, rawConfig: { fromBlock: 50n } });
+  assert.ok(first.error instanceof DisagreementError);
+  // while nobody watches: bond 2 is challenged, bond 1 comes close to its end
+  chain.head = 140n;
+  chain.time = READY_AT - 500n;
+  chain.logs.push(chain.log('ChallengeCommitted', { bondId: 2n, hunter: ADDR_A, commitHash: HASH_1, revealDeadline: 9n }, 120n));
+  const run = (fromBlock) => followPair(chain, { rawConfig: { fromBlock } });
+  for (const from of [50n, first.error.resumeFromBlock]) {
+    const again = await run(from);
+    assert.equal(again.error, null, String(again.error));
+    assert.deepEqual(again.records.filter((r) => r.type === 'event').map((e) => [e.event, e.blockNumber]), [['UnbondingStarted', 102n], ['ChallengeCommitted', 120n]], `from ${from}`);
+    assert.deepEqual(alertsNamed(again.records, 'UNBONDING_SOON').map((a) => a.bondId), [1n], `from ${from}`);
+  }
+  // the default start block does not look back: the warning still comes from the startup list, the events do not
+  const latest = await run('latest');
+  assert.equal(latest.records.filter((r) => r.type === 'event').length, 0);
+  assert.equal(alertsNamed(latest.records, 'UNBONDING_SOON').length, 1);
+});
+
+test('WD10: CLI output: re-reads go to stderr (records with --json), the final report keeps its form; --once does not re-read', async () => {
+  const run = async (extra, lie = HEAD_DIFFERENCES[0][2]) => {
+    const { chain } = unbondingChain();
+    chain.head = 102n;
+    chain.logs = [chain.log('UnbondingStarted', { bondId: 1n, readyAt: READY_AT }, 102n)];
+    chain.bonds.set(1n, { state: STATE.UNBONDING, readyAt: READY_AT });
+    const [out, err] = [[], []];
+    const mkClient = (u) => {
+      const c = chain.mkClient(u);
+      const send = c.fetch;
+      if (u.includes('b.example')) {
+        c.fetch = async (url, init) => {
+          const reqs = [].concat(JSON.parse(init.body));
+          const honest = await (await send(url, init)).json();
+          const said = [].concat(honest).map((res, i) => { const v = lie(reqs[i], res.result); return v === undefined ? res : { ...res, result: v }; });
+          return new Response(JSON.stringify(Array.isArray(honest) ? said : said[0]));
+        };
+      }
+      return c;
+    };
+    const code = await main(['--rpc', 'https://a.example', '--rpc2', 'https://b.example', '--registry', REG_ADDR, '--from-block', '102', ...extra], {
+      writeOut: (l) => out.push(l), writeErr: (l) => err.push(l), mkClient, rereadDelaysMs: [1, 1, 1, 1, 1],
+    });
+    return { code, out, err };
+  };
+  const human = await run([]);
+  assert.equal(human.code, 1);
+  assert.equal(human.err.filter((l) => /^\[ALERT\] ENDPOINTS_DIFFER: Re-read \d of 5 /.test(l)).length, 5);
+  assert.equal(human.out.some((l) => l.includes('ENDPOINTS_DIFFER')), false);
+  assert.match(human.err.at(-1), /^\[ERROR\] DISAGREEMENT \(bond_state\): RPC endpoints disagree on getBond at block 102 \| resume with --from-block 102$/);
+
+  const json = await run(['--json']);
+  assert.equal(json.code, 1);
+  const recs = json.out.map((l) => JSON.parse(l));
+  assert.equal(recs.filter((r) => r.type === 'alert' && r.alert === 'ENDPOINTS_DIFFER' && r.kind === 'bond_state').length, 5);
+  const last = recs.at(-1);
+  assert.deepEqual([last.type, last.code, last.kind, last.message, last.detail], ['error', 'DISAGREEMENT', 'bond_state', 'RPC endpoints disagree on getBond at block 102', { blockNumber: '102' }]);
+
+  const once = await run(['--json', '--once']);
+  assert.equal(once.code, 1);
+  assert.equal(once.out.some((l) => l.includes('ENDPOINTS_DIFFER')), false);
+  assert.equal(JSON.parse(once.out.at(-1)).code, 'DISAGREEMENT');
+
+  const help = [];
+  await main(['--help'], { writeOut: (l) => help.push(l), writeErr: () => {} });
+  assert.match(help.join('\n'), /5 times[^]*60 seconds[^]*exit(s)? 1/);
+});
+
+test('WD11: a block that one backend does not have yet is asked for again, at startup and right after a confirmed read', async () => {
+  const start = () => {
+    const chain = mkChain({ head: 101n, bonds: new Map([[1n, { state: STATE.UNBONDING, readyAt: READY_AT }]]) });
+    chain.logs = [chain.log('UnbondingStarted', { bondId: 1n, readyAt: READY_AT }, 100n)];
+    return chain;
+  };
+  for (const nth of [1, 2, 3, 4]) { // the pin at startup, then the checks after bondCount, getBond and the event's state
+    let n = 0;
+    const lie = (req) => (req.params[0] === '0x65' && ++n === nth ? null : undefined);
+    const { records, error } = await followPair(start(), { lie, rawConfig: { fromBlock: 99n } });
+    assert.equal(error, null, `header read ${nth}: ${error && error.message}`);
+    assert.ok(n >= nth, `header read ${nth} happened`);
+    assert.equal(eventsNamed(records, 'UnbondingStarted').length, 1);
+  }
+});
+
+test('WD12: a one-block reorg that reaches one endpoint later than the other is waited for, then reported and rescanned', async () => {
+  const { chain, steps } = unbondingChain();
+  const old = chain.hashOf(102n);
+  let late = 0;
+  steps[1] = () => {
+    chain.head = 103n;
+    chain.forkFrom = 102n;
+    late = 6; // answers of the second endpoint that still show the old block 102 as its head
+  };
+  const lie = (req, r) => {
+    if (req.method !== 'eth_getBlockByNumber' || late === 0 || BigInt(r.number) < 102n) return undefined;
+    late--;
+    return { ...r, number: '0x66', hash: old };
+  };
+  const { records, error } = await followPair(chain, { lie, steps });
+  assert.equal(error, null, String(error));
+  assert.equal(late, 0);
+  assert.ok(alertsNamed(records, 'ENDPOINTS_DIFFER').every((a) => a.kind === 'block_hash'));
+  assert.ok(alertsNamed(records, 'ENDPOINTS_DIFFER').length > 0);
+  assert.equal(alertsNamed(records, 'REORG_DETECTED').length, 1);
+  assert.deepEqual(eventsNamed(records, 'UnbondingStarted').map((e) => e.blockHash), [old, chain.hashOf(102n)]);
+});
+
+test('WD13: older blocks count too: an ancestor of the agreed head, the previous head, and the search for a fork point', async () => {
+  const cases = [
+    ['ancestor', '0x5f', 101n, null],
+    ['previous head', '0x66', 103n, null],
+    ['fork point', '0x65', 103n, 102n],
+  ];
+  for (const [name, tag, atHead, forkFrom] of cases) {
+    for (const [times, notices] of [[1, 1], [Infinity, 5]]) {
+      const { chain, steps } = unbondingChain();
+      const advance = steps[1];
+      steps[1] = () => {
+        advance();
+        chain.forkFrom = forkFrom;
+      };
+      let left = times;
+      const lie = (req, r) => (req.params[0] === tag && chain.head === atHead && left-- > 0 ? { ...r, hash: HASH_1 } : undefined);
+      const { records, error } = await followPair(chain, { lie, steps });
+      assert.equal(alertsNamed(records, 'ENDPOINTS_DIFFER').length, notices, name);
+      if (times === 1) assert.equal(error, null, `${name}: ${error}`);
+      else assert.ok(error instanceof DisagreementError && error.kind === 'block_hash' && error.detail.blockNumber === BigInt(tag), `${name}: ${error}`);
+    }
+  }
+});
+
+/* The allowance, the seed, empty answers, slow replies: what one endpoint could still gain */
+
+const REVERT = { error: { code: 3, message: 'execution reverted' } };
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+/** One bond that is already unbonding when the watcher starts. */
+const seededChain = () => mkChain({ head: 101n, bonds: new Map([[1n, { state: STATE.UNBONDING, readyAt: READY_AT }]]) });
+
+test('WD14: only a revert that every endpoint gave to the call itself ends the startup list; an error to a header read does not', async () => {
+  for (const nth of [2, 3]) { // the header checks after bondCount and after getBond
+    for (const said of [REVERT, { error: { code: -32000, message: 'execution reverted' } }]) {
+      const chain = seededChain();
+      let n = 0;
+      const lie = (req) => (req.method === 'eth_getBlockByNumber' && req.params[0] === '0x65' && ++n === nth ? said : undefined);
+      const steps = [
+        () => {
+          chain.head = 102n;
+          chain.time = READY_AT - 100n;
+        },
+      ];
+      const { records, error } = await followPair(chain, { lie, steps });
+      assert.equal(error, null, String(error));
+      // a header read cannot revert (client/js/rpc.js), so one such answer is a node error: asked again at once, and nothing to report
+      assert.ok(n > nth, `header read ${nth} was asked again`);
+      assert.deepEqual(alertsNamed(records, 'UNBONDING_SEED_FAILED'), [], `header read ${nth}`);
+      const seed = records.findIndex((r) => r.type === 'seed');
+      assert.equal(records[seed].unbonding, 1);
+      assert.ok(seed < records.findIndex((r) => r.type === 'heartbeat'), 'no heartbeat before the list is complete');
+      assert.deepEqual(alertsNamed(records, 'UNBONDING_SOON').map((a) => a.bondId), [1n]);
+    }
+  }
+  // it keeps failing: tried again in each poll, and never a heartbeat
+  {
+    const chain = seededChain();
+    let armed = false;
+    const lie = (req) => {
+      if (callOf(req) === 'bondCount') armed = true;
+      return armed && req.method === 'eth_getBlockByNumber' && req.params[0] !== 'latest' ? REVERT : undefined;
+    };
+    const { records, error } = await followPair(chain, { lie, hooks: { maxPolls: 4 } });
+    assert.equal(error, null, String(error));
+    assert.equal(records.filter((r) => r.type === 'heartbeat').length, 0);
+    assert.ok(records.filter((r) => r.type === 'error' || r.type === 'alert').length >= 4, 'every poll says that it failed');
+  }
+  // both endpoints revert bondCount itself: that is an answer, and it is given once
+  {
+    const chain = seededChain();
+    const lie = (req) => (callOf(req) === 'bondCount' ? REVERT : undefined);
+    const { records, error } = await followPair(chain, { lie, lieA: lie, steps: [() => {}] });
+    assert.equal(error, null, String(error));
+    assert.deepEqual(alertsNamed(records, 'UNBONDING_SEED_FAILED').map((a) => a.transient), [false]);
+    assert.equal(records.filter((r) => r.type === 'heartbeat').length, 2);
+  }
+});
+
+/** eth_getLogs requests that cover block 102. */
+const asks102 = (req) => req.method === 'eth_getLogs' && numberOf(req.params[0].fromBlock) <= 102n && numberOf(req.params[0].toBlock) >= 102n;
+
+test('WD15: "no logs" is not final near the head: an event that both endpoints left out once is shown once, or the watcher exits 1', async () => {
+  // the second endpoint always hides the event; the first one lags on one read
+  for (const k of [1, 2, 4, 6]) {
+    const { chain, steps } = unbondingChain();
+    steps.push(() => void (chain.head = 110n), () => void (chain.head = 118n), () => void (chain.head = 200n));
+    let n = 0;
+    const lie = (req) => (asks102(req) ? [] : undefined);
+    const lieA = (req) => (asks102(req) && ++n === k ? [] : undefined);
+    const { records, error } = await followPair(chain, { lie, lieA, steps });
+    assert.ok(error instanceof DisagreementError && error.kind === 'logs', `first endpoint lags on read ${k}: ${error}`);
+    assert.ok(records.filter((r) => r.type === 'heartbeat').every((h) => h.blockNumber <= 102n), `read ${k}: found out by the next poll`);
+    assert.ok(error.resumeFromBlock <= 102n, 'a restart shows the event');
+  }
+  // both lag on the same read, then answer honestly; also with one endpoint, and when the head jumps far between two polls
+  for (const next of [103n, 500n]) {
+    for (const single of [false, true]) {
+      const label = `next head ${next}, ${single ? 'one endpoint' : 'two endpoints'}`;
+      const { chain, steps } = unbondingChain();
+      steps[1] = () => void (chain.head = next);
+      steps.push(() => void (chain.head = next + 1n), () => {
+        chain.head = next + 2n;
+        chain.time = READY_AT - 100n;
+      });
+      const lag = () => {
+        let left = 1;
+        return (req) => (asks102(req) && left-- > 0 ? [] : undefined);
+      };
+      const { records, error } = await followPair(chain, { lie: lag(), lieA: lag(), steps, rawConfig: single ? { rpc2: undefined } : {} });
+      assert.equal(error, null, `${label}: ${error}`);
+      assert.deepEqual(eventsNamed(records, 'UnbondingStarted').map((e) => e.blockNumber), [102n], label);
+      assert.deepEqual(alertsNamed(records, 'UNBONDING_SOON').map((a) => a.bondId), [1n], label);
+    }
+  }
+});
+
+test('WD15b: reading the newest blocks again prints nothing twice, asks for no state twice, and stops at the window', async () => {
+  const chain = mkChain({ head: 101n, bonds: new Map([1n, 2n, 3n].map((id) => [id, { state: STATE.UNBONDING, readyAt: READY_AT }])) });
+  const stateReads = new Set();
+  let repeated = 0;
+  const lie = (req) => {
+    if (callOf(req) !== 'getBond') return undefined;
+    const key = req.params[0].data + req.params[1];
+    if (stateReads.has(key)) repeated++;
+    stateReads.add(key);
+    return undefined;
+  };
+  const steps = [
+    () => {
+      chain.head = 102n;
+      chain.logs = [1n, 2n, 3n].map((id, i) => chain.log('UnbondingStarted', { bondId: id, readyAt: READY_AT }, 102n, i));
+    },
+    ...[103n, 104n, 104n, 125n, 126n].map((n) => () => void (chain.head = n)),
+  ];
+  const { records, error, result } = await followPair(chain, { lie, steps, hooks: { maxSeenEvents: 1 } });
+  assert.equal(error, null, String(error));
+  assert.deepEqual(eventsNamed(records, 'UnbondingStarted').map((e) => e.bondId), [1n, 2n, 3n], 'the dedupe cap does not drop blocks that are read again');
+  assert.equal(result.trackedUnbondingCount, 3);
+  assert.equal(repeated, 0);
+  assert.ok([...stateReads].every((k) => k.endsWith('0x65') || k.endsWith('0x66')), 'state is read for the list and for new events only');
+  assert.deepEqual(chain.requests.filter((_, i) => i % 2 === 0), [[101n, 101n], [101n, 101n], [101n, 102n], [101n, 103n], [101n, 104n], [101n, 104n], [101n, 125n], [110n, 126n]]);
+  assert.deepEqual(records.filter((r) => r.type === 'heartbeat').map((h) => h.eventsFound), [0, 3, 0, 0, 0, 0, 0]);
+});
+
+test('WD15c: what a scan did before it failed is not repeated, and a reorg undoes what a late event led to', async () => {
+  // blocks 102 and 103 are shown, 104 fails; the next poll sees a far higher head and reads 102 and 103 again
+  {
+    const chain = mkChain({ head: 101n });
+    let once = true;
+    chain.failLogs = (from) => (from === 104n && once ? ((once = false), { code: -32000, message: 'busy' }) : null);
+    const steps = [
+      () => {
+        chain.head = 104n;
+        chain.logs = [102n, 103n].map((n) => chain.log('BondWithdrawn', { bondId: n, claimantShares: 1n }, n));
+      },
+      () => void (chain.head = 141n),
+    ];
+    const onRecord = (r) => void (r.type === 'error' && (chain.head = 140n));
+    const { records, error } = await followPair(chain, { steps, onRecord, rawConfig: { maxRange: 1 }, hooks: { maxSeenEvents: 1, enrich: false } });
+    assert.equal(error, null, String(error));
+    assert.equal(once, false);
+    assert.deepEqual(eventsNamed(records, 'BondWithdrawn').map((e) => e.blockNumber), [102n, 103n]);
+  }
+  // bond 1 is falsified in block 103, but both endpoints leave that log out, and then the block is replaced
+  {
+    const { chain, steps } = unbondingChain();
+    chain.bonds.set(2n, { state: STATE.ACTIVE, readyAt: 0n }); // the newest bond: the startup list is capped at one
+    const bond = { state: STATE.UNBONDING, readyAt: READY_AT };
+    const start = steps[0];
+    steps[0] = () => {
+      start();
+      chain.head = 103n;
+      chain.bonds.set(1n, { ...bond, state: STATE.FALSIFIED });
+    };
+    steps[1] = () => {
+      chain.head = 104n;
+      chain.forkFrom = 103n;
+      chain.bonds.set(1n, bond);
+    };
+    steps.push(() => void (chain.head = 105n), () => {
+      chain.head = 106n;
+      chain.time = READY_AT - 100n;
+    });
+    const readAt = [];
+    const lie = (req) => void (callOf(req) === 'getBond' && readAt.push(numberOf(req.params[1])));
+    const { records, error } = await followPair(chain, { lie, steps, hooks: { maxSeedBonds: 1 } });
+    assert.equal(error, null, String(error));
+    assert.equal(alertsNamed(records, 'REORG_DETECTED').length, 1);
+    assert.equal(eventsNamed(records, 'UnbondingStarted').length, 1);
+    assert.deepEqual(alertsNamed(records, 'UNBONDING_SOON').map((a) => a.bondId), [1n]);
+    assert.ok(readAt.includes(104n) && readAt.includes(106n) && !readAt.includes(105n), 'handled again once, not in every later poll');
+  }
+});
+
+test('WD16: an event is at most two poll limits and one interval late; a poll that takes longer says so and gets no heartbeat', async () => {
+  assert.equal(DEFAULTS.slowPollMs, 60_000, 'the bound in the header, --help, README and runbook');
+  /** The event block is mined right after the watcher has read the head of its second poll. */
+  const mineLate = (chain, t) => (req) => {
+    if (t.mined || req.method !== 'eth_getBlockByNumber' || req.params[0] !== '0x66') return;
+    t.mined = Date.now();
+    chain.head = 103n;
+    chain.logs = [chain.log('UnbondingStarted', { bondId: 1n, readyAt: READY_AT }, 103n)];
+    chain.bonds.set(1n, { state: STATE.UNBONDING, readyAt: READY_AT });
+  };
+  const start = () => mkChain({ head: 101n, bonds: new Map([[1n, { state: STATE.ACTIVE, readyAt: 0n }]]) });
+  const limit = 1_000;
+  const hooks = { slowPollMs: limit, maxRereadMs: limit, rereadDelaysMs: [80, 80, 80, 80, 80] };
+
+  // four lies in the poll the event just missed, and four in its own
+  {
+    const chain = start();
+    const t = { mined: 0, shown: 0 };
+    const mine = mineLate(chain, t);
+    const lies = new Map();
+    const lie = (req) => {
+      mine(req);
+      if (req.method !== 'eth_getLogs' || !t.mined) return undefined;
+      const to = req.params[0].toBlock;
+      lies.set(to, (lies.get(to) ?? 0) + 1);
+      return lies.get(to) <= 4 ? [makeRawLog('BondWithdrawn', { bondId: 9n, claimantShares: 1n }, { blockNumber: to })] : undefined;
+    };
+    const steps = [() => void (chain.head = 102n), () => {}, () => {}];
+    const onRecord = (r) => void (r.type === 'event' && (t.shown = Date.now()));
+    const { records, error } = await followPair(chain, { lie, hooks, steps, onRecord });
+    assert.equal(error, null, String(error));
+    assert.deepEqual([...lies.values()].slice(0, 2).map((n) => n >= 5), [true, true], 'both polls were delayed');
+    assert.equal(eventsNamed(records, 'UnbondingStarted').length, 1);
+    const late = t.shown - t.mined;
+    assert.ok(late >= 8 * 80 + 250 && late <= 2 * limit + 250, `${late} ms`);
+    assert.equal(records.some((r) => r.code === 'POLL_SLOW'), false);
+  }
+  // an endpoint that never lies but answers slowly
+  {
+    const chain = start();
+    const t = { mined: 0 };
+    const mine = mineLate(chain, t);
+    const lie = async (req) => {
+      mine(req);
+      if (t.mined && chain.head === 103n) await pause(60);
+      return undefined;
+    };
+    let beats = 0;
+    const steps = [() => void (chain.head = 102n), () => {}, () => {}, () => {}];
+    const onRecord = (r) => void (r.type === 'heartbeat' && t.mined && beats++);
+    const { records, error } = await followPair(chain, { lie, hooks: { ...hooks, slowPollMs: 150, maxPolls: 5 }, steps, onRecord });
+    assert.equal(error, null, String(error));
+    assert.equal(eventsNamed(records, 'UnbondingStarted').length, 1, 'a slow poll still delivers');
+    const slow = records.filter((r) => r.code === 'POLL_SLOW');
+    assert.ok(slow.length >= 3 && slow.every((r) => r.type === 'error' && r.transient), 'every slow poll is reported, more than once if it goes on');
+    assert.match(formatHumanRecord(slow[0]), /^\[ERROR\] POLL_SLOW: This poll has not finished after /);
+    assert.equal(beats, 0, 'and looks unlike a healthy one');
+  }
+  // slow polls do not restore the allowance for re-reads either
+  {
+    const chain = start();
+    const asked = new Set();
+    const lie = async (req) => {
+      if (chain.head === 101n || req.method !== 'eth_getLogs') return undefined;
+      await pause(200);
+      const to = req.params[0].toBlock;
+      if (asked.has(to)) return (chain.head++, undefined);
+      asked.add(to);
+      return [makeRawLog('BondWithdrawn', { bondId: 9n, claimantShares: 1n }, { blockNumber: to })];
+    };
+    const slowHooks = { slowPollMs: 150, maxRereadMs: 60_000, rereadDelaysMs: [1, 1, 1, 1, 1], maxPolls: 20 };
+    const { records, error } = await followPair(chain, { lie, hooks: slowHooks, steps: [() => void (chain.head = 102n)] });
+    assert.ok(error instanceof DisagreementError && error.kind === 'logs', String(error));
+    assert.equal(alertsNamed(records, 'ENDPOINTS_DIFFER').length, 5);
+  }
+});
+
+test('WD17: whatever ends the initial scan, resumeFromBlock lies outside the reorg window and not below --from-block', async () => {
+  const run = async (hooks, rawConfig, said = 'garbage') => {
+    const chain = mkChain({ head: 2_003n });
+    const lie = (req) => (req.method === 'eth_getLogs' && numberOf(req.params[0].toBlock) === 2_003n ? said : undefined);
+    return { chain, ...(await followPair(chain, { lie, hooks: { enrich: false, ...hooks }, rawConfig })) };
+  };
+  const ended = await run({}, { fromBlock: 0n });
+  assert.match(String(ended.error), /blocks 2000\.\.2003: eth_getLogs result is not an array/);
+  assert.equal(ended.error.resumeFromBlock, 1_987n);
+  assert.equal((await run({}, { fromBlock: 0n, once: true })).error.resumeFromBlock, 1_987n);
+  assert.equal((await run({}, { fromBlock: 1_995n })).error.resumeFromBlock, 1_995n);
+  assert.equal((await run({}, { fromBlock: 0n, maxRange: 990 })).error.resumeFromBlock, 1_980n, 'progress below the window is kept exactly');
+  const down = await run({ maxPolls: 1 }, { fromBlock: 0n }, { error: { code: -32000, message: 'busy' } });
+  assert.deepEqual(down.records.filter((r) => r.type === 'error' && r.resumeFromBlock !== undefined).map((r) => r.resumeFromBlock), [1_987n]);
+  // blocks 1990 and up are replaced while nothing runs: the restart shows the event of the new block 1992
+  const { chain } = ended;
+  chain.forkFrom = 1_990n;
+  chain.logs = [chain.log('BondWithdrawn', { bondId: 7n, claimantShares: 7n }, 1_992n)];
+  const again = await followPair(chain, { hooks: { enrich: false }, rawConfig: { fromBlock: ended.error.resumeFromBlock } });
+  assert.deepEqual(eventsNamed(again.records, 'BondWithdrawn').map((e) => e.bondId), [7n]);
+});
+
+test('WD18: the time that differences take adds up over one poll, whatever read they are about', async () => {
+  const run = (maxRereadMs) => {
+    const { chain, steps } = unbondingChain();
+    const asked = new Set();
+    // the head, the logs, and the state behind the event: each one is a lie first and the truth 120 ms later
+    const lie = (req, r) => {
+      let what = null;
+      if (req.method === 'eth_getLogs' && req.params[0].toBlock === '0x66') what = 'logs';
+      else if (req.params[0] === '0x66') what = 'header';
+      else if (callOf(req) === 'getBond' && req.params[1] === '0x66') what = 'state';
+      if (what === null || asked.has(what)) return undefined;
+      asked.add(what);
+      return what === 'logs' ? [] : what === 'header' ? { ...r, hash: HASH_1 } : flip(r);
+    };
+    return followPair(chain, { lie, steps, hooks: { maxRereadMs, rereadDelaysMs: [120, 120, 120, 120, 120] } });
+  };
+  const over = await run(300);
+  assert.ok(over.error instanceof DisagreementError, 'three differences of 120 ms each do not fit into 300 ms');
+  assert.equal(alertsNamed(over.records, 'ENDPOINTS_DIFFER').length, 2);
+  assert.equal(eventsNamed(over.records, 'UnbondingStarted').length, 0);
+  const within = await run(5_000);
+  assert.equal(within.error, null, String(within.error));
+  assert.equal(alertsNamed(within.records, 'ENDPOINTS_DIFFER').length, 3);
+});
+
+test('WD19: a start that was not read in full does not restore the allowance', async () => {
+  const chain = seededChain();
+  let headerLies = 0;
+  let counts = 0;
+  // two lies about the pinned header, then a startup list that cannot be read; from the next poll on the header is a lie
+  const lie = (req, r) => {
+    if (callOf(req) === 'bondCount') return (counts++, 'not hex');
+    if (req.method !== 'eth_getBlockByNumber' || numberOf(req.params[0]) !== chain.head) return undefined;
+    if (counts > 0 && chain.head === 101n) return undefined;
+    return chain.head === 101n && headerLies >= 2 ? undefined : (headerLies++, { ...r, hash: HASH_1 });
+  };
+  const { records, error } = await followPair(chain, { lie, onRecord: (r) => void (r.alert === 'UNBONDING_SEED_FAILED' && (chain.head = 102n)) });
+  assert.ok(error instanceof DisagreementError && error.kind === 'block_hash', String(error));
+  assert.equal(alertsNamed(records, 'UNBONDING_SEED_FAILED').length, 1);
+  assert.deepEqual(alertsNamed(records, 'ENDPOINTS_DIFFER').map((a) => a.reread), [1, 2, 3, 4, 5], 'five re-reads in all, not five more');
+});
+
+test('WD20: a block without its BondMetadata is reported once, does not stop heartbeats, and shows the event if a later read has it', async () => {
+  const chain = mkChain({ head: 101n, bonds: new Map([[1n, { state: STATE.ACTIVE, readyAt: 0n }]]) });
+  let refuse = true;
+  const wantsMetadata = (req) => asks102(req) && req.params[0].topics[0].includes(EVENT_TOPICS.BondMetadata);
+  const lie = (req) => (refuse && wantsMetadata(req) ? { error: { code: -32008, message: 'response is too big' } } : undefined);
+  const steps = [
+    () => {
+      chain.head = 102n;
+      chain.logs = [chain.log('BondMetadata', { bondId: 1n, claimParams: '0x1234', uri: 'ipfs://x' }, 102n), chain.log('ToppedUp', { bondId: 1n, payer: ADDR_A, assets: 1n, shares: 1n }, 102n, 1)];
+    },
+    () => void (chain.head = 104n),
+    () => {
+      chain.head = 105n;
+      refuse = false;
+    },
+    () => void (chain.head = 106n),
+  ];
+  const { records, error } = await followPair(chain, { lie, steps });
+  assert.equal(error, null, String(error));
+  assert.deepEqual(alertsNamed(records, 'BLOCK_DATA_OMITTED').map((a) => a.blockNumber), [102n]);
+  assert.deepEqual(records.filter((r) => r.type === 'heartbeat').map((h) => h.blockNumber), [101n, 102n, 104n, 105n, 106n]);
+  assert.equal(eventsNamed(records, 'ToppedUp').length, 1);
+  assert.equal(eventsNamed(records, 'BondMetadata').length, 1);
+
+  // the same with an error that says nothing about size: found by the third failed poll, and later polls do not fail on it again
+  const busy = seededChain();
+  const { records: more } = await followPair(busy, {
+    lie: (req) => (wantsMetadata(req) ? { error: { code: -32603, message: 'internal error' } } : undefined),
+    steps: [102n, 103n, 104n].map((n) => () => void (busy.head = n)),
+  });
+  assert.deepEqual(more.filter((r) => ['heartbeat', 'error'].includes(r.type)).map((r) => r.blockNumber ?? 'failed'), [101n, 'failed', 'failed', 102n, 103n, 104n]);
+  assert.deepEqual(alertsNamed(more, 'BLOCK_DATA_OMITTED').map((a) => a.blockNumber), [102n]);
+
+  const help = [];
+  await main(['--help'], { writeOut: (l) => help.push(l), writeErr: () => {} });
+  assert.match(help.join('\n'), /heartbeat means [^]*60 seconds[^]*except\nBondMetadata of a block reported as BLOCK_DATA_OMITTED[^]*60 s \+ --poll-ms \+ 60 s/);
 });

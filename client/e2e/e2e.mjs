@@ -33,7 +33,9 @@ import { REGISTRY_ABI } from '../js/registry-abi.js';
 import { computeHunterPayout } from '../js/metrics.js';
 import { formatUnits } from '../js/format.js';
 import { PLACEHOLDER_RPC } from '../js/claimant.js';
+import { foundryTestEnv } from '../../tools/lib/test-env.mjs';
 
+const ENV = foundryTestEnv();
 const require = createRequire(import.meta.url);
 const PLAYWRIGHT_SPEC = process.env.PLAYWRIGHT_MODULE || 'playwright';
 let chromium;
@@ -121,7 +123,7 @@ async function rpc(url, method, params = []) {
   return j.result;
 }
 
-const cast = (...args) => execFileSync('cast', args, { encoding: 'utf8', env: process.env }).trim();
+const cast = (...args) => execFileSync('cast', args, { encoding: 'utf8', env: ENV }).trim();
 
 function stopAll() {
   if (activeBrowser) {
@@ -285,7 +287,7 @@ const CLAIMANT_KEY = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7b
 /** A command as the page printed it; only the placeholder RPC URL and `--account <keystore>` are swapped for the local ones. */
 function runPrinted(command, rpcUrl, key, cwd) {
   const script = command.replaceAll(PLACEHOLDER_RPC, rpcUrl).replaceAll('--account <keystore>', `--private-key ${key}`);
-  const out = execFileSync('bash', ['-c', `set -euo pipefail\n${script}`], { cwd, encoding: 'utf8', env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const out = execFileSync('bash', ['-c', `set -euo pipefail\n${script}`], { cwd, encoding: 'utf8', env: ENV, stdio: ['ignore', 'pipe', 'pipe'] });
   const sends = (command.match(/\bcast send\b/g) || []).length;
   const hashes = [...out.matchAll(/^transactionHash\s+(0x[0-9a-f]{64})/gm)].map((m) => m[1]);
   return { ok: command.includes(PLACEHOLDER_RPC) && sends > 0 && (out.match(/^status\s+1 \(success\)/gm) || []).length === sends, hashes, out };
@@ -300,14 +302,14 @@ async function main() {
   // 1. anvil
   const aPort = await freePort();
   const rpcUrl = `http://127.0.0.1:${aPort}`;
-  const anvil = spawn('anvil', ['--port', String(aPort), '--silent'], { stdio: 'ignore' });
+  const anvil = spawn('anvil', ['--port', String(aPort), '--silent'], { stdio: 'ignore', env: ENV });
   children.push(anvil);
   await waitFor(() => rpc(rpcUrl, 'eth_chainId'), 'anvil');
   log('anvil pid', anvil.pid, 'on', rpcUrl);
   const mine = () => rpc(rpcUrl, 'evm_mine');
 
   // 2. seed
-  const out = execFileSync('forge', ['script', 'script/SeedLocal.s.sol', '--rpc-url', rpcUrl, '--broadcast'], { cwd: repo, encoding: 'utf8', env: process.env, maxBuffer: 1 << 26 });
+  const out = execFileSync('forge', ['script', 'script/SeedLocal.s.sol', '--rpc-url', rpcUrl, '--broadcast'], { cwd: repo, encoding: 'utf8', env: ENV, maxBuffer: 1 << 26 });
   const seed = JSON.parse(/SEED_JSON=(\{.*\})/.exec(out)[1]);
   log('seeded:', seed.registry, 'bonds', seed.bondCount);
   check(Number(seed.bondCount) === 11, 'seed created 11 bonds', String(seed.bondCount));
@@ -1406,6 +1408,10 @@ async function main() {
       t = await lookup();
       const revealCmd = (await preTexts('#hc-out .commit-cmd pre')).find((c) => c.includes('revealAndFalsify'));
       check(/Commit status: REVEALABLE/.test(t) && !!revealCmd, 'J2: after the maturity delay the same page offers the reveal', t.slice(0, 260));
+      await pj.locator('#hc-out summary', { hasText: 'Unsigned reveal transaction' }).click();
+      await pj.getByRole('button', { name: 'Show secret reveal data' }).press('Enter');
+      const focus = await pj.evaluate(() => ({ label: document.activeElement?.getAttribute('aria-label'), text: document.activeElement?.textContent ?? '' }));
+      check(focus.label === 'Secret reveal data' && focus.text.includes(salt.slice(2)), 'J2: "Show secret reveal data" moves the focus to the data it opens', String(focus.label));
       await noOverflow('the new bond page with the hunt and commit-status results');
       await pj.fill('#hc-hash', '0x' + '00'.repeat(32));
       check(/The fields changed: check again\./.test(await textJ('#hc-out')) && (await pj.locator('#hc-out pre').count()) === 0, 'J3: editing the commit hash clears the lookup result and its commands', await textJ('#hc-out'));
@@ -1463,7 +1469,7 @@ async function main() {
         .replace('<rpc-url>', rpcUrl)
         .replace('<second-rpc-url>', honest2Url);
       // asynchronous: the second endpoint is served by this very process
-      await promisify(execFile)('bash', ['-c', `set -euo pipefail\n${exportCmd}`], { cwd: tmp, env: process.env });
+      await promisify(execFile)('bash', ['-c', `set -euo pipefail\n${exportCmd}`], { cwd: tmp, env: ENV });
       await pj.setInputFiles('#cert-file', join(tmp, `bond-${bondId}.json`));
       await pj.fill('#cert-registry', seed.registry);
       await press('Read the hash from both endpoints');

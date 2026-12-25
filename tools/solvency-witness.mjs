@@ -18,8 +18,8 @@
 // Licence: MIT.
 
 import { writeFileSync, chmodSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { isMain } from './lib/is-main.mjs';
+import { ignoreClosedOutput } from './lib/closed-output.mjs';
 import { RpcClient, RpcError, validateRpcUrl, parseQuantity } from '../client/js/rpc.js';
 import { REGISTRY_ABI } from '../client/js/registry-abi.js';
 import { encode, encodeCall, decodeOutputs, decode, topic0 } from '../client/js/abi.js';
@@ -27,8 +27,9 @@ import { parseAddress, toChecksumAddress } from '../client/js/address.js';
 import { bytesToHex, hexToBytes, isHex, isHexN } from '../client/js/bytes.js';
 import { sanitizeLine, parseBondId } from '../client/js/format.js';
 import { describeFailure, hashCode } from '../client/js/registry.js';
-import { PLACEHOLDER_RPC, revealGasLimit } from '../client/js/claimant.js';
-import { STATE, stateName } from '../client/js/metrics.js';
+import { PLACEHOLDER_RPC, revealGasLimit, shellQuote } from '../client/js/claimant.js';
+import { BURN_ADDRESS, DEFAULT_COMMIT_MATURITY, DEFAULT_REVEAL_WINDOW } from '../client/js/actions.js';
+import { STATE, stateName, DEFAULT_SLASH_FEE_BPS } from '../client/js/metrics.js';
 import { hostKey } from '../client/js/sources.js';
 import { DisagreementError, DEFAULTS as WATCH_DEFAULTS, WATCHED_EVENTS, canonicalizeLogs, splitBlockRanges } from './watch-bonds.mjs';
 
@@ -38,16 +39,12 @@ export const MAX_WITNESS_ITEMS = 64;
 export const VERIFIER_GAS = 300_000;
 export const KIND_SHARE = 1n;
 export const KIND_ETH = 2n;
-const COMMIT_MATURITY = 600n;
-const REVEAL_WINDOW = 86_400n;
 /** A timelock that opens this soon after the pinned block counts as open: the reveal comes after the 10 minute maturity. */
-const SOON = COMMIT_MATURITY + 3_600n;
+const SOON = DEFAULT_COMMIT_MATURITY + 3_600n;
 /** Share of the gas cap the protective entries may fill: below it when nothing measures them, a little above when a fork does. */
 const FILL_ESTIMATED = 0.95;
 const FILL_SIMULATED = 1.05;
-const BURN_ADDRESS = '0x000000000000000000000000000000000000dead';
-/** Mirrored from PopperRegistry: the slash fee, and the most fee one skim can take (10% of a 90 day, 100%/year rate cap). */
-const SLASH_FEE_BPS = 300n;
+/** The most fee one skim can take (10% of a 90 day, 100%/year rate cap). */
 const MAX_SKIM_FEE_BPS = 247n;
 /**
  * The gas limit a whole reveal needs, fitted on anvil (ACTIVE dogfood bond, fresh credit slots) to stay at or above what was
@@ -146,7 +143,7 @@ export function parseArgs(argv) {
       const v = i + 1 < argv.length ? String(argv[++i]).trim() : '';
       if (v === '') throw new UsageError(`missing value for --${key}`);
       out[key] = v;
-    } else throw new UsageError(`unknown argument: --${sanitizeLine(key.split('=')[0], 30)}`);
+    } else throw new UsageError('unknown argument' + (/^[a-z][a-z0-9-]{0,30}$/.test(key) ? `: --${key}` : ''));
   }
   return out;
 }
@@ -349,7 +346,7 @@ export async function enumerate(src, cfg, pin) {
     const list = [...accounts];
     const credits = await src.calls(list.map((a) => ({ to: registry, fn: FN_SHARE_CREDITS, args: [cfg.vault, a] })), pin.tag);
     credits.forEach((amount, i) => amount > 0n && items.push({ type: 'shareCredit', account: list[i], amount, gas: GAS_MODEL.shareCredit }));
-    meta.commits = (await readCommits()).filter((c) => c.committedAt > 0n && meta.now <= c.committedAt + COMMIT_MATURITY + REVEAL_WINDOW);
+    meta.commits = (await readCommits()).filter((c) => c.committedAt > 0n && meta.now <= c.committedAt + DEFAULT_COMMIT_MATURITY + DEFAULT_REVEAL_WINDOW);
     Object.assign(coverage, { bondsInVault: inVault, shareCreditAccounts: list.length });
   } else {
     const list = [...accounts];
@@ -430,7 +427,7 @@ export function protectiveEntries(mode, witness, meta) {
     if (amount > (e.per.get(key) ?? 0n)) e.per.set(key, amount);
   };
   // The latest a hunter who commits to this witness can still reveal.
-  const horizon = meta.now + SOON + REVEAL_WINDOW;
+  const horizon = meta.now + SOON + DEFAULT_REVEAL_WINDOW;
   if (mode === 'shares') {
     const listed = witness.filter((i) => i.type === 'bond');
     add(meta.feeSink, 0, 'FEE_SINK: anyone moves fee shares of a listed bond here with skimYield, gas only');
@@ -438,7 +435,7 @@ export function protectiveEntries(mode, witness, meta) {
     for (const it of listed) {
       const b = meta.bonds.get(it.id);
       const tranche = BigInt(b?.trancheBps ?? 0n);
-      add(meta.feeSink, 0, '', it.id, (it.amount * (MAX_SKIM_FEE_BPS + SLASH_FEE_BPS) + 9_999n) / 10_000n);
+      add(meta.feeSink, 0, '', it.id, (it.amount * (MAX_SKIM_FEE_BPS + DEFAULT_SLASH_FEE_BPS) + 9_999n) / 10_000n);
       add(BURN_ADDRESS, 5, '', it.id, (it.amount * tranche) / 10_000n);
       if (!b) continue;
       const claimant = String(b.claimant).toLowerCase();
@@ -458,7 +455,7 @@ export function protectiveEntries(mode, witness, meta) {
       const key = c.hunter + c.commitHash;
       const it = listed.get(key);
       if (!it) continue;
-      const deadline = c.committedAt + COMMIT_MATURITY + REVEAL_WINDOW;
+      const deadline = c.committedAt + DEFAULT_COMMIT_MATURITY + DEFAULT_REVEAL_WINDOW;
       const closedAt = meta.bonds.get(c.bondId)?.closedAt ?? 0n;
       if (closedAt > 0n && closedAt <= deadline) add(c.hunter, 1, 'hunter of a listed commit on a closed bond: resolveCommit refunds it now, gas only', key, it.amount);
       else {
@@ -611,8 +608,6 @@ async function verifierCost(local, cfg, target, proof, balanceOverride) {
 }
 
 /* ------------------------------------------------------------------ report */
-
-const shellQuote = (s) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : "'" + String(s).replace(/'/g, "'\\''") + "'");
 
 const reason = (e) => sanitizeLine(e instanceof RpcError ? describeFailure(e) : e && e.message ? e.message : String(e), 300);
 
@@ -846,6 +841,7 @@ export async function main(argv, io = {}) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
+  ignoreClosedOutput();
   main(process.argv.slice(2)).then((code) => void (process.exitCode = code));
 }

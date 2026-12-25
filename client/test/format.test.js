@@ -197,6 +197,15 @@ test('redactRpcUrl hides path, query and fragment (API keys live there)', () => 
   assert.equal(redactRpcUrl('https://rpc.example:8443'), 'https://rpc.example:8443');
   assert.equal(redactRpcUrl('http://127.0.0.1:8545/'), 'http://127.0.0.1:8545');
   assert.equal(redactRpcUrl('not a url'), '(invalid RPC URL)');
+  // some providers put the key into the host name
+  assert.equal(redactRpcUrl('https://a1b2c3d4e5f6a7b8c9d0.rpc.example/'), 'https://[hidden].rpc.example');
+  assert.equal(redactRpcUrl('https://A1B2C3D4E5F6A7B8C9D0.eu.rpc.example:8443/v2/SECRETKEY'), 'https://[hidden].eu.rpc.example:8443/...');
+  assert.equal(rpcHostLabel('https://base-sepolia-a1b2c3d4e5f6a7b8.rpc.example/'), '[hidden].rpc.example');
+  // the registered domain says who the provider is, whatever it looks like
+  for (const plain of ['https://blockchain1.com', 'https://drpc1234567.org', 'https://xn--80ak6aa92e.com', 'https://base-sepolia.g.provider.example', 'http://127.0.0.1:8545', 'http://localhost:8545', 'http://[::1]:8545']) {
+    assert.equal(redactRpcUrl(plain), plain);
+    assert.equal(rpcHostLabel(plain), plain.slice(plain.indexOf('//') + 2));
+  }
   for (const u of ['https://mainnet.example/v3/SECRETKEY', 'https://rpc.example/?apikey=SECRET#SECRET']) {
     assert.ok(!/SECRET/.test(redactRpcUrl(u)) && !/SECRET/.test(rpcHostLabel(u)));
   }

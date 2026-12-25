@@ -11,15 +11,16 @@ import { REGISTRY_ABI } from './registry-abi.js';
 import { assessBond, severityOf, drawdownLevel } from './assess.js';
 import { effectiveRisk, effectiveClaimMeta, claimKindForCodehash, CLAIM_CLASS_LABELS, EMPTY_TIERS } from './tiers.js';
 import { STATE, stateName, BPS, DEFAULT_SLASH_FEE_BPS, DEFAULT_YIELD_FEE_BPS, computeHunterPayout, unbondingTierNote } from './metrics.js';
-import { describeFailure } from './registry.js';
+import { describeFailure, endpointsDifferText } from './registry.js';
 import {
   commitHashLocal, proofDigestOf, parseHuntInput, crossCheckVector, COMMIT_DOMAIN_HASH, buildCommitBackup, commitProblem,
 } from './commit.js';
 import { REVEAL_GAS, BLOCK_SKEW_WARN_SECONDS, buildRevealCommand } from './commit-lookup.js';
 import { checkProofLocally, rawProofMistakes } from './proof-check.js';
+import { holdbackWarning, laterOf } from './holdback.js';
 import { buildUnsignedTx } from './tx-export.js';
 import {
-  renderCommitLookup, resultArea, exportDetails, atNewestBlock, blockText, blockAge, isDisagreement, OtherChain,
+  PAYOUT_UNKNOWN, renderCommitLookup, resultArea, exportDetails, atNewestBlock, blockText, blockAge, wallClock, isDisagreement, OtherChain,
 } from './views-commit.js';
 import { renderClaimBuilder } from './views-claim-builder.js';
 import { bytesToHex, hexToBytes, isHex, isHexN } from './bytes.js';
@@ -49,6 +50,7 @@ const flagChip = (code, text, level) => chip(text, severityOf(code, level));
 
 /** Chips of the bond list's "Flags" column: [flag code, label], in this order, each at the severity of the flag the bond actually carries. */
 const LIST_FLAG_CHIPS = [
+  ['ENDPOINTS_DIFFER', 'RPC ENDPOINTS DIFFER'],
   ['CHALLENGED', 'CHALLENGED'],
   ['UNBONDING_SOON', 'UNBONDING SOON'],
   ['VERIFIER_CHANGED', 'VERIFIER CHANGED'],
@@ -106,8 +108,9 @@ function vaultCell(view) {
   const a = view.assess;
   if (view.vaultCode === null || view.vaultCode === undefined) return el('span', {}, flagChip('VAULT_CODE_UNAVAILABLE', 'CODE UNAVAILABLE'), ' retry');
   if (view.vaultCode.size === 0) return flagChip('NO_VAULT_CODE', 'NO CODE');
-  if (!a.vault.known) return flagChip('UNVETTED_VAULT', 'UNVETTED');
-  return el('span', {}, chip(a.vault.entry.audited ? 'AUDITED' : 'KNOWN', 'ok'), ' ' + tierName(a.vault.entry));
+  const delegated = view.vaultCode.delegate === undefined ? [] : [flagChip('VAULT_DELEGATED', 'DELEGATED CODE'), ' '];
+  if (!a.vault.known) return el('span', {}, delegated, flagChip('UNVETTED_VAULT', 'UNVETTED'));
+  return el('span', {}, delegated, chip(a.vault.entry.audited ? 'AUDITED' : 'KNOWN', 'ok'), ' ' + tierName(a.vault.entry));
 }
 
 function liveCell(view) {
@@ -472,8 +475,15 @@ export function renderDetail(ctx, view) {
   const tk = view.token;
   add('Collateral asset', addr(tk.asset || b.asset), el('div', { class: 'muted', text: 'decimals: ' + (tk.decimals ?? 'unavailable') + ', symbol: ' + (tk.symbol ? tk.symbol : tk.symbolRaw !== null && tk.symbolRaw !== undefined ? 'REJECTED (escaped: ' + sanitizeText(tk.symbolRaw, 40, { ascii: true }) + ')' : 'unavailable') }));
   if (view.stateHash) {
-    const partial = view.sources > 1 && Array.isArray(view.unchecked) && view.unchecked.length > 0;
-    add('Bond-state hash', shortHex(view.stateHash, 18, 8), el('div', { class: 'muted', text: partial ? 'identical on ' + view.sources + ' RPC endpoints for every part both could read; NOT compared: ' + view.unchecked.join(', ') + ' (retry by opening the bond again)' : view.sources > 1 ? 'identical on ' + view.sources + ' independent RPC endpoints' : 'one RPC endpoint only (single source)' }));
+    const disputed = view.disputed ?? [];
+    const unread = (view.unchecked ?? []).filter((k) => !disputed.includes(k));
+    const but = [
+      disputed.length ? 'DIFFERENT on the two endpoints and not shown: ' + disputed.join(', ') : '',
+      unread.length ? 'NOT compared: ' + unread.join(', ') + ' (retry by opening the bond again)' : '',
+    ].filter(Boolean).join('; ');
+    const compared = view.sources > 1
+      ? 'identical on ' + view.sources + (but ? ' RPC endpoints for every part except: ' + but : ' independent RPC endpoints') : 'one RPC endpoint only (single source)';
+    add('Bond-state hash', shortHex(view.stateHash, 18, 8), el('div', { class: 'muted', text: compared }));
   }
   root.append(el('dl', { class: 'summary' }, kv));
   appendTimeline(root, view, ctx);
@@ -624,7 +634,10 @@ const rememberSecret = (value, name) => {
 const RAW_PROOF_WARNING = Object.freeze({
   HEX_TEXT: 'The proof looks like 0x hex, and the format is set to UTF-8 text: the digest would cover the characters "0x...", not the bytes they stand for. A commit made with the wrong choice cannot be revealed and loses its deposit.',
   LINE_BREAK: 'The proof ends in a line break, which is part of the committed bytes. Delete it unless the verifier expects it.',
+  CANARY_BACKUP: 'The proof is a canary backup file, not the secret in it. Give the value of its secretHex field as the proof, with the format "proof is 0x hex bytes". A commit made with the file itself cannot be revealed and loses its deposit.',
 });
+/** What the hunt panel says about one entry of rawProofMistakes: its own words, else those of the check, so that no kind is passed over. */
+export const proofMistakeText = ({ code, problem, fix }) => RAW_PROOF_WARNING[code] ?? `${problem.charAt(0).toUpperCase()}${problem.slice(1)}: ${fix}.`;
 
 /** The registry holds nothing under this id at the block that was read. */
 const isMissing = (view) => !!(view && view.bond && view.bond.state === STATE.NONE);
@@ -733,8 +746,11 @@ export function renderHunt(ctx, preset = {}) {
       const verdict = bond
         ? checkProofLocally({ kind: claimKindForCodehash(ctx.tiers || EMPTY_TIERS, bond.verifierCodehash), claimParams, proof: p.proof })
         : { status: 'unknown', reason: 'the claim of the bond could not be read' };
-      const mistakes = typed.fmt === 'hex' || verdict.status === 'ok' ? [] : rawProofMistakes(p.proof).map((m) => m.code);
-      if (mistakes.includes('HEX_TEXT') && textProof !== typed.proof) return askFormat(crossCheck);
+      // a verifier this page does not know can still be bonded to the hash of these exact bytes: then nothing is wrong with them
+      const exact = verdict.status === 'ok' || (verdict.status !== 'bad' && isHex(claimParams) && keccak256Hex(p.proof) === claimParams.toLowerCase());
+      const mistakes = typed.fmt === 'hex' || exact ? [] : rawProofMistakes(p.proof);
+      if (mistakes.some((m) => m.code === 'HEX_TEXT') && textProof !== typed.proof) return askFormat(crossCheck);
+      const isBackup = mistakes.some((m) => m.code === 'CANARY_BACKUP');
       if (p.proof.length > MAX_SHELL_PROOF_BYTES) {
         return area.show(alertBanner('amber', `The proof is ${withCommas(p.proof.length)} bytes long. The reveal command can carry at most ${withCommas(MAX_SHELL_PROOF_BYTES)} bytes, and a commit that cannot be revealed loses its deposit, so nothing is computed for it.`));
       }
@@ -769,7 +785,13 @@ export function renderHunt(ctx, preset = {}) {
           : el('p', { class: 'muted', text: seen }));
       }
       if (agreement && agreement.level === 'amber') lines.push(alertBanner('amber', 'NOT FULLY CROSS-CHECKED: ' + agreement.text + '.'));
-      if (mistakes.includes('LINE_BREAK')) lines.push(alertBanner('amber', RAW_PROOF_WARNING.LINE_BREAK));
+      const differ = endpointsDifferText(view);
+      if (differ) lines.push(alertBanner('red', differ + PAYOUT_UNKNOWN));
+      const holdback = bond && !(problem && problem.level === 'red')
+        ? holdbackWarning(bond, age === null ? wallClock() : laterOf(info.block.timestamp, wallClock()), ctx.info.commitMaturity ?? undefined) : null;
+      if (holdback) lines.push(alertBanner('amber', holdback + '.'));
+      // HEX_TEXT was asked about above, and kept as text
+      for (const m of mistakes) if (m.code !== 'HEX_TEXT') lines.push(alertBanner(m.code === 'CANARY_BACKUP' ? 'red' : 'amber', proofMistakeText(m)));
       if (verdict.status === 'bad') lines.push(alertBanner('red', 'Local proof check: this proof cannot falsify the bond: ' + verdict.reason + '. A commit made with it would lose its deposit.'));
       else if (verdict.status === 'ok') lines.push(el('p', { text: 'Local proof check: no problem found (' + verdict.reason + '). This is not a guarantee: only the verifier decides, when you reveal, and another hunter can be first.' }));
       else lines.push(el('p', { text: 'Local proof check: not conclusive: ' + verdict.reason + '. Try the proof against the verifier on a local fork before you commit.' }));
@@ -786,7 +808,7 @@ export function renderHunt(ctx, preset = {}) {
 
       const blocked = (problem && problem.level === 'red') || (checked && checked.blocked);
       const commands = () => huntCommands(ctx, { bondId: p.bondId, commitHash: local, proof: p.proof, deposit, claimParams });
-      if (!blocked && verdict.status === 'bad') {
+      if (!blocked && (verdict.status === 'bad' || isBackup)) {
         const box = el('input', { id: 'h-override', type: 'checkbox' });
         const slot = el('div', {});
         box.addEventListener('change', () => setChildren(slot, box.checked ? commands() : null));
@@ -871,10 +893,10 @@ function formFields(node, out = []) {
 /** A claim builder that stays the same element (and keeps the secret it generated) however often its page is redrawn. */
 function claimBuilderSlot() {
   let node = null;
-  let built = null;
-  return ({ onBuilt }) => {
-    built = onBuilt;
-    node ||= renderClaimBuilder({ onBuilt: (...a) => built(...a) });
+  let page = null; // the callbacks of the page that shows it now
+  return (callbacks) => {
+    page = callbacks;
+    node ||= renderClaimBuilder({ onBuilt: (...a) => page.onBuilt(...a), onStale: (...a) => page.onStale?.(...a) });
     return node;
   };
 }
@@ -908,10 +930,9 @@ export function inputCarry() {
     },
     /** The built page `node` is about to be shown: fill it. */
     shown(scope, route, node, builder) {
-      const fields = formFields(node);
-      if (!fields.length) return;
+      if (!formFields(node).length) return;
       for (const [id, value] of kept?.values ?? []) {
-        const f = fields.find((x) => x.getAttribute('id') === id);
+        const f = formFields(node).find((x) => x.getAttribute('id') === id); // looked up each time: a restored select can rebuild the fields after it
         if (!f || f.value === value) continue;
         f.value = value;
         for (const type of ['input', 'change']) f.dispatchEvent?.(new Event(type, { bubbles: true })); // list filters act on these
@@ -1037,6 +1058,7 @@ export function renderClaimant(ctx) {
     for (const w of parsed.warnings) items.push(el('div', { class: 'banner banner-amber', role: 'note', text: w }));
     items.push(
       el('p', { class: 'muted', text: cmds.note }),
+      el('p', { class: 'muted', text: 'This page did not read the code at the vault and verifier addresses. createBond reverts for a verifier without code or with EIP-7702 delegated code, and the approve before it is then already mined. node tools/popper-cli.mjs claimant create --rpc <url> checks both.' }),
       cmdBlock('Approve exact collateral amount', 'Reads vault.asset() and approves PopperRegistry.', cmds.approveCmd),
       cmdBlock('Create bond', 'Uses explicit --gas-limit ' + GAS_CREATE_OR_VAULT + ' so SafeCalls receives its full vault-view gas floor.', cmds.createCmd),
       tx ? exportDetails('Unsigned createBond transaction', () => tx) : null,
@@ -1056,11 +1078,19 @@ export function renderClaimant(ctx) {
     el('p', { text: 'Build copyable Foundry cast commands locally in your browser. This page never signs, never connects a wallet, and never broadcasts transactions.' }),
     boundsLine ? el('p', { class: 'muted mono', text: 'Active registry bounds: ' + boundsLine }) : null,
     el('p', { class: 'banner banner-amber', role: 'note', text: 'Immutable risk disclosure: once deployed, a bond\'s vault, verifier, claimParams, unbondingPeriod, trancheBps, and commitDepositWei cannot be changed. Always verify verifier bytecode and run a dry-run simulation first.' }),
-    (ctx.claimBuilder || renderClaimBuilder)({ onBuilt: (claimParams) => {
-      inputs.claimParams.value = claimParams;
-      // Commands that are already on screen carry the earlier claim: never leave them there to be copied.
-      area.stale('The claim changed: generate the commands again.');
-    } }),
+    (ctx.claimBuilder || renderClaimBuilder)({
+      onBuilt: (claimParams) => {
+        inputs.claimParams.value = claimParams;
+        // Commands that are already on screen carry the earlier claim: never leave them there to be copied.
+        area.stale('The claim changed: generate the commands again.');
+      },
+      onStale: ({ claimParams, secretLost }) => {
+        if (inputs.claimParams.value.trim().toLowerCase() !== claimParams) return; // the commands are for a claim that was typed in by hand
+        area.stale(secretLost
+          ? 'The commands were removed: the secret behind their claim was discarded without a backup, so nobody could ever show that it leaked. Build another claim, then generate the commands again.'
+          : 'The commands were removed: you changed the claim fields after the last Build. Press Build again, then generate the commands again.');
+      },
+    }),
     el('form', { class: 'claimant-form', on: { submit: (e) => { e.preventDefault(); generate(); }, input: edited, change: edited } },
       field('Vault address (ERC-4626, EIP-55)', inputs.vault),
       field('Verifier address (IFalsifier, EIP-55)', inputs.verifier),

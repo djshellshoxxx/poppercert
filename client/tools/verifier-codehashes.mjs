@@ -13,12 +13,14 @@
 //   node tools/verifier-codehashes.mjs              print the entries as JSON
 //   node tools/verifier-codehashes.mjs --check      exit 1 if client/tiers.json OR the hardcoded js/phase1.js differs from a fresh forge build
 //   node tools/verifier-codehashes.mjs --write      rewrite shipped entries in client/tiers.json (others untouched) and regenerate js/phase1.js
+// Anything else prints the usage and exits 2, so that a misspelled --check cannot pass for a check that found nothing.
 //
 // Run `forge build` and `FOUNDRY_PROFILE=extensions forge build` first. Licence: MIT.
 
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isMain } from '../../tools/lib/is-main.mjs';
 import { PHASE1_VERIFIERS, EXTENSION_VERIFIERS, runtimeCodehash } from './phase1.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -137,6 +139,10 @@ export function diffPhase1Table(actual, entries) {
 }
 
 async function main(argv) {
+  if (argv.length > 1 || (argv.length === 1 && argv[0] !== '--check' && argv[0] !== '--write')) {
+    console.error('usage: node client/tools/verifier-codehashes.mjs [--check | --write]   (no argument prints the entries)');
+    return 2;
+  }
   const coreEntries = phase1Entries();
   const entries = shippedEntries();
   if (argv.includes('--check')) {
@@ -164,7 +170,7 @@ async function main(argv) {
   return 0;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   try {
     process.exitCode = await main(process.argv.slice(2));
   } catch (e) {

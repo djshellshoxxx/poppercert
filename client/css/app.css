@@ -74,6 +74,7 @@ button { min-height: 44px; }
 label { overflow-wrap: anywhere; }
 td, th { overflow-wrap: anywhere; }
 button:hover { border-color: var(--link); }
+button[aria-disabled="true"], button[aria-disabled="true"]:hover,
 button:disabled, button:disabled:hover { color: var(--muted); border-color: var(--line); border-style: dashed; cursor: not-allowed; }
 .actions { display: flex; flex-wrap: wrap; gap: .5rem; margin: .6rem 0; }
 
