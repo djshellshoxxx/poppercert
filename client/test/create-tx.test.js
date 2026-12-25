@@ -220,3 +220,35 @@ test('a reverting maxDeposit is "not checked"; a failed or disagreeing one gives
   await assert.rejects(run(await context({ chain: { fail: ['maxDeposit'] } })), (e) => e instanceof CreateError && e.kind === 'read' && /maxDeposit/.test(e.message));
   await assert.rejects(run(await context({ chain2: { maxDeposit: 5n } })), SourceDisagreement);
 });
+
+// The registry reads asset() and convertToAssets() with SafeCalls.staticWord: anything but exactly 32 bytes is
+// VaultCallFailed, so a longer answer must never yield a transaction.
+/** Both endpoints append one extra word to the answers of the named view. */
+async function longAnswers(key, only = [0, 1]) {
+  const selector = key === 'asset' ? SEL.asset : SEL.previewValue;
+  const ctx = await context();
+  only.forEach((i) => {
+    const rpc = ctx.reader.active[i].rpc;
+    const real = rpc.request;
+    rpc.request = async (method, params, extra) => {
+      const answer = await real(method, params, extra);
+      return method === 'eth_call' && params[0].data.startsWith(selector) ? answer + '00'.repeat(32) : answer;
+    };
+  });
+  return ctx;
+}
+
+test('a vault.asset() answer longer than one word is a blocker with no transaction', async () => {
+  const r = await run(await longAnswers('asset'));
+  assert.ok(r.blockers.some((b) => b.code === 'VaultCallFailed'));
+  assert.deepEqual([r.txs, r.batch], [[], null]);
+});
+
+test('a convertToAssets() answer longer than one word gives no output and names the read', async () => {
+  await assert.rejects(run(await longAnswers('previewValue')),
+    (e) => e instanceof CreateError && e.kind === 'read' && /convertToAssets/.test(e.message) && /malformed return data/.test(e.message));
+});
+
+test('only one endpoint giving a long answer is a disagreement', async () => {
+  for (const key of ['asset', 'previewValue']) await assert.rejects(run(await longAnswers(key, [1])), SourceDisagreement, key);
+});

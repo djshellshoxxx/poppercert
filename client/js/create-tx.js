@@ -69,6 +69,12 @@ const call = (to, fn, args) => async (r) => {
   const [value] = decodeOutputs(fn, await r.rpc.ethCall(to, encodeCall(fn, args), r.tag));
   return value;
 };
+/** For the two vault views the registry reads with SafeCalls.staticWord: any length but 32 bytes is VaultCallFailed there. */
+const wordCall = (to, fn, args) => async (r) => {
+  const data = await r.rpc.ethCall(to, encodeCall(fn, args), r.tag);
+  if (data.length !== 2 + 64) throw new AbiError('SIZE', 'the answer is not exactly one word');
+  return decodeOutputs(fn, data)[0];
+};
 const code = (address) => async (r) => {
   const hex = await r.rpc.getCode(address, r.tag);
   if (!isHex(hex)) throw new RpcError('shape', 'code is not hex');
@@ -102,7 +108,7 @@ export async function readForCreate(reader, { registry, from, vault, verifier, c
   };
   // Calling an address with no code says nothing: preflight blocks on the empty code itself.
   if (reads.vaultCode !== '0x') {
-    reads.vaultAsset = await read(reader, 'the vault asset (vault.asset())', call(vault, abiFn(VAULT_ABI, 'asset'), []), true);
+    reads.vaultAsset = await read(reader, 'the vault asset (vault.asset())', wordCall(vault, abiFn(VAULT_ABI, 'asset'), []), true);
     // The registry is the receiver of the deposit (src/PopperRegistry.sol:535). A revert is "not checked", not a failure.
     reads.maxDeposit = await read(reader, 'the vault deposit cap (maxDeposit)', call(vault, MAX_DEPOSIT, [registry]), true);
     if (reads.vaultAsset !== 'revert' && BigInt(reads.vaultAsset) !== 0n) {
@@ -112,7 +118,7 @@ export async function readForCreate(reader, { registry, from, vault, verifier, c
       // Above MAX_AMOUNT preflight blocks anyway, and the vault may overflow on it: that must not hide the real reason.
       if (assets <= MAX_AMOUNT) {
         reads.previewShares = await read(reader, 'the vault preview (previewDeposit)', call(vault, PREVIEW_DEPOSIT, [assets]));
-        reads.previewValue = await read(reader, 'the vault share value (convertToAssets)', call(vault, CONVERT_TO_ASSETS, [reads.previewShares]));
+        reads.previewValue = await read(reader, 'the vault share value (convertToAssets)', wordCall(vault, CONVERT_TO_ASSETS, [reads.previewShares]));
       }
     }
   }

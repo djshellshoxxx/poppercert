@@ -61,3 +61,19 @@ test('closed bonds, unknown kinds and undecodable claims', () => {
   assert.match(t['claim-undecodable'], /bad length/);
   assert.equal(bondConditions({ bond: bond() }).at(-1).id, 'not-proof');
 });
+
+// src/PopperRegistry.sol has no hunter != claimant check in revealAndFalsify or _slash, so the terms must not say unbonding
+// is the claimant's only exit. This has to hold for every kind, above all where no caveat corrects it.
+test('the no-cancel term says a claimant with a valid proof can falsify its own bond, for every kind', () => {
+  for (const kind of [null, 'nonsense', 'canary', 'keyCompromise', 'signedRelease', 'onChainInvariant', 'registrySolvency']) {
+    const text = byId(bondConditions({ bond: bond(), info, kind }))['no-cancel'];
+    assert.match(text, /cannot cancel/);
+    assert.match(text, /initiateUnbond \(irreversible\).*unbonding period.*settle/s);
+    assert.match(text, /claimant who can produce a valid proof can commit and reveal against its own bond/);
+    assert.match(text, /about 10 minutes after its commit/);
+    assert.match(text, /without waiting for unbonding/);
+    assert.match(text, /loses the slash fee and the burned tranche/);
+    assert.match(text, /While the bond can be falsified/);
+    assert.doesNotMatch(text, /only way|cannot cancel the bond or take the stake back early/i);
+  }
+});

@@ -41,7 +41,8 @@ export function bondConditions({ bond, info = null, kind = null, claim = null, n
   const items = [];
   const add = (id, text) => items.push({ id, text });
   add('slashable', stakeText(bond, now, verifierChanged));
-  add('no-cancel', 'The claimant cannot cancel the bond or take the stake back early. The only way out is initiateUnbond (irreversible), waiting the unbonding period, then settle.');
+  // revealAndFalsify and _slash (src/PopperRegistry.sol) have no hunter != claimant check, so unbonding is not the only exit
+  add('no-cancel', 'The claimant cannot cancel the bond: there is no cancel function. The regular way to get the stake back is initiateUnbond (irreversible), the unbonding period, then settle. But the claimant is not barred from falsifying it. While the bond can be falsified, a claimant who can produce a valid proof can commit and reveal against its own bond (from its own or any other address) about 10 minutes after its commit, without waiting for unbonding. It gets the shares back as the falsifier and loses the slash fee and the burned tranche.');
   add('yield-fee', `The protocol takes ${orUnknown(info?.yieldFeeBps)} of recognised vault yield as a fee.`);
   add('slash', `If it is falsified, the protocol takes ${orUnknown(info?.slashFeeBps)} of the shares as a fee and ${pct(bond.trancheBps)} of them is burned (this bond's tranche, at most ${orUnknown(info?.maxTrancheBps)}); the hunter gets the rest.`);
   add('shares', 'Payouts are vault shares, not the underlying asset. Turning shares into assets is a separate call to the vault, which may delay or refuse it.');
