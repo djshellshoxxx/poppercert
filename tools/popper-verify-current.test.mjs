@@ -202,6 +202,35 @@ test('the old certificate must be PROVEN before any endpoint is asked', async ()
   }
 });
 
+test('a certificate that does not verify ends its error text in the failure code of the verifier or the parser', async () => {
+  const withArg = (flag, value) => ARGS.map((a, i) => (ARGS[i - 1] === flag ? value : a));
+  const v2 = certText.replace('popper-certificate/v1', 'popper-certificate/v2');
+  const badProof = JSON.parse(certText);
+  badProof.verifierProof.accountProof.pop();
+  for (const [opts, re] of [
+    [{ args: withArg('--block-hash', '0x' + '00'.repeat(32)) }, /^the certificate does not verify as PROVEN: .+ \[BLOCK_HASH\]$/],
+    [{ args: withArg('--registry', VAULT) }, /^the certificate does not verify as PROVEN: .+ \[REGISTRY\]$/],
+    [{ input: canonicalJson(badProof) }, /^the certificate does not verify as PROVEN: .+ \[MPT_[A-Z]+\]$/],
+    [{ input: v2 }, /^the certificate does not verify as PROVEN: format must be popper-certificate\/v1 \[SCHEMA\]$/],
+    [{ input: 'x' }, /^not a certificate: .+ \[INPUT\]$/],
+  ]) {
+    const r = await run(['--json'], opts);
+    const j = JSON.parse(r.out);
+    assert.match(j.error, re);
+    assert.equal(r.err, `error: ${j.error}\n`);
+    assert.deepEqual(Object.keys(j).sort(), ['current', 'currentState', 'error', 'ok'], 'no new member');
+  }
+  // the certificate read now is verified too: here the endpoint gives another hash for its block when asked a second time
+  const log = [];
+  await check(chainAt(200n, {}, 9_000n), { log });
+  const reads = log.filter((l) => l.method === 'eth_getBlockByNumber' && l.params[0] === '0xc8').length;
+  let asked = 0; // only the last of those reads is popper-verify-current's own, the others are popper-cert exporting
+  const other = (m, p, r) => (m === 'eth_getBlockByNumber' && p[0] === '0xc8' && ++asked === reads ? { ...r, hash: '0x' + '0c'.repeat(32) } : r);
+  const fresh = await check(chainAt(200n, {}, 9_000n), { lie: other });
+  assert.equal(fresh.report.currentState.status, 'UNKNOWN');
+  assert.match(fresh.report.reason, /^the fresh certificate does not verify: .+ \[BLOCK_HASH\]$/);
+});
+
 test('usage errors exit 2 and never echo a value', async () => {
   for (const [argv, re] of [
     [[], /--cert is required/],

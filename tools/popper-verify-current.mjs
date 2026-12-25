@@ -111,6 +111,9 @@ async function readBounded(path, max) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
+/** Why a verdict is not PROVEN, ending in the verifier's failure code like the parse errors below. The message is cut first, never the code. */
+const why = ({ failure, status }) => (failure ? `${sanitizeLine(failure.message, 200)} [${failure.code}]` : status);
+
 /** Step 1. The old certificate, PROVEN, or nothing else happens. */
 async function loadOld(env, path, registry, blockHash) {
   let text;
@@ -128,7 +131,7 @@ async function loadOld(env, path, registry, blockHash) {
     throw new CheckError(`not a certificate: ${e.message} [${e.code}]`);
   }
   const verdict = verifyCertificate(cert, { trustedBlockHash: blockHash, expectedRegistry: registry });
-  if (verdict.status !== STATUS.PROVEN) throw new CheckError(`the certificate does not verify as PROVEN: ${verdict.failure?.message ?? verdict.status}`);
+  if (verdict.status !== STATUS.PROVEN) throw new CheckError(`the certificate does not verify as PROVEN: ${why(verdict)}`);
   return { cert, verdict };
 }
 
@@ -192,7 +195,7 @@ async function compareNow(env, old, { registry, blockHash, urls, confirmations }
     };
   }
   const verdict = verifyCertificate(fresh, { trustedBlockHash: hash, expectedRegistry: registry, expectedChainId: BigInt(old.cert.chainId) });
-  if (verdict.status !== STATUS.PROVEN) throw new CheckError(`the fresh certificate does not verify: ${verdict.failure?.message ?? verdict.status}`);
+  if (verdict.status !== STATUS.PROVEN) throw new CheckError(`the fresh certificate does not verify: ${why(verdict)}`);
   const result = compareProven(old.verdict.proven, verdict.proven);
   return { ...result, block: verdict.proven.block, protocolState: verdict.protocolState };
 }
