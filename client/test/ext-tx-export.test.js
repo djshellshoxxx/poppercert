@@ -11,7 +11,13 @@ import { HUNT_POOL_ABI, CO_POOL_ABI, TRUST_GATE_ABI, ERC20_ABI, EXTENSION_ERRORS
 import { buildUnsignedTx, buildSafeBatch, TxError } from '../js/tx-export.js';
 import { decode, selector, signature } from '../js/abi.js';
 import { MAX_AMOUNT, MAX_CLAIM_PARAMS } from '../js/claimant.js';
-import { GAS as POOLS_GAS } from '../../tools/popper-pools.mjs';
+import { GAS as POOLS_GAS, main as poolsMain } from '../../tools/popper-pools.mjs';
+import { main as extTxMain } from '../../tools/popper-ext-tx.mjs';
+import { commandFor, REVEAL_COMMAND_NAME } from '../js/views-extensions.js';
+import { coPoolActions } from '../js/copool-read.js';
+import { huntActions, escrowActions, predictHuntEscrow } from '../js/ext-read.js';
+import { commitHashLocal, proofDigestOf } from '../js/commit.js';
+import { encodeCall } from '../js/abi.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const artifact = (name) => join(root, 'out-extensions', `${name}.sol`, `${name}.json`);
@@ -262,4 +268,124 @@ test('errors never repeat a value', () => {
 test('a function missing from the ABI is a loud error', () => {
   assert.throws(() => extFunction(HUNT_POOL_ABI, 'pledgeAll'), /missing or ambiguous: pledgeAll/);
   assert.throws(() => extFunction([...ERC20_ABI, ...ERC20_ABI], 'approve'), /ambiguous/);
+});
+
+/* ------------------------------------------------------------------ the page's commands against the exported files */
+
+// The extensions page prints popper-pools command lines and exports no file; popper-ext-tx writes the file. Both have to
+// make the same call for the same inputs, or one of them is wrong.
+const ACTION_NAMES = {
+  hunt: huntActions({ phase: { phase: 'UNKNOWN', reason: '' }, winner: null }).map((x) => x.action),
+  escrow: escrowActions({ phase: { phase: 'UNKNOWN' } }).map((x) => x.action),
+  co: coPoolActions({ state: 'FUNDING' }).map((x) => x.action),
+};
+const PRINTED = Object.values(ACTION_NAMES).flat().filter((n) => n !== 'hunt.reveal');
+
+test('every action the read models offer has a builder of the same name; the reveal has none', () => {
+  assert.equal(ACTION_NAMES.hunt.length, 8);
+  assert.equal(ACTION_NAMES.co.length, 9);
+  assert.deepEqual(ACTION_NAMES.escrow, ['escrow.withdrawEth']);
+  for (const name of PRINTED) assert.ok(EXTENSION_ACTIONS.includes(name) && Array.isArray(EXTENSION_FIELDS[name]), name);
+  assert.ok(!EXTENSION_ACTIONS.includes('hunt.reveal'));
+  assert.equal(commandFor({ action: 'hunt.reveal', params: {} }, { address: POOL }, 31337n), REVEAL_COMMAND_NAME);
+});
+
+/** Shell words of one printed line: only the plain and single-quoted words the tools print. */
+const words = (line) => [...line.matchAll(/'([^']*)'|([^\s']+)/g)].map((m) => m[1] ?? m[2]);
+/** Every `cast send` in the output, comment lines included, as {to, data, value}. */
+function castSends(text) {
+  return [...text.matchAll(/cast send (0x[0-9a-fA-F]{40}) "(\w+)\(([^)"]*)\)"(.*?) --gas-limit \d+/g)].map(([, to, name, types, rest]) => {
+    const inputs = types === '' ? [] : types.split(',').map((type) => ({ name: '', type }));
+    const args = words(rest);
+    const value = args.includes('--value') ? args.splice(args.indexOf('--value'), 2)[1] : '0';
+    assert.equal(args.length, inputs.length, name);
+    const data = encodeCall({ type: 'function', name, inputs }, args.map((v, i) => (inputs[i].type.startsWith('uint') ? BigInt(v) : v)));
+    return { to: to.toLowerCase(), data, value };
+  });
+}
+const txOf = (t) => ({ to: t.to.toLowerCase(), data: t.data, value: t.value });
+
+const NONCE_BYTE = 0x6b;
+const NONCE = '0x' + '6b'.repeat(32);
+const PROOF = new TextEncoder().encode('a test proof, not a secret');
+const MODEL = { address: POOL, account: A };
+const FILL = {
+  '<amount>': '5', '<commit nonce>': NONCE, '<committer>': A, '<recipient>': B, '<first loss amount>': '5', '<premium amount>': '2',
+  '<claim params>': '0xabcd', '<proof file>': 'proof.bin', '<backup.json>': 'backup.json', '<your address>': A,
+};
+async function runPage(action, params, { role, more = [] } = {}) {
+  let line = commandFor({ action, params }, MODEL, 31337n);
+  assert.ok(line, action);
+  // without --rpc popper-pools makes no read and prints the cast lines from the arguments alone
+  line = line.replace(/ --rpc \S+/, '').replaceAll('<underwriter|sponsor>', role ?? '');
+  for (const [k, v] of Object.entries(FILL)) line = line.replaceAll(k, v);
+  assert.doesNotMatch(line, /[<>]/, line);
+  const [node, path, ...argv] = words(line);
+  assert.equal(node, 'node');
+  const out = [];
+  const io = {
+    writeOut: (l) => out.push(l), writeErr: () => {}, mkClient: () => { throw new Error('no network in this test'); },
+    readFile: () => Buffer.from(PROOF), writeNewFile: () => {}, randomBytes: (n) => new Uint8Array(n).fill(NONCE_BYTE),
+  };
+  const main = path === 'tools/popper-pools.mjs' ? poolsMain : extTxMain;
+  assert.ok(path === 'tools/popper-pools.mjs' || path === 'tools/popper-ext-tx.mjs', path);
+  assert.equal(await main([...argv, ...more, ...(path.endsWith('ext-tx.mjs') ? ['--json'] : [])], io), 0, `${action}: ${out.join(' ')}`);
+  return out.join('\n');
+}
+/** The calls of the printed command, in order, must be exactly the builder's transactions for the same inputs. */
+async function same(action, pageParams, expected, opts) {
+  const got = castSends(await runPage(action, pageParams, opts));
+  assert.deepEqual(got, expected.map(([name, params]) => txOf(make(name, params))), action);
+}
+
+const committerPage = { committer: A, commitNonce: NONCE };
+const PAGE_CASES = {
+  'hunt.pledge': () => same('hunt.pledge', { max: 9n }, [['hunt.approve', { token: A, amount: '5' }], ['hunt.pledge', { amount: '5' }]], { more: ['--token', A] }),
+  'hunt.commit': async () => {
+    const owner = predictHuntEscrow({ pool: POOL.toLowerCase(), registry: REG.toLowerCase(), bondId: 3n, owner: A.toLowerCase(), nonce: NONCE });
+    const salt = NONCE; // the injected random bytes
+    const commitHash = commitHashLocal({ chainId: 31337n, registry: REG, bondId: 3n, hunter: owner, proofDigest: proofDigestOf(PROOF, salt), salt });
+    await same('hunt.commit', { depositWei: 10_000n }, [['hunt.commit', { commitNonce: NONCE, commitHash, depositWei: '10000' }]],
+      { more: ['--registry', REG, '--bond', '3', '--deposit-wei', '10000'] });
+  },
+  'hunt.resolve': () => same('hunt.resolve', committerPage, [['hunt.resolve', committerPage]]),
+  'hunt.withdrawEth': () => same('hunt.withdrawEth', { commitNonce: NONCE, amount: 3n }, [['hunt.withdrawEth', { commitNonce: NONCE, to: B, amount: '3' }]]),
+  'hunt.claimBounty': () => same('hunt.claimBounty', {}, [['hunt.claimBounty', { to: B }]]),
+  'hunt.claimShares': () => same('hunt.claimShares', { amount: 7n }, [['hunt.claimShares', { to: B, amount: '7' }]]),
+  'hunt.refund': () => same('hunt.refund', {}, [['hunt.refund', { to: B }]]),
+  // popper-ext-tx writes the transaction itself: compare its JSON with the builder.
+  'escrow.withdrawEth': async () => {
+    const t = JSON.parse(await runPage('escrow.withdrawEth', { amount: 3n }));
+    assert.deepEqual(txOf(t), txOf(make('escrow.withdrawEth', { to: B, amount: '3' })));
+  },
+  'co.fundSponsor': () => same('co.fundSponsor', { missingFirstLoss: 900n, missingPremium: 60n },
+    [['co.approve', { token: A, amount: '960' }], ['co.fundSponsor', { firstLoss: '900', premium: '60' }]], { more: ['--asset', A] }),
+  'co.underwrite': () => same('co.underwrite', { max: 9n }, [['co.approve', { token: A, amount: '5' }], ['co.underwrite', { assets: '5' }]], { more: ['--asset', A] }),
+  'co.withdrawUnderwriting': () => same('co.withdrawUnderwriting', { assets: 3000n }, [['co.withdrawUnderwriting', { assets: '3000', to: B }]]),
+  // popper-pools has no cancel-only command: offline its refund prints the claim, and the cancel in a comment above it.
+  'co.cancelFunding': async () => {
+    for (const [role, claim] of [['underwriter', 'co.claimUnderwriter'], ['sponsor', 'co.claimSponsor']]) {
+      await same('co.cancelFunding', {}, [['co.cancelFunding', {}], [claim, { to: B }]], { role });
+    }
+  },
+  // The page prints no --uri and no --min-shares: the builder's defaults ('' and 0) are what the command sends.
+  'co.launchBond': () => same('co.launchBond', { verifier: A, specHash: H },
+    [['co.launchBond', { verifier: A, claimParams: '0xabcd', specHash: H, minUnderwritten: '5' }]]),
+  'co.initiateUnbond': () => same('co.initiateUnbond', {}, [['co.initiateUnbond', {}]]),
+  'co.finalize': () => same('co.finalize', {}, [['co.finalize', {}]]),
+  'co.claimUnderwriter': () => same('co.claimUnderwriter', {}, [['co.claimUnderwriter', { to: B }]]),
+  'co.claimSponsor': () => same('co.claimSponsor', {}, [['co.claimSponsor', { to: B }]]),
+};
+
+test('there is a comparison for every action the page prints a command for', () => {
+  assert.deepEqual(Object.keys(PAGE_CASES).sort(), [...PRINTED].sort());
+});
+
+for (const [action, run] of Object.entries(PAGE_CASES)) {
+  test(`the command the page prints for ${action} makes the same calls as the exported transaction`, run);
+}
+
+test('the comparison notices a command that drifted', () => {
+  const line = `cast send ${POOL} "pledge(uint256)" 6 --gas-limit 1000000 --rpc-url x`;
+  assert.notDeepEqual(castSends(line), [txOf(make('hunt.pledge', { amount: '5' }))]);
 });

@@ -407,6 +407,54 @@ test('an action or check that needs a commit nonce says that this page takes non
   });
 });
 
+test('a session that is only partly cross-checked (amber) says so on every kind, once', async () => {
+  const worlds = [['hunt-pool', huntWorld(), POOL], ['hunt-escrow', escrowWorld(), ESCROW], ['co-pool', coWorld('funding'), POOL], ['trust-gate', gateWorld(), GATE]];
+  for (const [kind, world, address] of worlds) {
+    // the second endpoint can not serve the registry code, so connect stays amber although every value here agrees
+    const { ctx, sources } = await setup(world, { ...world, codes: { [REG]: null } });
+    assert.equal(sources.agreement.level, 'amber', kind);
+    await withFakeDom(async () => {
+      const page = renderExtensions(ctx, { query: { kind, address, bond: '1' } });
+      await settle(page);
+      if (kind === 'trust-gate') await submit(page);
+      assert.equal(alerts(page), '', kind);
+      assert.match(textOf(page), /Read at block 5/, kind);
+      const notes = findAll(page, (n) => n.text === `Only partly cross-checked: ${sources.agreement.text}.`);
+      assert.equal(notes.length, 1, kind);
+      assert.match(notes[0].attrs.class, /banner-amber/);
+    });
+  }
+});
+
+test('the button a keyboard user just pressed is not disabled during the read, and hands the focus on when the sources disagree', async () => {
+  // A disabled button loses the focus to the body in a browser: client/e2e/routes-e2e.mjs saw that with a real one.
+  const net = {};
+  const { ctx } = await setup(huntWorld(), huntWorld(), net);
+  await withFakeDom(async () => {
+    let release;
+    net.hang = new Promise((r) => { release = r; });
+    const page = renderExtensions(ctx, { query: { kind: 'hunt-pool', address: POOL } });
+    const button = findAll(page, (n) => n.tag === 'button')[0];
+    assert.deepEqual([button.disabled, button.attrs['aria-disabled']], [false, 'true']);
+    net.hang = null;
+    release();
+    await settle(page);
+    assert.deepEqual([button.disabled, button.attrs['aria-disabled']], [false, 'false']);
+  });
+  const liar = await setup(huntWorld(), huntWorld({ totalPledged: 501n }));
+  await withFakeDom(async () => {
+    const page = renderExtensions(liar.ctx, {});
+    const button = findAll(page, (n) => n.tag === 'button')[0];
+    let focused = 0;
+    page.children[0].focus = () => { focused++; };
+    byId(page, 'ext-address').value = POOL;
+    globalThis.document.activeElement = button;
+    await submit(page);
+    assert.match(alerts(page), /RPC SOURCES DISAGREE/);
+    assert.deepEqual([button.disabled, focused], [true, 1]);
+  });
+});
+
 test('stop() and an edit of the form drop a read in flight', async () => {
   for (const drop of [() => stopExtensions(), (page) => fire(byId(page, 'ext-address'), 'input')]) {
     const net = {};

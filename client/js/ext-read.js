@@ -134,9 +134,23 @@ async function readAgreed(source, collect, what) {
     cells,
     context: {
       registry: readers[0].registry, block: readers[0].block.number, now: readers[0].block.timestamp, pinned: readers[0].tag !== 'latest',
-      agreement: { sources: readers.length, unchecked: [...unchecked], crossChecked: readers.length === 2 && unchecked.size === 0 },
+      agreement: agreementOf(source, readers.length, [...unchecked]),
     },
   };
+}
+
+/**
+ * The same rule and words as readAtOneBlock in copool-read.js: two endpoints that agree on the cells read here but could not
+ * fully compare the block or the registry (the session is amber) do not count as a full cross-check. `note` is null only
+ * when `crossChecked` is true. It is not repeated in `warnings`: those are about what the contract and the cells say.
+ */
+function agreementOf(source, sources, unchecked) {
+  const agreed = sources === 2 && source.agreement.level === 'ok';
+  const crossChecked = agreed && unchecked.length === 0;
+  let note = null;
+  if (sources !== 2) note = 'Not cross-checked: only one RPC endpoint vouches for these values.';
+  else if (!crossChecked) note = `Only partly cross-checked: ${agreed ? 'not every value could be read from both endpoints' : source.agreement.text}.`;
+  return { sources, unchecked, crossChecked, note };
 }
 
 function addressArg(raw, label) {

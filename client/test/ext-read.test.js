@@ -284,7 +284,7 @@ async function two(wa, wb) {
 
 test('two endpoints: agreement, a lie turns the session red, a failed read is only "not cross-checked"', async () => {
   const both = await readHuntPool(await two(world(), world()), POOL, mine);
-  assert.deepEqual(both.agreement, { sources: 2, unchecked: [], crossChecked: true });
+  assert.deepEqual(both.agreement, { sources: 2, unchecked: [], crossChecked: true, note: null });
   for (const [x, y] of [[{}, { 'pool.totalPledged': [501n] }], [{ 'pool.pledges': REVERT }, {}], [{}, committed()]]) {
     const s = await two(world(x), world(y));
     await assert.rejects(readHuntPool(s, POOL, mine), SourceDisagreement);
@@ -301,6 +301,26 @@ test('two endpoints: agreement, a lie turns the session red, a failed read is on
   assert.equal((await readHuntPool(dead, POOL, mine)).agreement.crossChecked, false);
   dead.active[0]._many = dead.active[1]._many;
   await assert.rejects(readHuntPool(dead, POOL, mine), RpcError);
+});
+
+test('two endpoints that only partly agree at connect (amber) are not a full cross-check, for a pool and an escrow', async () => {
+  // The second endpoint can not serve the registry code: connect stays amber although every cell read here agrees.
+  const s = await two(world(), world({ code: { [REG]: FAIL } }));
+  assert.deepEqual([s.agreement.level, s.agreement.code, s.active.length], ['amber', 'PARTIAL_CHECK', 2]);
+  for (const m of [await readHuntPool(s, POOL, mine), await readHuntEscrow(s, ESCROW)]) {
+    assert.equal(m.agreement.crossChecked, false, m.kind);
+    assert.deepEqual([m.agreement.sources, m.agreement.unchecked], [2, []], m.kind);
+    assert.equal(m.agreement.note, `Only partly cross-checked: ${s.agreement.text}.`, m.kind);
+  }
+});
+
+test('the cross-check note says why: none when both agree fully, one endpoint, or a cell only one endpoint answered', async () => {
+  const full = await readHuntPool(await two(world(), world()), POOL, mine);
+  assert.equal(full.agreement.note, null);
+  const one = await read({}, mine);
+  assert.equal(one.agreement.note, 'Not cross-checked: only one RPC endpoint vouches for these values.');
+  const part = await readHuntPool(await two(world(), world({ 'pool.totalPledged': FAIL })), POOL, mine);
+  assert.equal(part.agreement.note, 'Only partly cross-checked: not every value could be read from both endpoints.');
 });
 
 test('escrow: credit, owner, derivation from the nonce, wrong and unreadable contracts', async () => {

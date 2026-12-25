@@ -66,8 +66,8 @@ function deadline(at, now) {
 const word = (v, placeholder) => (v === null || v === undefined ? placeholder : shellQuote(String(v)));
 const positive = (v, placeholder) => (typeof v === 'bigint' && v > 0n ? String(v) : placeholder);
 
-/** The command that prepares `a` for the contract of model `m`, or null when there is none. */
-function commandFor(a, m, chainId) {
+/** The command that prepares `a` for the contract of model `m`, or null when there is none. ext-tx-export.test.js compares it with the builders. */
+export function commandFor(a, m, chainId) {
   if (a.action === 'hunt.reveal') return REVEAL_COMMAND_NAME;
   const chain = typeof chainId === 'bigint' && chainId > 0n ? chainFlag(chainId) : '';
   const net = ` --rpc ${PLACEHOLDER_RPC}${chain}`;
@@ -343,6 +343,7 @@ export function renderExtensions(ctx, opts = {}) {
   const problem = el('div', {});
   const out = el('div', {});
   const submit = el('button', { type: 'submit', text: 'Read contract' });
+  const heading = el('h2', { id: 'view-title', tabindex: '-1', text: 'Extensions' });
 
   const rawPolicy = () => Object.fromEntries(policyIn.map(({ f, control }) => [f.name, f.type === 'bool' ? control.value === 'true' : control.value.trim()]));
 
@@ -388,7 +389,9 @@ export function renderExtensions(ctx, opts = {}) {
 
   const setBusy = (v) => {
     busy = v;
-    submit.disabled = v || red;
+    // not `disabled` while reading: that drops the focus of the person who just pressed the button. run() ignores a press.
+    submit.setAttribute('aria-disabled', v ? 'true' : 'false');
+    submit.disabled = red;
   };
 
   const edited = () => {
@@ -456,6 +459,8 @@ export function renderExtensions(ctx, opts = {}) {
       if (disagreed && typeof ctx.onDisagreement === 'function') ctx.onDisagreement();
       if (disagreed) red = true;
       else if (mine !== generation) return;
+      // a red session disables the button for good: hand the focus on before it falls to the body
+      if (red && document.activeElement === submit) heading.focus();
       setBusy(false);
       if (disagreed) fail('RPC SOURCES DISAGREE.', sanitizeLine(e.message, 500));
       else fail('Not read.', sanitizeLine(e instanceof ExtReadError ? e.message : describeFailure(e), 400));
@@ -469,7 +474,7 @@ export function renderExtensions(ctx, opts = {}) {
   }
 
   const node = el('div', { class: 'extensions-view' },
-    el('h2', { id: 'view-title', tabindex: '-1', text: 'Extensions' }),
+    heading,
     el('p', { class: 'muted', text: 'Looks at one extension contract and prints the command lines for what can be done next. It only reads: nothing is signed or sent. A bond that has not been falsified is never proof that its claim is true.' }),
     banner('amber', 'The extensions are separate unaudited contracts outside the frozen registry.'),
     unpinned,

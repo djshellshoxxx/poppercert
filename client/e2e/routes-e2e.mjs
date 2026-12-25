@@ -2,7 +2,8 @@
 // (TEST ONLY). A local chain and a browser: no wallet, no public network. Not part of `node --test` by itself;
 // tools/browser-routes.e2e.test.mjs runs it once.
 //
-//   export PATH="$HOME/.foundry/bin:$PATH"; forge build; node client/e2e/routes-e2e.mjs [screenshot.png]
+//   export PATH="$HOME/.foundry/bin:$PATH"; forge build; FOUNDRY_PROFILE=extensions forge build
+//   node client/e2e/routes-e2e.mjs [screenshot.png]
 //
 // Optional environment variables (the first two as in client/e2e/e2e.mjs):
 //   PLAYWRIGHT_MODULE       module specifier or path to playwright (default: 'playwright')
@@ -16,7 +17,7 @@
 // client/e2e/e2e.mjs, which is a script with side effects and so cannot be imported.
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { createRequire } from 'node:module';
@@ -31,16 +32,21 @@ import { REGISTRY_ABI } from '../js/registry-abi.js';
 import { CREDIT_ABI } from '../js/account.js';
 import { commitHashLocal, proofDigestOf } from '../js/commit.js';
 import { hexToBytes } from '../js/bytes.js';
-import { formatTimestamp, formatUnits, rawUnits } from '../js/format.js';
+import { formatDuration, formatTimestamp, formatUnits, rawUnits } from '../js/format.js';
 import { STATE, stateName } from '../js/metrics.js';
 import { DEFAULT_MAX_SKIM_ELAPSED } from '../js/actions.js';
+import { toChecksumAddress, ZERO_ADDRESS } from '../js/address.js';
+import { predictHuntEscrow } from '../js/ext-read.js';
+import { buildExtensionTx, HUNT_MAX_AMOUNT } from '../js/ext-tx-export.js';
+import { TRUST_GATE_ABI } from '../js/extensions-abi.js';
 
 const HELP = `routes-e2e: drive the pages of client/js/routes.js in headless Chromium against a local anvil node (test only).
 
   node client/e2e/routes-e2e.mjs [screenshot.png]
 
 A screenshot path gives one PNG per page: <path>-<route>.png. Exit 0 only when every check passed (a line starting with
-KNOWN GAP does not fail the run). Needs forge build, anvil, cast, Playwright and a Chromium binary.
+KNOWN GAP does not fail the run). Needs forge build, FOUNDRY_PROFILE=extensions forge build, anvil, cast,
+Playwright and a Chromium binary.
 Environment: PLAYWRIGHT_MODULE, CHROME_EXECUTABLE_PATH, E2E_NO_SANDBOX=1, POPPER_CLIENT_DIR.
 It changes only a temporary copy of the client and sends nothing from the browser.
 In no audit wave: needs an owner decision before real use.`;
@@ -518,6 +524,16 @@ const sameTx = (a, b) => !!a && !!b && a.to.toLowerCase() === b.to.toLowerCase()
 const tool = (env, script, a) => JSON.parse(execFileSync(process.execPath, [join(repo, 'tools', script), ...a, '--json'], { cwd: repo, env: ENV, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }));
 const cliExport = (env, action, a) => tool(env, 'popper-tx.mjs', ['export', action, '--registry', env.seed.registry, '--chain', '31337', ...a]);
 
+/** The one reveal text the extensions page prints (views-extensions.js REVEAL_COMMAND_NAME). */
+const REVEAL_NAME = 'node tools/popper-pools.mjs hunt reveal --backup <backup.json>';
+
+/** Every endpoint call the pages made since `from` (an index into seen.methods) only reads. */
+const READ_METHODS = new Set(['eth_chainId', 'eth_blockNumber', 'eth_getBlockByNumber', 'eth_getCode', 'eth_call']);
+const readOnly = (name, from) => {
+  const other = [...new Set(seen.methods.slice(from).filter((m) => !READ_METHODS.has(m)))];
+  check(other.length === 0, `${name}: the data checks used read methods only`, other.join(' '));
+};
+
 /** How the client words two endpoints that do not agree (sources.js and the pages). */
 const DISAGREES = /disagree|return(ed)? different/i;
 
@@ -774,7 +790,311 @@ const DATA = {
       },
     });
   },
+
+  async extensions(env, view) {
+    const { seed, ext } = env;
+    const sum = (a) => toChecksumAddress(a);
+    /** One value as `cast call` prints it at `block`; numbers carry a "[1e6]" hint that is dropped. */
+    const at = (block, to, signature, ...a) => cast('call', to, signature, ...a, '--block', block, '--rpc-url', env.rpcUrl).split(' ')[0];
+    const bondAt = (block, id) => decodeOutputs(fnOf('getBond'), cast('call', seed.registry, 'getBond(uint256)', String(id), '--block', block, '--rpc-url', env.rpcUrl))[0];
+    const units = (v, unit) => `${rawUnits(BigInt(v))} ${unit}`;
+    const [A, B, S, W] = ['asset base units', 'bounty token base units', 'vault share base units', 'wei'];
+    const who = (a) => (a.toLowerCase() === ZERO_ADDRESS ? 'none (zero address)' : sum(a));
+    const methodsFrom = seen.methods.length;
+
+    const go = '.extensions-view form button[type="submit"]';
+    /** "section / label" of every row compared since the last read. */
+    const compared = new Set();
+    /** Choose the kind, type the address (and account), press Read, wait for an answer. */
+    const look = async (v, kind, address, account = '') => {
+      compared.clear();
+      await chooseByKeys(v, '#ext-kind', kind);
+      await typeInto(v, '#ext-address', address);
+      await typeInto(v, '#ext-account', account);
+      await act(v, go, 'Enter', `extensions "Read contract" (${kind})`);
+      await waitText(v, '.extensions-view', /Read finished\.|Not read\.|SOURCES DISAGREE/, `the ${kind} read`);
+    };
+    const rowsOf = async (section) => Object.fromEntries(await view.page.$$eval(`.extensions-view section[aria-label="${section}"] .kv`,
+      (es) => es.map((e) => [e.querySelector('dt').textContent, (e.querySelector('dd > span') ?? e.querySelector('dd')).textContent])));
+    const blockShown = async () => /Read at block (\d+),/.exec(await text(view, '.extensions-view'))?.[1];
+    const same = async (section, want, label) => {
+      const got = await rowsOf(section);
+      for (const k of Object.keys(want)) compared.add(`${section} / ${k}`);
+      const wrong = Object.entries(want).filter(([k, v]) => got[k] !== v).map(([k, v]) => `${k}: page ${got[k]} node ${v}`);
+      check(wrong.length === 0, `extensions ${label}: ${Object.keys(want).length} values in "${section}" equal cast call at the same block`, wrong.join('; '));
+    };
+    /** No row of the contract may be left without a comparison. `prose` are the rows checked by their first word, or explained. */
+    const complete = async (label, prose) => {
+      const left = [];
+      for (const section of ['Bound to (what the contract says)', 'State and phase', 'Amounts', 'Deadlines']) {
+        for (const k of Object.keys(await rowsOf(section))) if (!compared.has(`${section} / ${k}`) && !prose.includes(k)) left.push(`${section} / ${k}`);
+      }
+      check(left.length === 0, `extensions ${label}: no value is shown that was not compared`, left.join('; '));
+    };
+    /** Every action has a command, and each command names this contract; hunt.reveal has only its fixed name. */
+    const commandsName = async (label, count, start, address) => {
+      const printed = await actions();
+      check(printed.length === count && printed.every((a) => a.name === 'hunt.reveal' ? a.command === REVEAL_NAME : a.command.startsWith(start) && a.command.split(' ').includes(sum(address))),
+        `extensions ${label}: a command for each of the ${count} actions, each naming this contract`, printed.map((a) => a.command).join(' | '));
+    };
+    const actions = () => view.page.$$eval('.extensions-view li[data-action]', (es) => es.map((e) => ({
+      name: e.dataset.action,
+      allowed: /^yes/.test([...e.querySelectorAll('.kv')].find((k) => k.querySelector('dt').textContent === 'Allowed now')?.querySelector('dd').textContent || ''),
+      command: e.querySelector('pre')?.textContent ?? '',
+    })));
+    const allowed = async () => (await actions()).filter((a) => a.allowed).map((a) => a.name).join();
+    /** The only reveal text the page may carry is the fixed name of the pools command, without anything from the chain. */
+    const noReveal = async (label) => {
+      const lines = await view.page.$$eval('.extensions-view pre', (es) => es.map((e) => e.textContent));
+      const reveal = lines.filter((l) => /reveal/i.test(l));
+      const all = await text(view, '.extensions-view');
+      check(reveal.every((l) => l === REVEAL_NAME) && !/revealAndFalsify|cast send|cast calldata/.test(all), `extensions ${label}: no reveal command is printed (at most its name, with a placeholder)`, reveal.join(' | '));
+    };
+    /** Run a command of the page through popper-pools against this chain, then cast calldata on the cast line it prints. */
+    const calldataOf = (command, fill, fnName) => {
+      let line = command.replace(' --rpc https://rpc.example.org', ` --rpc ${env.rpcUrl}`);
+      for (const [k, v] of Object.entries(fill)) line = line.replace(k, v);
+      const [node, script, ...argv] = line.replace(/'/g, '').split(' ');
+      if (node !== 'node' || script !== 'tools/popper-pools.mjs') throw new Error('not a popper-pools command: ' + command);
+      const out = execFileSync(process.execPath, [join(repo, script), ...argv], { cwd: repo, env: ENV, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      const hit = new RegExp(`cast send (0x[0-9a-fA-F]{40}) "(${fnName}\\([^"]*\\))"(.*?) --gas-limit`).exec(out);
+      if (!hit) throw new Error(`popper-pools printed no ${fnName} call`);
+      return { to: hit[1], data: cast('calldata', hit[2], ...hit[3].trim().split(' ').filter(Boolean)) };
+    };
+    const compareCalldata = async (name, fill, fnName, built) => {
+      const command = (await actions()).find((a) => a.name === name)?.command || '';
+      const got = calldataOf(command, fill, fnName);
+      check(got.data === built.data && got.to.toLowerCase() === built.to.toLowerCase(), `extensions: the ${name} command of the page and the ext-tx-export.js builder give the same calldata`, `${got.data} != ${built.data}`);
+    };
+
+    /* the hunt pool, with a pledge of the claimant */
+    await look(view, 'hunt-pool', ext.huntPool, seed.claimant);
+    let block = await blockShown();
+    const hunt = (sig, ...a) => at(block, ext.huntPool, sig, ...a);
+    const token = hunt('BOUNTY_TOKEN()(address)');
+    const bondId = hunt('BOND_ID()(uint256)');
+    const bond = bondAt(block, bondId);
+    const pledged = hunt('totalPledged()(uint256)');
+    await same('Bound to (what the contract says)', {
+      Registry: sum(hunt('REGISTRY()(address)')), Bond: `#${bondId}`, Vault: sum(hunt('BOND_VAULT()(address)')), 'Bond asset': sum(bond.asset),
+      'Bounty token': sum(token), Verifier: sum(bond.verifier), Winner: who(hunt('winner()(address)')), 'Winning escrow': who(hunt('winningEscrow()(address)')),
+    }, 'hunt pool');
+    const now = BigInt(JSON.parse(cast('block', block, '--json', '--rpc-url', env.rpcUrl)).timestamp);
+    const deadline = BigInt(hunt('DEADLINE()(uint40)'));
+    const holdUntil = BigInt(hunt('holdUntil()(uint40)'));
+    check(hunt('winner()(address)') === ZERO_ADDRESS && now <= deadline && bond.state === STATE.ACTIVE, 'extensions hunt pool: cast says it is open');
+    const state = await rowsOf('State and phase');
+    check(state.Phase?.startsWith('OPEN:') && state['Bond state'] === stateName(bond.state) && state['Bounty claimed'] === (hunt('bountyClaimed()(bool)') === 'true' ? 'yes' : 'no'),
+      'extensions hunt pool: phase OPEN, bond state and bounty claim as cast says', JSON.stringify(state));
+    await same('Amounts', {
+      'Bounty pledged in total': units(pledged, B), 'Your pledge': units(hunt('pledges(address)(uint256)', seed.claimant), B),
+      'Pool token balance': units(at(block, token, 'balanceOf(address)(uint256)', ext.huntPool), B), 'Your token balance': units(at(block, token, 'balanceOf(address)(uint256)', seed.claimant), B),
+      'Registry shares held by the pool': units(hunt('poolRegistryShares()(uint256)'), S), 'Bond principal': units(bond.principalAssets, A), 'Bond shares': units(bond.shares, S),
+      'Commit deposit': units(bond.commitDepositWei, W), 'Room for more pledges': units(HUNT_MAX_AMOUNT - BigInt(pledged), B),
+    }, 'hunt pool');
+    const registry = (sig) => BigInt(at(block, seed.registry, sig));
+    await same('Deadlines', { 'Commit maturity': formatDuration(registry('COMMIT_MATURITY()(uint40)')), 'Reveal window': formatDuration(registry('REVEAL_WINDOW()(uint40)')) }, 'hunt pool');
+    const code = cast('keccak', cast('code', bond.verifier, '--block', block, '--rpc-url', env.rpcUrl));
+    check(state['Verifier code'] === (code === bond.verifierCodehash ? 'the same as when the bond was made' : 'changed since the bond was made'),
+      'extensions hunt pool: the verifier code line follows cast code', state['Verifier code']);
+    const times = await rowsOf('Deadlines');
+    check(times['Last block time for a pledge or commit (DEADLINE)']?.startsWith(formatTimestamp(deadline) + ' (') && times['Pledges held until (holdUntil)']?.startsWith(formatTimestamp(holdUntil) + ' ('),
+      'extensions hunt pool: DEADLINE and holdUntil equal cast call', JSON.stringify(times));
+    check((await allowed()) === 'hunt.pledge,hunt.commit', 'extensions hunt pool: open pool allows pledge and commit, and no more', await allowed());
+    // in the OPEN phase the next change is one second after DEADLINE, the last second that still takes a pledge
+    check(times['Next phase change']?.startsWith(formatTimestamp(deadline + 1n) + ' ('), 'extensions hunt pool: the next phase change is one second after DEADLINE', times['Next phase change']);
+    await complete('hunt pool', ['Phase', 'Because', 'Bond state', 'Bounty claimed', 'Verifier code', 'Last block time for a pledge or commit (DEADLINE)', 'Pledges held until (holdUntil)', 'Next phase change']);
+    await commandsName('hunt pool', 8, 'node tools/popper-pools.mjs hunt ', ext.huntPool);
+    await noReveal('hunt pool');
+    await compareCalldata('hunt.pledge', { '<amount>': '5' }, 'pledge', buildExtensionTx({ action: 'hunt.pledge', chainId: 31337n, contract: ext.huntPool, params: { amount: '5' } }));
+
+    /* its commit escrow */
+    await look(view, 'hunt-escrow', ext.escrow, seed.hunter);
+    block = await blockShown();
+    const esc = (sig) => at(block, ext.escrow, sig);
+    await same('Bound to (what the contract says)', {
+      Registry: sum(esc('REGISTRY()(address)')), Bond: `#${esc('BOND_ID()(uint256)')}`, Pool: sum(esc('POOL()(address)')), Owner: sum(esc('OWNER()(address)')),
+    }, 'escrow');
+    await same('State and phase', { Committed: esc('committed()(bool)') === 'true' ? 'yes' : 'no' }, 'escrow');
+    await same('Amounts', { 'ETH credit at the registry': units(at(block, seed.registry, 'ethCredits(address)(uint256)', ext.escrow), W) }, 'escrow');
+    check((await rowsOf('State and phase')).Phase?.startsWith('NO_CREDIT:') && (await actions()).map((a) => `${a.name} ${a.allowed}`).join() === 'escrow.withdrawEth false',
+      'extensions escrow: committed, no ETH credit, nothing to withdraw');
+    await same('Bound to (what the contract says)', { 'Vault and asset': 'not reported by an escrow' }, 'escrow');
+    await complete('escrow', ['Phase', 'Because', 'Address check against a commit nonce']);
+    await commandsName('escrow', 1, 'node tools/popper-ext-tx.mjs export escrow.withdrawEth ', ext.escrow);
+    await noReveal('escrow');
+
+    /* the co-underwriting pool: funded by the sponsor, with one underwriter, not launched */
+    await look(view, 'co-pool', ext.coPool, seed.claimant);
+    block = await blockShown();
+    const co = (sig, ...a) => at(block, ext.coPool, sig, ...a);
+    await same('Bound to (what the contract says)', {
+      Registry: sum(co('REGISTRY()(address)')), Vault: sum(co('VAULT()(address)')), Asset: sum(co('ASSET()(address)')), Bond: 'none (never launched)',
+      Sponsor: sum(co('SPONSOR()(address)')), Verifier: sum(co('VERIFIER()(address)')),
+    }, 'co-pool');
+    await same('State and phase', { State: ['FUNDING', 'BONDED', 'UNBONDING', 'SETTLED_WITHDRAWN', 'SETTLED_FALSIFIED', 'CANCELED'][Number(co('state()(uint8)'))] }, 'co-pool');
+    check((await rowsOf('State and phase')).Phase?.startsWith('FUNDING:'), 'extensions co-pool: phase FUNDING');
+    await same('Amounts', {
+      'Sponsor first loss': units(co('sponsorFirstLoss()(uint256)'), A), 'Minimum first loss': units(co('MIN_FIRST_LOSS()(uint256)'), A),
+      Premium: units(co('premiumAssets()(uint256)'), A), 'Minimum premium': units(co('MIN_PREMIUM()(uint256)'), A),
+      'Underwritten in total': units(co('totalUnderwritten()(uint256)'), A), 'Underwriting cap': units(co('MAX_UNDERWRITER_ASSETS()(uint256)'), A),
+      'Commit deposit': units(co('COMMIT_DEPOSIT_WEI()(uint96)'), W), 'Burned tranche': `${co('TRANCHE_BPS()(uint16)')} basis points`,
+      'Your stake': units(co('underwrites(address)(uint256)', seed.claimant), A), 'Shares at launch': units(co('initialBondShares()(uint256)'), S),
+      'Underwriter share pool': units(co('underwriterSharePool()(uint256)'), S), 'Sponsor share payout': units(co('sponsorSharePayout()(uint256)'), S),
+    }, 'co-pool');
+    // `cast call` prints a tuple on one line each
+    const claim = (sig, ...a) => {
+      const [shares, assets] = cast('call', ext.coPool, sig, ...a, '--block', block, '--rpc-url', env.rpcUrl).split('\n').map((l) => l.split(' ')[0]);
+      return `${units(shares, S)} and ${units(assets, A)}`;
+    };
+    await same('Amounts', { 'Your claim as underwriter': claim('previewUnderwriterClaim(address)(uint256,uint256)', seed.claimant), 'Your claim as sponsor': claim('previewSponsorClaim()(uint256,uint256)') }, 'co-pool');
+    await same('Deadlines', { Term: formatDuration(BigInt(co('TERM_SECONDS()(uint40)'))), 'Unbonding period': formatDuration(BigInt(co('UNBONDING_PERIOD()(uint40)'))) }, 'co-pool');
+    await same('Deadlines', { earliestUnbond: 'not fixed yet', termEnd: 'not fixed yet', settleAfter: 'not fixed yet' }, 'co-pool');
+    const funding = (await rowsOf('Deadlines')).fundingDeadline;
+    check(funding?.startsWith(formatTimestamp(BigInt(co('FUNDING_DEADLINE()(uint40)'))) + ' ('), 'extensions co-pool: the funding deadline equals cast call', funding);
+    await complete('co-pool', ['Phase', 'Because', 'fundingDeadline']);
+    await commandsName('co-pool', 9, 'node tools/popper-', ext.coPool);
+    check((await allowed()) === 'co.fundSponsor,co.underwrite,co.withdrawUnderwriting', 'extensions co-pool: fund, underwrite and withdraw are open', await allowed());
+    await noReveal('co-pool');
+    await compareCalldata('co.underwrite', { '<amount>': '5' }, 'underwrite', buildExtensionTx({ action: 'co.underwrite', chainId: 31337n, contract: ext.coPool, params: { assets: '5' } }));
+
+    /* the trust gate: every check off passes, a minimum unbonding period no bond has fails */
+    const evaluate = TRUST_GATE_ABI.find((f) => f.name === 'evaluate');
+    const policy = Object.fromEntries(evaluate.inputs[2].components.map((c) => [c.name, c.name === 'maxTrancheBps' ? 10000n
+      : c.type === 'bool' ? false : c.type === 'address' ? ZERO_ADDRESS : c.type === 'bytes32' ? '0x' + '00'.repeat(32) : 0n]));
+    // the bit of each name from the contract itself, in bit order as the page lists them
+    const constants = JSON.parse(readFileSync(join(repo, 'out-extensions', 'PopperTrustGate.sol', 'PopperTrustGate.json'), 'utf8')).abi.map((f) => f.name).filter((n) => /^FAIL_/.test(n));
+    const failBit = Object.fromEntries(constants.map((n) => [n, BigInt(cast('call', ext.gate, `${n}()(uint256)`, '--rpc-url', env.rpcUrl).split(' ')[0])]));
+    const failNames = constants.sort((a, b) => (failBit[a] < failBit[b] ? -1 : 1));
+    for (const minUnbonding of [0n, 31_536_000n]) {
+      await chooseByKeys(view, '#ext-kind', 'trust-gate');
+      await typeInto(view, '#ext-bond', '1');
+      await typeInto(view, '#ext-p-minUnbondingPeriod', String(minUnbonding));
+      await look(view, 'trust-gate', ext.gate);
+      block = await blockShown();
+      const data = encodeCall(evaluate, [seed.registry, 1n, { ...policy, minUnbondingPeriod: minUnbonding }]);
+      const answer = cast('call', ext.gate, data, '--block', block, '--rpc-url', env.rpcUrl);
+      const [ok, mask] = decodeOutputs(evaluate, answer);
+      const verdict = await text(view, '.extensions-view section[aria-label="Verdict"]');
+      const names = await view.page.$$eval('.extensions-view section[aria-label="Verdict"] li', (es) => es.map((e) => e.textContent));
+      check(ok === (minUnbonding === 0n) && verdict.includes(ok ? 'PASS:' : 'FAIL:') && names.join() === failNames.filter((n) => mask & failBit[n]).join(),
+        `extensions trust gate: ${ok ? 'PASS' : 'FAIL'} with the names of the failed checks of cast call`, `ok ${ok} mask ${mask}, page ${names.join()}`);
+      await same('Bound to', { 'Registry asked about (the connected one)': sum(seed.registry), Bond: '#1' }, 'trust gate');
+    }
+
+    /* look-alikes: the test vault and the registry itself are not extension builds */
+    for (const [kind, address, what] of [['hunt-pool', seed.vaultA, 'the vault'], ['hunt-pool', seed.registry, 'the registry'], ['hunt-escrow', seed.vaultA, 'the vault'],
+      ['co-pool', seed.registry, 'the registry'], ['trust-gate', seed.vaultA, 'the vault']]) {
+      await look(view, kind, address);
+      const shown = await view.page.$$('.extensions-view section, .extensions-view dl, .extensions-view li[data-action]');
+      const banner = await view.page.$$eval('.extensions-view .banner-red', (es) => es.map((e) => e.textContent).join(' '));
+      check(shown.length === 0 && /^Not read\..*No values from the contract are shown\./.test(banner),
+        `extensions look-alike: ${what} as ${kind} is refused and nothing is shown as extension state`, `${shown.length} parts, ${banner}`);
+    }
+    await look(view, 'hunt-pool', ext.huntPool, seed.claimant); // leave an answer on screen for the layout checks
+    readOnly('extensions', methodsFrom);
+
+    await hostile(env, {
+      name: 'extensions',
+      startHash: '#/extensions',
+      tamper: flip(selector({ name: 'totalPledged', inputs: [] }), 0),
+      values: [units(pledged, B), units(BigInt(pledged) ^ 1n, B), sum(token)],
+      drive: async (v) => look(v, 'hunt-pool', ext.huntPool, seed.claimant),
+    });
+  },
+
+  async verify(env, view) {
+    const { seed } = env;
+    const methodsFrom = seen.methods.length;
+    const block = cast('block-number', '--rpc-url', env.rpcUrl);
+    const hash = cast('block', block, '-f', 'hash', '--rpc-url', env.rpcUrl);
+    const cert = join(env.tmp, 'certificate.json');
+    execFileSync(process.execPath, [join(repo, 'tools', 'popper-cert.mjs'), 'export', '2', '--registry', seed.registry, '--rpc', env.rpcUrl, '--block', block, '--out', cert],
+      { cwd: repo, env: ENV, stdio: ['ignore', 'pipe', 'pipe'] });
+    const cli = (trusted) => {
+      const r = spawnSync(process.execPath, [join(repo, 'tools', 'popper-verify.mjs'), 'report', cert, '--registry', seed.registry, '--block-hash', trusted, '--json'], { cwd: repo, env: ENV });
+      return { status: r.status, bytes: r.stdout, report: JSON.parse(r.stdout) };
+    };
+    const run = async (trusted, label) => {
+      await typeInto(view, '#verify-registry', seed.registry);
+      await typeInto(view, '#verify-hash', trusted);
+      const before = seen.methods.length;
+      await act(view, '.verify-view form button[type="submit"]', 'Enter', `verify "Check certificate" (${label})`);
+      await waitText(view, '#verify-live', /^Report ready/, 'the verification report');
+      check(seen.methods.length === before, `verify ${label}: checking the certificate asks no endpoint`, seen.methods.slice(before).join());
+      const [save] = await mark(view, 'button', 'Download report JSON', `vr-${label.replace(/ /g, '')}`);
+      await tabTo(view, save);
+      const [file] = await Promise.all([view.page.waitForEvent('download'), view.page.keyboard.press('Enter')]);
+      const want = cli(trusted);
+      check(readFileSync(await file.path()).equals(want.bytes), `verify ${label}: the downloaded JSON equals popper-verify report --json, byte for byte`);
+      const parts = await view.page.$$eval('#verify-out section.cert-part', (es) => es.map((e) => ({
+        title: e.querySelector('h3').textContent, text: e.textContent,
+        rows: Object.fromEntries([...e.querySelectorAll('.kv')].map((k) => [k.querySelector('dt').textContent, k.querySelector('dd').textContent])),
+      })));
+      return { ...want, parts, headline: await text(view, '#verify-out .cert-headline') };
+    };
+    await view.page.setInputFiles('#verify-cert', cert);
+
+    const good = await run(hash, 'trusted hash');
+    const r = good.report;
+    const h = r.historicalState;
+    const [one, two, three, four] = good.parts;
+    check(good.status === 0 && r.ok === true && good.headline.includes(`PROVEN: CHAIN STATE at block ${block}`), 'verify: the certificate is proven against the typed hash, as popper-verify says', good.headline);
+    check(good.parts.slice(0, 4).map((p) => p.title).join('|') === '1. Certificate authenticity|2. Historical bond state|3. Current bond state|4. Truth of the claim', 'verify: the four parts, in order');
+    check(one?.rows['Certificate id'] === r.certificateId && one.rows.Block === `${block} ${hash}` && one.rows.Registry === `${toChecksumAddress(seed.registry)}, code hash ${r.authenticity.registry.codeHash}`,
+      'verify part 1: certificate id, block and registry of the report', JSON.stringify(one?.rows));
+    const bond = await nodeBond(env, 2n);
+    check(two?.rows.Bond === `#2 of ${h.bondCount}, ${stateName(bond.state)}` && two.rows.Claimant === toChecksumAddress(bond.claimant) && two.rows['Spec hash'] === bond.specHash
+      && two.rows.Vault.startsWith(toChecksumAddress(bond.vault) + ' ') && two.rows['Value at stake'].startsWith(`${h.valueAtStake.assets} base units of asset ${toChecksumAddress(bond.asset)}.`)
+      && two.rows.Verifier.startsWith(`${toChecksumAddress(bond.verifier)}, ${r.verifierIdentity.status}`), 'verify part 2: the bond as the report and the node have it', JSON.stringify(two?.rows));
+    check(r.currentState.status === 'NOT_CHECKED' && three?.text.includes('Not checked.'), 'verify part 3: the current state is not checked');
+    check(four?.text.includes('Not established by this certificate.') && four.text.includes(r.claim.statement), 'verify part 4: the truth of the claim is not established');
+
+    const wrongHash = hash.slice(0, -1) + (hash.endsWith('0') ? '1' : '0');
+    const bad = await run(wrongHash, 'wrong hash');
+    check(bad.status === 1 && bad.report.ok === false && !/PROVEN: CHAIN STATE/.test(bad.headline) && /INVALID|NOT PROVEN|NOT OK/.test(bad.headline),
+      'verify: with a wrong typed block hash the certificate is not shown as proven', bad.headline);
+    check(!bad.parts[0]?.text.includes('The file is proven') && bad.parts[1]?.rows.Claimant === undefined, 'verify: and no bond state is shown as proven', bad.parts[0]?.text);
+    readOnly('verify', methodsFrom);
+  },
 };
+
+/* ---------------------------------------------------------------- the extension contracts, deployed once for #/extensions */
+
+/** Deploy a hunt pool (bond 3, one pledge, one commit), a funded co-underwriting pool and a trust gate. Setup only. */
+async function deployExtensions(rpcUrl, seed, send) {
+  const artifact = (name) => join(repo, 'out-extensions', `${name}.sol`, `${name}.json`);
+  if (!existsSync(artifact('HuntPool'))) throw new Error('no extension build: run FOUNDRY_PROFILE=extensions forge build');
+  const create = (name, signature, ...a) => {
+    const code = JSON.parse(readFileSync(artifact(name), 'utf8')).bytecode.object;
+    const receipt = JSON.parse(cast('send', '--rpc-url', rpcUrl, '--private-key', CLAIMANT_KEY, '--json', '--create', code + (signature ? cast('abi-encode', signature, ...a).slice(2) : '')));
+    if (receipt.status !== '0x1') throw new Error('deploy failed: ' + name);
+    return receipt.contractAddress;
+  };
+  const now = Number((await rpc(rpcUrl, 'eth_getBlockByNumber', ['latest', false])).timestamp);
+  const bond = decodeOutputs(fnOf('getBond'), cast('call', seed.registry, 'getBond(uint256)', '3', '--rpc-url', rpcUrl))[0];
+  const huntPool = create('HuntPool', 'f(address,uint256,address,uint40)', seed.registry, '3', seed.asset, String(now + 30 * 86400));
+  const spec = '0x' + '5c'.repeat(32);
+  const coPool = create('CoUnderwritingPool', 'f((address,address,address,address,bytes32,bytes32,uint256,uint256,uint256,uint40,uint40,uint16,uint40,uint96))',
+    `(${seed.registry},${seed.vaultA},${seed.claimant},${seed.honestVerifier},${cast('keccak', spec)},${spec},1000000000,10000000000,100000000,${now + 7 * 86400},${30 * 86400},500,${14 * 86400},${bond.commitDepositWei})`);
+  const gate = create('PopperTrustGate', null);
+
+  send(seed.asset, 'mint(address,uint256)', seed.claimant, '10000000000');
+  send(seed.asset, 'approve(address,uint256)', huntPool, '250000000');
+  send(huntPool, 'pledge(uint256)', '250000000');
+  send(seed.asset, 'approve(address,uint256)', coPool, '1830000000');
+  // above both minimums, so that a page that shows a minimum for a deposit is noticed
+  send(coPool, 'fundSponsor(uint256,uint256)', '1200000000', '130000000');
+  send(coPool, 'underwrite(uint256)', '500000000');
+
+  const nonce = '0x' + '6b'.repeat(32);
+  const salt = '0x' + '5a'.repeat(32);
+  const escrow = predictHuntEscrow({ pool: huntPool.toLowerCase(), registry: seed.registry.toLowerCase(), bondId: 3n, owner: seed.hunter.toLowerCase(), nonce });
+  const commitHash = commitHashLocal({ chainId: 31337n, registry: seed.registry, bondId: 3n, hunter: escrow, proofDigest: proofDigestOf(Buffer.from(seed.falsifyProof), salt), salt });
+  cast('send', huntPool, 'commitChallenge(bytes32,bytes32)', nonce, commitHash, '--value', String(bond.commitDepositWei), '--gas-limit', '3000000', '--private-key', seed.hunterKey, '--rpc-url', rpcUrl);
+  if (cast('code', escrow, '--rpc-url', rpcUrl) === '0x') throw new Error('the commit did not create the escrow');
+  return { huntPool, coPool, gate, escrow };
+}
 
 /* ---------------------------------------------------------------- run */
 
@@ -820,7 +1140,10 @@ async function main() {
     registries: [{ name: 'PopperRegistry (local e2e)', codehash: hashOf(seed.registry), chainId: 31337, address: seed.registry, source: 'local e2e', audited: false }],
     vaults: [{ name: 'MockVault A', chainId: 31337, address: seed.vaultA, source: 'test/mocks/MockVault.sol', audited: false }],
   }));
-  const env = { rpcUrl, seed, base: await staticServer(dir), fwd: await forwarder(rpcUrl) };
+  // Also setup: the contracts the extensions page looks at, deployed once.
+  const ext = routes.some((r) => r.name === 'extensions') ? await deployExtensions(rpcUrl, seed, send) : null;
+  if (ext) log('deployed: hunt pool, commit escrow, co-underwriting pool, trust gate');
+  const env = { rpcUrl, seed, ext, tmp, base: await staticServer(dir), fwd: await forwarder(rpcUrl) };
 
   const blockBefore = await rpc(rpcUrl, 'eth_blockNumber');
   const nonces = async () => Promise.all([seed.claimant, seed.hunter].map((a) => rpc(rpcUrl, 'eth_getTransactionCount', [a, 'pending'])));

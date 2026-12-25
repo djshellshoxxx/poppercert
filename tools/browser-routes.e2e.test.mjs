@@ -1,5 +1,5 @@
 // browser-routes.e2e.test.mjs - runs client/e2e/routes-e2e.mjs (the extra pages in headless Chromium against anvil) once.
-// Skips, with the reason, when Playwright, a Chromium binary, anvil, forge or the build output is missing. Only
+// Skips, with the reason, when Playwright, a Chromium binary, anvil, forge or one of the two builds is missing. Only
 // CI_REQUIRE_BROWSER=1 turns that into a failure: the CI job that runs the tools tests has no browser. Licence: MIT.
 
 import { test } from 'node:test';
@@ -38,6 +38,7 @@ function missing() {
     if (spawnSync(bin, ['--version'], { env: ENV, stdio: 'ignore' }).status !== 0) return `${bin} is not available`;
   }
   if (!existsSync(join(ROOT, 'out', 'PopperRegistry.sol', 'PopperRegistry.json'))) return 'no build output (run forge build)';
+  if (!existsSync(join(ROOT, 'out-extensions', 'HuntPool.sol', 'HuntPool.json'))) return 'no extension build (run FOUNDRY_PROFILE=extensions forge build)';
   return null;
 }
 
@@ -52,4 +53,8 @@ test('browser: the extra pages pass client/e2e/routes-e2e.mjs', { skip, timeout:
   const failed = output.split('\n').filter((l) => /^(FAIL|KNOWN GAP|routes-e2e)/.test(l)).join('\n');
   assert.equal(r.status, 0, failed || output.slice(-4000));
   assert.match(r.stdout, /routes-e2e: ALL PASSED/);
+  // these two compare the page with a real contract and a real certificate: a run that skipped them is not a pass
+  assert.doesNotMatch(r.stdout, /no data check for (extensions|verify)/);
+  assert.match(r.stdout, /^PASS +extensions hunt pool: .*equal cast call/m);
+  assert.match(r.stdout, /^PASS +verify trusted hash: the downloaded JSON equals popper-verify report --json/m);
 });

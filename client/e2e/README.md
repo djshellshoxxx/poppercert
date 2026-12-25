@@ -10,11 +10,12 @@ for its static servers. Run both from the repository root:
 clear
 export PATH="$HOME/.foundry/bin:$PATH"
 forge build
+FOUNDRY_PROFILE=extensions forge build
 node client/e2e/e2e.mjs /tmp/popper-e2e.png
 node client/e2e/routes-e2e.mjs /tmp/popper-routes.png
 ```
 
-The screenshot argument is optional. `routes-e2e.mjs` writes one file per page (`popper-routes-account.png` and so on).
+`routes-e2e.mjs` needs both builds: it deploys extension contracts from `out-extensions/`. The screenshot argument is optional. `routes-e2e.mjs` writes one file per page (`popper-routes-account.png` and so on).
 
 Environment variables, read by both:
 
@@ -41,15 +42,31 @@ It only patches a temporary copy of the client. When the copy's `app.js` already
 `app.js already wired` and uses it as it is. Otherwise it applies the hook described at the top of `js/routes.js`, and
 stops with a message that the hook documentation is stale if a line it anchors on is gone. It never edits your checkout.
 
+The pages it opens today: `/account`, `/deadlines`, `/discover`, `/prepare`, `/create`, `/extensions` and `/verify`.
+
 For every page: it draws its title with no page error, console error or CSP violation, Tab reaches the controls in
 document order, buttons and tick boxes answer Enter or Space, and there is no sideways scrolling at 390 by 844. For the
 account, deadlines, discover, prepare and create pages: the values match what the node returns, the unsigned exports
 match `tools/popper-tx.mjs export` or `tools/popper-bond.mjs preflight create`, and a second endpoint that changes one
-answer gives a red error with no data. Across the run: requests go only to the static server and the two endpoints,
-`window.ethereum` is never read, and no transaction is sent by a page or through the forwarding endpoint.
+answer gives a red error with no data.
 
-The setup does send a few transactions with `cast` and `forge` straight to anvil (the seed, some mock tokens, one yield
-harvest), before the baseline that the "nothing is sent" checks compare against.
+For the extensions page it deploys, once, a hunt pool on a seeded bond (with one pledge and one commit, so there is a commit
+escrow), a funded co-underwriting pool and a trust gate. Each address is typed into the page and the values it shows are
+compared with `cast call` at the block the page read. The `hunt pledge` and `underwrite deposit` commands it prints are run
+through `tools/popper-pools.mjs`, and `cast calldata` of the printed call has to equal what `js/ext-tx-export.js` builds.
+No reveal command with arguments appears, the test vault and the registry given as an extension are refused, and a second
+endpoint that disagrees turns the page red.
+
+For the verify page it makes a certificate with `tools/popper-cert.mjs`, gives it to the page with the registry and block
+hash typed in, and compares the four parts and the downloaded JSON (byte for byte) with `tools/popper-verify.mjs report
+--json`. With a wrong typed block hash it must not show as proven.
+
+Across the run: requests go only to the static server and the two endpoints,
+`window.ethereum` is never read, and no transaction is sent by a page or through the forwarding endpoint. The methods the
+pages call today are `eth_chainId`, `eth_getBlockByNumber`, `eth_getCode` and `eth_call`; the script prints the list.
+
+The setup does send transactions with `cast` and `forge` straight to anvil (the seed, some mock tokens, one yield harvest,
+the extension contracts and their pledge, commit and deposits), before the baseline that the "nothing is sent" checks compare against.
 
 A line starting `KNOWN GAP` is a view defect that is already reported. It does not fail the run. The exit code is 0 only
 when every other check passed.
