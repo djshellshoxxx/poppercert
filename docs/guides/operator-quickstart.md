@@ -142,7 +142,7 @@ LATER    commit of 0x70997970C51812dc3A010C7d01b50e0d17dc79C8 is maturing until 
 
 The scan prints `cast` commands when something is due, and `--unsigned` adds the unsigned transaction. It never prints a reveal. `commits` cannot recover a proof or a salt.
 
-For a single pool or escrow call as unsigned data (a hardware wallet or a Safe), use `popper-ext-tx`. It reads no network, and it has no reveal and nothing for co-underwriting or the trust gate:
+For a single pool or escrow call as unsigned data (a hardware wallet or a Safe), use `popper-ext-tx`. It writes `HuntPool`, `HuntCommitEscrow` and `CoUnderwritingPool` calls and reads no network. It has no reveal, and nothing for the trust gate, which has no state-changing call:
 
 ```bash
 clear

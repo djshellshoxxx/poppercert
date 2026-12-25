@@ -161,7 +161,8 @@ host's `tiers.json` lists them.
 **What the page can do:** read bonds, show warnings, compute a commit hash locally, make a salt and offer a backup download,
 build claim parameters, print `cast` commands, export unsigned transactions, and follow a transaction hash.
 
-**What it cannot do:** connect a wallet, sign, send or broadcast, read event logs, or keep a server side record. A test fails
+**What it cannot do:** connect a wallet, sign, send or broadcast, scan for event logs, or keep a server side record.
+Following a transaction hash reads the logs inside that one receipt, and nothing asks a node for a range of logs. A test fails
 when a send or wallet call shows up in the source ([security.test.js](../../client/test/security.test.js)). That says
 nothing about a modified copy on somebody else's host.
 

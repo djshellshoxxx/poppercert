@@ -138,7 +138,7 @@ error or a "disagree" state, never a pass. With one endpoint you are trusting th
 |---|---|
 | encode a claim before bonding | `popper-claim.mjs claim <kind>` |
 | pin a claim text to a bond | `popper-claim-doc.mjs hash`, `build`, `verify` |
-| check a bond would be accepted before I stake | `popper-bond.mjs preflight create` or `preflight topup` |
+| see what would be refused before I stake (advisory: one block, nothing simulated) | `popper-bond.mjs preflight create` or `preflight topup` |
 | list my bonds and watch for a commit, a falsification or a settle | `popper-bond.mjs mine --claimant <address>` (add `--watch`) |
 | create, top up, unbond, settle or withdraw | `popper-cli.mjs claimant <action>` |
 | check my canary backup still matches | `popper-backup.mjs verify` |

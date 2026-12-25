@@ -25,7 +25,7 @@ Start with the line that sounds like you and read in order. If you're new to all
 
 ## Pool participant: hunt pools and co-underwriting
 
-1. [Extensions participant guide](guides/extensions-guide.md): pledge, hunt through a pool and recover funds (co-underwriting is not walked through yet).
+1. [Extensions participant guide](guides/extensions-guide.md): pledge, hunt through a pool, recover funds, underwrite a co-pool and gate an integration on a bond with the trust gate.
 2. [Extensions reference](../extensions/README.md): what each contract does and its threat notes.
 3. [What you are trusting](guides/trust-model.md#i-use-an-extension): what an instance somebody else deployed asks of you.
 
@@ -44,6 +44,11 @@ Start with the line that sounds like you and read in order. If you're new to all
 3. [Base Sepolia runbook](base-sepolia-runbook.md): the authoritative testnet procedure. It authorizes nothing by itself.
 4. [Deployment checklist](deployment-checklist.md): the per-chain checks no test covers.
 5. [Deploy config](../deploy/README.md): the keys the deploy planner reads.
+6. [Extensions participant guide](guides/extensions-guide.md): checking and using instances of the extension contracts.
+   The tools are [verify-extension](../tools/verify-extension.mjs) (check an instance),
+   [popper-ext-tx](../tools/popper-ext-tx.mjs) (unsigned calls), [popper-pool-keeper](../tools/popper-pool-keeper.mjs)
+   (read-only scan of what is due) and [popper-policy](../tools/popper-policy.mjs) (make and check a trust gate policy).
+   All four are in no audit wave and need an owner decision before real use.
 
 ## Reviewer or auditor
 

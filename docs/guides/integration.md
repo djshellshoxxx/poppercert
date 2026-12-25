@@ -143,10 +143,11 @@ Things to know:
   failed check into a warning. `popper-tx.mjs export revealAndFalsify` follows the same rule. The SDK's
   builder accepts `revealAndFalsify` but does not check timing, and a reveal publishes the proof.
 - A Safe or smart wallet that commits is the hunter, and must also be the one that reveals.
-- Extension calls are built by [ext-tx-export.js](../../client/js/ext-tx-export.js), which the SDK does not re-export. On the
-  command line, [popper-ext-tx.mjs](../../tools/popper-ext-tx.mjs) writes unsigned `HuntPool` and `HuntCommitEscrow` calls
-  (no reveal, nothing for `CoUnderwritingPool` or the trust gate). It does not check the contract you point it at, so run
-  [verify-extension.mjs](../../tools/verify-extension.mjs) first.
+- Extension calls are built by [ext-tx-export.js](../../client/js/ext-tx-export.js), which the SDK exports as
+  `popper.extTxExport`. For reading there are `popper.extRead`, `popper.copoolRead` and `popper.trustGateRead`. On the
+  command line, [popper-ext-tx.mjs](../../tools/popper-ext-tx.mjs) writes unsigned `HuntPool`, `HuntCommitEscrow` and `CoUnderwritingPool`
+  calls or Safe batches (not for `hunt.commit`). It has no reveal, and nothing for the trust gate, which has no
+  state-changing call. It does not check the contract you point it at, so run [verify-extension.mjs](../../tools/verify-extension.mjs) first.
 - After you send, [popper-track.mjs](../../tools/popper-track.mjs) waits for the transaction and exits 0 only when it is final.
 
 ## Monitoring due actions

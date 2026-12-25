@@ -9,6 +9,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HUNT_POOL_ABI, CO_POOL_ABI, TRUST_GATE_ABI, ERC20_ABI } from '../js/extensions-abi.js';
 import { EXTENSION_ACTIONS } from '../js/ext-tx-export.js';
+import { EXTENSION_KINDS, route as extensionsRoute } from '../js/views-extensions.js';
 import { main as pools, revealGas, parsePolicy, FAIL_BITS } from '../../tools/popper-pools.mjs';
 import { main as popperCli } from '../../tools/popper-cli.mjs';
 import { main as extTx } from '../../tools/popper-ext-tx.mjs';
@@ -324,4 +325,62 @@ test('no sh block takes a private key, and each one is introduced by a sentence'
   lines.forEach((l, i) => {
     if (l === '```sh') assert.ok(lines[i - 1] === '' && lines[i - 2].trim() !== '' && !lines[i - 2].startsWith('```'), `block at line ${i + 1} has no label`);
   });
+});
+
+/* ------------------------------------------------------------------ what the documents say exists and what does not */
+
+test('"What is not here" agrees with the actions popper-ext-tx has', () => {
+  const body = flat(section('What is not here'));
+  // one prefix per contract: a new one, or a dropped one, means this section is out of date
+  const contracts = { hunt: 'HuntPool', escrow: 'HuntCommitEscrow', co: 'CoUnderwritingPool' };
+  assert.deepEqual([...new Set(EXTENSION_ACTIONS.map((a) => a.split('.')[0]))].sort(), Object.keys(contracts).sort());
+  const covers = /`popper-ext-tx` covers ([^.]*) calls/.exec(body)?.[1];
+  assert.ok(covers, 'no sentence about what popper-ext-tx covers');
+  assert.deepEqual([...covers.matchAll(/`([A-Za-z]+)`/g)].map((m) => m[1]).sort(), Object.values(contracts).sort());
+  assert.doesNotMatch(body, /No unsigned transaction files or Safe batches for `CoUnderwritingPool`/);
+  // the gate has nothing to export because it has no call that changes state
+  assert.match(body, /nothing for `PopperTrustGate`, which has no call that changes state/);
+  assert.ok(TRUST_GATE_ABI.filter((f) => f.type === 'function').every((f) => f.stateMutability === 'view' || f.stateMutability === 'pure'));
+  assert.ok(!EXTENSION_ACTIONS.some((a) => /reveal/i.test(a)));
+  assert.match(body, /no reveal/);
+});
+
+test('"What is not here" names the keeper command for each pool kind', async () => {
+  const lines = [];
+  assert.equal(await poolKeeper(['--help'], { writeOut: (l) => lines.push(l), writeErr: () => {} }), 0);
+  const body = flat(section('What is not here'));
+  assert.match(flat(lines.join('\n')), /co-scan reads CoUnderwritingPool addresses/);
+  assert.match(body, /`popper-pool-keeper scan` lists what is due on a hunt pool and `popper-pool-keeper co-scan` what is due on a co-pool/);
+});
+
+test('the guide points at the browser page that reads the four contracts', () => {
+  assert.equal(extensionsRoute.path, '/extensions');
+  assert.match(readFileSync(resolve(ROOT, 'client/js/routes.js'), 'utf8'), /registerRoute\(extensionsRoute\)/);
+  assert.deepEqual(Object.keys(EXTENSION_KINDS), ['hunt-pool', 'hunt-escrow', 'co-pool', 'trust-gate']);
+  assert.doesNotMatch(flat(DOC), /No browser page for pools|no page uses yet/);
+  for (const title of ['Pledge to a hunt pool', 'What is not here']) assert.match(section(title), /`#\/extensions`/, title);
+  assert.match(flat(section('What is not here')), /signs and sends nothing/);
+});
+
+test('extensions/README claims for the pool binding only what the code enforces', () => {
+  const file = 'extensions/README.md';
+  const text = readFileSync(resolve(ROOT, file), 'utf8');
+  assert.doesNotMatch(text, /cannot steal either|searchers cannot steal/i);
+  const note = text.split('\n').find((l) => l.startsWith('- **Anti-front-running inside the pool:**'));
+  assert.ok(note, 'the note is gone');
+  for (const re of [
+    /a copied commitment or reveal cannot be used from another address through the pool or its escrow/,
+    /state-only verifier any mature standing commit can win/, /whoever orders transactions can hold a reveal back and win with a commit of their own/,
+    /does not remove sequencer censorship, transaction-ordering risk or state-only verifier front-running/,
+    /\[T5 and T12\]\(\.\.\/docs\/threat-model\.md\)/,
+  ]) assert.match(note, re);
+  // the two threats the note points at are still the ones it describes
+  const threats = readFileSync(resolve(ROOT, 'docs/threat-model.md'), 'utf8').split('\n');
+  assert.match(threats.find((l) => l.startsWith('| T5 |')), /any mature commit wins/);
+  assert.match(threats.find((l) => l.startsWith('| T12 |')), /reveals first/);
+  // what "from another address" rests on
+  assert.match(readFileSync(resolve(ROOT, 'extensions/HuntPool.sol'), 'utf8'), /_escrows\[msg\.sender\]\[commitNonce\]/);
+  const link = /\]\((\.\.\/docs\/guides\/extensions-guide\.md)#([a-z-]+)\)/.exec(note);
+  assert.ok(link, 'no link to the guide');
+  assert.ok(slugs(readFileSync(resolve(ROOT, dirname(file), link[1]), 'utf8')).has(link[2]), link[2]);
 });

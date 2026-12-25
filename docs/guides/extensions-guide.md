@@ -90,7 +90,7 @@ A pledge is an ERC-20 side bounty for whoever falsifies the bond through this po
 
 **Not checked:** `popper-pools` does not verify the pool code, the token's behaviour (fee-on-transfer and rebasing tokens are unsupported), or whether the claim is provable by an insider.
 
-Look at the pool, then approve and pledge 1,000,000 base units.
+Look at the pool, then approve and pledge 1,000,000 base units. The browser client's [Extensions page](../../client/js/views-extensions.js) (`#/extensions`) is another way to read the state of a pool, escrow, co-pool or gate.
 
 ```sh
 clear
@@ -453,6 +453,6 @@ kill "$ANVIL_PID"
 
 ## What is not here
 
-- No unsigned transaction files or Safe batches for `CoUnderwritingPool` or the gate.
-- No browser page for pools. `client/js/ext-read.js` is a read model that no page uses yet.
-- Nothing resolves or refunds for you. `popper-pool-keeper scan` lists what is due on a pool when you run it (see the [operator quickstart](operator-quickstart.md#hunt-pools)), and you sign.
+- `popper-ext-tx` covers `HuntPool`, `HuntCommitEscrow` and `CoUnderwritingPool` calls, and there is no reveal among them. It has nothing for `PopperTrustGate`, which has no call that changes state.
+- The browser client only looks. Its [Extensions page](../../client/js/views-extensions.js) (`#/extensions`) reads one hunt pool, commit escrow, co-pool or trust gate verdict and prints command lines for the next steps. It builds no transaction data, signs and sends nothing, and never prints a reveal command with its arguments filled in. Run `verify-extension` on an address before you act on what the page shows.
+- Nothing resolves or refunds for you. `popper-pool-keeper scan` lists what is due on a hunt pool and `popper-pool-keeper co-scan` what is due on a co-pool, when you run it (see the [operator quickstart](operator-quickstart.md#hunt-pools) for `scan`), and you sign.

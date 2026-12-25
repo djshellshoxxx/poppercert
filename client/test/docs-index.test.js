@@ -187,3 +187,39 @@ test('the index states the status plainly', () => {
     assert.match(text, re);
   }
 });
+
+test('the index names what the extensions guide covers', () => {
+  const guide = read('docs/guides/extensions-guide.md');
+  const entry = /^## Pool participant[\s\S]*?(?=^## )/m.exec(read(INDEX))?.[0].replace(/\s+/g, ' ');
+  assert.ok(entry, 'no pool participant section');
+  assert.doesNotMatch(entry, /not walked through/);
+  // the list item itself: the section heading also says "co-underwriting" and would hide a dropped entry
+  const item = /1\. \[Extensions participant guide\].*?(?= 2\. )/.exec(entry)?.[0];
+  assert.ok(item, 'no entry for the extensions guide');
+  for (const [heading, words] of [['Underwrite a co-pool', /underwrite a co-pool/i], ['Gate an integration on a bond', /trust gate/i]]) {
+    assert.ok(guide.includes(`\n## ${heading}\n`), heading);
+    assert.match(item, words, heading);
+  }
+});
+
+test('the operator entry lists the extension tools and their guide', () => {
+  const entry = /^## Deployer or operator[\s\S]*?(?=^## )/m.exec(read(INDEX))?.[0];
+  assert.ok(entry, 'no operator section');
+  assert.ok(local(entry).includes('guides/extensions-guide.md'));
+  for (const tool of ['verify-extension', 'popper-ext-tx', 'popper-pool-keeper', 'popper-policy']) {
+    assert.ok(local(entry).includes(`../tools/${tool}.mjs`), tool);
+    assert.ok(existsSync(join(ROOT, 'tools', `${tool}.mjs`)), tool);
+    assert.match(read(`tools/${tool}.mjs`), /in no audit wave/i, tool);
+  }
+  assert.match(entry.replace(/\s+/g, ' '), /in no audit wave and need an owner decision before real use/);
+});
+
+test('the project README says where to start, and the links exist', () => {
+  const block = /^## Start here\n[\s\S]*?(?=^## )/m.exec(read('README.md'))?.[0];
+  assert.ok(block, 'no "Start here" section');
+  const found = local(block);
+  for (const want of [INDEX, 'docs/guides/claimant-quickstart.md', 'docs/guides/hunter-quickstart.md', 'docs/guides/integration.md', 'sdk/README.md', 'examples/README.md']) {
+    assert.ok(found.includes(want), want);
+  }
+  for (const link of found) assert.ok(existsSync(join(ROOT, link)), link);
+});

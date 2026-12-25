@@ -22,6 +22,8 @@ import { buildCommitBackup } from '../js/commit.js';
 import { parseCommitBackup } from '../js/commit-backup.js';
 import { classifyFailure } from '../js/cert-report.js';
 import { RpcClient } from '../js/rpc.js';
+import { ADVISORY } from '../js/preflight.js';
+import { EXTENSION_ACTIONS } from '../js/ext-tx-export.js';
 import { fakeNode, strWord, word, REG, VAULT } from './helpers/fake-node.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -456,4 +458,69 @@ test('wording: no em dash, no unnegated claim of audit or safety, and the warnin
   assert.match(INTEGRATION, /Tiers are hints/);
   // a reveal is never something these guides tell anyone to assemble or print themselves
   for (const block of DOCS.flatMap((d) => blocks(d.text, 'bash'))) assert.doesNotMatch(block, /reveal/i);
+});
+
+/* ------------------------------------------------------------------ statements about what exists */
+
+const flat = (text) => text.replace(/\s+/g, ' ');
+const EXT_PREFIXES = [...new Set(EXTENSION_ACTIONS.map((a) => a.split('.')[0]))].sort();
+
+test('the guides say what popper-ext-tx covers, as its action list has it', () => {
+  // a new prefix, or a dropped one, means these sentences are out of date
+  assert.deepEqual(EXT_PREFIXES, ['co', 'escrow', 'hunt']);
+  const help = spawnSync(process.execPath, [resolve(ROOT, 'tools/popper-ext-tx.mjs'), '--help'], { encoding: 'utf8' }).stdout;
+  assert.match(help, /No action for PopperTrustGate/);
+  for (const path of ['docs/guides/integration.md', 'docs/guides/operator-quickstart.md']) {
+    const text = flat(read(path));
+    assert.doesNotMatch(text, /nothing for (`CoUnderwritingPool`|co-underwriting)/, path);
+    const sentence = text.split(/(?<=[.:]) /).find((s) => /writes .*`CoUnderwritingPool`/.test(s));
+    assert.ok(sentence, `${path}: no sentence says what popper-ext-tx writes`);
+    for (const name of ['HuntPool', 'HuntCommitEscrow', 'CoUnderwritingPool']) assert.ok(sentence.includes(`\`${name}\``), `${path}: ${name}`);
+    assert.match(text, /nothing for the trust gate, which has no state-changing call/, path);
+  }
+});
+
+test('what the guides and the SDK page say the SDK exports, it exports', () => {
+  const integration = flat(INTEGRATION);
+  assert.doesNotMatch(integration, /SDK does not re-export/);
+  const bullet = /^- Extension calls are built by [\s\S]*?(?=^- |^## )/m.exec(INTEGRATION)?.[0];
+  assert.ok(bullet, 'the bullet about extension calls is gone');
+  // the name must be the one this guide imports the SDK under, or the snippet is an undefined identifier
+  const ns = /import \* as (\w+) from '[^']*sdk\/index\.mjs'/.exec(INTEGRATION)?.[1];
+  assert.ok(ns, 'the guide no longer imports the SDK');
+  const named = [...flat(bullet).matchAll(/`(\w+)\.([A-Za-z]+)`/g)].filter((m) => !EXTENSION_ACTIONS.includes(`${m[1]}.${m[2]}`)).map((m) => { assert.equal(m[1], ns, m[0]); return m[2]; });
+  assert.deepEqual([...named].sort(), ['copoolRead', 'extRead', 'extTxExport', 'trustGateRead']);
+  for (const n of named) assert.ok(sdk[n], n);
+  assert.equal(typeof sdk.extTxExport.buildExtensionTx, 'function');
+  // a batch exists for every action but one, and the bullet says which
+  const batch = spawnSync(process.execPath, [resolve(ROOT, 'tools/popper-ext-tx.mjs'), 'export', 'hunt.commit', '--contract', REG, '--chain', '31337', '--commit-nonce', '0x' + '11'.repeat(32),
+    '--commit-hash', '0x' + '22'.repeat(32), '--deposit-wei', '5', '--safe'], { encoding: 'utf8' });
+  assert.equal(batch.status, 2);
+  assert.match(batch.stderr, /hunt\.commit has no --safe export/);
+  assert.match(flat(bullet), /Safe batches \(not for `hunt\.commit`\)/);
+
+  const page = flat(read('sdk/README.md'));
+  assert.doesNotMatch(page, /not exported yet/);
+  for (const [n, fn] of [['copoolRead', 'readCoPool'], ['trustGateRead', 'evaluateGate']]) {
+    assert.equal(typeof sdk[n]?.[fn], 'function', `${n}.${fn}`);
+    assert.ok(page.includes(`\`${n}\``), n);
+  }
+});
+
+test('the client reads the logs of one receipt and never scans for them', () => {
+  assert.doesNotMatch(flat(ARCHITECTURE), /read event logs/);
+  assert.match(flat(ARCHITECTURE), /scan for event logs/);
+  assert.match(flat(ARCHITECTURE), /reads the logs inside that one receipt/);
+  const files = readdirSync(resolve(ROOT, 'client/js')).filter((f) => f.endsWith('.js'));
+  for (const f of files) assert.doesNotMatch(read(`client/js/${f}`), /eth_(getLogs|newFilter|subscribe)/, f);
+  assert.match(read('client/js/tx-status.js'), /eth_getTransactionReceipt/);
+});
+
+test('the tools table promises no more of a preflight than preflight does', () => {
+  const rows = read('tools/README.md').split('\n').filter((l) => l.includes('`popper-bond.mjs preflight create`'));
+  assert.equal(rows.length, 1);
+  assert.doesNotMatch(rows[0], /would be accepted/);
+  assert.match(rows[0], /would be refused/);
+  assert.match(rows[0], /one block, nothing simulated/);
+  assert.match(ADVISORY, /state at one block[\s\S]*not a promise/);
 });

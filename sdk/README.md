@@ -82,7 +82,7 @@ sign elsewhere, `claimBuild.recoverSigner` and `claimBuild.signerProblem` check 
 `tools/sdk.test.mjs` fails on any other such name.
 
 Page code (`views-*.js`, `routes.js`) is not part of the SDK. The `CoUnderwritingPool` and `PopperTrustGate` read models are
-not exported yet.
+exported, as `copoolRead` and `trustGateRead`.
 
 The exact export names are snapshotted in `surface.json`. After an intended change run `node sdk/gen-surface.mjs --write`;
 `node sdk/gen-surface.mjs --check` and `tools/sdk.test.mjs` fail on drift.
