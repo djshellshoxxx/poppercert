@@ -1,12 +1,11 @@
 // topup-tx.js - the top-up preflight behind the #/prepare page: read what topUp depends on through the two-source reader at
-// its one pinned block, then run preflight.js preflightTopUp on it. The reads are create-tx.js readForCreate (the deposit
-// path of topUp and createBond is the same); it also reads the registry constants and validateClaim, which a top-up does
-// not use. It reads only and builds no transaction. A read that fails or cannot be cross-checked is "not checked" and
-// gives no suggested minimum; two endpoints that disagree throw SourceDisagreement. An empty blocker list is not a promise
-// that the transaction succeeds.
+// its one pinned block (create-tx.js readForDeposit), then run preflight.js preflightTopUp on it. Each read is judged on its
+// own: what was read blocks or warns, what was not is "not checked". It reads only and builds no transaction. The suggested
+// minimum needs a previewDeposit that every endpoint in use answered alike; two endpoints that disagree on any read throw
+// SourceDisagreement. An empty blocker list is not a promise that the transaction succeeds.
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
-import { readForCreate, CreateError } from './create-tx.js';
+import { readForDeposit, CreateError } from './create-tx.js';
 import { preflightTopUp } from './preflight.js';
 
 /**
@@ -14,26 +13,31 @@ import { preflightTopUp } from './preflight.js';
  *   reader: connected Sources. view: the reader.loadBonds view of the bond (bond present). from: the signing account.
  *   A blank or missing minShares is 0, which preflight.js warns about and never refuses.
  * @returns {Promise<{blockers: object[], warnings: object[], suggestedMinShares: bigint|null, notChecked: string[],
- *   problem: string|null, allowanceShort: {token: string, allowance: bigint, amount: bigint}|null}>}
+ *   problems: string[], problem: string|null, allowanceShort: {token: string, allowance: bigint, amount: bigint}|null}>}
  */
 export async function topUpPreflight({ reader, registry, from, view, assets, minShares }) {
   const { bond } = view;
   // A slashableAssets read that did not come back is "not checked", not a failing vault.
   const vaultViewOk = view.slashable && !view.unchecked?.includes('slashable') ? view.slashable.ok : null;
   let reads = {};
-  let problem = null;
+  const problems = [];
   try {
-    ({ reads } = await readForCreate(reader, {
+    const deposit = await readForDeposit(reader, {
       registry: registry.toLowerCase(),
       from: from.toLowerCase(),
       vault: bond.vault.toLowerCase(),
       verifier: bond.verifier.toLowerCase(),
-      claimParams: bond.claimParams,
       assets: BigInt(assets),
-    }));
+    });
+    reads = deposit.reads;
+    for (const [key, outcome] of Object.entries(deposit.outcomes)) {
+      // A refusal by asset() or maxDeposit() is an answer: preflight.js blocks on the one and names the other.
+      const isAnswer = outcome.status !== 'failed' && (key === 'vaultAsset' || key === 'maxDeposit');
+      if (outcome.problem && !isAnswer) problems.push(outcome.problem);
+    }
   } catch (e) {
     if (!(e instanceof CreateError)) throw e;
-    problem = e.message;
+    problems.push(e.message);
   }
   const result = preflightTopUp({
     bond,
@@ -47,7 +51,8 @@ export async function topUpPreflight({ reader, registry, from, view, assets, min
     warnings: result.warnings,
     suggestedMinShares: result.suggestedMinShares,
     notChecked,
-    problem,
+    problems,
+    problem: problems.length ? problems.join('; ') : null,
     allowanceShort: needsApprove && allowance !== undefined && asset !== undefined ? { token: asset, allowance, amount } : null,
   };
 }

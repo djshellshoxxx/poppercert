@@ -2,11 +2,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fakeNode, word, REG, VAULT, VERIFIER, ASSET } from './helpers/fake-node.js';
-import { prepareCreate, readForCreate, CreateError } from '../js/create-tx.js';
+import { prepareCreate, readForCreate, readForDeposit, CreateError } from '../js/create-tx.js';
 import { WRITE_ABI, safeChecksum, buildUnsignedTx, buildSafeBatch } from '../js/tx-export.js';
 import { preflightCreate } from '../js/preflight.js';
 import { bondConditions } from '../js/conditions.js';
-import { encodeCall } from '../js/abi.js';
+import { encodeCall, decodeOutputs, AbiError } from '../js/abi.js';
+import { REGISTRY_ABI, VAULT_ABI, VERIFIER_ABI } from '../js/registry-abi.js';
+import { describeFailure } from '../js/registry.js';
+import { isDelegationDesignator, MAX_AMOUNT } from '../js/preflight.js';
+import { isHex } from '../js/bytes.js';
 import { toChecksumAddress } from '../js/address.js';
 import { Sources, SourceDisagreement } from '../js/sources.js';
 import { RpcClient, RpcError } from '../js/rpc.js';
@@ -251,4 +255,164 @@ test('a convertToAssets() answer longer than one word gives no output and names 
 
 test('only one endpoint giving a long answer is a disagreement', async () => {
   for (const key of ['asset', 'previewValue']) await assert.rejects(run(await longAnswers(key, [1])), SourceDisagreement, key);
+});
+
+/* ---- readForCreate against its earlier form */
+
+// A frozen copy of readForCreate as it was before the reads were shared with readForDeposit. TEST ONLY: it is the oracle.
+const fnView = (name, inputs, type) => ({ type: 'function', name, inputs: inputs.map((t, i) => ({ name: 'a' + i, type: t })), outputs: [{ name: '', type }], stateMutability: 'view' });
+const abiFn = (abi, name) => abi.find((f) => f.type === 'function' && f.name === name);
+async function readForCreateBefore(reader, { registry, from, vault, verifier, claimParams, assets }) {
+  const read = async (label, ask, allowRevert = false) => {
+    try {
+      return await reader._agreeCall(ask, 'CREATE_DISAGREE', `The two RPC endpoints disagree on ${label}.`);
+    } catch (e) {
+      if (e instanceof SourceDisagreement || e?.name === 'SourceDisagreement') throw e;
+      const answered = (e instanceof RpcError && e.kind === 'revert') || e instanceof AbiError;
+      if (answered && allowRevert) return 'revert';
+      throw new CreateError('read', `Could not read ${label}: ${describeFailure(e)}`, label);
+    }
+  };
+  const call = (to, fn, args) => async (r) => decodeOutputs(fn, await r.rpc.ethCall(to, encodeCall(fn, args), r.tag))[0];
+  const wordCall = (to, fn, args) => async (r) => {
+    const data = await r.rpc.ethCall(to, encodeCall(fn, args), r.tag);
+    if (data.length !== 2 + 64) throw new AbiError('SIZE', 'the answer is not exactly one word');
+    return decodeOutputs(fn, data)[0];
+  };
+  const code = (address) => async (r) => {
+    const hex = await r.rpc.getCode(address, r.tag);
+    if (!isHex(hex)) throw new RpcError('shape', 'code is not hex');
+    return hex.toLowerCase();
+  };
+  const constants = {};
+  for (const [key, name] of [['minCommitDeposit', 'MIN_COMMIT_DEPOSIT'], ['maxCommitDeposit', 'MAX_COMMIT_DEPOSIT'], ['maxTrancheBps', 'MAX_TRANCHE_BPS'], ['yieldFeeBps', 'YIELD_FEE_BPS'], ['slashFeeBps', 'SLASH_FEE_BPS']]) {
+    constants[key] = await read(`the registry ${name}`, call(registry, abiFn(REGISTRY_ABI, name), []));
+  }
+  const reads = { vaultCode: await read('the code at the vault address', code(vault)), verifierCode: await read('the code at the verifier address', code(verifier)) };
+  if (reads.vaultCode !== '0x') {
+    reads.vaultAsset = await read('the vault asset (vault.asset())', wordCall(vault, abiFn(VAULT_ABI, 'asset'), []), true);
+    reads.maxDeposit = await read('the vault deposit cap (maxDeposit)', call(vault, fnView('maxDeposit', ['address'], 'uint256'), [registry]), true);
+    if (reads.vaultAsset !== 'revert' && BigInt(reads.vaultAsset) !== 0n) {
+      const token = reads.vaultAsset;
+      reads.balance = await read('the sender asset balance (balanceOf)', call(token, fnView('balanceOf', ['address'], 'uint256'), [from]));
+      reads.allowance = await read('the sender allowance (allowance)', call(token, fnView('allowance', ['address', 'address'], 'uint256'), [from, registry]));
+      if (assets <= MAX_AMOUNT) {
+        reads.previewShares = await read('the vault preview (previewDeposit)', call(vault, fnView('previewDeposit', ['uint256'], 'uint256'), [assets]));
+        reads.previewValue = await read('the vault share value (convertToAssets)', wordCall(vault, fnView('convertToAssets', ['uint256'], 'uint256'), [reads.previewShares]));
+      }
+    }
+  }
+  if (reads.verifierCode !== '0x' && !isDelegationDesignator(reads.verifierCode)) {
+    reads.claimValid = await read('validateClaim on the verifier', call(verifier, abiFn(VERIFIER_ABI, 'validateClaim'), [claimParams]), true);
+  }
+  return { reads, constants };
+}
+
+const QUERY = Object.freeze({ registry: REG, from: FROM, vault: VAULT, verifier: VERIFIER, claimParams: INPUT.claimParams, assets: 1_000_000n });
+
+/** Every chain state the create tests above use, as [name, context options, query overrides, answer mangler]. */
+const DIFF_CASES = [
+  ['clean', {}],
+  ['single endpoint', { single: true }],
+  ['allowance enough', { chain: { allowance: 1_000_000n } }],
+  ['short balance', { chain: { balance: 999_999n } }],
+  ['validateClaim false', { node: { validate: 'false' } }],
+  ['validateClaim reverts', { node: { validate: 'revert' } }],
+  ['validateClaim error', { node: { validate: 'error' } }],
+  ['no vault code', {}, { vault: '0x' + 'ee'.repeat(20) }],
+  ['no verifier code', {}, { verifier: '0x' + 'ee'.repeat(20) }],
+  ['asset reverts', { node: { assetReverts: true } }],
+  ['asset zero', { node: { vaultAsset: '0x' + '0'.repeat(40) } }],
+  ['amount above MAX_AMOUNT', { chain: { revert: ['previewShares'] } }, { assets: 1n << 128n }],
+  ...['asset', 'balance', 'allowance', 'previewShares', 'previewValue', 'maxDeposit'].flatMap((k) => [
+    [`${k} fails`, { chain: { fail: [k] } }],
+    [`${k} reverts`, { chain: { revert: [k] } }],
+  ]),
+  ['balance differs', { chain2: { balance: 5n } }],
+  ['maxDeposit differs', { chain2: { maxDeposit: 5n } }],
+  ['long asset answer', {}, {}, ['asset', [0, 1]]],
+  ['long convertToAssets answer', {}, {}, ['previewValue', [0, 1]]],
+  ['one long asset answer', {}, {}, ['asset', [1]]],
+  ['delegated verifier', {}, {}, null, '0xef0100' + '11'.repeat(20)],
+];
+
+test('readForCreate gives what it gave before the reads were shared: same results, same errors, same calls', async () => {
+  for (const [name, opts, over = {}, long, verifierCode] of DIFF_CASES) {
+    const outcome = async (fn) => {
+      const ctx = long ? await longAnswers(long[0], long[1]) : await context(opts);
+      if (verifierCode) {
+        for (const { rpc } of ctx.reader.active) {
+          const real = rpc.request;
+          rpc.request = async (method, params, extra) => {
+            const answer = await real(method, params, extra);
+            return method === 'eth_getCode' && params[0] === VERIFIER ? verifierCode : answer;
+          };
+        }
+      }
+      let got;
+      try {
+        got = { ok: await fn(ctx.reader, { ...QUERY, ...over }) };
+      } catch (e) {
+        got = { error: [e.name, e.message, e.kind ?? null, e.read ?? null] };
+      }
+      return { ...got, level: ctx.reader.agreement.level, calls: ctx.requests.map((q) => JSON.stringify(q)) };
+    };
+    assert.deepEqual(await outcome(readForCreate), await outcome(readForCreateBefore), name);
+  }
+});
+
+/* ---- the deposit-only read */
+
+const DEPOSIT_KEYS = ['vaultAsset', 'maxDeposit', 'balance', 'allowance', 'previewShares', 'previewValue', 'verifierCode'];
+
+test('readForDeposit asks only what a top-up depends on, at the pinned block, and agrees with readForCreate', async () => {
+  const ctx = await context();
+  const { reads, outcomes } = await readForDeposit(ctx.reader, QUERY);
+  assert.deepEqual(Object.keys(reads).sort(), [...DEPOSIT_KEYS].sort());
+  for (const k of DEPOSIT_KEYS) assert.deepEqual(outcomes[k], { status: 'answered' }, k);
+  assert.equal(ctx.requests.length, DEPOSIT_KEYS.length * 2);
+  for (const q of ctx.requests) {
+    assert.equal(q.params[1], ctx.info.block.numberHex);
+    const to = q.method === 'eth_call' ? q.params[0].to.toLowerCase() : q.params[0].toLowerCase();
+    assert.notEqual(to, REG, 'no registry constant');
+    if (to === VERIFIER) assert.equal(q.method, 'eth_getCode', 'no validateClaim');
+    if (to === VAULT) assert.equal(q.method, 'eth_call', 'no vault code');
+  }
+  const full = await readForCreate((await context()).reader, QUERY);
+  for (const k of DEPOSIT_KEYS) assert.deepEqual(reads[k], full.reads[k], k);
+});
+
+test('readForDeposit judges each read on its own: reverted, failed, undecodable', async () => {
+  const reverted = await readForDeposit((await context({ chain: { revert: ['balance'] } })).reader, QUERY);
+  assert.equal(reverted.outcomes.balance.status, 'reverted');
+  assert.match(reverted.outcomes.balance.problem, /^Could not read the sender asset balance/);
+  assert.ok(!('balance' in reverted.reads), 'a refused balance read is no balance');
+  assert.equal(reverted.outcomes.allowance.status, 'answered');
+  const failed = await readForDeposit((await context({ chain: { fail: ['maxDeposit', 'allowance'] } })).reader, QUERY);
+  assert.deepEqual(['maxDeposit', 'allowance'].map((k) => failed.outcomes[k].status), ['failed', 'failed']);
+  assert.ok(!('maxDeposit' in failed.reads) && !('allowance' in failed.reads));
+  assert.equal(failed.reads.balance, 2_000_000n);
+  const odd = await readForDeposit((await longAnswers('previewValue')).reader, QUERY);
+  assert.equal(odd.outcomes.previewValue.status, 'undecodable');
+  assert.ok(!('previewValue' in odd.reads));
+});
+
+test('readForDeposit: a read that depends on one without a usable answer is not asked', async () => {
+  const noAsset = await readForDeposit((await context({ chain: { fail: ['asset'] } })).reader, QUERY);
+  assert.ok(!('balance' in noAsset.outcomes) && !('allowance' in noAsset.outcomes));
+  assert.equal(noAsset.reads.previewShares, 1_000_000n);
+  const bad = await readForDeposit((await context({ node: { assetReverts: true } })).reader, QUERY);
+  assert.equal(bad.reads.vaultAsset, 'revert');
+  assert.ok(!('previewShares' in bad.outcomes));
+  const noPreview = await readForDeposit((await context({ chain: { fail: ['previewShares'] } })).reader, QUERY);
+  assert.ok(!('previewValue' in noPreview.outcomes));
+});
+
+test('readForDeposit throws when the endpoints differ, and refuses an unpinned endpoint', async () => {
+  for (const chain2 of [{ balance: 5n }, { maxDeposit: 5n }, { previewShares: 5n }, { allowance: 5n }]) {
+    const ctx = await context({ chain2 });
+    await assert.rejects(readForDeposit(ctx.reader, QUERY), SourceDisagreement);
+    assert.equal(ctx.reader.agreement.level, 'red');
+  }
+  await assert.rejects(readForDeposit({ active: [{ tag: 'latest' }] }, QUERY), /pinned block/);
 });

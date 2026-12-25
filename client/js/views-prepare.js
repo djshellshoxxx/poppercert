@@ -291,7 +291,7 @@ export function renderPrepare(ctx, opts = {}) {
 
   const preflightNotes = (pre, values) => {
     const rows = [el('h3', { id: 'prep-preflight-title', text: 'Top-up preflight' })];
-    if (pre.problem) rows.push(banner('amber', 'Not checked: ' + sanitizeLine(pre.problem, 300) + '. Press Prepare again before you sign.'));
+    for (const p of pre.problems) rows.push(banner('amber', 'Not checked: ' + sanitizeLine(p, 300) + '. Press Prepare again before you sign.'));
     for (const b of pre.blockers) rows.push(banner('red', 'Blocker: ' + sanitizeLine(b.message, 300)));
     for (const w of pre.warnings) rows.push(banner('amber', 'Warning: ' + sanitizeLine(w.message, 300)));
     if (pre.allowanceShort) {

@@ -2,7 +2,8 @@
 // one pinned block, run preflight.js on it and, only when there is no blocker, build the UNSIGNED transactions (approve when
 // the allowance is short, then createBond, plus one Safe batch for the pair). It reads only; nothing here signs or sends.
 // A read that fails or cannot be cross-checked throws, so there is never any output built on a guess. An empty blocker list
-// is not a promise that the transaction succeeds (the calls are not simulated here).
+// is not a promise that the transaction succeeds (the calls are not simulated here). readForDeposit is the deposit side
+// alone, for the top-up preflight (topup-tx.js).
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
 import { encodeCall, decodeOutputs, AbiError } from './abi.js';
@@ -61,7 +62,9 @@ async function read(reader, label, ask, allowRevert = false) {
     if (e instanceof SourceDisagreement || e?.name === 'SourceDisagreement') throw e;
     const answered = (e instanceof RpcError && e.kind === 'revert') || e instanceof AbiError;
     if (answered && allowRevert) return 'revert';
-    throw new CreateError('read', `Could not read ${label}: ${describeFailure(e)}`, label);
+    const failed = new CreateError('read', `Could not read ${label}: ${describeFailure(e)}`, label);
+    failed.cause = e;
+    throw failed;
   }
 }
 
@@ -90,8 +93,49 @@ function pinnedTag(reader) {
   return tags[0];
 }
 
+/*
+ * The reads of the deposit side, shared by readForCreate and readForDeposit: key -> (q) => [label, what to ask one endpoint].
+ * Each names what it stands for in topUp (src/PopperRegistry.sol:147-160), which createBond shares through _deposit.
+ * balance and allowance are asked of the token in `q.token`.
+ */
+const DEPOSIT_READS = {
+  // not a revert of topUp: a verifier whose code changed can no longer be falsified, and preflight.js warns about it
+  verifierCode: (q) => ['the code at the verifier address', code(q.verifier)],
+  // :525 _vaultAsset, checked against the pinned asset at :526 and against the vault at :527
+  vaultAsset: (q) => ['the vault asset (vault.asset())', wordCall(q.vault, abiFn(VAULT_ABI, 'asset'), [])],
+  // :535 vault.deposit(assets, address(this)): the registry is the receiver, so its cap is the one that counts
+  maxDeposit: (q) => ['the vault deposit cap (maxDeposit)', call(q.vault, MAX_DEPOSIT, [q.registry])],
+  // :530 asset.safeTransferFrom(msg.sender, address(this), assets) needs the balance and the allowance
+  balance: (q) => ['the sender asset balance (balanceOf)', call(q.token, BALANCE_OF, [q.from])],
+  allowance: (q) => ['the sender allowance (allowance)', call(q.token, ALLOWANCE, [q.from, q.registry])],
+  // :535-540 the shares received must be above 0 and at least minShares (previewed here)
+  previewShares: (q) => ['the vault preview (previewDeposit)', call(q.vault, PREVIEW_DEPOSIT, [q.assets])],
+  // :542-546 the value of those shares (SafeCalls.staticWord) and the entry loss bound
+  previewValue: (q) => ['the vault share value (convertToAssets)', wordCall(q.vault, CONVERT_TO_ASSETS, [q.shares])],
+};
+
 /**
- * The reads preflightCreate needs, plus the registry constants.
+ * The order and the conditions of the vault and token reads. `get(key, q)` makes one read and gives its value, 'revert', or
+ * undefined when there is no usable answer. A read that hangs on another one is made only when that one gave what it needs.
+ */
+async function depositSide(q, get) {
+  const asset = await get('vaultAsset', q);
+  await get('maxDeposit', q);
+  // An asset() that answered with a refusal or the zero address stops the registry first: nothing more to ask.
+  if (asset === 'revert' || (asset !== undefined && BigInt(asset) === 0n)) return;
+  if (asset !== undefined) {
+    await get('balance', { ...q, token: asset });
+    await get('allowance', { ...q, token: asset });
+  }
+  // Above MAX_AMOUNT preflight blocks anyway, and the vault may overflow on it: that must not hide the real reason.
+  if (q.assets <= MAX_AMOUNT) {
+    const shares = await get('previewShares', q);
+    if (typeof shares === 'bigint') await get('previewValue', { ...q, shares });
+  }
+}
+
+/**
+ * The reads preflightCreate needs, plus the registry constants. The first failed read throws.
  * @param {object} reader connected Sources
  * @param {{registry: string, from: string, vault: string, verifier: string, claimParams: string, assets: bigint}} q
  *   lower or checksum case addresses that were already validated
@@ -99,34 +143,65 @@ function pinnedTag(reader) {
  */
 export async function readForCreate(reader, { registry, from, vault, verifier, claimParams, assets }) {
   pinnedTag(reader);
+  const q = { registry, from, vault, verifier, assets };
   const constants = {};
   for (const [key, name] of CONSTANTS) constants[key] = await read(reader, `the registry ${name}`, call(registry, abiFn(REGISTRY_ABI, name), []));
 
-  const reads = {
-    vaultCode: await read(reader, 'the code at the vault address', code(vault)),
-    verifierCode: await read(reader, 'the code at the verifier address', code(verifier)),
+  const reads = { vaultCode: await read(reader, 'the code at the vault address', code(vault)) };
+  const get = async (key, args, allowRevert = key === 'vaultAsset' || key === 'maxDeposit') => {
+    // A revert of asset() is a blocker and one of maxDeposit only "not checked" (preflight says so).
+    reads[key] = await read(reader, ...DEPOSIT_READS[key](args), allowRevert);
+    return reads[key];
   };
+  await get('verifierCode', q);
   // Calling an address with no code says nothing: preflight blocks on the empty code itself.
-  if (reads.vaultCode !== '0x') {
-    reads.vaultAsset = await read(reader, 'the vault asset (vault.asset())', wordCall(vault, abiFn(VAULT_ABI, 'asset'), []), true);
-    // The registry is the receiver of the deposit (src/PopperRegistry.sol:535). A revert is "not checked", not a failure.
-    reads.maxDeposit = await read(reader, 'the vault deposit cap (maxDeposit)', call(vault, MAX_DEPOSIT, [registry]), true);
-    if (reads.vaultAsset !== 'revert' && BigInt(reads.vaultAsset) !== 0n) {
-      const token = reads.vaultAsset;
-      reads.balance = await read(reader, 'the sender asset balance (balanceOf)', call(token, BALANCE_OF, [from]));
-      reads.allowance = await read(reader, 'the sender allowance (allowance)', call(token, ALLOWANCE, [from, registry]));
-      // Above MAX_AMOUNT preflight blocks anyway, and the vault may overflow on it: that must not hide the real reason.
-      if (assets <= MAX_AMOUNT) {
-        reads.previewShares = await read(reader, 'the vault preview (previewDeposit)', call(vault, PREVIEW_DEPOSIT, [assets]));
-        reads.previewValue = await read(reader, 'the vault share value (convertToAssets)', wordCall(vault, CONVERT_TO_ASSETS, [reads.previewShares]));
-      }
-    }
-  }
+  if (reads.vaultCode !== '0x') await depositSide(q, get);
   if (reads.verifierCode !== '0x' && !isDelegationDesignator(reads.verifierCode)) {
     // A verifier without validateClaim is allowed by the registry, so a revert is "not checked" (preflight says so).
     reads.claimValid = await read(reader, 'validateClaim on the verifier', call(verifier, abiFn(VERIFIER_ABI, 'validateClaim'), [claimParams]), true);
   }
   return { reads, constants };
+}
+
+/**
+ * Only what a top-up depends on, at the pinned block, through every endpoint in use, with readForCreate's cross-check. Each
+ * read is judged on its own: one that fails does not throw away the others. The registry constants, the vault code and
+ * validateClaim are not asked (topUp uses none of them; an address with no code gives no asset() answer). The state and the
+ * yield skim (:153, :156) are in the bond view the page already has.
+ * @param {object} reader connected Sources
+ * @param {{registry: string, from: string, vault: string, verifier: string, assets: bigint}} q validated addresses
+ * @returns {Promise<{reads: object, outcomes: Object<string, {status: 'answered'|'reverted'|'failed'|'undecodable',
+ *   problem?: string}>}>} `outcomes` has one entry per read that was made (a read that hangs on an unanswered
+ *   one is not made). `reads` has the value of an answered one and 'revert' where preflight.js takes a refusal as an answer;
+ *   anything else is absent, which preflight calls "not checked".
+ * @throws {SourceDisagreement} the endpoints differ on one of these reads (its message names the read; the session is red)
+ * @throws {CreateError} an endpoint does not serve block-pinned reads
+ */
+export async function readForDeposit(reader, { registry, from, vault, verifier, assets }) {
+  pinnedTag(reader);
+  const q = { registry, from, vault, verifier, assets };
+  const reads = {};
+  const outcomes = {};
+  const get = async (key, args) => {
+    const [label, ask] = DEPOSIT_READS[key](args);
+    try {
+      reads[key] = await read(reader, label, ask);
+      outcomes[key] = { status: 'answered' };
+    } catch (e) {
+      if (!(e instanceof CreateError)) throw e;
+      const cause = e.cause;
+      const status = cause instanceof AbiError ? 'undecodable' : cause instanceof RpcError && cause.kind === 'revert' ? 'reverted' : 'failed';
+      outcomes[key] = { status, problem: e.message };
+      // 'revert' is what preflight.js reads as "the chain answered with a refusal". asset() and maxDeposit() that do not
+      // decode are that refusal too, as for createBond.
+      const refusalIsAnswer = key === 'vaultAsset' || key === 'maxDeposit';
+      if (status !== 'failed' && (refusalIsAnswer || (status === 'reverted' && (key === 'previewShares' || key === 'previewValue')))) reads[key] = 'revert';
+    }
+    return reads[key];
+  };
+  await depositSide(q, get);
+  await get('verifierCode', q);
+  return { reads, outcomes };
 }
 
 /**

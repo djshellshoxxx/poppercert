@@ -601,10 +601,10 @@ test('a session that an older read turned red while this one ran prepares nothin
 const TOPUP_SEL = { balanceOf: '0x70a08231', allowance: '0xdd62ed3e', previewDeposit: '0xef8b30f7', convertToAssets: '0x07a2d13a', maxDeposit: '0x402d267d' };
 
 /** context() whose nodes also answer the token and vault views of a deposit. A function value is called (to throw). */
-async function topUpContext(answers = {}, answers2 = answers) {
+async function topUpContext(answers = {}, answers2 = answers, nodeOpts = {}) {
   const make = (url, over) => {
     const a = { balanceOf: 10n ** 9n, allowance: 10n ** 9n, previewDeposit: 1000n, convertToAssets: 1000n, maxDeposit: 10n ** 12n, ...over };
-    const rpc = node(url, { decimals: word(6), symbol: strWord('mUSD') });
+    const rpc = node(url, { decimals: word(6), symbol: strWord('mUSD'), ...nodeOpts });
     const request = rpc.request.bind(rpc);
     rpc.request = async (method, params, extra) => {
       const name = method === 'eth_call' && !params[0].gas && Object.keys(TOPUP_SEL).find((k) => params[0].data.startsWith(TOPUP_SEL[k]));
@@ -621,8 +621,8 @@ async function topUpContext(answers = {}, answers2 = answers) {
 
 const section = (page) => findAll(page, (n) => n.attrs.class === 'topup-preflight')[0];
 const useButton = (page) => findAll(page, (n) => n.tag === 'button' && /suggested minimum/i.test(n.text || ''))[0];
-const topUp = async (answers, values = {}, answers2) => {
-  const ctx = await topUpContext(answers, answers2);
+const topUp = async (answers, values = {}, answers2, nodeOpts) => {
+  const ctx = await topUpContext(answers, answers2, nodeOpts);
   const page = open(ctx, 'topUp', '1');
   type(page, { assets: '1000', signer: CLAIMANT, ...values });
   await submit(page);
@@ -690,6 +690,58 @@ test('a failed preflight read says "not checked" and offers no suggestion', asyn
     assert.equal(useButton(page), undefined);
     assert.ok(panel(page));
     assert.match(liveText(page), /Not everything was checked/);
+  });
+});
+
+test('one failed preflight read leaves what the others said on screen', async () => {
+  await withFakeDom(async () => {
+    const down = () => { throw new RpcError('timeout', 'request timed out'); };
+    const { page } = await topUp({ allowance: 5n, balanceOf: 1n, maxDeposit: down });
+    const t = textOf(section(page));
+    assert.match(t, /Blocker: the sender holds 1 raw asset units/);
+    assert.match(t, /Warning: the allowance to the registry is 5, short of 1000/);
+    assert.ok(t.includes(`token ${toChecksumAddress(ASSET)}, amount 1000.`), t);
+    assert.match(t, /Not checked: Could not read the vault deposit cap \(maxDeposit\): request timed out\./);
+    assert.ok(useButton(page), 'previewDeposit was answered by both endpoints');
+    assert.equal(byId(page, 'prep-minSharesOut').value, '');
+    assert.equal(panel(page), undefined);
+    assert.match(liveText(page), /1 blocker\(s\)/);
+  });
+});
+
+test('two failed preflight reads are each named; an unread previewDeposit offers no minimum', async () => {
+  await withFakeDom(async () => {
+    const down = () => { throw new RpcError('timeout', 'request timed out'); };
+    const { page } = await topUp({ allowance: down, previewDeposit: down });
+    const t = textOf(section(page));
+    assert.match(t, /Not checked: Could not read the sender allowance/);
+    assert.match(t, /Not checked: Could not read the vault preview \(previewDeposit\)/);
+    assert.match(t, /Warning: not checked: the sender allowance to the registry/);
+    assert.match(t, /Warning: minShares is 0/);
+    assert.equal(useButton(page), undefined);
+    assert.match(liveText(page), /Not everything was checked/);
+  });
+});
+
+test('a failing validateClaim or registry constant does not reach the preflight', async () => {
+  await withFakeDom(async () => {
+    for (const nodeOpts of [{ validate: 'error' }, { failCalls: ['MIN_COMMIT_DEPOSIT', 'MAX_COMMIT_DEPOSIT', 'SLASH_FEE_BPS'] }]) {
+      const { page } = await topUp({ allowance: 5n }, {}, undefined, nodeOpts);
+      const t = textOf(section(page));
+      assert.doesNotMatch(t, /Not checked|not checked/, JSON.stringify(nodeOpts));
+      assert.match(t, /short of 1000/);
+      assert.ok(useButton(page));
+    }
+  });
+});
+
+test('the line above the preflight does not say that only the simulation checks allowance and balance', async () => {
+  await withFakeDom(async () => {
+    for (const signer of [CLAIMANT, '']) {
+      const { page } = await topUp({}, { signer });
+      assert.doesNotMatch(textOf(page), /only checked by the simulation/);
+      assert.match(textOf(page), /the preflight on this page checks them when a signing address is given/);
+    }
   });
 });
 

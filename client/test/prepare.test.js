@@ -127,3 +127,11 @@ test('every cited contract line holds the guard it is cited for', () => {
     assert.ok(src[n - 1].includes(expected[n]), `src line ${n} no longer holds ${expected[n]}: ${src[n - 1].trim()}`);
   }
 });
+
+test('the topUp line says what it does not check, true with and without a signing address', () => {
+  for (const signer of [null, '0x' + '01'.repeat(20)]) {
+    const t = legality('topUp', bond(), 1000n, {}, { signer }).text;
+    assert.match(t, /This line does not check your approval or balance, the vault's answer or minShares/);
+    assert.match(t, /the preflight on this page checks them when a signing address is given, and the simulation checks them when it runs\./);
+  }
+});

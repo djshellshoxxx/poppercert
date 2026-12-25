@@ -133,7 +133,7 @@ const GUARDS = {
     if (bond.state !== STATE.ACTIVE) return wrongState(bond, 'topUp needs an ACTIVE bond', 153);
     const sk = skimOutcome({ bond, now, constants, yieldInfo: extra.yieldInfo });
     if (sk.status === 'blocked') return revert(`the skim that runs first fails: ${sk.why}.`, 156);
-    return allowed('the bond is ACTIVE. Your approval and balance, the vault\'s answer and minShares are only checked by the simulation.', 153);
+    return allowed('the bond is ACTIVE. This line does not check your approval or balance, the vault\'s answer or minShares: the preflight on this page checks them when a signing address is given, and the simulation checks them when it runs.', 153);
   },
 
   harvestYield({ bond, now, constants, extra }) {
