@@ -53,8 +53,10 @@ test('browser: the extra pages pass client/e2e/routes-e2e.mjs', { skip, timeout:
   const failed = output.split('\n').filter((l) => /^(FAIL|KNOWN GAP|routes-e2e)/.test(l)).join('\n');
   assert.equal(r.status, 0, failed || output.slice(-4000));
   assert.match(r.stdout, /routes-e2e: ALL PASSED/);
-  // these two compare the page with a real contract and a real certificate: a run that skipped them is not a pass
+  // these compare the page with real contracts and a real certificate: a run that skipped them is not a pass
   assert.doesNotMatch(r.stdout, /no data check for (extensions|verify)/);
   assert.match(r.stdout, /^PASS +extensions hunt pool: .*equal cast call/m);
+  assert.match(r.stdout, /^PASS +extensions refused: a pool with one byte more as hunt-pool gives a red alert, no values and no commands/m);
+  assert.match(r.stdout, /^PASS +extensions refused: a pool of another registry as co-pool gives a red alert, no values and no commands/m);
   assert.match(r.stdout, /^PASS +verify trusted hash: the downloaded JSON equals popper-verify report --json/m);
 });

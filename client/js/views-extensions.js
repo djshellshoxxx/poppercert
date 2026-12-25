@@ -1,7 +1,9 @@
 // views-extensions.js - the "Extensions" page: look at one HuntPool, commit escrow, CoUnderwritingPool or PopperTrustGate
 // verdict through the read models (ext-read.js, copool-read.js, trust-gate-read.js) and print the command line that prepares
-// each next step. Inspection only: it builds no transaction data, signs and sends nothing. A read that failed or did not
-// agree shows an error and none of the values. A reveal is only named, never printed with arguments.
+// each next step. Inspection only: it builds no transaction data, signs and sends nothing. The code at the address is compared
+// with the build this client was generated from (ext-code-check.js) before anything else is read. Other code, code bound to
+// another registry, and a read that failed or did not agree show an error and none of the values. There is no override.
+// A reveal is only named, never printed with arguments.
 // `ctx` = {reader (Sources), info: {chainId}, onDisagreement}. Not wired into the router: `route` is what a route registry
 // needs, and render() includes its own h2#view-title. In no audit wave: needs an owner decision before real use. Licence: MIT.
 
@@ -13,7 +15,8 @@ import { SourceDisagreement } from './sources.js';
 import { chainFlag, shellQuote, PLACEHOLDER_RPC } from './claimant.js';
 import { stateName } from './metrics.js';
 import { readHuntPool, readHuntEscrow, ExtReadError, HUNT_LIMITS, HUNT_PHASES } from './ext-read.js';
-import { readCoPool, COPOOL_PHASES, COPOOL_LAUNCH_TOOL } from './copool-read.js';
+import { readAtOneBlock, readCoPool, requireAddress, COPOOL_PHASES, COPOOL_LAUNCH_TOOL } from './copool-read.js';
+import { verifyExtensionCode } from './ext-code-check.js';
 import { evaluateGate, policyWarnings, validatePolicy, POLICY_FIELDS, GATE_VERDICT_LIMIT } from './trust-gate-read.js';
 
 /** URL kind -> label and the name tools/verify-extension.mjs uses (the KINDS table of tools/lib/ext-attest.mjs). */
@@ -26,6 +29,14 @@ export const EXTENSION_KINDS = Object.freeze({
 
 /** The only thing this page says about revealing. */
 export const REVEAL_COMMAND_NAME = 'node tools/popper-pools.mjs hunt reveal --backup <backup.json>';
+
+/** A refusal with its own headline. The message is safe to show. */
+class Refused extends Error {
+  constructor(title, message) {
+    super(message);
+    this.title = title;
+  }
+}
 
 const ZERO_HASH = '0x' + '00'.repeat(32);
 const stops = new Set();
@@ -52,6 +63,9 @@ const ASSET_UNITS = 'asset base units';
 const BOUNTY_UNITS = 'bounty token base units';
 const SHARE_UNITS = 'vault share base units';
 const WEI = 'wei';
+
+/** A limit of a read model without its sentence that nobody compared the code: this page did. */
+const withoutCodeLimit = (text) => text.replace(/[^.]*NOT verified here[^.]*\.\s*/, '');
 
 /** A chain timestamp with its distance from the time of the block that was read. */
 function deadline(at, now) {
@@ -191,7 +205,7 @@ function huntPage(m) {
       ...bondRows(b).slice(1), row('Commit deposit', amount(b?.commitDepositWei, WEI))],
     deadlines: [row('Last block time for a pledge or commit (DEADLINE)', deadline(m.DEADLINE, m.now)), row('Pledges held until (holdUntil)', deadline(m.holdUntil, m.now)),
       row('Next phase change', deadline(m.phase.nextAt, m.now)), row('Commit maturity', duration(m.commitMaturity)), row('Reveal window', duration(m.revealWindow))],
-    limits: HUNT_LIMITS,
+    limits: HUNT_LIMITS.map(withoutCodeLimit),
   };
 }
 
@@ -213,7 +227,7 @@ function escrowPage(m) {
     amounts: [row('ETH credit at the registry', amount(m.ethCredit, WEI))],
     deadlines: [],
     // the two hunt limits that are about an escrow as much as about its pool
-    limits: HUNT_LIMITS.filter((t) => /Commit-reveal|NOT verified/.test(t)),
+    limits: HUNT_LIMITS.filter((t) => /Commit-reveal|NOT verified/.test(t)).map(withoutCodeLimit),
   };
 }
 
@@ -237,7 +251,7 @@ function coPoolPage(m) {
         el('dd', { class: 'wrap' }, el('span', { class: 'mono', text: d.value === null ? 'not fixed yet' : deadline(d.value, m.now) }), el('p', { class: 'muted', text: d.rule })))),
       row('Term', duration(m.TERM_SECONDS)), row('Unbonding period', duration(m.UNBONDING_PERIOD)),
     ],
-    limits: m.limits.map((l) => l.text),
+    limits: m.limits.map((l) => withoutCodeLimit(l.text)),
   };
 }
 
@@ -250,10 +264,18 @@ function readHeader(block, now, agreement, warnings) {
   ];
 }
 
-function drawModel(m, chainId) {
+function codeSection(check) {
+  return facts('Code check', [
+    row('Runtime code', `matches the unaudited build of ${check.contract} that this client was generated from`),
+    row('Registry stored in the code', check.registry === null ? 'none: this contract stores no registry' : `${addr(check.registry)}, the connected one`),
+  ], '');
+}
+
+function drawModel(m, check, chainId) {
   const page = m.kind === 'hunt-pool' ? huntPage(m) : m.kind === 'hunt-escrow' ? escrowPage(m) : coPoolPage(m);
   return el('div', {},
     readHeader(m.block, m.now, m.agreement, m.warnings),
+    codeSection(check),
     m.phase.phase === 'INCONSISTENT' ? banner('red', `This contract contradicts itself or the registry. Do not use it. ${sanitizeLine(m.phase.reason, 600)}`) : null,
     facts('Bound to (what the contract says)', page.bound, 'Nothing reported.'),
     facts('State and phase', page.state, 'Nothing reported.'),
@@ -264,10 +286,11 @@ function drawModel(m, chainId) {
   );
 }
 
-function drawVerdict(v, { registry, bondId, policy }) {
+function drawVerdict(v, check, { registry, bondId, policy }) {
   const vault = policy.requiredVault === ZERO_ADDRESS ? 'any (the policy does not pin one)' : toChecksumAddress(policy.requiredVault);
   return el('div', {},
     readHeader(v.block.number, v.block.timestamp, v.agreement, []),
+    codeSection(check),
     facts('Bound to', [row('Registry asked about (the connected one)', toChecksumAddress(registry)), row('Bond', `#${bondId}`), row('Vault the policy requires', vault),
       row('Asset', 'not reported by the gate')], 'Nothing.'),
     section('Verdict',
@@ -302,8 +325,9 @@ function queryReader(query) {
 /**
  * The page. Starts with the h2#view-title.
  * @param {object} ctx {reader (Sources), info: {chainId}, onDisagreement}
- * @param {{query?: URLSearchParams|object}} [opts] kind, address, account, bond. A contract kind with an address is read at
+ * @param {{query?: URLSearchParams|object}} [opts] query: kind, address, account, bond. A contract kind with an address is read at
  *        once; a trust gate waits for the button, so that the policy and its warnings are seen first.
+ *        `templates` replaces the table of ext-code-check.js in a test; the route never passes it.
  */
 export function renderExtensions(ctx, opts = {}) {
   const query = queryReader(opts.query);
@@ -372,11 +396,15 @@ export function renderExtensions(ctx, opts = {}) {
     const parsed = parseAddress(addressIn.value.trim());
     const address = parsed.ok ? toChecksumAddress(parsed.address) : '<address>';
     const reg = registry ? toChecksumAddress(registry) : '<registry>';
+    const escrow = kind === 'hunt-escrow';
+    const origin = escrow ? '--pool <pool> --owner <owner> --nonce <commit nonce>' : '--deploy-tx <transaction hash>';
     setChildren(unpinned,
       el('div', { class: 'banner banner-amber', role: 'note' },
-        el('strong', { text: 'Code not checked: ' }),
-        'this page has NOT checked that the address runs the code of this repository. A look-alike can answer every read. Check it with:',
-        command(`node tools/verify-extension.mjs --kind ${EXTENSION_KINDS[kind].verifyKind} --address ${address} --registry ${reg} --rpc ${PLACEHOLDER_RPC}`)));
+        el('strong', { text: 'What this page checks: ' }),
+        `before it shows anything from the contract, it compares the code at the address with the unaudited build that this client was generated from${kind === 'trust-gate' ? '' : ', and the registry stored in that code with the connected one'}. `
+        + 'It does not check storage that another constructor may have written, or which constructor ran: the same code can be installed with, for example, a deposit nobody made. '
+        + (escrow ? 'An escrow is created by its pool. This command asks the pool whether it made this escrow, with the owner and the commit nonce. That answer is only as good as the pool: check the pool too, with --kind hunt-pool and --deploy-tx.' : 'This command checks that too, with the transaction that created the contract:'),
+        command(`node tools/verify-extension.mjs --kind ${EXTENSION_KINDS[kind].verifyKind} --address ${address} --registry ${reg} ${origin} --rpc ${PLACEHOLDER_RPC}`)));
     // Only when the kind changes: taking the fields out and putting them back would drop the keyboard focus at every keystroke.
     if (kind !== drawnKind) setChildren(gateSlot, kind === 'trust-gate' ? gateFields : null);
     drawnKind = kind;
@@ -414,7 +442,32 @@ export function renderExtensions(ctx, opts = {}) {
   const fail = (title, text) => {
     clear();
     status.textContent = title;
-    setChildren(problem, el('div', { class: 'banner banner-red', role: 'alert' }, el('strong', { text: title + ' ' }), text, ' No values from the contract are shown.'));
+    setChildren(problem, el('div', { class: 'banner banner-red', role: 'alert' }, el('strong', { text: title + ' ' }), text, ' No values from the contract are shown. No command for a next step is printed.'));
+  };
+
+  /** The code at the address, from every endpoint and at the pinned block, compared with the build. Throws unless it matches and uses this registry. */
+  const checkCode = async (kind, raw) => {
+    const address = requireAddress(raw, { 'hunt-escrow': 'Escrow', 'trust-gate': 'Gate' }[kind] ?? 'Pool');
+    const { verifyKind, label } = EXTENSION_KINDS[kind];
+    let got;
+    try {
+      got = await readAtOneBlock(ctx.reader, (r) => r.rpc.getCode(address, r.tag), 'contract code');
+    } catch (e) {
+      if (e instanceof SourceDisagreement || e instanceof ExtReadError) throw e;
+      throw new Refused('Not read.', `The code at this address could not be read from every endpoint in use (${describeFailure(e)}), so it was not compared with the build that this client was generated from. Retry.`);
+    }
+    const check = verifyExtensionCode(verifyKind, got.value, opts.templates);
+    if (!check.ok) {
+      throw new Refused('Code does not match.', `The code at this address is not the build of ${check.contract ?? label} that this client was generated from: ${check.reason}. It may be another version of that contract, or another contract.`);
+    }
+    if (check.registry !== null && check.registry !== got.context.registry) {
+      throw new Refused('Bound to another registry.', `The code at this address matches the unaudited build of ${check.contract}, but the registry stored in it is ${toChecksumAddress(check.registry)} and the connected one is ${toChecksumAddress(got.context.registry)}.`);
+    }
+    return { ...check, block: got.context.block };
+  };
+  /** The values have to come from the block the code was read at: a reconnect in between moves the session. */
+  const atBlockOf = (check, block) => {
+    if (check.block !== block) throw new ExtReadError('NOT_PINNED', 'The session moved to another block between the code check and the read. Press Read contract again.');
   };
 
   const read = async () => {
@@ -425,16 +478,20 @@ export function renderExtensions(ctx, opts = {}) {
     if (kind === 'trust-gate') {
       const policy = validatePolicy(rawPolicy());
       const bondId = bondIn.value.trim();
+      const check = await checkCode(kind, address);
       const verdict = await evaluateGate(ctx.reader, address, registry, bondId, policy);
-      return () => drawVerdict(verdict, { registry, bondId, policy });
+      atBlockOf(check, verdict.block.number);
+      return () => drawVerdict(verdict, check, { registry, bondId, policy });
     }
+    const check = await checkCode(kind, address);
     let m;
     if (kind === 'co-pool') m = await readCoPool(ctx.reader, address, { account });
     else m = await (kind === 'hunt-pool' ? readHuntPool : readHuntEscrow)(ctx.reader, address, { account });
     // The hunt reads keep what they could not read as null. This page shows all of it or none of it.
     if (m.unknown.length || m.agreement.unchecked?.length) throw new ExtReadError('NOT_READ', 'Some values could not be read, or not from both endpoints (network, RPC or contract error). Retry.');
     if (!m.pinned) throw new ExtReadError('NOT_PINNED', 'An endpoint could not serve reads at one pinned block. Try another endpoint.');
-    return () => drawModel(m, ctx.info?.chainId);
+    atBlockOf(check, m.block);
+    return () => drawModel(m, check, ctx.info?.chainId);
   };
 
   async function run() {
@@ -463,6 +520,7 @@ export function renderExtensions(ctx, opts = {}) {
       if (red && document.activeElement === submit) heading.focus();
       setBusy(false);
       if (disagreed) fail('RPC SOURCES DISAGREE.', sanitizeLine(e.message, 500));
+      else if (e instanceof Refused) fail(e.title, sanitizeLine(e.message, 600));
       else fail('Not read.', sanitizeLine(e instanceof ExtReadError ? e.message : describeFailure(e), 400));
     }
   }

@@ -812,7 +812,7 @@ const DATA = {
       await typeInto(v, '#ext-address', address);
       await typeInto(v, '#ext-account', account);
       await act(v, go, 'Enter', `extensions "Read contract" (${kind})`);
-      await waitText(v, '.extensions-view', /Read finished\.|Not read\.|SOURCES DISAGREE/, `the ${kind} read`);
+      await waitText(v, '.extensions-view', /Read finished\.|Not read\.|Code does not match\.|Bound to another registry\.|SOURCES DISAGREE/, `the ${kind} read`);
     };
     const rowsOf = async (section) => Object.fromEntries(await view.page.$$eval(`.extensions-view section[aria-label="${section}"] .kv`,
       (es) => es.map((e) => [e.querySelector('dt').textContent, (e.querySelector('dd > span') ?? e.querySelector('dd')).textContent])));
@@ -830,6 +830,13 @@ const DATA = {
         for (const k of Object.keys(await rowsOf(section))) if (!compared.has(`${section} / ${k}`) && !prose.includes(k)) left.push(`${section} / ${k}`);
       }
       check(left.length === 0, `extensions ${label}: no value is shown that was not compared`, left.join('; '));
+    };
+    /** The code check: what the page says, and the registry it found in the code against the getter as cast reads it. */
+    const codeMatches = async (label, contract, registryOf) => {
+      const got = await rowsOf('Code check');
+      check(got['Runtime code'] === `matches the unaudited build of ${contract} that this client was generated from`, `extensions ${label}: the page says that the code matches the unaudited build`, JSON.stringify(got));
+      check(got['Registry stored in the code'] === (registryOf ? `${sum(registryOf)}, the connected one` : 'none: this contract stores no registry'),
+        `extensions ${label}: the registry found in the code is ${registryOf ? 'the one cast call gives' : 'none'}`, got['Registry stored in the code']);
     };
     /** Every action has a command, and each command names this contract; hunt.reveal has only its fixed name. */
     const commandsName = async (label, count, start, address) => {
@@ -871,6 +878,7 @@ const DATA = {
     await look(view, 'hunt-pool', ext.huntPool, seed.claimant);
     let block = await blockShown();
     const hunt = (sig, ...a) => at(block, ext.huntPool, sig, ...a);
+    await codeMatches('hunt pool', 'HuntPool', hunt('REGISTRY()(address)'));
     const token = hunt('BOUNTY_TOKEN()(address)');
     const bondId = hunt('BOND_ID()(uint256)');
     const bond = bondAt(block, bondId);
@@ -912,6 +920,7 @@ const DATA = {
     await look(view, 'hunt-escrow', ext.escrow, seed.hunter);
     block = await blockShown();
     const esc = (sig) => at(block, ext.escrow, sig);
+    await codeMatches('escrow', 'HuntCommitEscrow', esc('REGISTRY()(address)'));
     await same('Bound to (what the contract says)', {
       Registry: sum(esc('REGISTRY()(address)')), Bond: `#${esc('BOND_ID()(uint256)')}`, Pool: sum(esc('POOL()(address)')), Owner: sum(esc('OWNER()(address)')),
     }, 'escrow');
@@ -928,6 +937,7 @@ const DATA = {
     await look(view, 'co-pool', ext.coPool, seed.claimant);
     block = await blockShown();
     const co = (sig, ...a) => at(block, ext.coPool, sig, ...a);
+    await codeMatches('co-pool', 'CoUnderwritingPool', co('REGISTRY()(address)'));
     await same('Bound to (what the contract says)', {
       Registry: sum(co('REGISTRY()(address)')), Vault: sum(co('VAULT()(address)')), Asset: sum(co('ASSET()(address)')), Bond: 'none (never launched)',
       Sponsor: sum(co('SPONSOR()(address)')), Verifier: sum(co('VERIFIER()(address)')),
@@ -979,17 +989,28 @@ const DATA = {
       const names = await view.page.$$eval('.extensions-view section[aria-label="Verdict"] li', (es) => es.map((e) => e.textContent));
       check(ok === (minUnbonding === 0n) && verdict.includes(ok ? 'PASS:' : 'FAIL:') && names.join() === failNames.filter((n) => mask & failBit[n]).join(),
         `extensions trust gate: ${ok ? 'PASS' : 'FAIL'} with the names of the failed checks of cast call`, `ok ${ok} mask ${mask}, page ${names.join()}`);
+      await codeMatches('trust gate', 'PopperTrustGate', null);
       await same('Bound to', { 'Registry asked about (the connected one)': sum(seed.registry), Bond: '#1' }, 'trust gate');
     }
 
-    /* look-alikes: the test vault and the registry itself are not extension builds */
-    for (const [kind, address, what] of [['hunt-pool', seed.vaultA, 'the vault'], ['hunt-pool', seed.registry, 'the registry'], ['hunt-escrow', seed.vaultA, 'the vault'],
-      ['co-pool', seed.registry, 'the registry'], ['trust-gate', seed.vaultA, 'the vault']]) {
+    /* Refused before anything is shown: contracts that are not extension builds, a look-alike that answers every getter like the
+       real pool (its runtime with one byte more), and a real pool of another registry. */
+    check(['REGISTRY()(address)', 'BOND_ID()(uint256)', 'BOUNTY_TOKEN()(address)', 'DEADLINE()(uint40)'].every((sig) => hunt(sig) === at(block, ext.lookAlike, sig)), 'extensions look-alike: it gives the answers of the real pool to cast call');
+    const NO_MATCH = /^Code does not match\. The code at this address is not the build of \w+ that this client was generated from: .*It may be another version of that contract, or another contract\. No values from the contract are shown\. No command for a next step is printed\.$/;
+    const OTHER_REGISTRY = /^Bound to another registry\. .*No values from the contract are shown\. No command for a next step is printed\.$/;
+    for (const [kind, address, what, expected] of [['hunt-pool', ext.lookAlike, 'a pool with one byte more', NO_MATCH], ['hunt-pool', seed.vaultA, 'the vault', NO_MATCH],
+      ['hunt-pool', seed.registry, 'the registry', NO_MATCH], ['hunt-pool', ext.coPool, 'the co-underwriting pool', NO_MATCH], ['hunt-escrow', seed.vaultA, 'the vault', NO_MATCH],
+      ['co-pool', seed.registry, 'the registry', NO_MATCH], ['trust-gate', seed.vaultA, 'the vault', NO_MATCH], ['co-pool', ext.otherPool, 'a pool of another registry', OTHER_REGISTRY]]) {
       await look(view, kind, address);
       const shown = await view.page.$$('.extensions-view section, .extensions-view dl, .extensions-view li[data-action]');
-      const banner = await view.page.$$eval('.extensions-view .banner-red', (es) => es.map((e) => e.textContent).join(' '));
-      check(shown.length === 0 && /^Not read\..*No values from the contract are shown\./.test(banner),
-        `extensions look-alike: ${what} as ${kind} is refused and nothing is shown as extension state`, `${shown.length} parts, ${banner}`);
+      const alerts = await view.page.$$eval('.extensions-view .banner-red[role="alert"]', (es) => es.map((e) => e.textContent).join(' '));
+      const lines = await view.page.$$eval('.extensions-view pre', (es) => es.map((e) => e.textContent));
+      check(shown.length === 0 && expected.test(alerts) && lines.length === 1 && lines[0].startsWith('node tools/verify-extension.mjs '),
+        `extensions refused: ${what} as ${kind} gives a red alert, no values and no commands`, `${shown.length} parts, ${lines.length} lines, ${alerts}`);
+      if (expected === OTHER_REGISTRY) {
+        const own = cast('call', address, 'REGISTRY()(address)', '--rpc-url', env.rpcUrl);
+        check(own.toLowerCase() !== seed.registry.toLowerCase() && alerts.includes(sum(own)) && alerts.includes(sum(seed.registry)), 'extensions refused: the alert names the registry in the code and the connected one', alerts);
+      }
     }
     await look(view, 'hunt-pool', ext.huntPool, seed.claimant); // leave an answer on screen for the layout checks
     readOnly('extensions', methodsFrom);
@@ -1061,23 +1082,36 @@ const DATA = {
 
 /* ---------------------------------------------------------------- the extension contracts, deployed once for #/extensions */
 
-/** Deploy a hunt pool (bond 3, one pledge, one commit), a funded co-underwriting pool and a trust gate. Setup only. */
+/**
+ * Deploy a hunt pool (bond 3, one pledge, one commit), a funded co-underwriting pool and a trust gate. Also two that the page has to
+ * refuse: a look-alike of the hunt pool, and a co-underwriting pool of a second registry (a hunt pool would need a bond there, a
+ * co-underwriting pool only reads the bounds of its registry). Setup only.
+ */
 async function deployExtensions(rpcUrl, seed, send) {
   const artifact = (name) => join(repo, 'out-extensions', `${name}.sol`, `${name}.json`);
   if (!existsSync(artifact('HuntPool'))) throw new Error('no extension build: run FOUNDRY_PROFILE=extensions forge build');
-  const create = (name, signature, ...a) => {
-    const code = JSON.parse(readFileSync(artifact(name), 'utf8')).bytecode.object;
-    const receipt = JSON.parse(cast('send', '--rpc-url', rpcUrl, '--private-key', CLAIMANT_KEY, '--json', '--create', code + (signature ? cast('abi-encode', signature, ...a).slice(2) : '')));
+  const createCode = (name, code) => {
+    const receipt = JSON.parse(cast('send', '--rpc-url', rpcUrl, '--private-key', CLAIMANT_KEY, '--json', '--create', code));
     if (receipt.status !== '0x1') throw new Error('deploy failed: ' + name);
     return receipt.contractAddress;
   };
+  const createFrom = (path, signature, ...a) => createCode(path, JSON.parse(readFileSync(path, 'utf8')).bytecode.object + (signature ? cast('abi-encode', signature, ...a).slice(2) : ''));
+  const create = (name, ...a) => createFrom(artifact(name), ...a);
   const now = Number((await rpc(rpcUrl, 'eth_getBlockByNumber', ['latest', false])).timestamp);
   const bond = decodeOutputs(fnOf('getBond'), cast('call', seed.registry, 'getBond(uint256)', '3', '--rpc-url', rpcUrl))[0];
   const huntPool = create('HuntPool', 'f(address,uint256,address,uint40)', seed.registry, '3', seed.asset, String(now + 30 * 86400));
   const spec = '0x' + '5c'.repeat(32);
-  const coPool = create('CoUnderwritingPool', 'f((address,address,address,address,bytes32,bytes32,uint256,uint256,uint256,uint40,uint40,uint16,uint40,uint96))',
-    `(${seed.registry},${seed.vaultA},${seed.claimant},${seed.honestVerifier},${cast('keccak', spec)},${spec},1000000000,10000000000,100000000,${now + 7 * 86400},${30 * 86400},500,${14 * 86400},${bond.commitDepositWei})`);
+  const coPoolOf = (registry) => create('CoUnderwritingPool', 'f((address,address,address,address,bytes32,bytes32,uint256,uint256,uint256,uint40,uint40,uint16,uint40,uint96))',
+    `(${registry},${seed.vaultA},${seed.claimant},${seed.honestVerifier},${cast('keccak', spec)},${spec},1000000000,10000000000,100000000,${now + 7 * 86400},${30 * 86400},500,${14 * 86400},${bond.commitDepositWei})`);
+  const coPool = coPoolOf(seed.registry);
   const gate = create('PopperTrustGate', null);
+  const constant = (sig) => cast('call', seed.registry, sig, '--rpc-url', rpcUrl).split(' ')[0];
+  const otherRegistry = createFrom(join(repo, 'out', 'PopperRegistry.sol', 'PopperRegistry.json'), 'f(address,uint256,uint256)',
+    constant('FEE_SINK()(address)'), constant('MIN_COMMIT_DEPOSIT()(uint256)'), constant('MAX_COMMIT_DEPOSIT()(uint256)'));
+  const otherPool = coPoolOf(otherRegistry);
+  // init code that returns the bytes after it: the runtime of the real pool, immutables included, and one byte more
+  const copied = cast('code', huntPool, '--rpc-url', rpcUrl).slice(2) + '00';
+  const lookAlike = createCode('look-alike', '0x61' + (copied.length / 2).toString(16).padStart(4, '0') + '80600a3d393df3' + copied);
 
   send(seed.asset, 'mint(address,uint256)', seed.claimant, '10000000000');
   send(seed.asset, 'approve(address,uint256)', huntPool, '250000000');
@@ -1093,7 +1127,7 @@ async function deployExtensions(rpcUrl, seed, send) {
   const commitHash = commitHashLocal({ chainId: 31337n, registry: seed.registry, bondId: 3n, hunter: escrow, proofDigest: proofDigestOf(Buffer.from(seed.falsifyProof), salt), salt });
   cast('send', huntPool, 'commitChallenge(bytes32,bytes32)', nonce, commitHash, '--value', String(bond.commitDepositWei), '--gas-limit', '3000000', '--private-key', seed.hunterKey, '--rpc-url', rpcUrl);
   if (cast('code', escrow, '--rpc-url', rpcUrl) === '0x') throw new Error('the commit did not create the escrow');
-  return { huntPool, coPool, gate, escrow };
+  return { huntPool, coPool, gate, escrow, lookAlike, otherPool };
 }
 
 /* ---------------------------------------------------------------- run */
@@ -1142,7 +1176,7 @@ async function main() {
   }));
   // Also setup: the contracts the extensions page looks at, deployed once.
   const ext = routes.some((r) => r.name === 'extensions') ? await deployExtensions(rpcUrl, seed, send) : null;
-  if (ext) log('deployed: hunt pool, commit escrow, co-underwriting pool, trust gate');
+  if (ext) log('deployed: hunt pool, commit escrow, co-underwriting pool, trust gate, a look-alike and a pool of another registry');
   const env = { rpcUrl, seed, ext, tmp, base: await staticServer(dir), fwd: await forwarder(rpcUrl) };
 
   const blockBefore = await rpc(rpcUrl, 'eth_blockNumber');

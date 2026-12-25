@@ -54,8 +54,12 @@ For the extensions page it deploys, once, a hunt pool on a seeded bond (with one
 escrow), a funded co-underwriting pool and a trust gate. Each address is typed into the page and the values it shows are
 compared with `cast call` at the block the page read. The `hunt pledge` and `underwrite deposit` commands it prints are run
 through `tools/popper-pools.mjs`, and `cast calldata` of the printed call has to equal what `js/ext-tx-export.js` builds.
-No reveal command with arguments appears, the test vault and the registry given as an extension are refused, and a second
-endpoint that disagrees turns the page red.
+For each of these the page has to say that the code matches the unaudited build, with the registry stored in the code. No
+reveal command with arguments appears, and a second endpoint that disagrees turns the page red.
+
+It also deploys two contracts the page has to refuse: a look-alike (the runtime of the real hunt pool with one byte more, so
+it answers every getter in the same way) and a co-underwriting pool of a second registry. Those two, and the test vault, the
+registry and a pool of the wrong kind given as an extension, have to end in a red alert with no values and no commands.
 
 For the verify page it makes a certificate with `tools/popper-cert.mjs`, gives it to the page with the registry and block
 hash typed in, and compares the four parts and the downloaded JSON (byte for byte) with `tools/popper-verify.mjs report
