@@ -592,3 +592,165 @@ test('a session that an older read turned red while this one ran prepares nothin
     assert.match(textOf(page), /the endpoints differ on bond #2 Nothing is prepared/);
   });
 });
+
+/* ---- top-up preflight */
+
+const TOPUP_SEL = { balanceOf: '0x70a08231', allowance: '0xdd62ed3e', previewDeposit: '0xef8b30f7', convertToAssets: '0x07a2d13a', maxDeposit: '0x402d267d' };
+
+/** context() whose nodes also answer the token and vault views of a deposit. A function value is called (to throw). */
+async function topUpContext(answers = {}, answers2 = answers) {
+  const make = (url, over) => {
+    const a = { balanceOf: 10n ** 9n, allowance: 10n ** 9n, previewDeposit: 1000n, convertToAssets: 1000n, maxDeposit: 10n ** 12n, ...over };
+    const rpc = node(url, { decimals: word(6), symbol: strWord('mUSD') });
+    const request = rpc.request.bind(rpc);
+    rpc.request = async (method, params, extra) => {
+      const name = method === 'eth_call' && !params[0].gas && Object.keys(TOPUP_SEL).find((k) => params[0].data.startsWith(TOPUP_SEL[k]));
+      if (!name) return request(method, params, extra);
+      return typeof a[name] === 'function' ? a[name]() : word(a[name]);
+    };
+    return new RegistryReader(rpc, REG);
+  };
+  const reader = new Sources([make('https://rpc-a.example', answers), make('https://rpc-b.example', answers2)]);
+  const info = await reader.connect();
+  let disagreements = 0;
+  return { reader, info, settings: { registry: REG, chainId: info.chainId }, onDisagreement: () => { disagreements++; }, disagreements: () => disagreements };
+}
+
+const section = (page) => findAll(page, (n) => n.attrs.class === 'topup-preflight')[0];
+const useButton = (page) => findAll(page, (n) => n.tag === 'button' && /suggested minimum/i.test(n.text || ''))[0];
+const topUp = async (answers, values = {}, answers2) => {
+  const ctx = await topUpContext(answers, answers2);
+  const page = open(ctx, 'topUp', '1');
+  type(page, { assets: '1000', signer: CLAIMANT, ...values });
+  await submit(page);
+  return { page, ctx };
+};
+
+test('topUp with a signing address: a blank or zero minimum is a warning, not a refusal, and nothing is filled in', async () => {
+  await withFakeDom(async () => {
+    for (const minSharesOut of ['', '0']) {
+      const { page } = await topUp({}, { minSharesOut });
+      assert.match(textOf(section(page)), /Warning: minShares is 0, so any share amount above 0 is accepted; consider 995 /);
+      assert.equal(data(page), encodeCall(WRITE_ABI.topUp, [1n, 1000n, 0n]));
+      assert.equal(byId(page, 'prep-minSharesOut').value, minSharesOut);
+      assert.match(liveText(page), /Top-up preflight: 0 blocker\(s\)/);
+    }
+    const { page } = await topUp({}, { minSharesOut: '900' });
+    assert.doesNotMatch(textOf(section(page)), /minShares is 0/);
+  });
+});
+
+test('the suggested minimum is filled in only when its button is pressed, and the old transaction goes', async () => {
+  await withFakeDom(async () => {
+    const { page } = await topUp({});
+    const button = useButton(page);
+    assert.equal(button.attrs.type, 'button');
+    assert.equal(button.text, 'Use the suggested minimum: 995 shares');
+    assert.equal(byId(page, 'prep-minSharesOut').value, '');
+    fire(button, 'click');
+    assert.equal(byId(page, 'prep-minSharesOut').value, '995');
+    assert.equal(panel(page), undefined);
+    assert.equal(section(page), undefined);
+    assert.match(liveText(page), /set to 995.*Press Prepare again/);
+    await submit(page);
+    assert.equal(data(page), encodeCall(WRITE_ABI.topUp, [1n, 1000n, 995n]));
+    assert.equal(useButton(page), undefined, 'no button for a value already typed');
+  });
+});
+
+test('blockers withhold the transaction until "show anyway", and are announced as text', async () => {
+  await withFakeDom(async () => {
+    const { page } = await topUp({ balanceOf: 1n });
+    assert.match(alerts(page), /Blocker: the sender holds 1 raw asset units/);
+    assert.equal(panel(page), undefined);
+    assert.match(liveText(page), /1 blocker\(s\)/);
+    tick(page, 'prep-anyway');
+    assert.ok(panel(page));
+  });
+});
+
+test('a short allowance is said and points at the existing approve action; no approve is built here', async () => {
+  await withFakeDom(async () => {
+    const { page } = await topUp({ allowance: 5n });
+    const t = textOf(section(page));
+    assert.match(t, /Warning: the allowance to the registry is 5, short of 1000/);
+    assert.ok(t.includes(`token ${toChecksumAddress(ASSET)}, amount 1000. Then pick the action "approve (vault asset token)" above`), t);
+    assert.equal(findAll(page, (n) => n.tag === 'button' && /approve/i.test(n.text || '')).length, 0);
+  });
+});
+
+test('a failed preflight read says "not checked" and offers no suggestion', async () => {
+  await withFakeDom(async () => {
+    const down = () => { throw new RpcError('timeout', 'request timed out'); };
+    const { page } = await topUp({ previewDeposit: down });
+    assert.match(textOf(section(page)), /Not checked: Could not read the vault preview.*request timed out/);
+    assert.equal(useButton(page), undefined);
+    assert.ok(panel(page));
+    assert.match(liveText(page), /Not everything was checked/);
+  });
+});
+
+test('endpoints that differ on a preflight read: nothing is prepared and nothing suggested', async () => {
+  await withFakeDom(async () => {
+    const { page, ctx } = await topUp({}, {}, { previewDeposit: 999n });
+    assert.match(alerts(page), /disagree on the vault preview.*Nothing is prepared/);
+    assert.equal(useButton(page), undefined);
+    assert.equal(panel(page), undefined);
+    assert.equal(ctx.disagreements(), 1);
+  });
+});
+
+test('without a signing address the preflight is said not to have run', async () => {
+  await withFakeDom(async () => {
+    const { page } = await topUp({}, { signer: '' });
+    assert.match(textOf(page), /No top-up preflight: it needs the signing account address\. Your minimum is 0 or blank/);
+    assert.equal(section(page), undefined);
+    assert.equal(useButton(page), undefined);
+  });
+});
+
+test('a blocker that only the preflight found is not called an expected revert when the simulation passed', async () => {
+  await withFakeDom(async () => {
+    const { page } = await topUp({ maxDeposit: 1n });
+    assert.match(textOf(page), /Simulation did not revert/);
+    assert.equal(panel(page), undefined);
+    assert.doesNotMatch(textOf(page), /expected to revert/);
+    assert.match(textOf(page), /Show anyway \(the top-up preflight found a blocker\)/);
+    assert.match(liveText(page), /No transaction shown: the top-up preflight found a blocker\./);
+    tick(page, 'prep-anyway');
+    assert.ok(panel(page));
+    assert.doesNotMatch(textOf(page), /expected to revert/);
+    assert.match(alerts(page), /although the top-up preflight found a blocker/);
+
+    const { page: off } = await topUp({ maxDeposit: 1n }, {}, { maxDeposit: 1n });
+    tick(off, 'prep-simulate', false);
+    await submit(off);
+    assert.doesNotMatch(textOf(off), /expected to revert/);
+  });
+});
+
+test('a bond that could not be read: the preflight is said not to have run and a zero minimum is still warned about', async () => {
+  await withFakeDom(async () => {
+    const ctx = await topUpContext();
+    ctx.reader.loadBonds = async () => { throw new RpcError('timeout', 'request timed out'); };
+    const page = open(ctx, 'topUp', '1');
+    type(page, { assets: '1000', signer: CLAIMANT });
+    await submit(page);
+    assert.match(textOf(page), /No top-up preflight: the bond could not be read\. Your minimum is 0 or blank/);
+    assert.equal(useButton(page), undefined);
+    type(page, { minSharesOut: '900' });
+    await submit(page);
+    assert.match(textOf(page), /No top-up preflight: the bond could not be read\./);
+    assert.doesNotMatch(textOf(page), /Your minimum is 0/);
+  });
+});
+
+test('the foot of the page claims nothing false about commit and reveal', async () => {
+  await withFakeDom(async () => {
+    const t = textOf(open(await context(), 'settle'));
+    assert.doesNotMatch(t, /stay with the command line/);
+    assert.match(t, /This page does not prepare a commit or a reveal\./);
+    assert.match(t, /tools\/popper-cli\.mjs hunter commit/);
+    assert.match(t, /tools\/popper-cli\.mjs hunter reveal/);
+  });
+});

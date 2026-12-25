@@ -5,6 +5,7 @@
 // (once it draws this page through routes.js) puts the action, the bond id and the signing address back after "Refresh
 // from chain". It only fills fields that are on the page when it is drawn, so the other fields of an action picked from
 // the list start empty again (an action that came from ?action= keeps all of its fields). Tick boxes are never carried.
+// A topUp with a signing address also gets the preflight of topup-tx.js (a zero minimum is warned about, never refused).
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
 import { el, setChildren } from './dom.js';
@@ -18,6 +19,8 @@ import { SourceDisagreement } from './sources.js';
 import { yieldLoadOpts } from './yield-reads.js';
 import { RpcError } from './rpc.js';
 import { PREPARE_ACTIONS, legality } from './prepare.js';
+import { topUpPreflight } from './topup-tx.js';
+import { ADVISORY } from './preflight.js';
 import { registryNotice, sourceNotices } from './views-account.js';
 import { STATE } from './metrics.js';
 
@@ -63,6 +66,7 @@ async function readChain(ctx, name, spec, values) {
       return out;
     }
     out.bond = view.bond;
+    out.view = view;
     out.partial = !!(view.unchecked && view.unchecked.length);
     if (view.slashable) out.extra.yieldInfo = { liveOk: view.slashable.ok, live: view.slashable.assets, ...(view.yieldReads || {}) };
     if (name === 'resolveCommit') {
@@ -233,11 +237,16 @@ export function renderPrepare(ctx, opts = {}) {
     let read;
     let line;
     let sim = null;
+    let pre = null;
     try {
       read = await readChain(ctx, name, spec, values);
       if (mine !== generation) return undefined;
       const now = ctx.info.block.timestamp;
       line = legality(name, read.bond, now, ctx.info, { ...read.extra, signer: from });
+      if (name === 'topUp' && from && read.bond && read.bond.state !== STATE.NONE) {
+        pre = await topUpPreflight({ reader: ctx.reader, registry: ctx.settings.registry, from, view: read.view, assets: values.assets, minShares: values.minSharesOut });
+        if (mine !== generation) return undefined;
+      }
       if (simBox.checked) {
         const sender = from || (spec.sender === 'claimant' && read.bond ? read.bond.claimant : null);
         if (!sender && spec.sender !== 'anyone') {
@@ -267,11 +276,37 @@ export function renderPrepare(ctx, opts = {}) {
         + (count === null || count === undefined ? '' : `, which has ${count} bond(s)`)
         + '. No transaction is prepared. Check the id on the bond list and the registry address, then press Prepare again.');
     }
-    show(tx, read, line, sim);
+    show(tx, values, read, line, sim, pre);
     return undefined;
   };
 
-  const show = (tx, read, line, sim) => {
+  // A suggestion is only ever filled in by this button.
+  const useMinimum = (shares) => {
+    const input = inputs.get('minSharesOut');
+    input.value = String(shares);
+    invalidate();
+    input.focus?.();
+    live.textContent = `Minimum shares set to ${shares}. Press Prepare again.`;
+  };
+
+  const preflightNotes = (pre, values) => {
+    const rows = [el('h3', { id: 'prep-preflight-title', text: 'Top-up preflight' })];
+    if (pre.problem) rows.push(banner('amber', 'Not checked: ' + sanitizeLine(pre.problem, 300) + '. Press Prepare again before you sign.'));
+    for (const b of pre.blockers) rows.push(banner('red', 'Blocker: ' + sanitizeLine(b.message, 300)));
+    for (const w of pre.warnings) rows.push(banner('amber', 'Warning: ' + sanitizeLine(w.message, 300)));
+    if (pre.allowanceShort) {
+      const { token, amount } = pre.allowanceShort;
+      rows.push(el('p', { text: `To approve, copy these first, because changing the action clears this list: token ${toChecksumAddress(token)}, amount ${amount}. Then pick the action "${PREPARE_ACTIONS.approve.title}" above, and come back to topUp afterwards.` }));
+    }
+    const s = pre.suggestedMinShares;
+    if (s !== null && (values.minSharesOut === undefined || BigInt(values.minSharesOut) !== s)) {
+      rows.push(el('div', { class: 'actions' }, el('button', { type: 'button', text: `Use the suggested minimum: ${s} shares`, on: { click: () => useMinimum(s) } })));
+    }
+    rows.push(el('p', { class: 'muted', text: ADVISORY }));
+    return el('div', { class: 'topup-preflight', role: 'group', 'aria-labelledby': 'prep-preflight-title' }, rows);
+  };
+
+  const show = (tx, values, read, line, sim, pre) => {
     const endpoints = ctx.reader.active ? ctx.reader.active.length : 1;
     const notes = [];
     const later = 'your transaction lands later and the state can change in between.';
@@ -295,30 +330,42 @@ export function renderPrepare(ctx, opts = {}) {
       if (tx.action === 'approve' && sim.result === '0x') notes.push(banner('amber', 'The token returned no data. Some real tokens do that, but so does an address with no code: check the token address.'));
     }
 
+    if (pre) {
+      notes.push(preflightNotes(pre, values));
+    } else if (tx.action === 'topUp') {
+      const zero = values.minSharesOut === undefined || BigInt(values.minSharesOut) === 0n;
+      notes.push(banner('amber', `No top-up preflight: ${read.bond ? 'it needs the signing account address' : 'the bond could not be read'}.`
+        + (zero ? ' Your minimum is 0 or blank, so any share amount above 0 is accepted.' : '')));
+    }
+    const summary = pre ? ` Top-up preflight: ${pre.blockers.length} blocker(s), ${pre.warnings.length} warning(s).` : '';
+
     const panel = el('div', {});
-    const blocked = line.status === 'revert' || (sim && sim.outcome === 'reverted');
+    const reverts = line.status === 'revert' || (sim && sim.outcome === 'reverted');
+    const blocked = reverts || !!pre?.blockers.length;
+    // A preflight blocker can rest on a vault preview, so on its own it is not called an expected revert.
+    const why = reverts ? 'it is expected to revert' : 'the top-up preflight found a blocker';
     if (!blocked) {
       setChildren(panel, txExportPanel(tx));
       setChildren(out, notes, panel);
-      const unchecked = read.problem || read.partial || !sim || sim.outcome === 'none';
-      live.textContent = 'Unsigned transaction ready below. ' + (unchecked ? 'Not everything was checked, see the notes. ' : '') + 'Sign it in your own wallet.';
+      const unchecked = read.problem || read.partial || !sim || sim.outcome === 'none' || !!pre?.notChecked.length;
+      live.textContent = 'Unsigned transaction ready below. ' + (unchecked ? 'Not everything was checked, see the notes. ' : '') + 'Sign it in your own wallet.' + summary;
       return;
     }
     const anyway = el('input', { id: 'prep-anyway', type: 'checkbox' });
     anyway.checked = false;
     anyway.addEventListener('change', () => {
-      if (anyway.checked) setChildren(panel, banner('red', 'You asked for this although it is expected to revert. If it reverts, it costs gas and changes nothing. It can still take effect if another account signs it or the state changes first.'), txExportPanel(tx));
+      if (anyway.checked) setChildren(panel, banner('red', `You asked for this although ${why}. If it reverts, it costs gas and changes nothing. It can still take effect if another account signs it or the state changes first.`), txExportPanel(tx));
       else setChildren(panel);
     });
-    setChildren(out, notes, el('div', { class: 'tx-auto' }, anyway, el('label', { for: 'prep-anyway', text: 'Show anyway (it is expected to revert)' })), panel);
-    live.textContent = 'No transaction shown: it is expected to revert.';
+    setChildren(out, notes, el('div', { class: 'tx-auto' }, anyway, el('label', { for: 'prep-anyway', text: `Show anyway (${why})` })), panel);
+    live.textContent = `No transaction shown: ${why}.` + summary;
   };
 
   return el('div', { class: 'prepare-view' },
     el('p', { class: 'muted', text: 'This page builds an unsigned transaction. You sign it in your own wallet or Safe; the page cannot sign or send, and it never asks for a private key or a recovery phrase.' }),
     el('p', { class: 'muted', text: 'Before you sign, check the chain id, address, value and call data on the device that signs: this page cannot see what your wallet shows.' }),
     notice?.node,
-    el('p', { class: 'muted', text: 'Creating a bond is not on this page. Commit and reveal stay with the command line: tools/popper-cli.mjs hunter commit and tools/popper-cli.mjs hunter reveal. A bond that has not been falsified is not proof that its claim is true.' }),
+    el('p', { class: 'muted', text: 'Creating a bond is not on this page: it has its own page, Create. This page does not prepare a commit or a reveal. The command line does both: tools/popper-cli.mjs hunter commit and tools/popper-cli.mjs hunter reveal. A bond that has not been falsified is not proof that its claim is true.' }),
     el('form', { class: 'tx-form', on: { submit: (e) => { e.preventDefault(); return submit(); } } },
       el('div', { class: 'field' }, el('label', { for: 'prep-action', text: 'Action' }), select),
       about,
