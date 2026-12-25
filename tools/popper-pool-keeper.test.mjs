@@ -434,10 +434,11 @@ function coNode({ co = {}, pay = [0n, 0n], claimed = false, bond: b = {}, failCo
 const CO = ['co-scan', '--pools', POOL, '--registry', REG, '--rpc', RPC, '--accounts', PLEDGER];
 const kinds = (body) => body.pools[0].actions.map((x) => `${x.kind} ${x.action} ${x.signer === null ? 'anyone' : x.signer.toLowerCase()}`);
 
-test('co-scan: what is due in every state of the pool, as placeholder commands of the contract ABI', async () => {
+/** [phase, scripted node options, the actions that are due], one row for every state a pool can show. */
+function coCases() {
   const over = { FUNDING_DEADLINE: NOW - 1n };
   const closed = { state: 4n, closedAt: NOW, shares: 0n };
-  const cases = [
+  return [
     ['FUNDING', { co: {} }, []],
     ['EXPIRED', { co: { ...over, canCancel: true } }, ['due cancelFunding anyone']],
     ['BONDED', { co: live() }, [`optional initiateUnbond ${SPONSOR}`]],
@@ -449,7 +450,10 @@ test('co-scan: what is due in every state of the pool, as placeholder commands o
     ['CANCELED', { co: { ...over, state: 5n, previewSponsorClaim: [0n, 1100n] }, pay: [0n, 3000n] }, [`due claimSponsor ${SPONSOR}`, `due claimUnderwriter ${PLEDGER}`]],
     ['CANCELED', { co: { ...over, state: 5n, sponsorClaimed: true }, claimed: true }, []],
   ];
-  for (const [phase, opts, want] of cases) {
+}
+
+test('co-scan: what is due in every state of the pool, as placeholder commands of the contract ABI', async () => {
+  for (const [phase, opts, want] of coCases()) {
     const r = await json(CO, [coNode(opts)]);
     assert.equal(r.code, 0, `${phase}: ${r.err} ${r.out}`);
     assert.deepEqual([r.body.command, r.body.pools[0].phase, kinds(r.body)], ['co-scan', phase, want], phase);
@@ -526,11 +530,131 @@ test('co-scan: read-only methods, no log request, and options of the other comma
   const methods = new Set(log.flatMap((b) => [].concat(JSON.parse(b))).map((q) => q.method));
   assert.deepEqual([...methods].sort(), ['eth_call', 'eth_chainId', 'eth_getBlockByNumber', 'eth_getCode']);
   const secret = '0x' + '5e'.repeat(32);
-  for (const extra of [['--unsigned'], ['--from-block', '1'], ['--max-range', '5'], ['--committer', HUNTER], ['--private-key', secret], ['--accounts', PLEDGER], [secret]]) {
+  for (const extra of [['--from-block', '1'], ['--max-range', '5'], ['--committer', HUNTER], ['--private-key', secret], ['--accounts', PLEDGER], [secret]]) {
     const r = await run([...CO, ...extra], [coNode()]);
     assert.equal(r.code, 2, extra.join(' '));
     assert.ok(!(r.out + r.err).includes(secret.slice(2)));
   }
+});
+
+/* ------------------------------------------------------------------ co-scan --unsigned */
+
+const EXT_TX = resolve(ROOT, 'tools/popper-ext-tx.mjs');
+/** What tools/popper-ext-tx.mjs export prints for the same action and arguments. */
+function exported(action, to) {
+  const argv = ['export', action, '--contract', toChecksumAddress(POOL), '--chain', '31337', ...(to === null ? [] : ['--to', to]), '--json'];
+  const r = spawnSync(process.execPath, [EXT_TX, ...argv], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(r.stdout);
+}
+const CLAIMS = ['claimSponsor', 'claimUnderwriter'];
+const withoutTx = (body) => ({ ...body, pools: body.pools.map((p) => ({ ...p, actions: p.actions.map(({ tx, ...x }) => x) })) });
+const withoutTxLines = (text) => text.split('\n').filter((l) => !l.startsWith('  unsigned tx: ')).join('\n');
+
+test('co-scan --unsigned: every listed action carries the transaction popper-ext-tx exports; without the option nothing changes', async () => {
+  const seen = new Set();
+  for (const [phase, opts] of coCases()) {
+    const plain = await json(CO, [coNode(opts)]);
+    const unsigned = await json([...CO, '--unsigned'], [coNode(opts)]);
+    assert.equal(unsigned.code, plain.code, phase);
+    assert.ok(!plain.out.includes('"tx"'), phase);
+    assert.equal(JSON.stringify(withoutTx(unsigned.body)), plain.out, phase);
+    for (const x of unsigned.body.pools[0].actions) {
+      seen.add(`${x.action} ${x.kind}`);
+      assert.deepEqual(x.tx, exported(`co.${x.action}`, CLAIMS.includes(x.action) ? x.signer : null), `${phase} ${x.action}`);
+      assert.ok(!x.tx.warnings.some((w) => /checksum:/.test(w)), 'the recipient is checksummed');
+    }
+    const text = await run(CO, [coNode(opts)]);
+    const more = await run([...CO, '--unsigned'], [coNode(opts)]);
+    assert.ok(!text.out.includes('unsigned tx'), phase);
+    assert.equal(withoutTxLines(more.out), text.out, phase);
+    const lines = more.out.split('\n');
+    const txs = lines.flatMap((l, i) => (l.startsWith('  $ cast send ') ? [lines[i + 1]] : []));
+    assert.deepEqual(txs, unsigned.body.pools[0].actions.map((x) => `  unsigned tx: ${JSON.stringify(x.tx)}`), phase);
+  }
+  assert.deepEqual([...seen].sort(), ['cancelFunding due', 'claimSponsor due', 'claimUnderwriter due', 'finalize due', 'initiateUnbond due', 'initiateUnbond optional']);
+});
+
+test('co-scan --unsigned: the optional unbond stays OPTIONAL and says that it can not be undone', async () => {
+  const r = await run([...CO, '--unsigned'], [coNode({ co: live() })]);
+  assert.match(r.out, /^OPTIONAL initiateUnbond \[signer 0x/m);
+  assert.match(r.out, /why: .*this can not be undone/);
+  assert.match(r.out, /unsigned tx: .*IRREVERSIBLE/);
+});
+
+test('co-scan --unsigned: a claim per account names the account in signer and in the call', async () => {
+  const opts = { co: live({ state: 3n, underwriterSharePool: 5000n, sponsorSharePayout: 1000n, previewSponsorClaim: [1000n, 0n] }), bond: { state: 4n, closedAt: NOW, shares: 0n }, pay: [3000n, 60n] };
+  const r = await json([...CO, '--unsigned'], [coNode(opts)]);
+  const claim = r.body.pools[0].actions.find((x) => x.action === 'claimUnderwriter');
+  assert.equal(claim.signer, toChecksumAddress(PLEDGER));
+  assert.equal(claim.tx.data, selector(CO_POOL_ABI.find((f) => f.name === 'claimUnderwriter')) + word('address', PLEDGER).slice(2));
+  assert.ok(claim.tx.description.includes(claim.signer));
+});
+
+test('co-scan --unsigned: a launch, taking a stake back, a claim that pays nothing and a NOT CHECKED pool get no transaction', async () => {
+  const cases = [
+    {}, // FUNDING with the minimums met: the launch pointer, and PLEDGER could take its stake back
+    { co: live({ state: 4n }), bond: { state: 3n }, pay: [0n, 0n] },
+    { failCo: ['canCancel'] }, { co: { canCancel: true } }, { noCode: [POOL] }, { co: { REGISTRY: a('99') } }, { co: live(), failCo: ['previewSponsorClaim'] },
+    { co: live({ state: 4n }), bond: { state: 3n }, pay: [0n, 61n] },
+  ];
+  for (const opts of cases) {
+    const plain = await run(CO, [coNode(opts)]);
+    const r = await run([...CO, '--unsigned'], [coNode(opts)]);
+    assert.equal(r.out, plain.out, JSON.stringify(Object.keys(opts)));
+    assert.equal(r.code, plain.code);
+    assert.ok(!/unsigned tx|cast send/.test(r.out), r.out);
+  }
+  const launch = await run([...CO, '--unsigned'], [coNode()]);
+  assert.match(launch.out, /^NOTE .*underwrite launch --pool /m);
+});
+
+test('co-scan --unsigned: a call ext-tx-export refuses keeps its command, gets no transaction and says so in fixed words', async () => {
+  // A hostile pool can name the registry as its sponsor: a payout to the registry would be stuck, so the builder refuses it.
+  const opts = { co: { FUNDING_DEADLINE: NOW - 1n, SPONSOR: REG, state: 5n, previewSponsorClaim: [0n, 1100n] }, pay: [0n, 3000n] };
+  const plain = await json(CO, [coNode(opts)]);
+  const r = await json([...CO, '--unsigned'], [coNode(opts)]);
+  assert.equal(r.code, 0, r.out);
+  const [p] = r.body.pools;
+  assert.deepEqual(p.actions.map((x) => [x.action, x.tx !== undefined]), [['claimSponsor', false], ['claimUnderwriter', true]]);
+  assert.deepEqual(withoutTx(r.body).pools[0].actions, plain.body.pools[0].actions);
+  assert.deepEqual(p.warnings, [...plain.body.pools[0].warnings, 'no unsigned transaction for claimSponsor: client/js/ext-tx-export.js refuses to build this call, so only the command is printed']);
+  assert.match((await run([...CO, '--unsigned'], [coNode(opts)])).out, /^WARNING  no unsigned transaction for claimSponsor: /m);
+});
+
+test('co-scan --unsigned: a recipient with letters is checksummed for the builder, and the token or vault of the pool as recipient is named in the transaction', async () => {
+  const canceled = (SPONSOR) => ({ co: { FUNDING_DEADLINE: NOW - 1n, SPONSOR, state: 5n, previewSponsorClaim: [0n, 1100n] }, pay: [0n, 3000n] });
+  // PLEDGER and SPONSOR of this file have no letters, so they can not show a lost checksum: these recipients have
+  for (const [sponsor, own] of [[a('ab'), false], [TOKEN, true], [VAULT, true]]) {
+    const r = await json([...CO, '--unsigned'], [coNode(canceled(sponsor))]);
+    const [x] = r.body.pools[0].actions;
+    assert.deepEqual([x.action, x.signer], ['claimSponsor', toChecksumAddress(sponsor)]);
+    const { warnings, ...tx } = x.tx;
+    const { warnings: usual, ...want } = exported('co.claimSponsor', x.signer);
+    assert.deepEqual(tx, want);
+    assert.deepEqual(warnings.filter((w) => !usual.includes(w)), own ? ['The recipient is the token or vault contract itself: funds sent there are normally lost.'] : []);
+  }
+});
+
+test('co-scan --unsigned: a pool that turns out unusable at a later account loses the transactions it already had', async () => {
+  const opts = (over = {}) => ({ co: { FUNDING_DEADLINE: NOW - 1n, state: 5n, previewSponsorClaim: [0n, 1100n], ...over }, pay: [0n, 3000n] });
+  assert.equal((await json([...CO, '--unsigned'], [coNode(opts())])).body.pools[0].actions.length, 2);
+  // the sponsor's claim is on the report before PLEDGER's impossible payout is read; REG as sponsor is a call the builder refuses
+  for (const sponsor of [SPONSOR, REG]) {
+    const node = coNode({ ...opts({ SPONSOR: sponsor }), pay: [0n, 1n] });
+    const r = await json([...CO, '--unsigned'], [node]);
+    assert.equal(r.code, 1);
+    assert.deepEqual([r.body.pools[0].ok, r.body.pools[0].actions], [false, []]);
+    assert.match(r.body.pools[0].notChecked.join(), /inconsistent answers/);
+    assert.ok(!/no unsigned transaction|"tx"/.test(r.out), r.out);
+    assert.equal(r.out, (await json(CO, [node])).out);
+  }
+});
+
+test('co-scan --unsigned: --help describes it for both scans', () => {
+  assert.ok(!/co-scan has no/.test(USAGE));
+  assert.match(USAGE, /co-scan --pools .*\[--unsigned\]/);
+  assert.match(USAGE, /^scan and co-scan:\n  --unsigned /m);
 });
 
 /* ------------------------------------------------------------------ one hostile pool must not blind the run */

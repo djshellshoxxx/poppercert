@@ -115,7 +115,7 @@ test('scan: every kind of due action, a reveal pointer, a maturing commit and a 
   assert.deepEqual([part.phase, part.ok], ['UNKNOWN', false]);
 });
 
-test('co-scan: every state and phase of the enums that a pool can show, and every action', async () => {
+test('co-scan: every state and phase of the enums that a pool can show, and every action, with and without --unsigned', async () => {
   const live = (over = {}) => ({ state: 1n, bondId: 3n, launchedAt: NOW - 100n, initialBondShares: 6000n, ...over });
   const past = { FUNDING_DEADLINE: NOW - 1n };
   const cases = [
@@ -125,17 +125,22 @@ test('co-scan: every state and phase of the enums that a pool can show, and ever
     co(live({ state: 4n }), { bond: { state: 3n, closedAt: NOW, shares: 0n } }),
     co({ ...past, state: 5n, previewSponsorClaim: [0n, 1100n] }),
   ];
-  const [phases, states, actions] = [new Set(), new Set(), new Set()];
+  const [phases, states, actions, signed] = [new Set(), new Set(), new Set(), new Set()];
   for (const node of cases) {
     const [p] = (await run(['co-scan', ...SCAN.slice(1)], node)).pools;
     phases.add(p.phase);
     states.add(p.state);
     for (const x of p.actions) actions.add(x.action);
+    const [u] = (await run(['co-scan', ...SCAN.slice(1), '--unsigned'], node)).pools;
+    for (const x of u.actions) signed.add(x.tx.action.slice(3));
+    assert.equal(u.actions.length, p.actions.length);
   }
   const d = schema.$defs.coPool.properties;
   assert.deepEqual([...states].sort(), [...d.state.enum].sort());
   assert.deepEqual([...phases, 'UNKNOWN'].sort(), [...d.phase.enum].sort());
   assert.deepEqual([...actions].sort(), [...schema.$defs.coAction.properties.action.enum].sort());
+  assert.deepEqual([...signed].sort(), [...actions].sort());
+  assert.deepEqual(schema.$defs.coAction.properties.tx.properties.action.enum, schema.$defs.coAction.properties.action.enum.map((n) => 'co.' + n));
 });
 
 test('the enums and limits are those of the code; INCONSISTENT is never printed as a phase', async () => {
@@ -175,7 +180,13 @@ test('damaged lines do not fit', async () => {
     f(c, c.pools[0]);
     return c;
   };
+  const coGood = await run(['co-scan', ...SCAN.slice(1), '--unsigned'], co({ FUNDING_DEADLINE: NOW - 1n, canCancel: true }));
+  assert.equal(coGood.pools[0].actions[0].tx.action, 'co.cancelFunding');
   const damaged = [
+    // each kind of pool takes its own actions only, and the record stays closed
+    edit(coGood, (_, p) => { p.actions[0].tx.action = 'hunt.refund'; }), edit(coGood, (_, p) => { p.actions[0].tx.action = 'co.launchBond'; }),
+    edit(coGood, (_, p) => { p.actions[0].tx.secret = true; }), edit(coGood, (_, p) => { p.actions[0].tx.key = HASH; }),
+    edit(good, (_, p) => { p.actions[0].tx.action = 'co.finalize'; }),
     edit(good, (c) => { c.extra = 1; }), edit(good, (c) => { c.command = 'reveal'; }), edit(good, (c) => { c.pools = []; }), edit(good, (c) => { c.sources = 3; }),
     edit(good, (c) => { c.block.hash = HASH; }), edit(good, (_, p) => { p.phase = 'INCONSISTENT'; }), edit(good, (_, p) => { delete p.notChecked; }),
     edit(good, (_, p) => { p.actions[0].action = 'revealAndFalsify'; }), edit(good, (_, p) => { p.actions[0].tx.secret = true; }), edit(good, (_, p) => { p.actions[0].tx.action = 'hunt.reveal'; }),

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:pool-keeper-record",
   "title": "popper-pool-keeper JSON record",
-  "description": "The one JSON line of popper-pool-keeper scan, co-scan or commits with --json (tools/popper-pool-keeper.mjs), or its error line. One entry per pool of --pools. A pool that could not be read at all, or whose answers differ between the two endpoints, has only the common members, with ok false and the reason in notChecked: that is not a statement that nothing is due. A pool that was read can also have notChecked entries; then its action list may be incomplete. ok is false as soon as one pool has such an entry. Integers from the chain are decimal strings, a value that could not be read is null. The command member is text for a person to review, tx (scan --unsigned) is an unsigned transaction from client/js/ext-tx-export.js, and a reveal is only ever a pointer to tools/popper-pools.mjs. Passing this schema means the file is well formed, it is NOT verification: nothing is read from the chain again, the code at the pool addresses was not checked (tools/verify-extension.mjs does that), and a bond that has not been falsified is never proof that its claim is true. In no audit wave: needs an owner decision before real use.",
+  "description": "The one JSON line of popper-pool-keeper scan, co-scan or commits with --json (tools/popper-pool-keeper.mjs), or its error line. One entry per pool of --pools. A pool that could not be read at all, or whose answers differ between the two endpoints, has only the common members, with ok false and the reason in notChecked: that is not a statement that nothing is due. A pool that was read can also have notChecked entries; then its action list may be incomplete. ok is false as soon as one pool has such an entry. Integers from the chain are decimal strings, a value that could not be read is null. The command member is text for a person to review, tx (scan and co-scan with --unsigned) is an unsigned transaction from client/js/ext-tx-export.js; a co-scan action without it under that option is one the builder refused, named in warnings, and a reveal is only ever a pointer to tools/popper-pools.mjs. Passing this schema means the file is well formed, it is NOT verification: nothing is read from the chain again, the code at the pool addresses was not checked (tools/verify-extension.mjs does that), and a bond that has not been falsified is never proof that its claim is true. In no audit wave: needs an owner decision before real use.",
   "$defs": {
     "dec": {
       "type": "string",
@@ -53,13 +53,7 @@
           "type": "string"
         },
         "action": {
-          "enum": [
-            "hunt.resolve",
-            "hunt.refund",
-            "hunt.claimBounty",
-            "hunt.claimShares",
-            "hunt.withdrawEth"
-          ]
+          "type": "string"
         },
         "secret": {
           "const": false
@@ -115,7 +109,18 @@
           "type": "string"
         },
         "tx": {
-          "$ref": "#/$defs/unsignedTx"
+          "$ref": "#/$defs/unsignedTx",
+          "properties": {
+            "action": {
+              "enum": [
+                "hunt.resolve",
+                "hunt.refund",
+                "hunt.claimBounty",
+                "hunt.claimShares",
+                "hunt.withdrawEth"
+              ]
+            }
+          }
         }
       },
       "additionalProperties": false
@@ -160,6 +165,20 @@
         },
         "command": {
           "type": "string"
+        },
+        "tx": {
+          "$ref": "#/$defs/unsignedTx",
+          "properties": {
+            "action": {
+              "enum": [
+                "co.cancelFunding",
+                "co.initiateUnbond",
+                "co.finalize",
+                "co.claimUnderwriter",
+                "co.claimSponsor"
+              ]
+            }
+          }
         }
       },
       "additionalProperties": false

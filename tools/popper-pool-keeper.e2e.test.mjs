@@ -1,7 +1,8 @@
 // popper-pool-keeper.e2e.test.mjs - two live Anvil walks. A CoUnderwritingPool from funding to both claims (and one that is canceled),
 // where the read model and co-scan must agree with `popper-pools underwrite status` at every step; and a real HuntPool: pledge, commit, maturity, deadline, resolve and refund,
 // checking what the scan says is due at each step and that the commit lookup finds the nonce. The scan's printed commands are
-// executed (only the placeholder RPC and `--account <keystore>` are swapped). No reveal is made anywhere. Needs anvil, forge,
+// executed (only the placeholder RPC and `--account <keystore>` are swapped), and some co-underwriting steps are sent from co-scan's
+// unsigned transactions instead. No reveal is made anywhere. Needs anvil, forge,
 // cast on PATH (builds the extensions profile itself). Licence: MIT.
 
 import { test } from 'node:test';
@@ -19,6 +20,7 @@ import { keccak256Hex } from '../client/js/keccak.js';
 import { hexToBytes, utf8ToBytes } from '../client/js/bytes.js';
 import { RegistryReader } from '../client/js/registry.js';
 import { RpcClient } from '../client/js/rpc.js';
+import { buildExtensionTx } from '../client/js/ext-tx-export.js';
 import { foundryTestEnv } from './lib/test-env.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -238,12 +240,27 @@ test('live: a CoUnderwritingPool from funding to both claims; model, co-scan and
         assert.deepEqual([m.underwrites, m.previewUnderwriterClaim.sharesOut, m.previewUnderwriterClaim.assetOut].map(String), [status.you.stake, status.you.claimShares, status.you.claimAssets].map(String));
         assert.equal(m.actions.filter((a) => a.allowed === true).map((a) => a.action.slice(3)).join(' '), who === SPONSOR ? allowed[0] : allowed[1], `${phase} as ${who === SPONSOR ? 'sponsor' : 'underwriter'}`);
       }
-      const report = tool('popper-pool-keeper.mjs', ['co-scan', '--pools', pool, '--registry', REG, '--accounts', UW]);
+      const args = ['co-scan', '--pools', pool, '--registry', REG, '--accounts', UW];
+      const plain = tool('popper-pool-keeper.mjs', args);
+      const report = tool('popper-pool-keeper.mjs', [...args, '--unsigned']);
+      // the option adds one member to each action and changes nothing else
+      assert.equal(JSON.stringify({ ...report, pools: report.pools.map((x) => ({ ...x, actions: x.actions.map(({ tx, ...rest }) => rest) })) }), JSON.stringify(plain), phase);
       const [p] = report.pools;
+      for (const x of p.actions) assert.deepEqual([x.tx.action, x.tx.to.toLowerCase()], [`co.${x.action}`, pool.toLowerCase()]);
       assert.deepEqual([p.phase, p.actions.map((a) => `${a.kind} ${a.action}`).join(', ')], [phase, due]);
       return p;
     };
     const doIt = (p, action, pk) => execute(p.actions.find((a) => a.action === action).command, pk);
+    /** Send to, value, data and gas of an unsigned object from an account anvil has unlocked; returns the receipt status. */
+    const sendTx = (tx, from) => {
+      const hex = (v) => '0x' + BigInt(v).toString(16);
+      const hash = JSON.parse(cast('rpc', 'eth_sendTransaction', JSON.stringify({ from, to: tx.to, value: hex(tx.value), data: tx.data, gas: hex(tx.gas) })));
+      return JSON.parse(cast('receipt', hash, '--json')).status;
+    };
+    const signIt = (p, action, from) => assert.equal(sendTx(p.actions.find((a) => a.action === action).tx, from), '0x1', action);
+    /** A call the scan did not list, sent anyway: the contract refuses it. */
+    const refused = (pool, action, from, params = {}) => assert.equal(sendTx(buildExtensionTx({ action, chainId: 31337n, contract: pool, params }), from), '0x0', action);
+    const HUNTER = '0x70997970C51812dc3A010C7d01b50e0d17dc79C8';
 
     const pool = deploy();
     const second = deploy();
@@ -264,13 +281,17 @@ test('live: a CoUnderwritingPool from funding to both claims; model, co-scan and
     // the unlaunched pool: cancel, then both take everything back
     warp(DAY + 5);
     p = await step(second, 'EXPIRED', 'due cancelFunding', ['cancelFunding', 'withdrawUnderwriting cancelFunding']);
-    doIt(p, 'cancelFunding', PK_HUNTER);
+    refused(second, 'co.finalize', HUNTER);
+    signIt(p, 'cancelFunding', HUNTER);
+    assert.equal(cast('call', second, 'state()(uint8)'), '5');
     const before = [usd(SPONSOR), usd(UW)];
     p = await step(second, 'CANCELED', 'due claimSponsor, due claimUnderwriter', ['claimSponsor', 'claimUnderwriter']);
-    doIt(p, 'claimSponsor', PK_SPONSOR);
+    signIt(p, 'claimSponsor', SPONSOR);
     doIt(p, 'claimUnderwriter', PK_UW);
     assert.deepEqual([usd(SPONSOR), usd(UW)], [before[0] + 1100n, before[1] + 70n]);
     await step(second, 'CANCELED', '', ['', '']);
+    refused(second, 'co.claimSponsor', SPONSOR, { to: SPONSOR });
+    refused(second, 'co.claimUnderwriter', UW, { to: UW });
 
     // the launched one: the term ends, anybody starts unbonding, anybody finalizes, both claim
     warp(30 * DAY);
@@ -281,11 +302,12 @@ test('live: a CoUnderwritingPool from funding to both claims; model, co-scan and
     assert.equal(ready, now() + 14 * DAY);
     warp(14 * DAY + 5);
     p = await step(pool, 'FINALIZABLE', 'due finalize', ['finalize', 'finalize']);
-    doIt(p, 'finalize', PK_HUNTER);
+    refused(pool, 'co.claimUnderwriter', UW, { to: UW });
+    signIt(p, 'finalize', HUNTER);
     p = await step(pool, 'SETTLED_WITHDRAWN', 'due claimSponsor, due claimUnderwriter', ['claimSponsor', 'claimUnderwriter']);
     const [sp, uw] = [await modelOf(pool, SPONSOR), await modelOf(pool, UW)];
     const had = [shares(SPONSOR), shares(UW), usd(UW)];
-    doIt(p, 'claimUnderwriter', PK_UW);
+    signIt(p, 'claimUnderwriter', UW);
     await step(pool, 'SETTLED_WITHDRAWN', 'due claimSponsor', ['claimSponsor', '']);
     doIt(p, 'claimSponsor', PK_SPONSOR);
     assert.deepEqual([shares(SPONSOR), shares(UW), usd(UW)], [had[0] + sp.previewSponsorClaim.sharesOut, had[1] + uw.previewUnderwriterClaim.sharesOut, had[2] + 100n]);
