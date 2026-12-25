@@ -390,3 +390,116 @@ test('warnings are printed above the plan, where they are read before any comman
   assert.ok(out.startsWith('Warnings:\n  - feeSink: WARNING'));
   assert.ok(out.indexOf('burn address') < out.indexOf('forge script'));
 });
+
+/* ------------------------------------------------- the output did not move when the override list got its own module */
+
+// Captured from tools/deploy-plan.mjs at commit 1eb7ab3, for the committed example with its sink placeholder filled in.
+// A change here is a change of what an operator reads or a script parses: make it on purpose.
+const PINNED_TEXT = String.raw`Deployment plan: Base Sepolia rehearsal (chainId 84532, CREATE)
+
+Required environment (run the unset line first, then export; values below are validated):
+  unset DEPLOY_SALT FOUNDRY_CONFIG FOUNDRY_EVM_VERSION FOUNDRY_OPTIMIZER FOUNDRY_OPTIMIZER_RUNS FOUNDRY_OPTIMIZER_DETAILS FOUNDRY_VIA_IR FOUNDRY_SOLC FOUNDRY_SOLC_VERSION FOUNDRY_BYTECODE_HASH FOUNDRY_CBOR_METADATA FOUNDRY_OUT FOUNDRY_REMAPPINGS FOUNDRY_REVERT_STRINGS FOUNDRY_ADDITIONAL_COMPILER_PROFILES FOUNDRY_COMPILATION_RESTRICTIONS DAPP_EVM_VERSION DAPP_OPTIMIZER DAPP_OPTIMIZER_RUNS DAPP_OPTIMIZER_DETAILS DAPP_VIA_IR DAPP_SOLC DAPP_SOLC_VERSION DAPP_BYTECODE_HASH DAPP_CBOR_METADATA DAPP_OUT DAPP_REMAPPINGS DAPP_REVERT_STRINGS DAPP_ADDITIONAL_COMPILER_PROFILES DAPP_COMPILATION_RESTRICTIONS
+  export FEE_SINK=0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed
+  export MIN_COMMIT_DEPOSIT=5000000000000000
+  export MAX_COMMIT_DEPOSIT=1000000000000000000
+  export EXPECTED_CHAIN_ID=84532
+  export ALLOW_CONTRACT_SINK=0
+  # forge also reads a .env file in the project root and ~/.foundry/foundry.toml, which the unset line does not clear, and accepts the variable names in lower case too: make sure none of these sets a build setting
+  # set manually: DEPLOYER_ACCOUNT (keystore name, or use --ledger)
+  # set manually: RPC_URL (RPC URL, not committed)
+
+Dry run (simulation, no broadcast):
+  FOUNDRY_PROFILE=default forge script script/Deploy.s.sol:Deploy --rpc-url "$RPC_URL" --account "$DEPLOYER_ACCOUNT" -vvv
+
+Broadcast (run only after explicit operator approval of these inputs):
+  FOUNDRY_PROFILE=default forge script script/Deploy.s.sol:Deploy --rpc-url "$RPC_URL" --account "$DEPLOYER_ACCOUNT" -vvv --broadcast --slow
+
+After deployment, verify before pinning (read-only):
+  node tools/verify-deployment.mjs --rpc "$RPC_URL" --rpc2 "$RPC_URL_2" --registry "$REGISTRY" --chain 84532 --fee-sink 0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed --min-deposit 5000000000000000 --max-deposit 1000000000000000000 --verifiers "CanaryPreimageFalsifier=$CANARY_VERIFIER,KeyCompromiseFalsifier=$KEY_VERIFIER,SignedReleaseFalsifier=$RELEASE_VERIFIER,OnChainInvariantFalsifier=$INVARIANT_VERIFIER" --deploy-tx "$DEPLOY_TX" --fee-sink-kind eoa --strict --json > deployment-report.json
+  # The pin command reads deployment-report.json: with --report the pin tool refuses to print an entry without a clean report for this deployment.
+  node client/tools/pin-registry.mjs --rpc "$RPC_URL" --rpc2 "$RPC_URL_2" --registry "$REGISTRY" --chain 84532 --name "Base Sepolia rehearsal" --report deployment-report.json
+  Registry env: REGISTRY, CANARY_VERIFIER, KEY_VERIFIER, RELEASE_VERIFIER, INVARIANT_VERIFIER, RPC_URL_2, DEPLOY_TX (hash of the transaction whose receipt created the registry)
+`;
+const PINNED_JSON = String.raw`{
+  "ok": true,
+  "errors": [],
+  "warnings": [],
+  "plan": {
+    "name": "Base Sepolia rehearsal",
+    "chainId": "84532",
+    "deployMode": "CREATE",
+    "env": {
+      "FEE_SINK": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+      "MIN_COMMIT_DEPOSIT": "5000000000000000",
+      "MAX_COMMIT_DEPOSIT": "1000000000000000000",
+      "EXPECTED_CHAIN_ID": "84532"
+    },
+    "unsetEnv": [
+      "DEPLOY_SALT",
+      "FOUNDRY_CONFIG",
+      "FOUNDRY_EVM_VERSION",
+      "FOUNDRY_OPTIMIZER",
+      "FOUNDRY_OPTIMIZER_RUNS",
+      "FOUNDRY_OPTIMIZER_DETAILS",
+      "FOUNDRY_VIA_IR",
+      "FOUNDRY_SOLC",
+      "FOUNDRY_SOLC_VERSION",
+      "FOUNDRY_BYTECODE_HASH",
+      "FOUNDRY_CBOR_METADATA",
+      "FOUNDRY_OUT",
+      "FOUNDRY_REMAPPINGS",
+      "FOUNDRY_REVERT_STRINGS",
+      "FOUNDRY_ADDITIONAL_COMPILER_PROFILES",
+      "FOUNDRY_COMPILATION_RESTRICTIONS",
+      "DAPP_EVM_VERSION",
+      "DAPP_OPTIMIZER",
+      "DAPP_OPTIMIZER_RUNS",
+      "DAPP_OPTIMIZER_DETAILS",
+      "DAPP_VIA_IR",
+      "DAPP_SOLC",
+      "DAPP_SOLC_VERSION",
+      "DAPP_BYTECODE_HASH",
+      "DAPP_CBOR_METADATA",
+      "DAPP_OUT",
+      "DAPP_REMAPPINGS",
+      "DAPP_REVERT_STRINGS",
+      "DAPP_ADDITIONAL_COMPILER_PROFILES",
+      "DAPP_COMPILATION_RESTRICTIONS"
+    ],
+    "neutralEnv": {
+      "ALLOW_CONTRACT_SINK": "0"
+    },
+    "buildNote": "forge also reads a .env file in the project root and ~/.foundry/foundry.toml, which the unset line does not clear, and accepts the variable names in lower case too: make sure none of these sets a build setting",
+    "requiredManual": [
+      "DEPLOYER_ACCOUNT (keystore name, or use --ledger)",
+      "RPC_URL (RPC URL, not committed)"
+    ],
+    "dryRun": {
+      "command": "FOUNDRY_PROFILE=default forge script script/Deploy.s.sol:Deploy --rpc-url \"$RPC_URL\" --account \"$DEPLOYER_ACCOUNT\" -vvv",
+      "note": "simulation only: no --broadcast"
+    },
+    "broadcast": {
+      "allowed": true,
+      "command": "FOUNDRY_PROFILE=default forge script script/Deploy.s.sol:Deploy --rpc-url \"$RPC_URL\" --account \"$DEPLOYER_ACCOUNT\" -vvv --broadcast --slow",
+      "reason": "testnet chain on allowlist; explicit operator approval still required"
+    },
+    "followUp": {
+      "verify": "node tools/verify-deployment.mjs --rpc \"$RPC_URL\" --rpc2 \"$RPC_URL_2\" --registry \"$REGISTRY\" --chain 84532 --fee-sink 0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed --min-deposit 5000000000000000 --max-deposit 1000000000000000000 --verifiers \"CanaryPreimageFalsifier=$CANARY_VERIFIER,KeyCompromiseFalsifier=$KEY_VERIFIER,SignedReleaseFalsifier=$RELEASE_VERIFIER,OnChainInvariantFalsifier=$INVARIANT_VERIFIER\" --deploy-tx \"$DEPLOY_TX\" --fee-sink-kind eoa --strict --json > deployment-report.json",
+      "pin": "node client/tools/pin-registry.mjs --rpc \"$RPC_URL\" --rpc2 \"$RPC_URL_2\" --registry \"$REGISTRY\" --chain 84532 --name \"Base Sepolia rehearsal\" --report deployment-report.json",
+      "pinNote": "The pin command reads deployment-report.json: with --report the pin tool refuses to print an entry without a clean report for this deployment.",
+      "registryEnv": "REGISTRY, CANARY_VERIFIER, KEY_VERIFIER, RELEASE_VERIFIER, INVARIANT_VERIFIER, RPC_URL_2, DEPLOY_TX (hash of the transaction whose receipt created the registry)"
+    }
+  }
+}
+`;
+
+test('text and --json output for the committed example are byte for byte what they were', () => {
+  const filled = readFileSync(EXAMPLE, 'utf8').replace('0x<THROWAWAY_BASE_SEPOLIA_FEE_SINK>', SINK);
+  const file = join(mkdtempSync(join(tmpdir(), 'deploy-plan-pin-')), 'c.json');
+  writeFileSync(file, filled);
+  for (const [flags, want] of [[[], PINNED_TEXT], [['--json'], PINNED_JSON]]) {
+    let out = '';
+    assert.equal(main(['--config', file, ...flags], { out: (s) => { out += s; }, err: (s) => assert.fail(s) }), 0);
+    assert.equal(out, want);
+  }
+});

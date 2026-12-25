@@ -20,6 +20,9 @@ import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseAddress, ZERO_ADDRESS } from '../client/js/address.js';
 import { isMain } from './lib/is-main.mjs';
+import { BUILD_NOTE, BUILD_OVERRIDE_ENV } from './lib/build-env.mjs';
+
+export { BUILD_OVERRIDE_ENV };
 
 export const MAX_UINT96 = (1n << 96n) - 1n;
 /** Q1 (design §12, audit-prep §7): Base commit-deposit bounds, 0.005 ether and 1 ether. */
@@ -30,21 +33,6 @@ export const BASE_CHAIN_IDS = Object.freeze([8453n, 84532n]);
 /** Only these chains may receive a printed --broadcast command. Pre-mainnet gates block everything else. */
 export const BROADCAST_TESTNET_CHAIN_IDS = Object.freeze([84532n]);
 export const BLOCKED_MESSAGE = 'BLOCKED: pre-mainnet gates (docs/audit-prep.md section 7)';
-/**
- * Variables that change what forge builds, or where it writes it, on top of any profile. Each one was checked against
- * forge 1.5.1 with `forge config --json`, and deploy-plan.test.mjs fails if one stops having an effect. Left out because
- * they changed none of the five deployed contracts: *_SRC, *_LIBS, *_USE_LITERAL_CONTENT. The last two names below act
- * together (a restriction picks an extra profile).
- * FOUNDRY_PROFILE is not here: each printed command sets it.
- */
-const OVERRIDE_NAMES = ['EVM_VERSION', 'OPTIMIZER', 'OPTIMIZER_RUNS', 'OPTIMIZER_DETAILS', 'VIA_IR', 'SOLC', 'SOLC_VERSION',
-  'BYTECODE_HASH', 'CBOR_METADATA', 'OUT', 'REMAPPINGS', 'REVERT_STRINGS', 'ADDITIONAL_COMPILER_PROFILES', 'COMPILATION_RESTRICTIONS'];
-export const BUILD_OVERRIDE_ENV = Object.freeze([
-  'FOUNDRY_CONFIG', // replaces foundry.toml altogether
-  ...['FOUNDRY', 'DAPP'].flatMap((prefix) => OVERRIDE_NAMES.map((n) => `${prefix}_${n}`)),
-]);
-const BUILD_NOTE = 'forge also reads a .env file in the project root and ~/.foundry/foundry.toml, which the unset line does ' +
-  'not clear, and accepts the variable names in lower case too: make sure none of these sets a build setting';
 /** Nobody is known to hold the keys of these, so fees sent there stay there. */
 const BURN_ADDRESS = 0xdeadn;
 const isPrecompile = (n) => (n >= 1n && n <= 10n) || n === 0x100n;

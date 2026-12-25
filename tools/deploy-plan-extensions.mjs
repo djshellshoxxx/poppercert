@@ -6,6 +6,9 @@
 // be done offline) and prints, per target, the environment the script reads, a simulation command and a broadcast command.
 // Only Base Sepolia (84532) and local anvil (31337) get a plan. Every other chain is refused.
 // CoUnderwritingPool is left out on purpose, as in the deploy script.
+// Each plan starts with an unset line for the names the script reads and the build settings forge takes from the
+// environment (tools/lib/build-env.mjs), and each command sets its profile. A .env file in the project root and
+// ~/.foundry/foundry.toml are read by forge itself and are not cleared by that. This tool reads neither.
 // A bond that has not been falsified is not proof that its claim is true. The extensions are unaudited.
 //
 // Usage:
@@ -20,6 +23,7 @@ import { resolve } from 'node:path';
 import { parseAddress, ZERO_ADDRESS } from '../client/js/address.js';
 import { parseBondId } from '../client/js/format.js';
 import { isMain } from './lib/is-main.mjs';
+import { BUILD_NOTE, BUILD_OVERRIDE_ENV } from './lib/build-env.mjs';
 
 export const MAX_UINT40 = (1n << 40n) - 1n;
 /** PopperRegistry constants. HuntPool reads them from the registry and needs deadline + both to fit uint40. */
@@ -47,7 +51,8 @@ const SCRIPT_ENV = Object.freeze({
 });
 
 const ENV_NAME = /^[A-Z_][A-Z0-9_]{0,63}$/;
-const RESERVED_ENV = new Set(['DEPLOYER_ACCOUNT', 'FOUNDRY_PROFILE', 'PATH', 'HOME', ...Object.values(SCRIPT_ENV).flat()]);
+// the override names are reserved too: the unset line would clear the RPC URL the command is about to use
+const RESERVED_ENV = new Set(['DEPLOYER_ACCOUNT', 'FOUNDRY_PROFILE', 'PATH', 'HOME', ...Object.values(SCRIPT_ENV).flat(), ...BUILD_OVERRIDE_ENV]);
 const BYTES32 = /^0x[0-9a-fA-F]{64}$/;
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -149,9 +154,11 @@ function targetPlan(target, sectionEnv, chainId, rpcEnvVar) {
     target,
     title: vault ? 'worthless test asset and vault' : hunt ? 'one HuntPool instance' : 'RegistrySolvencyFalsifier (and PopperTrustGate if enabled)',
     deployMode: env.DEPLOY_SALT === undefined ? 'CREATE' : 'CREATE2',
-    // Clear every name the script reads before exporting, so an earlier run's values cannot leak into this one.
-    unsetEnv: [...SCRIPT_ENV[target]],
+    // Clear every name the script reads before exporting, so an earlier run's values cannot leak into this one, and the
+    // build overrides, so that a leftover in the shell cannot change the bytecode that is deployed.
+    unsetEnv: [...SCRIPT_ENV[target], ...BUILD_OVERRIDE_ENV],
     env,
+    buildNote: BUILD_NOTE,
     requiredManual: ['DEPLOYER_ACCOUNT (keystore name)', `${rpcEnvVar} (RPC URL, not committed)`],
     dryRun: { command, note: 'simulation only: no --broadcast' },
     broadcast: { allowed: true, command: `${command} --broadcast`, reason: 'testnet or local chain; explicit operator approval still required' },
@@ -207,6 +214,7 @@ export function formatPlan(plan) {
     out.push('Environment (clear stale values first, then export; values below are validated):');
     out.push(`  unset ${t.unsetEnv.join(' ')}`);
     for (const [k, v] of Object.entries(t.env)) out.push(`  export ${k}=${v}`);
+    out.push(`  # ${t.buildNote}`);
     for (const m of t.requiredManual) out.push(`  # set manually: ${m}`);
     out.push('', 'Dry run (simulation, no broadcast):', `  ${t.dryRun.command}`);
     out.push('', 'Broadcast (run only after explicit operator approval of these inputs):', `  ${t.broadcast.command}`, '');
@@ -223,6 +231,8 @@ const USAGE = `Usage: node tools/deploy-plan-extensions.mjs --config <file.json>
   --help            show this help
 Prints text only: no forge, no keys, no network. Chains other than 84532 and 31337 are refused.
 CoUnderwritingPool is not covered.
+Each plan starts with an unset line for the names the script reads and the build settings forge takes from the environment.
+Note: ${BUILD_NOTE}.
 Exit: 0 config valid, 1 config invalid, 2 usage error or unreadable file.
 ${NEEDS_OWNER}
 `;

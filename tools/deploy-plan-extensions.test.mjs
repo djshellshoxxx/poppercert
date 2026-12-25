@@ -12,6 +12,7 @@ import { spawnSync } from 'node:child_process';
 import {
   buildPlan, formatPlan, main, parseConfigText, TARGETS, NOTICE, MAX_UINT40, COMMIT_MATURITY_S, REVEAL_WINDOW_S,
 } from './deploy-plan-extensions.mjs';
+import { BUILD_NOTE, BUILD_OVERRIDE_ENV } from './lib/build-env.mjs';
 import { parseAddress, ZERO_ADDRESS } from '../client/js/address.js';
 import { parseBondId } from '../client/js/format.js';
 
@@ -200,6 +201,9 @@ test('script drift: printed env names are exactly the ones each entry point read
         if (u) for (const n of u[1].split(' ')) printed.add(n);
         if (e) printed.add(e[1]);
       }
+      // besides what the script reads, only the build overrides, and no script reads one of those
+      assert.ok(BUILD_OVERRIDE_ENV.every((n) => printed.has(n) && !reads[target].has(n)), target);
+      for (const n of BUILD_OVERRIDE_ENV) printed.delete(n);
       assert.deepEqual([...printed].sort(), [...reads[target]].sort(), target);
     }
   }
@@ -269,7 +273,7 @@ test('main: exit codes and --json shape', () => {
     assert.equal(j.ok, true);
     assert.equal(j.plan.chainId, '84532');
     assert.deepEqual(Object.keys(j.plan.targets[0]), [
-      'target', 'title', 'deployMode', 'unsetEnv', 'env', 'requiredManual', 'dryRun', 'broadcast', 'notes', 'notice',
+      'target', 'title', 'deployMode', 'unsetEnv', 'env', 'buildNote', 'requiredManual', 'dryRun', 'broadcast', 'notes', 'notice',
     ]);
     assert.equal(run(['--config', join(dir, 'missing.json')]).code, 2);
     assert.equal(run(['--config', dir]).code, 2);
@@ -379,4 +383,46 @@ test('--json: every failure is one line with an error string, shaped like deploy
 test('runs as a script', () => {
   const r = spawnSync(process.execPath, [join(here, 'deploy-plan-extensions.mjs'), '--help'], { encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
+});
+
+test('every target clears the build overrides left in a shell before its commands', () => {
+  const stale = Object.fromEntries(BUILD_OVERRIDE_ENV.map((n) => [n, 'stale']));
+  for (const target of TARGETS) {
+    const t = only(target);
+    assert.deepEqual(t.unsetEnv.filter((n) => BUILD_OVERRIDE_ENV.includes(n)), [...BUILD_OVERRIDE_ENV], target);
+    const text = formatPlan(build(base(), target).plan);
+    const lines = text.split('\n');
+    assert.ok(lines.findIndex((l) => l.startsWith('  unset ')) < lines.findIndex((l) => l.includes('forge script')), target);
+    assert.ok(lines.includes(`  # ${BUILD_NOTE}`), target);
+    const shell = lines.filter((l) => /^ {2}(export|unset) /.test(l));
+    const r = spawnSync('bash', ['-c', [...shell, 'env'].join('\n')], { env: { PATH: process.env.PATH, ...stale }, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.doesNotMatch(r.stdout, /=stale$/m, target);
+  }
+});
+
+test('--help says what the unset line does not clear, in the words deploy-plan uses', () => {
+  const help = run(['--help']).out.replace(/\s+/g, ' ');
+  assert.ok(help.includes(BUILD_NOTE), help);
+  for (const what of ['.env file', '~/.foundry/foundry.toml', 'lower case']) assert.ok(help.includes(what), what);
+});
+
+test('rpcEnvVar cannot be a name the unset line clears', () => {
+  for (const name of BUILD_OVERRIDE_ENV) {
+    const r = build(base({ rpcEnvVar: name }));
+    assert.equal(r.ok, false, name);
+    assert.ok(r.errors.some((e) => e.startsWith('rpcEnvVar:')), name);
+  }
+});
+
+test('foundry.toml: the extensions profile sets only where sources, tests, output and cache are', () => {
+  const toml = read('foundry.toml');
+  const section = toml.slice(toml.indexOf('[profile.extensions]')).split('\n').slice(1);
+  // Only the next table header ends a TOML table: a key below a comment line still belongs to this profile.
+  const end = section.findIndex((l) => /^\s*\[/.test(l));
+  assert.ok(end > 0, 'a table follows the extensions profile');
+  const keys = section.slice(0, end).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'))
+    .map((l) => l.split('=')[0].trim());
+  // A compiler setting added here would have to be weighed against the unset line and the notes of this tool.
+  assert.deepEqual(keys, ['src', 'test', 'out', 'cache_path']);
 });
