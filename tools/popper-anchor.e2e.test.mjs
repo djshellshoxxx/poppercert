@@ -4,7 +4,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,7 +32,11 @@ const freePort = () => new Promise((res, rej) => {
 test('live: an old certificate verifies with a hash derived from a newer trusted block', { skip }, async (t) => {
   const url = `http://127.0.0.1:${await freePort()}`;
   const dir = mkdtempSync(join(tmpdir(), 'popper-anchor-e2e-'));
-  const anvil = spawn('anvil', ['--port', new URL(url).port, '--silent'], { stdio: 'ignore', env: ENV });
+  // This chain mines more than 8191 blocks. anvil keeps only the newest states in memory and writes the older ones to disk,
+  // by default under ~/.foundry/anvil/tmp, where a killed anvil leaves about 2 GB behind. --cache-path puts them into dir.
+  const cache = join(dir, 'anvil-cache');
+  mkdirSync(cache);
+  const anvil = spawn('anvil', ['--port', new URL(url).port, '--silent', '--cache-path', cache], { stdio: 'ignore', env: ENV });
   const rpc = new RpcClient(url);
   const tool = (name, ...args) => spawnSync(process.execPath, [join(ROOT, 'tools', name), ...args], { encoding: 'utf8', cwd: dir, timeout: 60_000 });
   try {
@@ -106,7 +110,9 @@ test('live: an old certificate verifies with a hash derived from a newer trusted
       assert.equal(deriveByHistoryContract(await input(parent.number + 1n)).code, 'NOT_STORED');
     });
   } finally {
+    const gone = new Promise((resolve) => anvil.once('exit', resolve));
     anvil.kill('SIGTERM');
-    rmSync(dir, { recursive: true, force: true });
+    await Promise.race([gone, new Promise((resolve) => setTimeout(resolve, 5000).unref())]); // no file is written after this
+    rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
   }
 });
