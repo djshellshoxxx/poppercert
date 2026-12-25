@@ -12,7 +12,7 @@
 // Exit codes: 0 = ok, 1 = runtime / RPC / disagreement / action-not-legal error, 2 = CLI usage error.
 // Licence: MIT.
 
-import { readFileSync, writeFileSync, chmodSync, readlinkSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, chmodSync, readlinkSync, statSync, openSync, readSync, closeSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -92,6 +92,7 @@ export class CliError extends Error {
 
 const MAX_UINT256 = (1n << 256n) - 1n;
 const MAX_PROOF_BYTES = 1 << 20;
+const MAX_HEX_FILE_BYTES = 3 * MAX_PROOF_BYTES; // the largest proof as hex, with the other fields of a backup
 /** Longest printed error or warning: room for a command with a claim and a file path in it. */
 const MAX_MESSAGE = 1000;
 const UINT_RE = /^(?:0|[1-9][0-9]{0,77})$/;
@@ -336,7 +337,7 @@ function makeEnv(io) {
     out,
     err,
     mkClient: io.mkClient || ((u) => new RpcClient(u)),
-    readFile: io.readFile || ((p, enc) => readFileSync(p, enc)),
+    readFile: io.readFile || ((p, enc, max) => (max === undefined ? readFileSync(p, enc) : readAtMost(p, enc, max))),
     // mode 0600, create-only: a backup holds the proof and the salt, and overwriting one could destroy the only copy.
     writeNewFile:
       io.writeNewFile ||
@@ -349,10 +350,32 @@ function makeEnv(io) {
   };
 }
 
-function readUserFile(env, path, enc, label) {
+/** A file or pipe of at most `max` bytes: a huge file or an endless pipe is refused after `max` bytes, not loaded first. */
+function readAtMost(path, enc, max) {
+  const fd = openSync(path, 'r');
   try {
-    return env.readFile(path, enc);
+    const chunks = [];
+    let size = 0;
+    for (;;) {
+      const chunk = Buffer.alloc(Math.min(65536, max + 1 - size));
+      const n = readSync(fd, chunk, 0, chunk.length, null);
+      if (n === 0) break;
+      chunks.push(chunk.subarray(0, n));
+      size += n;
+      if (size > max) throw Object.assign(new Error('too large'), { code: 'E2BIG' });
+    }
+    const all = Buffer.concat(chunks);
+    return enc ? all.toString(enc) : all;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function readUserFile(env, path, enc, label, max) {
+  try {
+    return env.readFile(path, enc, max);
   } catch (e) {
+    if (e?.code === 'E2BIG') throw new CliError(`${label} is larger than ${max >> 20} MiB`, 'FILE');
     const code = e && e.code ? String(e.code) : 'error';
     throw new CliError(`cannot read ${label} (${sanitizeLine(code, 20)})`, 'FILE');
   }
@@ -753,11 +776,11 @@ async function runSweep(cfg, env) {
 
 function readProofFile(env, path, format) {
   if (format === 'hex') {
-    const text = String(readUserFile(env, path, 'utf8', '--proof-file')).trim();
+    const text = String(readUserFile(env, path, 'utf8', '--proof-file', MAX_HEX_FILE_BYTES)).trim();
     if (!isHex(text)) throw new CliError('--proof-file (hex format) must contain 0x followed by an even number of hex digits', 'PROOF');
     return hexToBytes(text, MAX_PROOF_BYTES);
   }
-  const buf = readUserFile(env, path, undefined, '--proof-file');
+  const buf = readUserFile(env, path, undefined, '--proof-file', MAX_PROOF_BYTES);
   if (buf.length > MAX_PROOF_BYTES) throw new CliError('--proof-file is larger than 1 MiB', 'PROOF');
   return new Uint8Array(buf);
 }
@@ -873,7 +896,7 @@ async function runCommit(cfg, env) {
 function loadBackup(env, path) {
   let o;
   try {
-    o = JSON.parse(String(readUserFile(env, path, 'utf8', '--backup')));
+    o = JSON.parse(String(readUserFile(env, path, 'utf8', '--backup', MAX_HEX_FILE_BYTES)));
   } catch (e) {
     if (e instanceof CliError) throw e;
     throw new CliError('--backup is not valid JSON', 'BACKUP');
