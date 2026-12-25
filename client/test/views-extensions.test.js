@@ -22,6 +22,11 @@ import { keccak256, keccak256Hex } from '../js/keccak.js';
 import { EXTENSION_CODE } from '../js/extensions-code.js';
 import { EXT_CODE_REASONS } from '../js/ext-code-check.js';
 import { toChecksumAddress } from '../js/address.js';
+import { readHuntPool } from '../js/ext-read.js';
+import { commitState } from '../js/views-extensions.js';
+import { parseTiers, CLAIM_CLASS_LABELS, MSG } from '../js/tiers.js';
+import { claimCaveat, decodeClaim } from '../js/claims.js';
+import { formatDuration } from '../js/format.js';
 import { KINDS } from '../../tools/lib/ext-attest.mjs';
 import { main as poolsMain } from '../../tools/popper-pools.mjs';
 import { main as extTxMain } from '../../tools/popper-ext-tx.mjs';
@@ -111,8 +116,8 @@ const gateWorld = (ok = true, mask = 0n) => ({ answers: at(GATE, { evaluate: [ok
 const PERSONAL = { underwrites: 0n, claimed: false, previewUnderwriterClaim: [0n, 0n] };
 
 /** fake-node.js for the registry, with scripted contracts in front of it. `net.down` = true makes every request fail. */
-function client({ answers = {}, bond = {}, codes = {} }, url, net = {}) {
-  const c = fakeNode({ decimals: word(6), symbol: strWord('mUSD'), timestamp: NOW, url, bondOverrides: { verifierCodehash: hashCode(CODE).hash, ...bond } });
+function client({ answers = {}, bond = {}, codes = {}, commits = {} }, url, net = {}) {
+  const c = fakeNode({ commits, decimals: word(6), symbol: strWord('mUSD'), timestamp: NOW, url, bondOverrides: { verifierCodehash: hashCode(CODE).hash, ...bond } });
   const inner = c.fetch;
   c.fetch = async (u, init) => {
     if (net.down) throw new TypeError('connection refused');
@@ -482,17 +487,18 @@ test('a disagreement found by a read keeps the page red: an edit neither clears 
   });
 });
 
-test('an action or check that needs a commit nonce says that this page takes none, and where to give it', async () => {
+test('without a commit nonce, the actions and the escrow check say what to type, and where else to look', async () => {
   await withFakeDom(async () => {
     const { page } = await open(huntWorld(), { kind: 'hunt-pool', address: POOL, account: ME });
     for (const action of ['hunt.resolve', 'hunt.withdrawEth']) {
       const item = actionItems(page).find((n) => n.attrs['data-action'] === action);
-      assert.match(textOf(item), /This page takes no commit nonce.*node tools\/popper-pools\.mjs hunt status/, action);
+      assert.match(textOf(item), /Type the commit nonce and the account above.*node tools\/popper-pools\.mjs hunt status/, action);
     }
+    assert.equal(section(page, 'This commit'), undefined);
   });
   await withFakeDom(async () => {
     const { page } = await open(escrowWorld(), { kind: 'hunt-escrow', address: ESCROW, account: ME });
-    assert.match(textOf(page), /not checked: this page takes no commit nonce.*verify-extension\.mjs with --pool, --owner and --nonce/);
+    assert.match(textOf(page), /not checked: type the commit nonce and the account above.*verify-extension\.mjs with --pool, --owner and --nonce/);
   });
 });
 
@@ -722,6 +728,422 @@ test('the code is asked for at the pinned block, from both endpoints, before any
       assert.deepEqual(list[0], ['eth_getCode', POOL, '0x5']);
       assert.ok(list.length > 5 && list.every((q) => q[2] === '0x5'));
     }
+  });
+});
+
+/* ------------------------------------------------------------------ what is being bet on */
+
+const VCODE = hashCode(CODE).hash;
+const CANARY = '0x' + 'cd'.repeat(32);
+const HASH = (x) => bytesToHex(keccak256(hexToBytes(x)));
+const tiersWith = (claimKind) => parseTiers({
+  version: 1, registries: [], vaults: [],
+  verifiers: [{ name: 'V', source: 'test', audited: false, codehash: VCODE, ...(claimKind ? { claimKind, claimClass: 'A' } : {}) }],
+});
+const section = (page, label) => findAll(page, (n) => n.tag === 'section' && n.attrs['aria-label'] === label)[0];
+const claimText = (page) => textOf(section(page, 'What the bond claims'));
+const rowsOf = (node) => Object.fromEntries(findAll(node, (n) => n.attrs.class === 'kv').map((n) => [textOf(n.children[0]), textOf(n.children[1])]));
+const huntClaim = (bond = {}) => ({ ...huntWorld(), bond: { claimParams: CANARY, ...bond } });
+const coClaim = (name, bond = {}, over = {}) => {
+  const w = coWorld(name, { CLAIM_PARAMS_HASH: HASH(CANARY), ...over });
+  return { ...w, bond: { ...w.bond, claimParams: CANARY, ...bond } };
+};
+/** Open the page with a tiers list; `type` fills inputs before the button is pressed. */
+async function view(world, query, { tiers, type = {} } = {}) {
+  const s = await setup(world);
+  if (tiers) s.ctx.tiers = tiers;
+  const page = renderExtensions(s.ctx, { query: Object.keys(type).length ? { ...query, address: '' } : query });
+  await settle(page);
+  if (Object.keys(type).length) {
+    byId(page, 'ext-address').value = query.address;
+    for (const [id, v] of Object.entries(type)) byId(page, id).value = v;
+    await submit(page);
+  }
+  return { ...s, page };
+}
+const noDecoded = (page) => {
+  assert.equal(findAll(page, (n) => n.tag === 'table').length, 0);
+  assert.doesNotMatch(claimText(page), /Canary hash|Anyone who learns the secret/);
+};
+const bondLink = (page) => findAll(section(page, 'What the bond claims'), (n) => n.tag === 'a').map((n) => n.attrs.href);
+
+test('hunt pool claim: kind, class, risk, decoded rows, caveat and a link to the bond', async () => {
+  await withFakeDom(async () => {
+    const { page } = await view(huntClaim(), { kind: 'hunt-pool', address: POOL }, { tiers: tiersWith('canary') });
+    const rows = rowsOf(section(page, 'What the bond claims'));
+    assert.equal(rows['Claim kind'], 'canary');
+    assert.equal(rows['Claim class'], CLAIM_CLASS_LABELS.A);
+    assert.match(rows['Risk class'], /INSIDER-PROVABLE/);
+    for (const [k, v] of decodeClaim('canary', CANARY).rows) assert.ok(claimText(page).includes(`${k} ${v}`), k);
+    assert.ok(claimText(page).includes(claimCaveat('canary')));
+    assert.deepEqual(bondLink(page), ['#/bond/3']);
+    assert.match(claimText(page), /not a statement that the claim is true or that the verifier is sound/);
+    assert.doesNotMatch(claimText(page), /AUDITED|audited/);
+  });
+});
+
+test('hunt pool claim: a verifier in neither table, or no tiers at all, is unknown and nothing is decoded', async () => {
+  for (const tiers of [undefined, parseTiers({ version: 1, registries: [], verifiers: [], vaults: [] }), tiersWith(null)]) {
+    await withFakeDom(async () => {
+      const { page } = await view(huntClaim(), { kind: 'hunt-pool', address: POOL }, { tiers });
+      const rows = rowsOf(section(page, 'What the bond claims'));
+      assert.match(claimText(page), /unknown to this client|no claim kind/);
+      assert.equal(rows['Claim parameters length'], '32 bytes');
+      assert.equal(rows['keccak256 of the claim parameters'], HASH(CANARY));
+      assert.equal(rows['Claim kind'], undefined);
+      assert.ok(!textOf(page).includes(CANARY.slice(2)));
+      noDecoded(page);
+    });
+  }
+});
+
+test('hunt pool claim: changed verifier code is red and decodes nothing; a refused claim says why and shows nothing', async () => {
+  await withFakeDom(async () => {
+    const { page } = await view(huntClaim({ verifierCodehash: '0x' + '99'.repeat(32) }), { kind: 'hunt-pool', address: POOL }, { tiers: tiersWith('canary') });
+    assert.ok(findAll(section(page, 'What the bond claims'), (n) => n.attrs.role === 'alert').some((n) => textOf(n).includes(MSG.VERIFIER_CHANGED)));
+    noDecoded(page);
+  });
+  await withFakeDom(async () => {
+    const { page } = await view(huntClaim({ claimParams: CLAIM }), { kind: 'hunt-pool', address: POOL }, { tiers: tiersWith('canary') });
+    assert.match(claimText(page), /could not be decoded as canary: expected exactly 32 bytes/);
+    noDecoded(page);
+    assertNoLongHex(page);
+  });
+});
+
+test('co-pool claim, launched: both hashes, the comparison, and a mismatch is a red line with nothing decoded', async () => {
+  await withFakeDom(async () => {
+    const { page } = await view(coClaim('bonded'), { kind: 'co-pool', address: POOL }, { tiers: tiersWith('canary') });
+    const rows = rowsOf(section(page, 'What the bond claims'));
+    assert.equal(rows.CLAIM_PARAMS_HASH, HASH(CANARY));
+    assert.equal(rows.SPEC_HASH, FUNDING.SPEC_HASH);
+    assert.equal(rows['Claim of the bond against CLAIM_PARAMS_HASH'], 'keccak256 of the claim parameters of the bond equals it');
+    assert.ok(claimText(page).includes(`Canary hash ${CANARY}`));
+    assert.deepEqual(bondLink(page), ['#/bond/1']);
+  });
+  await withFakeDom(async () => {
+    const { page } = await view(coClaim('bonded', { claimParams: '0x' + 'ce'.repeat(32) }), { kind: 'co-pool', address: POOL }, { tiers: tiersWith('canary') });
+    assert.ok(findAll(section(page, 'What the bond claims'), (n) => n.attrs.role === 'alert').some((n) => /does NOT equal CLAIM_PARAMS_HASH/.test(textOf(n))));
+    noDecoded(page);
+  });
+  await withFakeDom(async () => {
+    const { page } = await view(coClaim('bonded', { verifierCodehash: '0x' + '99'.repeat(32) }), { kind: 'co-pool', address: POOL }, { tiers: tiersWith('canary') });
+    assert.ok(findAll(section(page, 'What the bond claims'), (n) => n.attrs.role === 'alert').some((n) => textOf(n).includes(MSG.VERIFIER_CHANGED)));
+    noDecoded(page);
+  });
+});
+
+test('co-pool claim before launch: UNKNOWN without the parameters or with wrong ones, decoded on a match', async () => {
+  const query = { kind: 'co-pool', address: POOL };
+  const command = `node tools/verify-extension.mjs --kind co-underwriting --address ${toChecksumAddress(POOL)} --registry ${toChecksumAddress(REG)} --claim-params <claim params> --rpc https://rpc.example.org`;
+  for (const type of [{}, { 'ext-claim': '0x' + 'ce'.repeat(32) }]) {
+    await withFakeDom(async () => {
+      const { page } = await view(coClaim('funding'), query, { tiers: tiersWith('canary'), type });
+      assert.match(claimText(page), /The claim is UNKNOWN/);
+      assert.equal(/do not hash to CLAIM_PARAMS_HASH/.test(claimText(page)), 'ext-claim' in type);
+      assert.ok(commands(page).includes(command), commands(page).join('\n'));
+      assert.equal(rowsOf(section(page, 'What the bond claims')).CLAIM_PARAMS_HASH, HASH(CANARY));
+      assert.ok(!textOf(page).includes('ce'.repeat(32)));
+      assert.deepEqual(bondLink(page), []);
+      noDecoded(page);
+    });
+  }
+  await withFakeDom(async () => {
+    const { page } = await view(coClaim('funding'), query, { tiers: tiersWith('canary'), type: { 'ext-claim': ` ${CANARY} ` } });
+    assert.doesNotMatch(claimText(page), /UNKNOWN/);
+    assert.match(claimText(page), /you typed/);
+    assert.equal(rowsOf(section(page, 'What the bond claims'))['Claim kind'], 'canary');
+    assert.ok(claimText(page).includes(`Canary hash ${CANARY}`));
+    assert.ok(claimText(page).includes(claimCaveat('canary')));
+  });
+  await withFakeDom(async () => {
+    const { page } = await view(coClaim('funding'), query, { type: { 'ext-claim': CANARY } });
+    assert.match(claimText(page), /unknown to this client/);
+    noDecoded(page);
+  });
+});
+
+test('claim rows are absent when the code check refused the address', async () => {
+  for (const [kind, world] of [['hunt-pool', huntClaim()], ['co-pool', coClaim('bonded')]]) {
+    await withFakeDom(async () => {
+      const { page } = await view({ ...world, codes: { [POOL]: '0x6001600000' } }, { kind, address: POOL }, { tiers: tiersWith('canary') });
+      assert.equal(section(page, 'What the bond claims'), undefined);
+      assertNoData(page);
+    });
+  }
+});
+
+/* ------------------------------------------------------------------ one commit: account and nonce */
+
+const HCOMMIT = '0x' + '4c'.repeat(32);
+const RECORD = { owner: ME, deposit: 10n ** 16n, committedAt: NOW - 700n, commitHash: HCOMMIT };
+const NO_RECORD = { owner: ZERO, deposit: 0n, committedAt: 0n, commitHash: ZERO_HASH_32() };
+function ZERO_HASH_32() { return '0x' + '00'.repeat(32); }
+const mine = (over = {}) => ({ escrowOf: ESCROW, predictCommitter: ESCROW, getPoolCommit: RECORD, ethCreditOf: 7n, ...over });
+const commits = { [`${ESCROW}:${HCOMMIT}`]: { bondId: 3n, deposit: 10n ** 16n, committedAt: NOW - 700n } };
+const commitWorld = (over = {}) => {
+  const w = huntWorld();
+  return { ...w, answers: { ...w.answers, ...at(POOL, mine(over)) }, commits };
+};
+/** The escrow and its pool in one world. */
+const bothWorld = (over = {}, pool = {}) => {
+  const w = commitWorld(over);
+  const e = escrowWorld();
+  return { answers: { ...w.answers, ...e.answers }, codes: { ...w.codes, ...e.codes, ...pool }, commits };
+};
+const NONE = { escrowOf: ZERO, getPoolCommit: NO_RECORD, ethCreditOf: 0n };
+const poolQuery = { kind: 'hunt-pool', address: POOL, account: ME, nonce: NONCE };
+const escrowQuery = { kind: 'hunt-escrow', address: ESCROW, account: ME, nonce: NONCE };
+const commitText = (page) => textOf(section(page, 'This commit'));
+const redCommit = (page) => findAll(section(page, 'This commit'), (n) => n.attrs.role === 'alert').map(textOf).join(' ');
+const command = (page, action) => findAll(actionItems(page).find((n) => n.attrs['data-action'] === action), (n) => n.tag === 'pre')[0]?.text;
+
+test('hunt pool with account and nonce: prefilled from the query, commit rows, real answers and the nonce in the commands', async () => {
+  for (const query of [poolQuery, new URLSearchParams(poolQuery)]) {
+    await withFakeDom(async () => {
+      const { page, sources } = await view(commitWorld(), query);
+      assert.equal(byId(page, 'ext-nonce').value, NONCE);
+      const m = await readHuntPool(sources, POOL, { account: ME, nonce: NONCE });
+      const rows = rowsOf(section(page, 'This commit'));
+      const sum = toChecksumAddress(ESCROW);
+      assert.equal(rows['Escrow address from escrowOf()'], sum);
+      assert.equal(rows['Escrow address from predictCommitter()'], sum);
+      assert.equal(rows['Escrow address computed by this client'], sum);
+      assert.equal(rows['Address check'], 'the three agree');
+      assert.equal(rows['Pool record'], 'the pool has a record of this commit');
+      assert.ok(rows['Registry commit state'].startsWith(`${m.commit.status.status}: `), rows['Registry commit state']);
+      assert.ok(rows['Registry commit state'].includes('Reveal window'));
+      assert.ok(rows['Reveal window opens'].includes(`(${formatDuration(NOW - m.commit.status.maturesAt)} before this block)`), rows['Reveal window opens']);
+      assert.match(rows['Reveal window closes'], /\(in /);
+      assert.equal(rows['ETH credit for this commit'], '7 wei');
+      for (const x of m.actions.filter((y) => ['hunt.resolve', 'hunt.withdrawEth'].includes(y.action))) {
+        const item = actionItems(page).find((n) => n.attrs['data-action'] === x.action);
+        assert.match(textOf(item), x.allowed ? /Allowed now yes, the contract's own checks pass/ : /Allowed now no /);
+        assert.ok(command(page, x.action).includes(` --nonce ${NONCE} `), command(page, x.action));
+        assert.doesNotMatch(textOf(item), /Type the commit nonce/);
+      }
+      assert.equal(command(page, 'hunt.reveal'), REVEAL_COMMAND_NAME);
+      assert.equal(commands(page).filter((c) => c.includes('reveal')).length, 1);
+      assert.equal(redCommit(page), '');
+      assertNoLongHex(page);
+    });
+  }
+});
+
+test('a nonce under which the account has no commit is a normal answer', async () => {
+  await withFakeDom(async () => {
+    const { page } = await view(commitWorld(NONE), poolQuery);
+    assert.equal(statusOf(page).text, 'Read finished.');
+    assert.match(commitText(page), /no commit under this nonce/);
+    assert.equal(redCommit(page), '');
+    assert.equal(alerts(page), '');
+    assert.equal(rowsOf(section(page, 'This commit'))['Registry commit state'], undefined);
+    assert.match(textOf(actionItems(page).find((n) => n.attrs['data-action'] === 'hunt.resolve')), /Allowed now no .*no commit under this nonce/);
+  });
+});
+
+test('a malformed nonce, a nonce without an account and malformed claim parameters are refused at the field before any read', async () => {
+  const cases = [
+    ['hunt-pool', POOL, { account: ME }, 'ext-nonce', '0x1234zz', /32 bytes of hex/],
+    ['hunt-escrow', ESCROW, { account: ME }, 'ext-nonce', NONCE + '00', /32 bytes of hex/],
+    ['hunt-pool', POOL, {}, 'ext-nonce', NONCE, /give both/],
+    ['hunt-escrow', ESCROW, {}, 'ext-nonce', NONCE, /give both/],
+    ['co-pool', POOL, {}, 'ext-claim', '0xabc', /0x followed by pairs of hex/],
+    ['co-pool', POOL, {}, 'ext-claim', '0x' + 'ab'.repeat(2049), /at most 2048 bytes/],
+  ];
+  for (const [kind, address, extra, id, value, message] of cases) {
+    const { ctx, sources } = await setup(kind === 'co-pool' ? coWorld('funding') : bothWorld());
+    let asked = 0;
+    for (const r of sources.active) {
+      const { fetch: inner } = r.rpc;
+      r.rpc.fetch = (u, init) => { asked++; return inner(u, init); };
+    }
+    await withFakeDom(async () => {
+      const page = renderExtensions(ctx, {});
+      byId(page, 'ext-kind').value = kind;
+      fire(byId(page, 'ext-kind'), 'change');
+      byId(page, 'ext-address').value = address;
+      if (extra.account) byId(page, 'ext-account').value = extra.account;
+      byId(page, id).value = value;
+      await submit(page);
+      assert.equal(asked, 0, `${kind} ${id}`);
+      assert.match(textOf(byId(page, `${id}-error`)), message);
+      assert.equal(byId(page, id).attrs['aria-invalid'], 'true');
+      assert.match(byId(page, id).attrs['aria-describedby'], new RegExp(`${id}-error`));
+      assert.match(statusOf(page).text, /Not read/);
+      assert.ok(!textOf(page).includes(value));
+      assertNoData(page);
+      fire(byId(page, id), 'input');
+      assert.equal(textOf(byId(page, `${id}-error`)), '');
+      assert.equal(byId(page, id).attrs['aria-invalid'], 'false');
+    });
+  }
+});
+
+test('the three escrow addresses must agree: either odd one out is a red line', async () => {
+  for (const [name, over] of [['predictCommitter', { ...NONE, predictCommitter: OTHER }], ['escrowOf', { escrowOf: OTHER }], ['predictCommitter with a commit', { predictCommitter: OTHER }]]) {
+    await withFakeDom(async () => {
+      const { page } = await view(commitWorld(over), poolQuery);
+      assert.match(redCommit(page), /escrow addresses do NOT agree/, name);
+      assert.doesNotMatch(commitText(page), /the three agree/);
+      assert.equal(command(page, 'hunt.resolve'), undefined);
+      assert.equal(command(page, 'hunt.withdrawEth'), undefined);
+    });
+  }
+});
+
+test('a commit read that failed is an error, never "no commit"', async () => {
+  for (const name of ['escrowOf', 'predictCommitter', 'getPoolCommit', 'ethCreditOf']) {
+    await withFakeDom(async () => {
+      const { page } = await view(commitWorld({ [name]: FAIL }), poolQuery);
+      assert.match(alerts(page), /Not read\./, name);
+      assert.doesNotMatch(textOf(page), /no commit under this nonce/);
+      assertNoData(page);
+    });
+  }
+  assert.equal(commitState({ escrow: null }), 'unknown');
+  assert.equal(commitState({ escrow: undefined }), 'unknown');
+  assert.equal(commitState(null), 'unknown');
+  assert.equal(commitState({ escrow: ZERO }), 'none');
+  assert.equal(commitState({ escrow: ESCROW }), 'exists');
+});
+
+test('commit escrow with account and nonce: checked three ways through its pool, and the verify command has the values', async () => {
+  await withFakeDom(async () => {
+    const { page } = await view(bothWorld(), escrowQuery);
+    const rows = rowsOf(section(page, 'This commit'));
+    assert.equal(rows['Address check'], 'the three agree');
+    assert.equal(rows['Pool record'], 'the pool has a record of this commit');
+    assert.equal(rows['Committer (the OWNER of the escrow)'], toChecksumAddress(ME));
+    assert.doesNotMatch(commitText(page), /not the OWNER/);
+    assert.match(rows['Registry commit state'], /^[A-Z_]+: /);
+    assert.equal(rowsOf(section(page, 'State and phase'))['Address check against a commit nonce'], 'matches');
+    assert.ok(commands(page)[0].includes(` --pool <pool> --owner ${toChecksumAddress(ME)} --nonce ${NONCE} `), commands(page)[0]);
+    assert.ok(command(page, 'escrow.withdrawEth'));
+    assert.equal(redCommit(page), '');
+    assertNoLongHex(page);
+  });
+  await withFakeDom(async () => {
+    const { page } = await view(bothWorld(NONE), { ...escrowQuery, nonce: '0x' + '78'.repeat(32) });
+    assert.match(commitText(page), /no commit under this nonce/);
+    assert.match(redCommit(page), /do NOT agree/);
+    assert.equal(command(page, 'escrow.withdrawEth'), undefined);
+  });
+  await withFakeDom(async () => {
+    const { page } = await view(bothWorld(), { ...escrowQuery, account: OTHER });
+    assert.match(commitText(page), /The account typed is not the OWNER of this escrow/);
+    assert.equal(rowsOf(section(page, 'This commit'))['Committer (the OWNER of the escrow)'], toChecksumAddress(ME));
+  });
+  for (const over of [{ predictCommitter: OTHER }, { escrowOf: OTHER }]) {
+    await withFakeDom(async () => {
+      const { page } = await view(bothWorld(over), escrowQuery);
+      assert.match(redCommit(page), /do NOT agree/);
+      assert.equal(command(page, 'escrow.withdrawEth'), undefined);
+    });
+  }
+  await withFakeDom(async () => {
+    const { page } = await view(bothWorld({}, { [POOL]: '0x6001600000' }), escrowQuery);
+    assert.match(alerts(page), /pool that this escrow names/);
+    assertNoData(page);
+  });
+});
+
+test('a reveal inside its window is never called a pass of all checks: the proof is not checked here', async () => {
+  await withFakeDom(async () => {
+    const { page } = await view(commitWorld(), poolQuery);
+    assert.match(rowsOf(section(page, 'This commit'))['Registry commit state'], /^REVEALABLE: /);
+    const item = textOf(actionItems(page).find((n) => n.attrs['data-action'] === 'hunt.reveal'));
+    assert.match(item, /Allowed now yes, as far as the time and the state go.*whether the proof is right is not checked here/);
+    assert.doesNotMatch(item, /own checks pass/);
+  });
+});
+
+test('a nonce in a link that is too long is refused at the field, not dropped in silence', async () => {
+  for (const nonce of [NONCE + '00', ` ${NONCE} 1`, 'x'.repeat(5000)]) {
+    await withFakeDom(async () => {
+      const { page } = await view(commitWorld(), { ...poolQuery, nonce });
+      assert.match(textOf(byId(page, 'ext-nonce-error')), /32 bytes of hex/);
+      assert.ok(byId(page, 'ext-nonce').value.length < 100);
+      assert.equal(statusOf(page).text, 'Not read.');
+      assertNoData(page);
+    });
+  }
+});
+
+test('commit escrow: a pool that contradicts itself about the commit is a red line, and nothing is called allowed', async () => {
+  for (const [over, message] of [[{ getPoolCommit: NO_RECORD }, /getPoolCommit does not belong to this committer/], [{ predictCommitter: OTHER }, /do NOT agree/]]) {
+    await withFakeDom(async () => {
+      const { page } = await view(bothWorld(over), escrowQuery);
+      assert.match(redCommit(page), message);
+      assert.equal(command(page, 'escrow.withdrawEth'), undefined);
+      assert.doesNotMatch(textOf(actionItems(page)[0]), /Allowed now yes/);
+    });
+  }
+});
+
+test('commit escrow: a nonce of another commit, and a pool read that failed', async () => {
+  const wrong = '0x' + '78'.repeat(32);
+  const elsewhere = predictHuntEscrow({ pool: POOL, registry: REG, bondId: 3n, owner: ME, nonce: wrong });
+  await withFakeDom(async () => {
+    // an honest pool: its answers for that nonce agree with each other, but not with the address that was typed
+    const { page } = await view(bothWorld({ ...NONE, predictCommitter: elsewhere }), { ...escrowQuery, nonce: wrong });
+    assert.match(redCommit(page), /do NOT agree/);
+    assert.equal(rowsOf(section(page, 'This commit'))['Address check'], 'they do NOT agree');
+    assert.match(commitText(page), /no commit under this nonce/);
+    assert.equal(command(page, 'escrow.withdrawEth'), undefined);
+  });
+  for (const name of ['escrowOf', 'predictCommitter', 'getPoolCommit', 'ethCreditOf']) {
+    await withFakeDom(async () => {
+      const { page } = await view(bothWorld({ [name]: FAIL }), escrowQuery);
+      assert.match(alerts(page), /Not read\./, name);
+      assertNoData(page);
+    });
+  }
+});
+
+test('claim warnings: no code at the verifier before a launch, and a solvency claim about another registry', async () => {
+  const alertsOf = (page) => findAll(section(page, 'What the bond claims'), (n) => n.attrs.role === 'alert').map(textOf).join(' ');
+  await withFakeDom(async () => {
+    const world = coClaim('funding', {}, { VERIFIER: OTHER });
+    const { page } = await view({ ...world, codes: { ...world.codes, [OTHER]: '0x' } }, { kind: 'co-pool', address: POOL }, { tiers: tiersWith('canary') });
+    assert.match(alertsOf(page), /no code at the verifier address/);
+    noDecoded(page);
+  });
+  for (const [registry, warned] of [[OTHER, true], [REG, false]]) {
+    await withFakeDom(async () => {
+      const claimParams = '0x' + [registry, VAULT].map((x) => x.slice(2).padStart(64, '0')).join('');
+      const { page } = await view(huntClaim({ claimParams }), { kind: 'hunt-pool', address: POOL }, { tiers: tiersWith('registrySolvency') });
+      assert.ok(claimText(page).includes(`Registry ${toChecksumAddress(registry)}`));
+      assert.equal(/This claim names registry/.test(alertsOf(page)), warned);
+    });
+  }
+});
+
+test('the nonce and claim inputs are labelled, reachable in order, stay in place while typing, and there is no salt or proof input', async () => {
+  const { ctx } = await setup(commitWorld());
+  await withFakeDom(async () => {
+    const page = renderExtensions(ctx, { query: poolQuery });
+    await settle(page);
+    const form = findAll(page, (n) => n.tag === 'form')[0];
+    const ids = () => findAll(form, (n) => n.tag === 'input' || n.tag === 'select').map((n) => n.attrs.id);
+    const labelled = () => new Set(findAll(form, (n) => n.tag === 'label').map((n) => n.attrs.for));
+    assert.deepEqual(ids(), ['ext-kind', 'ext-address', 'ext-account', 'ext-nonce']);
+    assert.ok(ids().every((i) => labelled().has(i)));
+    assert.match(textOf(form), /commitNonce in the backup file.*never type the salt or the proof here/i);
+    const slot = findAll(form, (n) => n.children.some((c) => c.attrs?.class === 'ext-extra'))[0];
+    const replace = slot.replaceChildren;
+    let rebuilt = 0;
+    slot.replaceChildren = function (...cs) { rebuilt++; return replace.apply(this, cs); };
+    for (const id of ['ext-nonce', 'ext-account', 'ext-address']) fire(byId(page, id), 'input');
+    byId(page, 'ext-kind').value = 'hunt-escrow';
+    fire(byId(page, 'ext-kind'), 'change');
+    assert.equal(rebuilt, 0);
+    byId(page, 'ext-kind').value = 'co-pool';
+    fire(byId(page, 'ext-kind'), 'change');
+    assert.deepEqual(ids(), ['ext-kind', 'ext-address', 'ext-account', 'ext-claim']);
+    assert.ok(ids().every((i) => labelled().has(i)));
+    for (const c of findAll(form, (n) => n.tag === 'input')) assert.notEqual(c.attrs.tabindex, '-1');
+    assert.ok(findAll(page, (n) => n.tag === 'input' || n.tag === 'dt').every((n) => !/salt|proof|digest/i.test(n.attrs.id ?? n.text)));
   });
 });
 

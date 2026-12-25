@@ -56,6 +56,15 @@ test('browser: the extra pages pass client/e2e/routes-e2e.mjs', { skip, timeout:
   // these compare the page with real contracts and a real certificate: a run that skipped them is not a pass
   assert.doesNotMatch(r.stdout, /no data check for (extensions|verify)/);
   assert.match(r.stdout, /^PASS +extensions hunt pool: .*equal cast call/m);
+  // what is bet on, and one commit, each against cast
+  assert.match(r.stdout, /^PASS +extensions hunt pool: .*"What the bond claims" equal cast call/m);
+  assert.match(r.stdout, /^PASS +extensions canary hunt pool: the decoded claim equals decodeClaim over the claim parameters of cast/m);
+  assert.match(r.stdout, /^PASS +extensions canary co-pool before launch: the decoded claim equals decodeClaim/m);
+  assert.match(r.stdout, /^PASS +extensions canary co-pool: wrong parameters leave the claim unknown and nothing is decoded/m);
+  assert.match(r.stdout, /^PASS +extensions hunt pool commit: .*"This commit" equal cast call/m);
+  assert.match(r.stdout, /^PASS +extensions hunt pool wrong nonce: no commit, and that is not an error/m);
+  assert.match(r.stdout, /^PASS +extensions escrow commit: the escrow follows from pool, owner and nonce/m);
+  assert.doesNotMatch(r.stdout, /^KNOWN GAP/m);
   assert.match(r.stdout, /^PASS +extensions refused: a pool with one byte more as hunt-pool gives a red alert, no values and no commands/m);
   assert.match(r.stdout, /^PASS +extensions refused: a pool of another registry as co-pool gives a red alert, no values and no commands/m);
   assert.match(r.stdout, /^PASS +verify trusted hash: the downloaded JSON equals popper-verify report --json/m);

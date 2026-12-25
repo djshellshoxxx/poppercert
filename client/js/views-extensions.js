@@ -3,17 +3,24 @@
 // each next step. Inspection only: it builds no transaction data, signs and sends nothing. The code at the address is compared
 // with the build this client was generated from (ext-code-check.js) before anything else is read. Other code, code bound to
 // another registry, and a read that failed or did not agree show an error and none of the values. There is no override.
-// A reveal is only named, never printed with arguments.
-// `ctx` = {reader (Sources), info: {chainId}, onDisagreement}. Not wired into the router: `route` is what a route registry
-// needs, and render() includes its own h2#view-title. In no audit wave: needs an owner decision before real use. Licence: MIT.
+// For a hunt pool and a co-underwriting pool it also shows what the bond claims: the verifier's kind and class as far as this
+// client knows its code, and the claim decoded for display (before a launch only from parameters the user types, checked
+// against CLAIM_PARAMS_HASH). With an account and a commit nonce it shows that one commit of a hunt pool or escrow, and
+// checks the escrow address three ways. A reveal is only named, never printed with arguments, and no salt or proof is read.
+// `ctx` = {reader (Sources), info: {chainId}, tiers, onDisagreement}. `route` is registered in routes.js; render() includes
+// its own h2#view-title. In no audit wave: needs an owner decision before real use. Licence: MIT.
 
 import { el, setChildren } from './dom.js';
 import { parseAddress, toChecksumAddress, ZERO_ADDRESS } from './address.js';
+import { bytesToHex, hexToBytes, isHexN } from './bytes.js';
+import { claimCaveat, decodeClaim, foreignRegistryWarning } from './claims.js';
+import { keccak256 } from './keccak.js';
+import { classifyVerifier, claimKindForCodehash, effectiveClaimMeta, effectiveRisk, phase1Verifier, CLAIM_CLASS_LABELS, EMPTY_TIERS, MSG } from './tiers.js';
 import { formatDuration, formatTimestamp, rawUnits, sanitizeLine } from './format.js';
 import { describeFailure } from './registry.js';
 import { SourceDisagreement } from './sources.js';
-import { chainFlag, shellQuote, PLACEHOLDER_RPC } from './claimant.js';
-import { stateName } from './metrics.js';
+import { chainFlag, shellQuote, MAX_CLAIM_PARAMS, PLACEHOLDER_RPC } from './claimant.js';
+import { stateName, STATE } from './metrics.js';
 import { readHuntPool, readHuntEscrow, ExtReadError, HUNT_LIMITS, HUNT_PHASES } from './ext-read.js';
 import { readAtOneBlock, readCoPool, requireAddress, COPOOL_PHASES, COPOOL_LAUNCH_TOOL } from './copool-read.js';
 import { verifyExtensionCode } from './ext-code-check.js';
@@ -29,6 +36,14 @@ export const EXTENSION_KINDS = Object.freeze({
 
 /** The only thing this page says about revealing. */
 export const REVEAL_COMMAND_NAME = 'node tools/popper-pools.mjs hunt reveal --backup <backup.json>';
+
+/** A value of the form that is refused before anything is read. The message never repeats it. */
+class BadInput extends Error {
+  constructor(id, message) {
+    super(message);
+    this.id = id;
+  }
+}
 
 /** A refusal with its own headline. The message is safe to show. */
 class Refused extends Error {
@@ -140,12 +155,13 @@ function noteFor(a) {
     case 'hunt.pledge':
       return typeof p.max === 'bigint' ? `At most ${amount(p.max, BOUNTY_UNITS)} more.` : null;
     case 'hunt.commit':
-      return typeof p.depositWei === 'bigint' ? `The commit deposit is ${amount(p.depositWei, WEI)}. The command reads your proof file on your computer; this page never sees it.` : null;
+      return typeof p.depositWei === 'bigint' ? `The commit deposit is ${amount(p.depositWei, WEI)}. The command reads your proof file on your computer; this page never sees it.`
+        + (p.commitNonce ? ' It picks a new nonce, not the one typed above.' : '') : null;
     case 'hunt.reveal':
       return 'A reveal publishes the proof. This page only names the command; run it with --help first, it needs an endpoint as well as the backup.';
     case 'hunt.resolve':
     case 'hunt.withdrawEth':
-      return 'This page takes no commit nonce, so it can not look at one commit. node tools/popper-pools.mjs hunt status with --from and --nonce shows it.';
+      return p.commitNonce ? null : 'Type the commit nonce and the account above to look at one commit. node tools/popper-pools.mjs hunt status with --from and --nonce shows it too.';
     case 'co.fundSponsor':
       return 'A filled-in amount is what is still missing to the minimum. Leave out a flag you do not need.';
     case 'co.underwrite':
@@ -157,26 +173,184 @@ function noteFor(a) {
   }
 }
 
-function actionList(m, chainId) {
+/** `withheld` names actions that get no command although the model itself is consistent. */
+function actionList(m, chainId, withheld = []) {
   const inconsistent = m.phase.phase === 'INCONSISTENT';
   return section('Next actions',
     el('p', { class: 'muted', text: inconsistent
       ? 'No commands are shown for a contract that contradicts itself.'
       : 'popper-pools prints the cast command for you to run, with placeholders for the endpoint (--rpc-url) and the key (--account <keystore>). popper-ext-tx writes an unsigned transaction. This page does neither.' }),
     el('ol', {}, m.actions.map((a) => {
-      const text = inconsistent ? null : commandFor(a, m, chainId);
-      const note = inconsistent ? null : noteFor(a);
-      const allowed = a.allowed === true ? 'yes, the contract\'s own checks pass at this block' : a.allowed === false ? 'no' : 'not known';
+      const held = !inconsistent && withheld.includes(a.action);
+      const text = inconsistent || held ? null : commandFor(a, m, chainId);
+      const note = inconsistent || held ? null : noteFor(a);
+      // the contract also checks the proof of a reveal, which this page never sees
+      const yes = a.action === 'hunt.reveal' ? 'yes, as far as the time and the state go: whether the proof is right is not checked here' : 'yes, the contract\'s own checks pass at this block';
+      const verdict = held ? null : a.allowed;
+      const allowed = verdict === true ? yes : verdict === false ? 'no' : 'not known';
       return el('li', { 'data-action': a.action },
         el('h4', { text: a.action }),
         el('dl', { class: 'summary' },
           row('Who may call it', a.who),
           row('Allowed now', allowed),
-          row(a.allowed === false ? 'Why not' : 'Why it is not known', a.allowed === true ? null : a.reason)),
+          row(verdict === false ? 'Why not' : 'Why it is not known', held ? 'the check of this commit failed, see above' : verdict === true ? null : a.reason)),
         text ? command(text) : null,
         note ? el('p', { class: 'muted', text: note }) : null,
       );
     })),
+  );
+}
+
+/* ------------------------------------------------------------------ what the bond claims */
+
+const redLine = (text) => el('p', { class: 'banner banner-red', role: 'alert', text });
+const hashOfBytes = (hex) => bytesToHex(keccak256(hexToBytes(hex, 1 << 16)));
+
+/** What this client knows about a verifier by its code hash, in the words of the bond page. Never a guess. */
+function verifierKnowledge(tiers, codehash) {
+  const fixed = phase1Verifier(codehash);
+  const entry = classifyVerifier(tiers, codehash).entry;
+  const merged = { ...(entry ?? {}), codehash };
+  const risk = effectiveRisk(merged);
+  const { claimClass } = effectiveClaimMeta(merged);
+  return {
+    known: !!(fixed || entry),
+    kind: claimKindForCodehash(tiers, codehash),
+    claimClass: claimClass === null ? 'unclassified (not listed in tiers.json)'
+      : Object.hasOwn(CLAIM_CLASS_LABELS, claimClass) ? CLAIM_CLASS_LABELS[claimClass] : 'Class ' + sanitizeLine(claimClass, 20),
+    risk: [risk.insiderProvable ? 'INSIDER-PROVABLE' : null, risk.flipContestable ? 'FLIP-CONTESTABLE (spot predicate)' : null].filter(Boolean).join(', '),
+  };
+}
+
+/**
+ * The claim in `claimParams` for the verifier code `codehash`: rows of the verifier, then either the decoded claim or the
+ * reason why nothing is decoded. `claimParams` null means that only the verifier is known.
+ */
+function claimParts(tiers, registry, codehash, claimParams) {
+  const v = verifierKnowledge(tiers, codehash);
+  const rows = [row('Claim kind', v.kind), v.known ? row('Claim class', v.claimClass) : null, row('Risk class', v.risk || null)];
+  const parts = [];
+  const raw = () => {
+    if (claimParams === null) return;
+    rows.push(row('Claim parameters length', `${(claimParams.length - 2) / 2} bytes`), row('keccak256 of the claim parameters', hashOfBytes(claimParams)));
+  };
+  if (!v.kind) {
+    parts.push(banner('amber', v.known
+      ? 'This client lists the verifier with no claim kind, so it decodes nothing.'
+      : 'This verifier is unknown to this client: its code is in neither of its tables. What the claim says, and whether anything can falsify it, is not known here.'));
+    raw();
+    return { rows, parts };
+  }
+  if (claimParams === null) return { rows, parts };
+  const decoded = decodeClaim(v.kind, claimParams);
+  if (!decoded.ok) {
+    parts.push(banner('amber', `The claim parameters could not be decoded as ${v.kind}: ${sanitizeLine(decoded.error, 300)}. Nothing decoded is shown.`));
+    raw();
+    return { rows, parts };
+  }
+  const other = foreignRegistryWarning(decoded, registry);
+  parts.push(
+    el('table', { class: 'fields' }, el('caption', { text: `Decoded claim (${v.kind}), for display: the verifier is the authority` }),
+      el('tbody', {}, decoded.rows.map(([k, val]) => el('tr', {}, el('th', { scope: 'row', text: k }), el('td', { class: 'mono wrap', text: sanitizeLine(val, 1100) }))))),
+    other ? redLine(sanitizeLine(other, 600)) : null,
+    el('p', { class: 'muted', text: claimCaveat(v.kind) }),
+  );
+  return { rows, parts };
+}
+
+const CLAIM_NOTE = 'This is what the bond on the registry says it claims. It is not a statement that the claim is true or that the verifier is sound. A bond that has not been falsified is never proof that its claim is true.';
+
+function claimSection(rows, parts, bondId) {
+  const link = bondId === null ? null : el('a', { text: `Open bond #${bondId}` });
+  if (link) link.setAttribute('href', '#/bond/' + String(bondId));
+  return section('What the bond claims',
+    el('p', { class: 'muted', text: CLAIM_NOTE }),
+    el('dl', { class: 'summary' }, rows),
+    parts,
+    link ? el('p', {}, link, ': the bond page also asks the verifier about the claim, which this page does not.') : null,
+  );
+}
+
+/** The claim of an existing bond. A verifier whose code changed is not the one the claim was written for: nothing is decoded. */
+function bondClaim(tiers, registry, bondId, bond, intact, extra = [], mismatch = null) {
+  const rows = [...extra, row('Verifier codehash stored in the bond', bond.verifierCodehash)];
+  if (mismatch !== null) return claimSection(rows, [redLine(mismatch)], bondId);
+  if (intact !== true) {
+    rows.push(row('Claim parameters length', `${(bond.claimParams.length - 2) / 2} bytes`), row('keccak256 of the claim parameters', hashOfBytes(bond.claimParams)));
+    return claimSection(rows, [redLine(`${MSG.VERIFIER_CHANGED}. This client does not decode a claim for other code than the bond was made with.`)], bondId);
+  }
+  const got = claimParts(tiers, registry, bond.verifierCodehash, bond.claimParams);
+  return claimSection([...rows, ...got.rows], got.parts, bondId);
+}
+
+function huntClaimSection(m, { tiers, registry }) {
+  if (!m.bond || m.bond.state === STATE.NONE) return claimSection([], [banner('red', 'The registry has no such bond, so there is no claim.')], null);
+  return bondClaim(tiers, registry, m.BOND_ID, m.bond, m.verifierIntact);
+}
+
+function coClaimSection(m, { tiers, registry, typed, address }) {
+  const hashes = [row('CLAIM_PARAMS_HASH', m.CLAIM_PARAMS_HASH), row('SPEC_HASH', m.SPEC_HASH)];
+  if (m.bond) {
+    const same = hashOfBytes(m.bond.claimParams) === m.CLAIM_PARAMS_HASH;
+    const rows = [...hashes, row('Claim of the bond against CLAIM_PARAMS_HASH', same ? 'keccak256 of the claim parameters of the bond equals it' : 'does NOT equal it')];
+    return bondClaim(tiers, registry, m.bondId, m.bond, m.verifierIntact, rows,
+      same ? null : 'keccak256 of the claim parameters of the bond does NOT equal CLAIM_PARAMS_HASH: this is not the claim that the pool pinned. Do not use this pool.');
+  }
+  const matches = typed !== null && hashOfBytes(typed) === m.CLAIM_PARAMS_HASH;
+  const got = claimParts(tiers, registry, m.verifierCode.hash, matches ? typed : null);
+  const parts = [m.verifierCode.size === 0 ? redLine('There is no code at the verifier address: a bond with it could never be falsified.') : null, got.parts];
+  if (matches) parts.unshift(el('p', { text: 'The claim parameters you typed hash to CLAIM_PARAMS_HASH. There is no bond yet; a launch of this pool has to use exactly these.' }));
+  else {
+    const chainRegistry = registry ? toChecksumAddress(registry) : '<registry>';
+    parts.unshift(
+      banner('amber', `The claim is UNKNOWN: ${typed === null ? 'the pool stores only a hash, and a hash says nothing readable' : 'the claim parameters you typed do not hash to CLAIM_PARAMS_HASH'}. `
+        + 'Type the right ones above, or give them to tools/verify-extension.mjs on the command line:'),
+      command(`node tools/verify-extension.mjs --kind co-underwriting --address ${address} --registry ${chainRegistry} --claim-params <claim params> --rpc ${PLACEHOLDER_RPC}`),
+    );
+  }
+  return claimSection([...hashes, row('Verifier codehash (computed here)', m.verifierCode.hash), ...got.rows], parts, null);
+}
+
+/* ------------------------------------------------------------------ one commit */
+
+/** 'unknown' | 'none' | 'exists'. A value that could not be read is never "no commit". */
+export function commitState(c) {
+  if (typeof c?.escrow !== 'string') return 'unknown';
+  return c.escrow === ZERO_ADDRESS ? 'none' : 'exists';
+}
+
+/** predictCommitter(), the address computed here and escrowOf() (empty without a commit); `at` is the escrow that was typed. */
+function addressesAgree(c, at) {
+  const state = commitState(c);
+  return state !== 'unknown' && c.predicted === c.expected && (state === 'none' || c.escrow === c.expected) && (at === null || at === c.expected);
+}
+
+function commitSection(pool, at, typedAccount) {
+  const c = pool.commit;
+  const state = commitState(c);
+  const agree = addressesAgree(c, at);
+  const s = c.status;
+  const rows = [
+    row('Commit nonce', pool.nonce),
+    row(at === null ? 'Committer' : 'Committer (the OWNER of the escrow)', addr(pool.account)),
+    row('This commit', state === 'exists' ? 'a commit was made under this nonce' : state === 'none' ? 'no commit under this nonce' : 'not known'),
+    row('Escrow address from escrowOf()', addr(c.escrow)),
+    row('Escrow address from predictCommitter()', addr(c.predicted)),
+    row('Escrow address computed by this client', addr(c.expected)),
+    row('Address check', agree ? (state === 'none' ? 'predictCommitter() and the computed address agree; escrowOf() is empty' : 'the three agree') : 'they do NOT agree'),
+    state === 'exists' ? row('Pool record', c.record && c.record.owner === pool.account ? 'the pool has a record of this commit' : 'the pool has no record of it') : null,
+    state === 'exists' ? row('Registry commit state', s ? `${s.status}: ${s.summary}` : 'not known') : null,
+    state === 'exists' && s && s.maturesAt !== null ? row('Reveal window opens', deadline(s.maturesAt, pool.now)) : null,
+    state === 'exists' && s && s.deadline !== null ? row('Reveal window closes', deadline(s.deadline, pool.now)) : null,
+    row('ETH credit for this commit', amount(c.ethCredit, WEI)),
+  ];
+  // The page of an escrow shows nothing else of its pool, so a contradiction found there has to be said here.
+  const contradicts = at !== null && agree && pool.phase.phase === 'INCONSISTENT';
+  return section('This commit',
+    contradicts ? redLine(`The pool of this escrow contradicts itself or the registry: ${sanitizeLine(pool.phase.reason, 600)}. Send nothing for this commit.`) : null,
+    agree ? null : redLine('The escrow addresses do NOT agree: this is not the escrow that this repository would create for this account and nonce. Check the nonce and the account, and send nothing for this commit.'),
+    at !== null && typedAccount !== pool.account ? el('p', { class: 'muted', text: 'The account typed is not the OWNER of this escrow. The commit shown is the OWNER\'s: only the owner can have committed through it.' }) : null,
+    el('dl', { class: 'summary' }, rows),
   );
 }
 
@@ -223,7 +397,7 @@ function escrowPage(m) {
       row('Vault and asset', 'not reported by an escrow')],
     state: [row('Phase', `${m.phase.phase}: ${ESCROW_PHASES[m.phase.phase]}`), row('Because', m.phase.reason), row('Committed', m.committed ? 'yes' : 'no'),
       row('Address check against a commit nonce', m.derivation === 'not checked'
-        ? 'not checked: this page takes no commit nonce. Give it to tools/verify-extension.mjs with --pool, --owner and --nonce' : m.derivation)],
+        ? 'not checked: type the commit nonce and the account above, or give it to tools/verify-extension.mjs with --pool, --owner and --nonce' : m.derivation)],
     amounts: [row('ETH credit at the registry', amount(m.ethCredit, WEI))],
     deadlines: [],
     // the two hunt limits that are about an escrow as much as about its pool
@@ -271,17 +445,22 @@ function codeSection(check) {
   ], '');
 }
 
-function drawModel(m, check, chainId) {
+/** `commit` is the hunt pool model that was read with the account and nonce, or null. */
+function drawModel(m, check, chainId, { claim, commit }) {
   const page = m.kind === 'hunt-pool' ? huntPage(m) : m.kind === 'hunt-escrow' ? escrowPage(m) : coPoolPage(m);
+  const at = m.kind === 'hunt-escrow' ? m.address.toLowerCase() : null;
+  const withheld = commit && (!addressesAgree(commit.commit, at) || commit.phase.phase === 'INCONSISTENT') ? ['hunt.resolve', 'hunt.withdrawEth', 'escrow.withdrawEth'] : [];
   return el('div', {},
     readHeader(m.block, m.now, m.agreement, m.warnings),
     codeSection(check),
     m.phase.phase === 'INCONSISTENT' ? banner('red', `This contract contradicts itself or the registry. Do not use it. ${sanitizeLine(m.phase.reason, 600)}`) : null,
     facts('Bound to (what the contract says)', page.bound, 'Nothing reported.'),
+    claim,
     facts('State and phase', page.state, 'Nothing reported.'),
     facts('Amounts', page.amounts, 'No amounts.'),
     facts('Deadlines', page.deadlines, 'This contract reports no deadline.'),
-    actionList(m, chainId),
+    commit ? commitSection(commit, at, m.account) : null,
+    actionList(m, chainId, withheld),
     section('Limits', list(page.limits)),
   );
 }
@@ -324,8 +503,8 @@ function queryReader(query) {
 
 /**
  * The page. Starts with the h2#view-title.
- * @param {object} ctx {reader (Sources), info: {chainId}, onDisagreement}
- * @param {{query?: URLSearchParams|object}} [opts] query: kind, address, account, bond. A contract kind with an address is read at
+ * @param {object} ctx {reader (Sources), info: {chainId}, tiers, onDisagreement}
+ * @param {{query?: URLSearchParams|object}} [opts] query: kind, address, account, nonce, bond. A contract kind with an address is read at
  *        once; a trust gate waits for the button, so that the policy and its warnings are seen first.
  *        `templates` replaces the table of ext-code-check.js in a test; the route never passes it.
  */
@@ -344,6 +523,25 @@ export function renderExtensions(ctx, opts = {}) {
   const addressIn = input('ext-address', '0x + 40 hex characters');
   const accountIn = input('ext-account', 'optional: the address that would sign');
   const bondIn = input('ext-bond', 'a bond id of the connected registry');
+  const nonceIn = input('ext-nonce', 'optional: 0x + 64 hex characters');
+  const claimIn = input('ext-claim', 'optional: 0x...');
+  /** An input with a hint and its own place for a refusal. */
+  const extra = (label, control, hint) => {
+    const id = control.getAttribute('id');
+    const problemAt = el('div', { id: `${id}-error`, class: 'field-error', role: 'alert' });
+    control.setAttribute('aria-describedby', `${id}-hint ${id}-error`);
+    control.setAttribute('aria-invalid', 'false');
+    const node = el('div', { class: 'ext-extra' }, field(label, control), el('p', { id: `${id}-hint`, class: 'muted', text: hint }), problemAt);
+    const refuse = (text) => {
+      control.setAttribute('aria-invalid', text ? 'true' : 'false');
+      setChildren(problemAt, text ? el('p', { class: 'banner banner-red', text }) : null);
+    };
+    return { node, control, refuse };
+  };
+  const extras = {
+    'ext-nonce': extra('Commit nonce (32 bytes, 0x hex)', nonceIn, 'Looks at one commit, together with the account. It is public once the commit is mined (commitNonce in the backup file). It is not the salt: never type the salt or the proof here.'),
+    'ext-claim': extra('Claim parameters (0x hex)', claimIn, 'Used only before a launch: checked on your computer against CLAIM_PARAMS_HASH and then decoded. They are not sent anywhere.'),
+  };
   const policyIn = POLICY_FIELDS.map((f) => {
     const control = f.type === 'bool'
       ? el('select', { id: 'ext-p-' + f.name }, option('false', 'off'), option('true', 'on'))
@@ -359,8 +557,12 @@ export function renderExtensions(ctx, opts = {}) {
   addressIn.value = short(query('address'), 42);
   accountIn.value = short(query('account'), 42);
   bondIn.value = short(query('bond'), 78);
+  // An address that is too long leaves nothing to read. A nonce has to stay visible and be refused, or the page would read without it.
+  const linkNonce = query('nonce').trim();
+  nonceIn.value = linkNonce.length <= 66 ? linkNonce : `${linkNonce.slice(0, 66)}...`;
 
   const unpinned = el('div', {});
+  const extraSlot = el('div', {});
   const gateSlot = el('div', {});
   const policyNotes = el('div', { role: 'status', 'aria-live': 'polite' });
   const status = el('p', { role: 'status', 'aria-live': 'polite', text: 'Nothing read yet.' });
@@ -391,13 +593,19 @@ export function renderExtensions(ctx, opts = {}) {
   );
 
   let drawnKind = null;
+  let drawnExtra = null;
   const drawKind = () => {
     const kind = Object.hasOwn(EXTENSION_KINDS, kindSel.value) ? kindSel.value : 'hunt-pool';
     const parsed = parseAddress(addressIn.value.trim());
     const address = parsed.ok ? toChecksumAddress(parsed.address) : '<address>';
     const reg = registry ? toChecksumAddress(registry) : '<registry>';
     const escrow = kind === 'hunt-escrow';
-    const origin = escrow ? '--pool <pool> --owner <owner> --nonce <commit nonce>' : '--deploy-tx <transaction hash>';
+    // only values that parse go into the line; anything else stays a placeholder
+    const owner = parseAddress(accountIn.value.trim());
+    const nonce = nonceIn.value.trim();
+    const origin = escrow
+      ? `--pool <pool> --owner ${owner.ok ? shellQuote(toChecksumAddress(owner.address)) : '<owner>'} --nonce ${isHexN(nonce, 32) ? shellQuote(nonce.toLowerCase()) : '<commit nonce>'}`
+      : '--deploy-tx <transaction hash>';
     setChildren(unpinned,
       el('div', { class: 'banner banner-amber', role: 'note' },
         el('strong', { text: 'What this page checks: ' }),
@@ -405,12 +613,16 @@ export function renderExtensions(ctx, opts = {}) {
         + 'It does not check storage that another constructor may have written, or which constructor ran: the same code can be installed with, for example, a deposit nobody made. '
         + (escrow ? 'An escrow is created by its pool. This command asks the pool whether it made this escrow, with the owner and the commit nonce. That answer is only as good as the pool: check the pool too, with --kind hunt-pool and --deploy-tx.' : 'This command checks that too, with the transaction that created the contract:'),
         command(`node tools/verify-extension.mjs --kind ${EXTENSION_KINDS[kind].verifyKind} --address ${address} --registry ${reg} ${origin} --rpc ${PLACEHOLDER_RPC}`)));
-    // Only when the kind changes: taking the fields out and putting them back would drop the keyboard focus at every keystroke.
+    // Only when the fields change: taking them out and putting them back would drop the keyboard focus at every keystroke.
+    const wantedExtra = kind === 'co-pool' ? 'ext-claim' : kind === 'trust-gate' ? null : 'ext-nonce';
+    if (wantedExtra !== drawnExtra) setChildren(extraSlot, wantedExtra ? extras[wantedExtra].node : null);
+    drawnExtra = wantedExtra;
     if (kind !== drawnKind) setChildren(gateSlot, kind === 'trust-gate' ? gateFields : null);
     drawnKind = kind;
   };
 
   const clear = () => {
+    for (const x of Object.values(extras)) x.refuse('');
     setChildren(problem);
     setChildren(out);
   };
@@ -470,6 +682,31 @@ export function renderExtensions(ctx, opts = {}) {
     if (check.block !== block) throw new ExtReadError('NOT_PINNED', 'The session moved to another block between the code check and the read. Press Read contract again.');
   };
 
+  /** The two extra inputs, checked before anything is read. */
+  const typedValues = (kind, account) => {
+    let nonce = null;
+    let claimParams = null;
+    const n = nonceIn.value.trim();
+    if ((kind === 'hunt-pool' || kind === 'hunt-escrow') && n) {
+      if (!isHexN(n, 32)) throw new BadInput('ext-nonce', 'The commit nonce must be 32 bytes of hex (0x and 64 characters).');
+      if (!account) throw new BadInput('ext-nonce', 'A commit nonce needs the account that committed: give both, or neither.');
+      nonce = n.toLowerCase();
+    }
+    const c = claimIn.value.trim();
+    if (kind === 'co-pool' && c) {
+      if (!/^0x(?:[0-9a-fA-F]{2})*$/.test(c)) throw new BadInput('ext-claim', 'Claim parameters must be 0x followed by pairs of hex characters.');
+      if ((c.length - 2) / 2 > MAX_CLAIM_PARAMS) throw new BadInput('ext-claim', `Claim parameters are at most ${MAX_CLAIM_PARAMS} bytes.`);
+      claimParams = c.toLowerCase();
+    }
+    return { nonce, claimParams };
+  };
+  /** The hunt reads keep what they could not read as null. This page shows all of it or none of it. */
+  const complete = (m, check) => {
+    if (m.unknown.length || m.agreement.unchecked?.length) throw new ExtReadError('NOT_READ', 'Some values could not be read, or not from both endpoints (network, RPC or contract error). Retry.');
+    if (!m.pinned) throw new ExtReadError('NOT_PINNED', 'An endpoint could not serve reads at one pinned block. Try another endpoint.');
+    atBlockOf(check, m.block);
+  };
+
   const read = async () => {
     const kind = kindSel.value;
     if (!Object.hasOwn(EXTENSION_KINDS, kind)) throw new ExtReadError('INPUT', 'Choose a kind of contract');
@@ -483,15 +720,29 @@ export function renderExtensions(ctx, opts = {}) {
       atBlockOf(check, verdict.block.number);
       return () => drawVerdict(verdict, check, { registry, bondId, policy });
     }
+    const typed = typedValues(kind, account);
     const check = await checkCode(kind, address);
     let m;
     if (kind === 'co-pool') m = await readCoPool(ctx.reader, address, { account });
-    else m = await (kind === 'hunt-pool' ? readHuntPool : readHuntEscrow)(ctx.reader, address, { account });
-    // The hunt reads keep what they could not read as null. This page shows all of it or none of it.
-    if (m.unknown.length || m.agreement.unchecked?.length) throw new ExtReadError('NOT_READ', 'Some values could not be read, or not from both endpoints (network, RPC or contract error). Retry.');
-    if (!m.pinned) throw new ExtReadError('NOT_PINNED', 'An endpoint could not serve reads at one pinned block. Try another endpoint.');
-    atBlockOf(check, m.block);
-    return () => drawModel(m, check, ctx.info?.chainId);
+    else m = await (kind === 'hunt-pool' ? readHuntPool : readHuntEscrow)(ctx.reader, address, { account, nonce: typed.nonce });
+    complete(m, check);
+    let commit = kind === 'hunt-pool' && typed.nonce ? m : null;
+    if (kind === 'hunt-escrow' && typed.nonce) {
+      // The commit is in the pool that the escrow names, so that pool is checked like a typed one before it is asked.
+      let poolCheck;
+      try {
+        poolCheck = await checkCode('hunt-pool', m.POOL);
+      } catch (e) {
+        if (!(e instanceof Refused)) throw e;
+        throw new Refused(e.title, `The commit nonce can not be checked: the pool that this escrow names was refused. ${e.message} Clear the nonce to look at the escrow alone.`);
+      }
+      commit = await readHuntPool(ctx.reader, m.POOL, { account: m.OWNER, nonce: typed.nonce });
+      complete(commit, poolCheck);
+    }
+    const tiers = ctx.tiers || EMPTY_TIERS;
+    const claim = kind === 'hunt-pool' ? huntClaimSection(m, { tiers, registry })
+      : kind === 'co-pool' ? coClaimSection(m, { tiers, registry, typed: typed.claimParams, address: m.address }) : null;
+    return () => drawModel(m, check, ctx.info?.chainId, { claim, commit });
   };
 
   async function run() {
@@ -520,13 +771,17 @@ export function renderExtensions(ctx, opts = {}) {
       if (red && document.activeElement === submit) heading.focus();
       setBusy(false);
       if (disagreed) fail('RPC SOURCES DISAGREE.', sanitizeLine(e.message, 500));
+      else if (e instanceof BadInput) {
+        extras[e.id].refuse(e.message);
+        status.textContent = 'Not read.';
+      }
       else if (e instanceof Refused) fail(e.title, sanitizeLine(e.message, 600));
       else fail('Not read.', sanitizeLine(e instanceof ExtReadError ? e.message : describeFailure(e), 400));
     }
   }
 
   kindSel.addEventListener('change', edited);
-  for (const control of [addressIn, accountIn, bondIn]) control.addEventListener('input', edited);
+  for (const control of [addressIn, accountIn, bondIn, nonceIn, claimIn]) control.addEventListener('input', edited);
   for (const { control } of policyIn) {
     for (const ev of ['input', 'change']) control.addEventListener(ev, () => { edited(); drawPolicyNotes(); });
   }
@@ -540,6 +795,7 @@ export function renderExtensions(ctx, opts = {}) {
       field('Kind of contract', kindSel),
       field('Contract address', addressIn),
       field('Account to look at (optional, not used for a trust gate)', accountIn),
+      extraSlot,
       gateSlot,
       el('div', { class: 'actions' }, submit),
     ),

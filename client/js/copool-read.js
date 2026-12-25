@@ -135,7 +135,9 @@ async function collectCoPool(reader, pool, account) {
     Object.assign(v, more.values);
     Object.assign(got.refused, more.refused);
   }
-  return { code, ...got };
+  // Which code the claim would be, or is, judged by. Not read for a contract that did not answer like a pool.
+  const verifierCode = typeof v.VERIFIER === 'string' ? await readCode(reader, v.VERIFIER) : null;
+  return { code, verifierCode, ...got };
 }
 
 /* ------------------------------------------------------------------ derived: phase, deadlines, contradictions */
@@ -320,7 +322,7 @@ export function coPoolActions(m) {
 
 /* ------------------------------------------------------------------ the read */
 
-function deriveCoPool({ code, values, refused }, ctx, { pool, account }) {
+function deriveCoPool({ code, verifierCode, values, refused }, ctx, { pool, account }) {
   if (code.size === 0) throw new ExtReadError('NO_CODE', 'No contract code at this address on this chain: it is not a CoUnderwritingPool.');
   const bad = Object.keys(refused);
   if (bad.length) throw new ExtReadError('WRONG_CONTRACT', `This contract does not answer like a CoUnderwritingPool (${bad.join(', ')}).`);
@@ -337,7 +339,10 @@ function deriveCoPool({ code, values, refused }, ctx, { pool, account }) {
     previewUnderwriterClaim: pair(values.previewUnderwriterClaim),
     previewSponsorClaim: pair(values.previewSponsorClaim),
     unknown: [],
+    verifierCode,
   };
+  // null before a launch: there is no bond to have pinned a code hash
+  m.verifierIntact = m.bond ? verifierCode.size > 0 && verifierCode.hash === m.bond.verifierCodehash : null;
   m.phase = coPoolPhase(m, m.now);
   m.contradictions = contradictionsOf(m, m.phase, pool);
   if (m.contradictions.length) m.phase = { phase: 'INCONSISTENT', reason: m.contradictions.join('; '), nextAt: null };
@@ -356,6 +361,7 @@ function deriveCoPool({ code, values, refused }, ctx, { pool, account }) {
  * @param {string} pool
  * @param {{account?: string|null}} [opts] the address that would sign
  * @returns {Promise<object>} the values under the contract's own getter names (`state` is the enum name), `bond` (null before a
+ *          launch), `verifierCode` ({hash, size} of the code at VERIFIER at the same block), `verifierIntact` (null before a
  *          launch), `phase`, `deadlines`, `contradictions`, `warnings`, `limits`, `actions`, `agreement`. Integers are BigInt,
  *          addresses lower case except `address`. Without an account its fields are null, never zero.
  * @throws {ExtReadError|SourceDisagreement} for bad input, a wrong contract, and any read that failed or did not agree

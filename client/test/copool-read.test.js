@@ -10,7 +10,7 @@ import { ExtReadError } from '../js/ext-read.js';
 import { extFunction } from '../js/ext-tx-export.js';
 import { CO_POOL_ABI, EXTENSION_ERRORS } from '../js/extensions-abi.js';
 import { MAX_AMOUNT } from '../js/claimant.js';
-import { RegistryReader } from '../js/registry.js';
+import { RegistryReader, hashCode } from '../js/registry.js';
 import { Sources, SourceDisagreement } from '../js/sources.js';
 import { encode, selector } from '../js/abi.js';
 import { bytesToHex, hexToBytes } from '../js/bytes.js';
@@ -367,4 +367,15 @@ test('input is validated without repeating it; the source must be connected and 
   const lone = new RegistryReader(node(), REG);
   await lone.connect();
   assert.equal((await readCoPool(lone, POOL)).state, 'FUNDING');
+});
+
+test('the verifier code is read in the same block: its hash before a launch, and whether it is unchanged after one', async () => {
+  const hash = hashCode('0x60016000').hash;
+  const before = await read(WORLDS.funding);
+  assert.deepEqual([before.verifierCode, before.verifierIntact], [{ hash, size: 4 }, null]);
+  const kept = await read({ ...WORLDS.bonded, bond: { verifierCodehash: hash } });
+  assert.deepEqual([kept.verifierCode.hash, kept.verifierIntact], [hash, true]);
+  const changed = await read({ ...WORLDS.bonded, bond: { verifierCodehash: '0x' + '99'.repeat(32) } });
+  assert.equal(changed.verifierIntact, false);
+  await assert.rejects(readCoPool(await connected(node({}, { codeFails: [VERIFIER] })), POOL), code('NOT_READ'));
 });

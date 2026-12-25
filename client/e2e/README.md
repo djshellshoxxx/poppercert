@@ -51,8 +51,13 @@ match `tools/popper-tx.mjs export` or `tools/popper-bond.mjs preflight create`, 
 answer gives a red error with no data.
 
 For the extensions page it deploys, once, a hunt pool on a seeded bond (with one pledge and one commit, so there is a commit
-escrow), a funded co-underwriting pool and a trust gate. Each address is typed into the page and the values it shows are
-compared with `cast call` at the block the page read. The `hunt pledge` and `underwrite deposit` commands it prints are run
+escrow), a funded co-underwriting pool and a trust gate. It also deploys a hunt pool and a co-underwriting pool for the
+canary claim of another seeded bond. Each address is typed into the page and the values it shows are
+compared with `cast call` at the block the page read. The claim rows are compared with `decodeClaim` over the claim
+parameters that `cast` reads from the registry (a verifier in neither table gets only length and hash). With the hunter's
+account and commit nonce typed, the commit rows are compared with `getPoolCommit`, `escrowOf`, `predictCommitter`,
+`ethCreditOf` and the registry's commit, once with a nonce that has no commit. The co-underwriting pool for the canary claim
+is read before its launch with wrong and with right claim parameters typed. The `hunt pledge` and `underwrite deposit` commands it prints are run
 through `tools/popper-pools.mjs`, and `cast calldata` of the printed call has to equal what `js/ext-tx-export.js` builds.
 For each of these the page has to say that the code matches the unaudited build, with the registry stored in the code. No
 reveal command with arguments appears, and a second endpoint that disagrees turns the page red.

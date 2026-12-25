@@ -38,7 +38,9 @@ import { DEFAULT_MAX_SKIM_ELAPSED } from '../js/actions.js';
 import { toChecksumAddress, ZERO_ADDRESS } from '../js/address.js';
 import { predictHuntEscrow } from '../js/ext-read.js';
 import { buildExtensionTx, HUNT_MAX_AMOUNT } from '../js/ext-tx-export.js';
-import { TRUST_GATE_ABI } from '../js/extensions-abi.js';
+import { HUNT_POOL_ABI, TRUST_GATE_ABI } from '../js/extensions-abi.js';
+import { claimCaveat, decodeClaim } from '../js/claims.js';
+import { CLAIM_CLASS_LABELS } from '../js/tiers.js';
 
 const HELP = `routes-e2e: drive the pages of client/js/routes.js in headless Chromium against a local anvil node (test only).
 
@@ -386,6 +388,7 @@ async function tabTo(view, sel) {
 async function typeInto(view, sel, text) {
   await tabTo(view, sel);
   await view.page.keyboard.press('Control+A');
+  await view.page.keyboard.press('Delete'); // inserting '' alone would leave the old text
   await view.page.keyboard.insertText(text);
 }
 
@@ -802,12 +805,14 @@ const DATA = {
     const go = '.extensions-view form button[type="submit"]';
     /** "section / label" of every row compared since the last read. */
     const compared = new Set();
-    /** Choose the kind, type the address (and account), press Read, wait for an answer. */
-    const look = async (v, kind, address, account = '') => {
+    /** Choose the kind, type the address (account, and the nonce or claim parameters), press Read, wait for an answer. */
+    const look = async (v, kind, address, account = '', { nonce = '', claim = '' } = {}) => {
       compared.clear();
       await chooseByKeys(v, '#ext-kind', kind);
       await typeInto(v, '#ext-address', address);
       await typeInto(v, '#ext-account', account);
+      if (kind === 'hunt-pool' || kind === 'hunt-escrow') await typeInto(v, '#ext-nonce', nonce);
+      if (kind === 'co-pool') await typeInto(v, '#ext-claim', claim);
       await act(v, go, 'Enter', `extensions "Read contract" (${kind})`);
       await waitText(v, '.extensions-view', /Read finished\.|Not read\.|Code does not match\.|Bound to another registry\.|SOURCES DISAGREE/, `the ${kind} read`);
     };
@@ -823,7 +828,7 @@ const DATA = {
     /** No row of the contract may be left without a comparison. `prose` are the rows checked by their first word, or explained. */
     const complete = async (label, prose) => {
       const left = [];
-      for (const section of ['Bound to (what the contract says)', 'State and phase', 'Amounts', 'Deadlines']) {
+      for (const section of ['Bound to (what the contract says)', 'What the bond claims', 'State and phase', 'Amounts', 'Deadlines', 'This commit']) {
         for (const k of Object.keys(await rowsOf(section))) if (!compared.has(`${section} / ${k}`) && !prose.includes(k)) left.push(`${section} / ${k}`);
       }
       check(left.length === 0, `extensions ${label}: no value is shown that was not compared`, left.join('; '));
@@ -871,6 +876,57 @@ const DATA = {
       check(got.data === built.data && got.to.toLowerCase() === built.to.toLowerCase(), `extensions: the ${name} command of the page and the ext-tx-export.js builder give the same calldata`, `${got.data} != ${built.data}`);
     };
 
+    const claimText = () => text(view, '.extensions-view section[aria-label="What the bond claims"]');
+    const claimTable = () => view.page.$$eval('.extensions-view section[aria-label="What the bond claims"] table tbody tr', (es) => es.map((e) => [e.querySelector('th').textContent, e.querySelector('td').textContent]));
+    const claimLinks = () => view.page.$$eval('.extensions-view section[aria-label="What the bond claims"] a', (es) => es.map((e) => e.getAttribute('href')));
+    const redLines = (section) => view.page.$$eval(`.extensions-view section[aria-label="${section}"] .banner-red[role="alert"]`, (es) => es.map((e) => e.textContent).join(' '));
+    const unreadable = (claimParams) => ({ 'Claim parameters length': `${(claimParams.length - 2) / 2} bytes`, 'keccak256 of the claim parameters': cast('keccak', claimParams) });
+    /** A verifier that is in neither table: its hash, length and keccak, and nothing decoded. */
+    const unknownClaim = async (label, claimParams, hashRows) => {
+      await same('What the bond claims', { ...hashRows, ...unreadable(claimParams) }, label);
+      check(/unknown to this client/.test(await claimText()) && (await claimTable()).length === 0, `extensions ${label}: the verifier is unknown to the page and nothing is decoded`, await claimText());
+    };
+    /** A canary claim: the rows of decodeClaim over the claim parameters that cast read, the class and the caveat. */
+    const canaryClaim = async (label, claimParams, hashRows) => {
+      await same('What the bond claims', { ...hashRows, 'Claim kind': 'canary', 'Claim class': CLAIM_CLASS_LABELS.A, 'Risk class': 'INSIDER-PROVABLE' }, label);
+      const table = await claimTable();
+      check(JSON.stringify(table) === JSON.stringify(decodeClaim('canary', claimParams).rows) && (await claimText()).includes(claimCaveat('canary')),
+        `extensions ${label}: the decoded claim equals decodeClaim over the claim parameters of cast, with its caveat`, JSON.stringify(table));
+    };
+    /** The commit rows of the page against cast calls on the pool and the registry at the block the page read. */
+    const commitMatches = async (label, pool, committer, nonce, { escrowAt = null } = {}) => {
+      const block = await blockShown();
+      const [escrowOf, predicted] = ['escrowOf', 'predictCommitter'].map((f) => at(block, pool, `${f}(address,bytes32)(address)`, committer, nonce));
+      const credit = at(block, pool, 'ethCreditOf(address,bytes32)(uint256)', committer, nonce);
+      const local = predictHuntEscrow({ pool: pool.toLowerCase(), registry: seed.registry.toLowerCase(), bondId: BigInt(at(block, pool, 'BOND_ID()(uint256)')), owner: committer.toLowerCase(), nonce });
+      const exists = escrowOf.toLowerCase() !== ZERO_ADDRESS;
+      const agree = predicted.toLowerCase() === local && (!exists || escrowOf.toLowerCase() === local) && (!escrowAt || escrowAt.toLowerCase() === local);
+      const got = await rowsOf('This commit');
+      const want = {
+        'Commit nonce': nonce, [escrowAt ? 'Committer (the OWNER of the escrow)' : 'Committer']: sum(committer),
+        'This commit': exists ? 'a commit was made under this nonce' : 'no commit under this nonce',
+        'Escrow address from escrowOf()': who(escrowOf), 'Escrow address from predictCommitter()': sum(predicted), 'Escrow address computed by this client': sum(local),
+        'Address check': !agree ? 'they do NOT agree' : exists ? 'the three agree' : 'predictCommitter() and the computed address agree; escrowOf() is empty',
+        'ETH credit for this commit': units(credit, W),
+      };
+      if (exists) {
+        const data = encodeCall(HUNT_POOL_ABI.find((f) => f.name === 'getPoolCommit'), [committer, nonce]);
+        const record = decodeOutputs(HUNT_POOL_ABI.find((f) => f.name === 'getPoolCommit'), cast('call', pool, data, '--block', block, '--rpc-url', env.rpcUrl))[0];
+        const onRegistry = decodeOutputs(fnOf('getCommit'), cast('call', seed.registry, encodeCall(fnOf('getCommit'), [escrowOf, record.commitHash]), '--block', block, '--rpc-url', env.rpcUrl))[0];
+        const [maturity, window_] = ['COMMIT_MATURITY', 'REVEAL_WINDOW'].map((n) => BigInt(at(block, seed.registry, `${n}()(uint40)`)));
+        const now = BigInt((await rpc(env.rpcUrl, 'eth_getBlockByNumber', ['0x' + BigInt(block).toString(16), false])).timestamp);
+        const opens = BigInt(onRegistry.committedAt) + maturity;
+        const word = now < opens ? 'MATURING' : now <= opens + window_ ? 'REVEALABLE' : 'FORFEITABLE';
+        want['Pool record'] = record.owner.toLowerCase() === committer.toLowerCase() ? 'the pool has a record of this commit' : 'the pool has no record of it';
+        check(got['Registry commit state']?.startsWith(`${word}: `), `extensions ${label}: the commit state follows the registry's commit`, got['Registry commit state']);
+        check(got['Reveal window opens']?.startsWith(formatTimestamp(opens) + ' (') && got['Reveal window closes']?.startsWith(formatTimestamp(opens + window_) + ' ('),
+          `extensions ${label}: the reveal window opens and closes at the times of the registry's commit`, `${got['Reveal window opens']} / ${got['Reveal window closes']}`);
+        for (const k of ['Registry commit state', 'Reveal window opens', 'Reveal window closes']) compared.add(`This commit / ${k}`);
+      }
+      await same('This commit', want, label);
+      return { agree, exists };
+    };
+
     /* the hunt pool, with a pledge of the claimant */
     await look(view, 'hunt-pool', ext.huntPool, seed.claimant);
     let block = await blockShown();
@@ -902,6 +958,8 @@ const DATA = {
     const code = cast('keccak', cast('code', bond.verifier, '--block', block, '--rpc-url', env.rpcUrl));
     check(state['Verifier code'] === (code === bond.verifierCodehash ? 'the same as when the bond was made' : 'changed since the bond was made'),
       'extensions hunt pool: the verifier code line follows cast code', state['Verifier code']);
+    await unknownClaim('hunt pool', bond.claimParams, { 'Verifier codehash stored in the bond': bond.verifierCodehash });
+    check((await claimLinks()).join() === `#/bond/${bondId}`, 'extensions hunt pool: the claim links to the bond page');
     const times = await rowsOf('Deadlines');
     check(times['Last block time for a pledge or commit (DEADLINE)']?.startsWith(formatTimestamp(deadline) + ' (') && times['Pledges held until (holdUntil)']?.startsWith(formatTimestamp(holdUntil) + ' ('),
       'extensions hunt pool: DEADLINE and holdUntil equal cast call', JSON.stringify(times));
@@ -912,6 +970,25 @@ const DATA = {
     await commandsName('hunt pool', 8, 'node tools/popper-pools.mjs hunt ', ext.huntPool);
     await noReveal('hunt pool');
     await compareCalldata('hunt.pledge', { '<amount>': '5' }, 'pledge', buildExtensionTx({ action: 'hunt.pledge', chainId: 31337n, contract: ext.huntPool, params: { amount: '5' } }));
+
+    /* the same pool with the hunter's account and commit nonce, and with a nonce under which there is no commit */
+    await look(view, 'hunt-pool', ext.huntPool, seed.hunter, { nonce: ext.nonce });
+    const made = await commitMatches('hunt pool commit', ext.huntPool, seed.hunter, ext.nonce);
+    check(made.agree && made.exists, 'extensions hunt pool commit: cast has the commit and the three addresses agree');
+    const nonced = (await actions()).filter((a) => a.name === 'hunt.resolve' || a.name === 'hunt.withdrawEth');
+    check(nonced.length === 2 && nonced.every((a) => !a.allowed && a.command.split(' ').includes(ext.nonce)), 'extensions hunt pool commit: resolve and withdraw-eth carry the typed nonce and are not allowed yet', JSON.stringify(nonced));
+    await noReveal('hunt pool commit');
+    const otherNonce = '0x' + '7c'.repeat(32);
+    await look(view, 'hunt-pool', ext.huntPool, seed.hunter, { nonce: otherNonce });
+    const none = await commitMatches('hunt pool wrong nonce', ext.huntPool, seed.hunter, otherNonce);
+    check(none.agree && !none.exists && (await redLines('This commit')) === '', 'extensions hunt pool wrong nonce: no commit, and that is not an error');
+
+    /* a hunt pool on a bond with a verifier this client knows */
+    await look(view, 'hunt-pool', ext.canaryPool);
+    block = await blockShown();
+    const canaryBond = bondAt(block, 7);
+    await canaryClaim('canary hunt pool', canaryBond.claimParams, { 'Verifier codehash stored in the bond': canaryBond.verifierCodehash });
+    check((await claimLinks()).join() === '#/bond/7', 'extensions canary hunt pool: the claim links to the bond page');
 
     /* its commit escrow */
     await look(view, 'hunt-escrow', ext.escrow, seed.hunter);
@@ -929,6 +1006,11 @@ const DATA = {
     await complete('escrow', ['Phase', 'Because', 'Address check against a commit nonce']);
     await commandsName('escrow', 1, 'node tools/popper-ext-tx.mjs export escrow.withdrawEth ', ext.escrow);
     await noReveal('escrow');
+    await look(view, 'hunt-escrow', ext.escrow, seed.hunter, { nonce: ext.nonce });
+    const checked = await commitMatches('escrow commit', ext.huntPool, seed.hunter, ext.nonce, { escrowAt: ext.escrow });
+    check(checked.agree && checked.exists && (await rowsOf('State and phase'))['Address check against a commit nonce'] === 'matches', 'extensions escrow commit: the escrow follows from pool, owner and nonce');
+    const verifyLine = (await view.page.$$eval('.extensions-view pre', (es) => es.map((e) => e.textContent)))[0];
+    check(verifyLine.includes(` --owner ${sum(seed.hunter)} --nonce ${ext.nonce} `), 'extensions escrow commit: the verify command has the typed owner and nonce', verifyLine);
 
     /* the co-underwriting pool: funded by the sponsor, with one underwriter, not launched */
     await look(view, 'co-pool', ext.coPool, seed.claimant);
@@ -959,11 +1041,31 @@ const DATA = {
     await same('Deadlines', { earliestUnbond: 'not fixed yet', termEnd: 'not fixed yet', settleAfter: 'not fixed yet' }, 'co-pool');
     const funding = (await rowsOf('Deadlines')).fundingDeadline;
     check(funding?.startsWith(formatTimestamp(BigInt(co('FUNDING_DEADLINE()(uint40)'))) + ' ('), 'extensions co-pool: the funding deadline equals cast call', funding);
+    const hashes = { CLAIM_PARAMS_HASH: co('CLAIM_PARAMS_HASH()(bytes32)'), SPEC_HASH: co('SPEC_HASH()(bytes32)') };
+    await same('What the bond claims', { ...hashes, 'Verifier codehash (computed here)': cast('keccak', cast('code', co('VERIFIER()(address)'), '--block', block, '--rpc-url', env.rpcUrl)) }, 'co-pool');
+    check(/The claim is UNKNOWN/.test(await claimText()) && (await claimText()).includes('node tools/verify-extension.mjs --kind co-underwriting'), 'extensions co-pool: without the parameters the claim is unknown and the command is named', await claimText());
     await complete('co-pool', ['Phase', 'Because', 'fundingDeadline']);
     await commandsName('co-pool', 9, 'node tools/popper-', ext.coPool);
     check((await allowed()) === 'co.fundSponsor,co.underwrite,co.withdrawUnderwriting', 'extensions co-pool: fund, underwrite and withdraw are open', await allowed());
     await noReveal('co-pool');
     await compareCalldata('co.underwrite', { '<amount>': '5' }, 'underwrite', buildExtensionTx({ action: 'co.underwrite', chainId: 31337n, contract: ext.coPool, params: { assets: '5' } }));
+
+    /* a co-underwriting pool for a canary claim, before its launch: the parameters typed wrong, then right */
+    const canaryParams = bondAt(await blockShown(), 7).claimParams;
+    for (const [what, typed] of [['wrong', '0x' + '00'.repeat(31) + '01'], ['right', canaryParams]]) {
+      await look(view, 'co-pool', ext.canaryCoPool, '', { claim: typed });
+      block = await blockShown();
+      const verifier = at(block, ext.canaryCoPool, 'VERIFIER()(address)');
+      const rows = { CLAIM_PARAMS_HASH: at(block, ext.canaryCoPool, 'CLAIM_PARAMS_HASH()(bytes32)'), SPEC_HASH: at(block, ext.canaryCoPool, 'SPEC_HASH()(bytes32)'),
+        'Verifier codehash (computed here)': cast('keccak', cast('code', verifier, '--block', block, '--rpc-url', env.rpcUrl)) };
+      check(cast('keccak', typed) === rows.CLAIM_PARAMS_HASH ? what === 'right' : what === 'wrong', `extensions canary co-pool: cast says the ${what} parameters are ${what}`);
+      if (what === 'right') await canaryClaim('canary co-pool before launch', typed, rows);
+      else {
+        await same('What the bond claims', { ...rows, 'Claim kind': 'canary', 'Claim class': CLAIM_CLASS_LABELS.A, 'Risk class': 'INSIDER-PROVABLE' }, 'canary co-pool wrong parameters');
+        check(/The claim is UNKNOWN: the claim parameters you typed do not hash to CLAIM_PARAMS_HASH/.test(await claimText()) && (await claimTable()).length === 0 && !(await claimText()).includes(typed.slice(2)),
+          'extensions canary co-pool: wrong parameters leave the claim unknown and nothing is decoded', await claimText());
+      }
+    }
 
     /* the trust gate: every check off passes, a minimum unbonding period no bond has fails */
     const evaluate = TRUST_GATE_ABI.find((f) => f.name === 'evaluate');
@@ -1080,7 +1182,8 @@ const DATA = {
 /* ---------------------------------------------------------------- the extension contracts, deployed once for #/extensions */
 
 /**
- * Deploy a hunt pool (bond 3, one pledge, one commit), a funded co-underwriting pool and a trust gate. Also two that the page has to
+ * Deploy a hunt pool (bond 3, one pledge, one commit), a funded co-underwriting pool, a hunt pool and an unfunded
+ * co-underwriting pool for the canary claim of bond 7, and a trust gate. Also two that the page has to
  * refuse: a look-alike of the hunt pool, and a co-underwriting pool of a second registry (a hunt pool would need a bond there, a
  * co-underwriting pool only reads the bounds of its registry). Setup only.
  */
@@ -1098,9 +1201,13 @@ async function deployExtensions(rpcUrl, seed, send) {
   const bond = decodeOutputs(fnOf('getBond'), cast('call', seed.registry, 'getBond(uint256)', '3', '--rpc-url', rpcUrl))[0];
   const huntPool = create('HuntPool', 'f(address,uint256,address,uint40)', seed.registry, '3', seed.asset, String(now + 30 * 86400));
   const spec = '0x' + '5c'.repeat(32);
-  const coPoolOf = (registry) => create('CoUnderwritingPool', 'f((address,address,address,address,bytes32,bytes32,uint256,uint256,uint256,uint40,uint40,uint16,uint40,uint96))',
-    `(${registry},${seed.vaultA},${seed.claimant},${seed.honestVerifier},${cast('keccak', spec)},${spec},1000000000,10000000000,100000000,${now + 7 * 86400},${30 * 86400},500,${14 * 86400},${bond.commitDepositWei})`);
+  const coPoolOf = (registry, verifier = seed.honestVerifier, claimParams = spec) => create('CoUnderwritingPool', 'f((address,address,address,address,bytes32,bytes32,uint256,uint256,uint256,uint40,uint40,uint16,uint40,uint96))',
+    `(${registry},${seed.vaultA},${seed.claimant},${verifier},${cast('keccak', claimParams)},${spec},1000000000,10000000000,100000000,${now + 7 * 86400},${30 * 86400},500,${14 * 86400},${bond.commitDepositWei})`);
   const coPool = coPoolOf(seed.registry);
+  // bond 7 of the seed has the Phase-1 canary verifier: a claim that the client can decode
+  const canary = decodeOutputs(fnOf('getBond'), cast('call', seed.registry, 'getBond(uint256)', '7', '--rpc-url', rpcUrl))[0];
+  const canaryPool = create('HuntPool', 'f(address,uint256,address,uint40)', seed.registry, '7', seed.asset, String(now + 30 * 86400));
+  const canaryCoPool = coPoolOf(seed.registry, canary.verifier, canary.claimParams);
   const gate = create('PopperTrustGate', null);
   const constant = (sig) => cast('call', seed.registry, sig, '--rpc-url', rpcUrl).split(' ')[0];
   const otherRegistry = createFrom(join(repo, 'out', 'PopperRegistry.sol', 'PopperRegistry.json'), 'f(address,uint256,uint256)',
@@ -1124,7 +1231,7 @@ async function deployExtensions(rpcUrl, seed, send) {
   const commitHash = commitHashLocal({ chainId: 31337n, registry: seed.registry, bondId: 3n, hunter: escrow, proofDigest: proofDigestOf(Buffer.from(seed.falsifyProof), salt), salt });
   cast('send', huntPool, 'commitChallenge(bytes32,bytes32)', nonce, commitHash, '--value', String(bond.commitDepositWei), '--gas-limit', '3000000', '--private-key', seed.hunterKey, '--rpc-url', rpcUrl);
   if (cast('code', escrow, '--rpc-url', rpcUrl) === '0x') throw new Error('the commit did not create the escrow');
-  return { huntPool, coPool, gate, escrow, lookAlike, otherPool };
+  return { huntPool, coPool, gate, escrow, nonce, canaryPool, canaryCoPool, lookAlike, otherPool };
 }
 
 /* ---------------------------------------------------------------- run */
@@ -1173,7 +1280,7 @@ async function main() {
   }));
   // Also setup: the contracts the extensions page looks at, deployed once.
   const ext = routes.some((r) => r.name === 'extensions') ? await deployExtensions(rpcUrl, seed, send) : null;
-  if (ext) log('deployed: hunt pool, commit escrow, co-underwriting pool, trust gate, a look-alike and a pool of another registry');
+  if (ext) log('deployed: hunt pool, commit escrow, co-underwriting pool, two pools for a canary claim, trust gate, a look-alike and a pool of another registry');
   const env = { rpcUrl, seed, ext, tmp, base: await staticServer(dir), fwd: await forwarder(rpcUrl) };
 
   const blockBefore = await rpc(rpcUrl, 'eth_blockNumber');
