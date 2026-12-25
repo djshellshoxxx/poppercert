@@ -16,6 +16,7 @@ import { serializeManifest } from '../client/js/release-manifest.js';
 import { buildManifest } from '../client/js/cert-manifest.js';
 import { canonicalJson, encodeHeader, parseCertificate } from '../client/js/certificate.js';
 import { buildAnchor } from '../client/js/block-anchor.js';
+import { serializePolicyFile } from '../client/js/trust-policy.js';
 import { bytesToHex, hexToBytes, utf8ToBytes } from '../client/js/bytes.js';
 import { keccak256Hex } from '../client/js/keccak.js';
 import { makeChain } from '../client/test/helpers/fake-chain.js';
@@ -66,11 +67,19 @@ const deployConfig = {
   maxCommitDeposit: '1000000000000000000', allowContractSink: false, rpcEnvVar: 'RPC_URL',
 };
 const extConfig = { chainId: 31337, rpcEnvVar: 'RPC_URL', extensions: { deployTrustGate: false } };
+const ZERO_HASH = '0x' + '00'.repeat(32);
+const trustPolicy = serializePolicyFile({
+  chainId: 31337n, registry: ADDR, pinnedFrom: { bondId: 7n, blockNumber: 9n }, note: '',
+  policy: {
+    requiredVault: ADDR, expectedVerifierCodehash: '0x' + '77'.repeat(32), minPrincipalAssets: 5n, minLiveSlashableAssets: 0n, minSurvivalCapitalSeconds: 0n, minUnbondingPeriod: 0n, maxTrancheBps: 10_000n,
+    requireActive: true, requireUnchallenged: false, requireVerifierIntact: true, expectedClaimHash: '0x' + '78'.repeat(32), expectedSpecHash: ZERO_HASH, requiredClaimant: ADDR, maxCommitDepositWei: 0n,
+  },
+});
 const tiersText = readFileSync(join(ROOT, 'client/tiers.json'), 'utf8');
 
 const VALID = {
   tiers: tiersText, deploy: deployConfig, 'deploy-extensions': extConfig, 'commit-backup': backup, 'canary-backup': canary,
-  'claim-doc': claimDoc, 'release-manifest': release, 'cert-manifest': certManifest, anchor,
+  'claim-doc': claimDoc, 'release-manifest': release, 'cert-manifest': certManifest, anchor, 'trust-policy': trustPolicy,
 };
 
 for (const [kind, content] of Object.entries(VALID)) {
@@ -95,7 +104,7 @@ for (const [kind, content] of Object.entries(VALID)) {
 
   test(`${kind}: hostile keys, values and duplicates are invalid and never echoed`, async () => {
     const good = JSON.parse(typeof content === 'string' ? content : JSON.stringify(content));
-    const firstKey = { tiers: 'version', deploy: 'chainId', 'deploy-extensions': 'chainId', anchor: 'format', 'cert-manifest': 'format' }[kind] ?? 'schema';
+    const firstKey = { tiers: 'version', deploy: 'chainId', 'deploy-extensions': 'chainId', anchor: 'format', 'cert-manifest': 'format', 'trust-policy': 'format' }[kind] ?? 'schema';
     const text = typeof content === 'string' ? content : JSON.stringify(content);
     const bad = [
       JSON.stringify({ ...good, [firstKey]: `${MARK} value` }),
@@ -137,6 +146,17 @@ test('tiers: an ignored registry entry is a counted warning, without its name', 
   assert.equal(r.code, 0);
   assert.match(r.report.warnings.join(' '), /1 registry entry/);
   assert.ok(!r.text.includes(MARK));
+});
+
+test('trust-policy: a file with a value the contract can not hold is invalid, a risky one is valid with a warning', async () => {
+  const doc = JSON.parse(trustPolicy);
+  const with_ = (over) => file({ ...doc, policy: { ...doc.policy, ...over } });
+  assert.deepEqual((await run(['trust-policy', file(doc)])).report.warnings, []);
+  const big = await run(['trust-policy', with_({ maxTrancheBps: '65536' })]);
+  assert.deepEqual([big.code, big.report.errors], [1, ['policy maxTrancheBps is out of range']]);
+  const risky = await run(['trust-policy', with_({ requireUnchallenged: true, requiredVault: '0x' + '00'.repeat(20) })]);
+  assert.equal(risky.code, 0);
+  assert.match(risky.report.warnings.join(' '), /FAIL_VAULT_UNPINNED.*anyone can hold this check failed/);
 });
 
 test('deploy: the example config with its placeholder is invalid, and a secret-looking key is not repeated', async () => {

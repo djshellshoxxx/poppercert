@@ -46,6 +46,7 @@ export const OWNERS = Object.freeze({
   'release-manifest': [{ path: 'client/js/release-manifest.js', names: ['parseManifest', 'MAX_MANIFEST_BYTES'] }],
   'cert-manifest': [{ path: 'client/js/cert-manifest.js', names: ['parseManifest', 'manifestId', 'MAX_MANIFEST_CHARS'] }],
   anchor: [{ path: 'client/js/block-anchor.js', names: ['parseAnchor', 'verifyAnchor', 'MAX_ANCHOR_CHARS'] }],
+  'trust-policy': [{ path: 'client/js/trust-policy.js', names: ['parsePolicyFile', 'MAX_POLICY_FILE_BYTES'] }],
   evidence: [{ path: 'tools/lib/evidence-chain.mjs', names: ['verifyBundle'] }],
   schema: [{ path: 'client/js/json-schema.js', names: ['validate'] }, STRICT_JSON],
 });
@@ -67,6 +68,7 @@ export const USAGE = [
   '  release-manifest   popper-release-manifest/v1',
   '  cert-manifest      popper-certificate-manifest/v1 (the certificates themselves are not read)',
   '  anchor             popper-block-anchor/v1: the headers link up to the hash the file itself declares, nothing more',
+  '  trust-policy       popper-trust-policy/v1 for PopperTrustGate; legal but risky choices are warnings (no bond is looked at)',
   '  evidence           a tools/deploy-evidence.mjs bundle directory (use deploy-evidence verify --head to detect a rewrite)',
   `  schema             any JSON file against ${SCHEMA_DIR}/<schema name>.schema.json: shape only, one JSON value per file`,
   '',
@@ -207,6 +209,12 @@ const CHECKS = {
     const r = judge(ctx, () => m.verifyAnchor(anchor, { trustedBlockHash: anchor?.from?.hash }), describe);
     if (!r.ok) throw new Invalid([`not a valid block anchor [${sanitizeLine(String(r.code), 30)}]`], ctx.warnings);
     ctx.warnings.push('not checked against a block hash you trust: the file only agrees with itself');
+    return {};
+  },
+  async 'trust-policy'(ctx, m, path) {
+    const text = await readText(ctx, path, m.MAX_POLICY_FILE_BYTES);
+    const file = judge(ctx, () => m.parsePolicyFile(text), own('TrustPolicyError', 'not a trust policy'));
+    ctx.warnings.push(...file.warnings.map((w) => w.text)); // fixed text: member names, never a value
     return {};
   },
   async evidence(ctx, m, path) {
