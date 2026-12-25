@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:deploy-evidence",
+  "title": "Popper deploy evidence manifest",
+  "description": "popper-deploy-evidence/v1: manifest.json of an evidence bundle, written by initBundle (tools/lib/evidence-chain.mjs) and addEvidence (tools/lib/evidence-chain.mjs). Passing this schema means the file is well formed, it is NOT verification: hashes, the chain, sequence numbers, the head and the files themselves are checked only by verifyBundle. It is not a signature, it says nothing about whether the evidence is true, and a listed file never closes a release gate.",
+  "type": "object",
+  "required": [
+    "header",
+    "records",
+    "head"
+  ],
+  "properties": {
+    "header": {
+      "type": "object",
+      "required": [
+        "format",
+        "commit",
+        "chainId"
+      ],
+      "properties": {
+        "format": {
+          "const": "popper-deploy-evidence/v1"
+        },
+        "commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "chainId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,19}$"
+        },
+        "registry": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "records": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "seq",
+          "role",
+          "path",
+          "sha256",
+          "bytes",
+          "prev",
+          "recordHash"
+        ],
+        "properties": {
+          "seq": {
+            "type": "integer"
+          },
+          "role": {
+            "enum": [
+              "build-check",
+              "ci-results",
+              "review-resolution",
+              "target-probe-report",
+              "target-traces",
+              "fork-observations",
+              "dry-run-log",
+              "operator-approval",
+              "broadcast-receipts",
+              "source-verification",
+              "deployment-report",
+              "codehash-check",
+              "pin-check",
+              "client-verdict",
+              "audit-freeze-log",
+              "audit-report",
+              "soak-report",
+              "rehearsal-record",
+              "owner-confirmation",
+              "counsel-signoff",
+              "extension-report",
+              "note"
+            ]
+          },
+          "path": {
+            "type": "string",
+            "pattern": "^evidence/[0-9]{4}-(?:build-check|ci-results|review-resolution|target-probe-report|target-traces|fork-observations|dry-run-log|operator-approval|broadcast-receipts|source-verification|deployment-report|codehash-check|pin-check|client-verdict|audit-freeze-log|audit-report|soak-report|rehearsal-record|owner-confirmation|counsel-signoff|extension-report|note)(?:\\.[a-z0-9]{1,8})?$",
+            "maxLength": 64
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "bytes": {
+            "type": "integer"
+          },
+          "prev": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            ]
+          },
+          "recordHash": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "maxItems": 500
+    },
+    "head": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "additionalProperties": false
+}

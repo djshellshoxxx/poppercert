@@ -14,15 +14,14 @@
 // Item status: confirmed (two independent endpoints gave the same answer) | single-source | disagree | unsupported |
 // needs-operator (a read-only probe cannot settle it, or it could not be read). Item result: pass | fail | info | open
 // ("open" means not evaluated). The exit code is 0 only if no item has result "fail": "open" items are still open gates,
-// so exit 0 never means the target is cleared for deployment.
+// so exit 0 never means the target is cleared for deployment. independentSources is true only when both endpoints also gave
+// every engine, precompile, gas, vault, registry and account result (itemsConfirmed): one that refuses eth_call is no source.
 //
 // Contract-level checks of a deployed registry (bytecode, immutables, constants, proxy slots) belong to
 // tools/verify-deployment.mjs and are referenced here, not repeated.
 //
 // Exit codes: 0 no failed item, 1 a failed item or runtime error, 2 usage error.
 
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { RpcClient, RpcError, validateRpcUrl, parseQuantity } from '../client/js/rpc.js';
 import { redactRpcUrl } from '../client/js/display.js';
 import { hashCode } from '../client/js/registry.js';
@@ -35,6 +34,7 @@ import { sanitizeLine } from '../client/js/format.js';
 import {
   EXPECTED_CONSTANTS, PROXY_SLOTS, ZERO_WORD, parseUint, normalizeStorageWord, checkDelegationBytecode,
 } from './verify-deployment.mjs';
+import { isMain } from './lib/is-main.mjs';
 
 const VERIFIER_GAS = Number(EXPECTED_CONSTANTS.VERIFIER_GAS);
 const VAULT_VIEW_GAS = Number(EXPECTED_CONSTANTS.VAULT_VIEW_GAS);
@@ -588,6 +588,22 @@ async function vaultItems(probe, vault, i, canRunInit) {
   }
 }
 
+const ENGINE_ITEMS = ['opcode.', 'precompile.', 'gas.'];
+const STATE_ITEMS = ['vault.', 'registry.', 'account.'];
+
+/**
+ * Whether two independent endpoints stand behind what a report says about the target: every engine, precompile and gas item
+ * that passed, and every vault, registry and account read, was confirmed by both. Such a read has the result "info" where it
+ * is a fact and not a check. Open items measure nothing, and inclusion.reveal-window is exempt because its value is the
+ * operator's. False when an engine group has no passed item or an item has no status, as in an edited or foreign report.
+ */
+export function itemsConfirmed(items) {
+  const measured = (prefixes, results) => items.filter((i) => results.includes(i.result) && prefixes.some((p) => String(i.id).startsWith(p)));
+  return items.every((i) => typeof i.status === 'string')
+    && ENGINE_ITEMS.every((p) => measured([p], ['pass']).length > 0)
+    && [...measured(ENGINE_ITEMS, ['pass']), ...measured(STATE_ITEMS, ['pass', 'info'])].every((i) => i.status === 'confirmed');
+}
+
 /** Everything a read-only probe cannot settle, listed so that it is never silently missing from the evidence. */
 export const OPERATOR_ITEMS = Object.freeze([
   ['opcode.deployment', 'whether deployment of the registry succeeds on the target (init and runtime code): only a deployment or dry run shows it'],
@@ -656,15 +672,8 @@ function scrubber(urls) {
   };
 }
 
-/**
- * Run the probe. `mkClient(url)` is injectable for tests. Returns the JSON-safe evidence record.
- * Input errors throw before any network access.
- */
-export async function runProbe(options) {
-  const o = {
-    rpc2: null, chain: null, registry: null, vaults: [], accounts: [], forcedInclusionS: null, forcedInclusionSource: null,
-    marginS: DEFAULT_MARGIN_S, window: DEFAULT_WINDOW, timeoutMs: 12_000, mkClient: null, ...options,
-  };
+/** Check every option before any network access; normalises the numeric ones in place. */
+function checkInput(o) {
   const urls = [validateRpcUrl(o.rpc).toString()];
   if (o.rpc2 !== null) {
     const u2 = validateRpcUrl(o.rpc2).toString();
@@ -701,6 +710,28 @@ export async function runProbe(options) {
   o.marginS = integer(o.marginS, '--margin-s', 0, REVEAL_WINDOW);
   o.window = integer(o.window, '--window', 2, MAX_WINDOW);
   o.timeoutMs = integer(o.timeoutMs, '--timeout-ms', 100, 120_000);
+  return { urls, registry, vaults, accounts, expectedChain };
+}
+
+/** A rejected option value (CLI exit 2). Anything else runProbe throws is a runtime failure (exit 1). */
+export class InputError extends Error {}
+
+/**
+ * Run the probe. `mkClient(url)` is injectable for tests. Returns the JSON-safe evidence record.
+ * Input errors throw before any network access.
+ */
+export async function runProbe(options) {
+  const o = {
+    rpc2: null, chain: null, registry: null, vaults: [], accounts: [], forcedInclusionS: null, forcedInclusionSource: null,
+    marginS: DEFAULT_MARGIN_S, window: DEFAULT_WINDOW, timeoutMs: 12_000, mkClient: null, ...options,
+  };
+  let input;
+  try {
+    input = checkInput(o);
+  } catch (e) {
+    throw new InputError(e.message);
+  }
+  const { urls, registry, vaults, accounts, expectedChain } = input;
 
   const mk = o.mkClient || ((u) => new RpcClient(u, { timeoutMs: o.timeoutMs }));
   const independent = urls.length === 2 && hostKey(urls[0]) !== hostKey(urls[1]);
@@ -752,7 +783,7 @@ export async function runProbe(options) {
     chainId: chain ? chain.chainId.toString() : null,
     block: chain ? chain.block : null,
     sources: configured.map((ep) => ep.label + (chain && !usable(ep) ? ' (unusable)' : '')),
-    independentSources: independent && configured.every((ep) => usable(ep) && ep.block.hash),
+    independentSources: independent && configured.every((ep) => usable(ep) && !!ep.block.hash) && itemsConfirmed(probe.items),
     items: probe.items,
     counts,
     ok,
@@ -771,6 +802,8 @@ export function formatReport(r) {
   for (const i of r.items) lines.push(`${i.status.padEnd(15)} ${i.result.padEnd(6)} ${i.id.padEnd(34)} ${i.detail}`);
   const open = r.items.filter((i) => i.result === 'open').length;
   const failed = r.items.filter((i) => i.result === 'fail').length;
+  const alone = r.items.filter((i) => i.status === 'single-source' && i.id !== 'inclusion.reveal-window').length;
+  if (alone) lines.push('', `${alone} result(s) come from one endpoint only.`);
   lines.push('', `${failed} failed, ${open} open (not settled by this probe). ${r.ok ? 'No failed item' : 'FAILED'}; this is evidence, not a clearance.`);
   return lines.join('\n');
 }
@@ -793,9 +826,13 @@ export function parseCli(argv) {
   let help = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--json') json = true;
-    else if (a === '--help' || a === '-h') help = true;
-    else {
+    if (a === '--json') {
+      if (json) throw new Error('--json given twice');
+      json = true;
+    } else if (a === '--help' || a === '-h') {
+      if (help) throw new Error('--help given twice');
+      help = true;
+    } else {
       // Unknown tokens are never echoed: they may be a pasted URL or key.
       const key = a.startsWith('--') && Object.prototype.hasOwnProperty.call(FLAGS, a.slice(2)) ? FLAGS[a.slice(2)] : null;
       if (!key) throw new Error(`unknown argument at position ${i + 1}`);
@@ -809,26 +846,46 @@ export function parseCli(argv) {
   return { options: out, json, help };
 }
 
-async function main(argv) {
-  let cli;
-  let report;
+/** `io` = {out, err, run} is for tests. Exit: 0 no failed item, 1 a failed item or runtime error, 2 usage error. */
+export async function main(argv, io = {}) {
+  const out = io.out || ((l) => console.log(l));
+  const err = io.err || ((l) => console.error(l));
+  const run = io.run || runProbe;
+  let cli = null;
+  const fail = (e, usage) => {
+    let message = String(e?.message ?? e);
+    // a runtime error can quote an endpoint URL, and a URL can carry a key
+    try {
+      message = scrubber([cli?.options.rpc, cli?.options.rpc2].filter(Boolean))(message);
+    } catch (_) {
+      if (!usage) message = 'the probe failed';
+    }
+    message = sanitizeLine(message.replace(/\b(?:https?|wss?):\/\/\S+/gi, '<redacted-url>'), 200);
+    if (cli ? cli.json : argv.includes('--json')) out(JSON.stringify({ ok: false, error: message }));
+    err('error: ' + message + (usage ? '\n' + USAGE : ''));
+    return usage ? 2 : 1;
+  };
   try {
     cli = parseCli(argv);
     if (cli.help) {
-      console.log(USAGE);
+      out(USAGE);
       return 0;
     }
     if (!cli.options.rpc) throw new Error('--rpc is required');
-    report = await runProbe(cli.options);
   } catch (e) {
-    console.error('error: ' + sanitizeLine(String(e?.message ?? e), 200) + '\n' + USAGE);
-    return 2;
+    return fail(e, true);
   }
-  console.log(cli.json ? JSON.stringify(report, null, 2) : formatReport(report));
+  let report;
+  try {
+    report = await run(cli.options);
+  } catch (e) {
+    return fail(e, e instanceof InputError);
+  }
+  out(cli.json ? JSON.stringify(report, null, 2) : formatReport(report));
   return report.exitCode;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   main(process.argv.slice(2)).then(
     (code) => void (process.exitCode = code),
     (e) => {

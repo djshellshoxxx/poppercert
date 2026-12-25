@@ -6,9 +6,10 @@ traffic is JSON-RPC reads to the URLs you type in, plus one same-origin fetch of
 
 The client **never sends a transaction** and has no wallet code. The only RPC methods it issues are `eth_chainId`,
 `eth_call`, `eth_getBlockByNumber` and `eth_getCode`, plus `eth_getTransactionReceipt` and `eth_getTransactionByHash`
-on the transaction status page (`js/tx-status.js` only). `test/security.test.js` enforces that list. The "How to hunt" panel computes the blinded proof
+on the transaction status page (`js/tx-status.js` only) and `eth_getProof` on the certificate export page
+(`js/cert-export.js` only). `test/security.test.js` enforces that list. The "How to hunt" panel computes the blinded proof
 digest and the commitment hash **locally** (your proof and salt are never sent to an RPC) and prints `cast send`
-commands; you sign with your own tools. It never reads event logs and never follows or
+commands; you sign with your own tools. It never scans for event logs (only `#/tx` reads the logs of the one receipt you ask about) and never follows or
 renders a bond's `uri` (that field exists only in the `BondMetadata` event, not in storage); `specHash` is displayed
 as one more field and bonds are never grouped by it.
 
@@ -192,6 +193,118 @@ A `signedRelease` claim commits to the Merkle root of a release manifest:
   nodes follow `src/libraries/MerkleLib.sol`.
 * Publish the canonical file (`popper-claim.mjs manifest root --out`) at the bond's `uri`. A hunter needs it to build
   the proof, and a release that is not in the manifest cannot be proven to deviate.
+
+## The newer pages
+
+`js/routes.js` registers eight more pages, linked from the section menu next to the views above. They are in-tree pages
+of this work stream and are in no audit wave: they need an owner decision before real use. Whether they are published is
+an open owner decision too ([release readiness](../docs/guides/release-readiness.md)).
+
+None of them holds a key: nothing is signed or sent. They are drawn once the client is connected, and the seven that read
+the chain use the one or two endpoints of that connection. With two, their answers are compared and a disagreement is
+shown as such, not as a number (bond reads follow the rules under "Two RPC endpoints" above; `#/export` compares the
+chain id and the block hash, and proves everything else against that hash). With one, nothing is cross-checked. An "unsigned transaction" below is the panel of `js/views-tx.js`: copy the call data, download it as JSON
+or download a Safe Transaction Builder batch, then check and sign it in your own wallet. A bond that has not been
+falsified is never proof that its claim is true. The [claimant](../docs/guides/claimant-quickstart.md) and
+[hunter](../docs/guides/hunter-quickstart.md) quickstarts use these pages, and the [docs index](../docs/README.md) lists every guide.
+
+### `#/account`: account ledger
+
+* Reads: the ETH credit and the vault share credits the registry holds for an address you type. Share credits are asked
+  for the vaults of the newest 50 bonds, plus at most 32 vault addresses you type, 64 vaults in all (the page says how
+  many it left out). `#/account?account=0x...` only fills in the field.
+* You can take: an unsigned `withdrawEth` or `withdrawShares` transaction, up to the credit that was read.
+* Not checked: vaults outside that list, what the shares are worth, the vault itself and the recipient you type. Nothing
+  is simulated, and redeeming shares at the vault is not on the page.
+
+### `#/deadlines`: deadlines
+
+* Reads: at most 20 bonds (the newest, or ids you type; `#/deadlines?bond=<id>` fills one in) and, if you type a hunter
+  address and a commit hash, that commit. Never a proof or a salt.
+* You can take: the rows on screen as `popper-deadlines.json`, which records whether they were cross-checked.
+* Not checked: it does not refresh itself and sends no reminder. Times are compared with the block that was read. It
+  cannot list a hunter's commits, only look up the one you name.
+
+### `#/discover`: discover bonds
+
+* Reads: bonds newest first, 200 bonds per pass, with search, filters and sorting over what was read. A second button
+  scans older ones.
+* You can take: nothing. Each row links to the bond page.
+* Not checked: bonds that were not scanned are unknown to the filters. No event logs, so no bond `uri` and no claim text.
+
+### `#/prepare`: prepare a transaction
+
+* Reads: for an action on a bond, the bond (and for `resolveCommit` the commit record), and judges the action against the
+  registry's own guards at that block. By default it simulates every action with `eth_call`. A signing address, if you
+  type one, goes to your endpoints. `#/prepare?action=settle&bond=<id>` picks the action and the bond. For a `topUp`
+  with a signing address it also reads your balance and allowance, the vault's deposit preview and its limit, and lists
+  blockers and warnings before the export. A share minimum is suggested behind a button and never filled in for you.
+* You can take: an unsigned transaction for `approve`, `topUp`, `harvestYield`, `skimYield`, `initiateUnbond`, `settle`,
+  `withdrawShares`, `withdrawEth`, `sweepFees` or `resolveCommit`. When it is expected to revert you have to tick a box
+  to see it.
+* Not checked: a simulation that did not revert is not a promise. No guard is judged for `approve`, `withdrawShares`,
+  `withdrawEth` and `sweepFees`: only the simulation says anything about them. Without a signing address `approve`,
+  `topUp`, `withdrawShares` and `withdrawEth` are not simulated, and you still get the transaction.
+  `createBond` has its own page, and commit and reveal stay on the command line (`tools/popper-cli.mjs hunter commit` and
+  `hunter reveal`).
+
+### `#/create`: create a bond
+
+* Reads: what `createBond` depends on (registry limits, the vault and its asset, the verifier, your balance and
+  allowance) at one pinned block, then lists blockers, warnings, a suggested share minimum and the terms of the bond. The
+  claim builder above the form is the one of `#/claimant` and makes no request. The sender address goes to your
+  endpoints.
+* You can take: once there is no blocker and you have ticked "I have read the terms above", the unsigned `createBond`,
+  with the `approve` before it when the allowance is short, and one Safe batch holding both. The claim builder can also
+  download a canary secret backup it generated: that file is a secret, not a transaction.
+* Not checked: nothing is simulated. It does not vouch for the vault or the verifier, and it takes the spec hash as you
+  type it: it never sees your claim text (the page names the `popper-claim-doc` command that computes the hash of a text
+  file). No blockers is not a promise that the transaction succeeds.
+
+### `#/extensions`: extensions
+
+* Reads: one `HuntPool`, `HuntCommitEscrow`, `CoUnderwritingPool` or `PopperTrustGate` verdict, at one pinned block, with
+  phase, amounts, deadlines and next actions. Before that it compares the code at the address with the unaudited build
+  this client was generated from: other code, or code bound to another registry, shows no values and no next step. A
+  value that could not be read means no values are shown. An optional account address goes to your endpoints. For a hunt
+  pool and a co-pool it also shows what the bond claims: the kind and class of the verifier as far as the client knows
+  its code, and the decoded claim. An unknown or changed verifier decodes nothing. Before a co-pool is launched you can
+  type the claim parameters, which are checked against `CLAIM_PARAMS_HASH` before anything is decoded. With an account
+  and a commit nonce it shows that one commit of a hunt pool or escrow (state, reveal window, ETH credit) and checks the
+  escrow address three ways.
+* You can take: command lines to run yourself (`tools/popper-pools.mjs`, `tools/popper-ext-tx.mjs`,
+  `tools/verify-extension.mjs`), with placeholders for what is yours. The page builds no transaction data, and a reveal
+  is only named.
+* Not checked: which constructor ran and what it wrote into storage first. Matching code does not show that, so run the
+  `verify-extension` command the page prints. Whether a proof is right: a reveal that the time and the state allow can
+  still fail, and a failed reveal publishes the proof. The nonce field cannot tell a commit nonce (public once the commit
+  is mined) from a salt (secret until the reveal), so never type a salt or a proof there: it would go to your endpoints.
+  The extension contracts are not audited: a human audit is planned for them and has not happened.
+
+### `#/verify`: verify a certificate
+
+* Reads: files you choose or paste (a certificate and, optionally, registry code, block anchor, current-state result and
+  manifest) plus the registry address, block hash, manifest id and, optionally, the chain id you expect, all typed by
+  you. The check uses no endpoint and uploads nothing, although the client only draws the page once it is connected.
+  The page takes nothing from the address bar.
+* You can take: the report as `popper-verification-report.json`, the output of `node tools/popper-verify.mjs report
+  --json`.
+* Not checked: the current state of the bond, unless you give a current-state file (and then you trust the node that was
+  asked). Never whether the claim is true. `#/certificate` below is the other, one-verdict check.
+
+### `#/export`: export a certificate
+
+* Reads: one bond at one block: the block header, the bond and its storage proofs. The proofs are asked with
+  `eth_getProof`, from the first endpoint, and only after you press "Read and check". Every proof is checked in your
+  browser against the state root of that header. A second endpoint on another host must give the same chain id and
+  block hash. `#/export?bond=<id>&block=<n>` only fills in the fields, and an empty block number means the block the
+  page is connected at.
+* You can take: the certificate as `bond-<id>.json`. It is the one `node tools/popper-cert.mjs export` makes, with the
+  same certificate id; the saved file is indented, the command line's is not. The page keeps no copy.
+* Not checked: whether the block is final. A recent block can still be reorganised, and then nobody can match the file to
+  the chain. Whoever checks the file needs the block hash and the registry address from a source they trust, not from
+  you, this page or the file. A node that has no storage proofs for the block gets no file (an old block needs an
+  archive node), and the page names the command line instead. Never whether the claim is true.
 
 ## Transaction status page
 
@@ -560,6 +673,22 @@ js/status.js                  re-evaluation of the connection verdict (15 s time
 js/config.js, address.js, bytes.js   settings (blocked-storage safe, anti-framing), EIP-55 addresses, hex helpers
 js/boot.js                    classic script warning for file:// or blocked ES modules
 js/badge.js                   badge page logic
+js/routes.js                  the newer pages: registry, section menu links, "no such page", the switch that holds them back
+js/views-account.js, account.js                 #/account: credits and unsigned withdrawals
+js/views-deadlines.js, deadlines.js             #/deadlines
+js/views-discover.js, discover.js               #/discover: bounded newest-first scan
+js/views-prepare.js, prepare.js                 #/prepare: registry guards and simulation before an unsigned export
+js/topup-tx.js                                  the top-up preflight on #/prepare
+js/views-create.js, create-tx.js                #/create: reads, then unsigned approve and createBond
+js/preflight.js, conditions.js                  createBond blockers and warnings; the terms of a bond (also tools/popper-bond.mjs)
+js/views-extensions.js, ext-read.js             #/extensions; hunt pool and escrow read models
+js/ext-code-check.js, extensions-code.js        extension code check against the local build, and its generated data
+js/copool-read.js, trust-gate-read.js           co-pool and trust gate read models
+js/ext-tx-export.js                             extension function list and unsigned extension calls
+js/views-verify.js, cert-evidence.js            #/verify: from files to the verification report
+js/views-export.js, cert-export.js              #/export: reads and proves one bond at one block, builds its certificate (the only eth_getProof caller)
+js/cert-report.js, code-check.js                the four-part report; registry code check
+js/block-anchor.js, cert-manifest.js            block anchors and certificate manifests
 tools/gen-abi.mjs             regenerate js/registry-abi.js from out/ (forge build first)
 tools/gen-storage-layout.mjs  regenerate js/storage-layout.js (--check in CI)
 tools/gen-extensions-abi.mjs  regenerate js/extensions-abi.js from out-extensions/ (--check in CI)

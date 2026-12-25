@@ -1,0 +1,444 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:certificate-verdict",
+  "title": "popper-certificate-verdict/v1",
+  "description": "The result of verifyCertificate (client/js/certificate.js) as JSON, with every integer as a decimal string; popper-cert verify --json prints it with blockHashSource added (tools/popper-cert.mjs). The error object popper-cert prints when it cannot run at all ({status:\"ERROR\"}) is not a verdict and does not match. Passing this schema means the file is well formed, it is NOT verification; a verdict file is only as honest as whoever wrote it, so rerun verifyCertificate on the certificate instead of trusting it. verified is true only with status PROVEN, and no status proves the claim itself.",
+  "$defs": {
+    "dec": {
+      "type": "string",
+      "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+    },
+    "address": {
+      "type": "string",
+      "pattern": "^0x[0-9a-f]{40}$"
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^0x[0-9a-f]{64}$"
+    },
+    "facts": {
+      "type": "object",
+      "required": [
+        "block",
+        "registry",
+        "bondId",
+        "bondCount",
+        "bond",
+        "survivalCapitalSeconds",
+        "verifier",
+        "vault"
+      ],
+      "properties": {
+        "block": {
+          "type": "object",
+          "required": [
+            "number",
+            "hash",
+            "timestamp",
+            "stateRoot"
+          ],
+          "properties": {
+            "number": {
+              "$ref": "#/$defs/dec"
+            },
+            "hash": {
+              "$ref": "#/$defs/hash"
+            },
+            "timestamp": {
+              "$ref": "#/$defs/dec"
+            },
+            "stateRoot": {
+              "$ref": "#/$defs/hash"
+            }
+          },
+          "additionalProperties": false
+        },
+        "registry": {
+          "type": "object",
+          "required": [
+            "address",
+            "codeHash",
+            "storageHash"
+          ],
+          "properties": {
+            "address": {
+              "$ref": "#/$defs/address"
+            },
+            "codeHash": {
+              "$ref": "#/$defs/hash"
+            },
+            "storageHash": {
+              "$ref": "#/$defs/hash"
+            }
+          },
+          "additionalProperties": false
+        },
+        "bondId": {
+          "$ref": "#/$defs/dec"
+        },
+        "bondCount": {
+          "$ref": "#/$defs/dec"
+        },
+        "bond": {
+          "type": "object",
+          "required": [
+            "claimant",
+            "state",
+            "createdAt",
+            "unbondReadyAt",
+            "unbondingPeriod",
+            "holdUntil",
+            "challengeDeadline",
+            "scdCheckpoint",
+            "closedAt",
+            "lastSkimAt",
+            "trancheBps",
+            "vault",
+            "verifier",
+            "asset",
+            "commitDepositWei",
+            "verifierCodehash",
+            "specHash",
+            "shares",
+            "principalAssets",
+            "baselineAssets",
+            "scdAccum",
+            "claimParams"
+          ],
+          "properties": {
+            "claimant": {
+              "$ref": "#/$defs/address"
+            },
+            "state": {
+              "$ref": "#/$defs/dec"
+            },
+            "createdAt": {
+              "$ref": "#/$defs/dec"
+            },
+            "unbondReadyAt": {
+              "$ref": "#/$defs/dec"
+            },
+            "unbondingPeriod": {
+              "$ref": "#/$defs/dec"
+            },
+            "holdUntil": {
+              "$ref": "#/$defs/dec"
+            },
+            "challengeDeadline": {
+              "$ref": "#/$defs/dec"
+            },
+            "scdCheckpoint": {
+              "$ref": "#/$defs/dec"
+            },
+            "closedAt": {
+              "$ref": "#/$defs/dec"
+            },
+            "lastSkimAt": {
+              "$ref": "#/$defs/dec"
+            },
+            "trancheBps": {
+              "$ref": "#/$defs/dec"
+            },
+            "vault": {
+              "$ref": "#/$defs/address"
+            },
+            "verifier": {
+              "$ref": "#/$defs/address"
+            },
+            "asset": {
+              "$ref": "#/$defs/address"
+            },
+            "commitDepositWei": {
+              "$ref": "#/$defs/dec"
+            },
+            "verifierCodehash": {
+              "$ref": "#/$defs/hash"
+            },
+            "specHash": {
+              "$ref": "#/$defs/hash"
+            },
+            "shares": {
+              "$ref": "#/$defs/dec"
+            },
+            "principalAssets": {
+              "$ref": "#/$defs/dec"
+            },
+            "baselineAssets": {
+              "$ref": "#/$defs/dec"
+            },
+            "scdAccum": {
+              "$ref": "#/$defs/dec"
+            },
+            "claimParams": {
+              "type": "string",
+              "pattern": "^0x(?:[0-9a-f]{2})*$"
+            }
+          },
+          "additionalProperties": false
+        },
+        "survivalCapitalSeconds": {
+          "$ref": "#/$defs/dec"
+        },
+        "verifier": {
+          "type": "object",
+          "required": [
+            "address",
+            "codeHash",
+            "codeHashAtCreation",
+            "unchanged"
+          ],
+          "properties": {
+            "address": {
+              "$ref": "#/$defs/address"
+            },
+            "codeHash": {
+              "$ref": "#/$defs/hash"
+            },
+            "codeHashAtCreation": {
+              "$ref": "#/$defs/hash"
+            },
+            "unchanged": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        "vault": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "required": [
+                "address",
+                "codeHash"
+              ],
+              "properties": {
+                "address": {
+                  "$ref": "#/$defs/address"
+                },
+                "codeHash": {
+                  "$ref": "#/$defs/hash"
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "type": "object",
+  "required": [
+    "format",
+    "status",
+    "verified",
+    "failure",
+    "certificateId",
+    "trust",
+    "proven",
+    "claimed",
+    "unproven",
+    "protocolState",
+    "statement"
+  ],
+  "properties": {
+    "format": {
+      "const": "popper-certificate-verdict/v1"
+    },
+    "status": {
+      "enum": [
+        "PROVEN",
+        "UNKNOWN_REGISTRY",
+        "UNANCHORED",
+        "INVALID"
+      ]
+    },
+    "verified": {
+      "type": "boolean"
+    },
+    "failure": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "required": [
+            "code",
+            "message"
+          ],
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "certificateId": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/hash"
+        }
+      ]
+    },
+    "trust": {
+      "type": "object",
+      "required": [
+        "blockHash",
+        "registryAddress",
+        "registryCodehash",
+        "chainId"
+      ],
+      "properties": {
+        "blockHash": {
+          "enum": [
+            "supplied",
+            "not-supplied"
+          ]
+        },
+        "registryAddress": {
+          "enum": [
+            "supplied",
+            "not-supplied"
+          ]
+        },
+        "registryCodehash": {
+          "enum": [
+            "supplied",
+            "not-supplied"
+          ]
+        },
+        "chainId": {
+          "enum": [
+            "supplied",
+            "not-supplied"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "proven": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/facts"
+        }
+      ]
+    },
+    "claimed": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/facts"
+        }
+      ]
+    },
+    "unproven": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "what",
+          "value",
+          "why"
+        ],
+        "properties": {
+          "what": {
+            "type": "string"
+          },
+          "value": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "why": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "protocolState": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "required": [
+            "basis",
+            "state",
+            "challengePending",
+            "challengeDeadline",
+            "settlementHeld",
+            "holdUntil",
+            "unbondReadyAt",
+            "settleable",
+            "verifierCodeUnchanged"
+          ],
+          "properties": {
+            "basis": {
+              "enum": [
+                "proven",
+                "claimed"
+              ]
+            },
+            "state": {
+              "enum": [
+                "ACTIVE",
+                "UNBONDING",
+                "FALSIFIED",
+                "WITHDRAWN"
+              ]
+            },
+            "challengePending": {
+              "type": "boolean"
+            },
+            "challengeDeadline": {
+              "$ref": "#/$defs/dec"
+            },
+            "settlementHeld": {
+              "type": "boolean"
+            },
+            "holdUntil": {
+              "$ref": "#/$defs/dec"
+            },
+            "unbondReadyAt": {
+              "$ref": "#/$defs/dec"
+            },
+            "settleable": {
+              "type": "boolean"
+            },
+            "verifierCodeUnchanged": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "statement": {
+      "type": "string"
+    },
+    "blockHashSource": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": false
+}

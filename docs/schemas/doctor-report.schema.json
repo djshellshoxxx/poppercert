@@ -1,0 +1,184 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:doctor-report",
+  "title": "Popper doctor report",
+  "description": "The one JSON object of popper-doctor --json (tools/popper-doctor.mjs): the checks, or the error object for a usage error or a run that broke. ok true means that no check failed, not that every check was made: a SKIPPED check is not a pass, so read its reason. A PASS has no fix. Check ids are not listed here because a new generator script is picked up and given its own id. Passing this schema means the file is well formed, it is NOT verification: it says nothing about whether the tooling really is in order (rerun popper-doctor), and a clean report says nothing about whether the contracts or any claim are correct.",
+  "$defs": {
+    "passed": {
+      "type": "object",
+      "required": [
+        "id",
+        "status",
+        "reason",
+        "fix"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+$"
+        },
+        "status": {
+          "const": "PASS"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "fix": {
+          "type": "null"
+        }
+      },
+      "additionalProperties": false
+    },
+    "skipped": {
+      "type": "object",
+      "required": [
+        "id",
+        "status",
+        "reason",
+        "fix"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+$"
+        },
+        "status": {
+          "const": "SKIPPED"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "fix": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "failed": {
+      "type": "object",
+      "required": [
+        "id",
+        "status",
+        "reason",
+        "fix"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+$"
+        },
+        "status": {
+          "const": "FAIL"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "fix": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "notFailed": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/passed"
+        },
+        {
+          "$ref": "#/$defs/skipped"
+        }
+      ]
+    },
+    "any": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/passed"
+        },
+        {
+          "$ref": "#/$defs/skipped"
+        },
+        {
+          "$ref": "#/$defs/failed"
+        }
+      ]
+    },
+    "passing": {
+      "type": "object",
+      "required": [
+        "ok",
+        "checks",
+        "note"
+      ],
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "checks": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/notFailed"
+          }
+        },
+        "note": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "failing": {
+      "type": "object",
+      "required": [
+        "ok",
+        "checks",
+        "note"
+      ],
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "checks": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/any"
+          }
+        },
+        "note": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "error": {
+      "type": "object",
+      "required": [
+        "ok",
+        "error"
+      ],
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/passing"
+    },
+    {
+      "$ref": "#/$defs/failing"
+    },
+    {
+      "$ref": "#/$defs/error"
+    }
+  ]
+}

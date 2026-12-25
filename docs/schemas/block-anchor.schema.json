@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:block-anchor",
+  "title": "Popper block anchor",
+  "description": "popper-block-anchor/v1: a run of block headers from a newer block down to an older one, written by popper-anchor collect (tools/popper-anchor.mjs) with buildAnchor (client/js/block-anchor.js). Passing this schema means the file is well formed, it is NOT verification: whether the headers link up, hash to from and to, and whether the reader trusts the newer hash is checked only by verifyAnchor. chainId is only what the file says.",
+  "$defs": {
+    "block": {
+      "type": "object",
+      "required": [
+        "number",
+        "hash"
+      ],
+      "properties": {
+        "number": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        },
+        "hash": {
+          "type": "string",
+          "pattern": "^0x[0-9a-f]{64}$"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "type": "object",
+  "required": [
+    "format",
+    "chainId",
+    "from",
+    "to",
+    "headers"
+  ],
+  "properties": {
+    "format": {
+      "const": "popper-block-anchor/v1"
+    },
+    "chainId": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]{0,77}$",
+      "maxLength": 78
+    },
+    "from": {
+      "$ref": "#/$defs/block"
+    },
+    "to": {
+      "$ref": "#/$defs/block"
+    },
+    "headers": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^0x(?:[0-9a-f]{2})+$",
+        "maxLength": 32770
+      },
+      "minItems": 1,
+      "maxItems": 8192
+    }
+  },
+  "additionalProperties": false
+}

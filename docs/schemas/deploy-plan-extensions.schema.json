@@ -1,0 +1,302 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:deploy-plan-extensions",
+  "title": "deploy-plan-extensions --json output",
+  "description": "What tools/deploy-plan-extensions.mjs --json prints (buildPlan and main): one entry per target for script/DeployExtensions.s.sol or script/DeployTestVault.s.sol, with the verify-extension commands for what it creates (none for the test vault), or why the config was refused. The extensions are not audited: a human audit is planned for them and has not happened. Every refusal (usage error, unreadable file, invalid config) is one object with ok false, error, errors and plan null. --help prints text, not JSON. The commands in it are text to read before anyone runs them. Passing this schema means the file is well formed, it is NOT verification. There is no version member and no compatibility promise: the shape describes the current code (open owner decisions).",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/planned"
+    },
+    {
+      "$ref": "#/$defs/refused"
+    }
+  ],
+  "$defs": {
+    "planned": {
+      "type": "object",
+      "required": [
+        "ok",
+        "errors",
+        "warnings",
+        "plan"
+      ],
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "errors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 0
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "plan": {
+          "type": "object",
+          "required": [
+            "chainId",
+            "targets"
+          ],
+          "properties": {
+            "chainId": {
+              "enum": [
+                "84532",
+                "31337"
+              ]
+            },
+            "targets": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/target"
+              },
+              "minItems": 1,
+              "maxItems": 3
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "refused": {
+      "type": "object",
+      "required": [
+        "ok",
+        "error",
+        "errors",
+        "warnings",
+        "plan"
+      ],
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "error": {
+          "type": "string"
+        },
+        "errors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "plan": {
+          "type": "null"
+        }
+      },
+      "additionalProperties": false
+    },
+    "target": {
+      "type": "object",
+      "required": [
+        "target",
+        "title",
+        "deployMode",
+        "unsetEnv",
+        "env",
+        "buildNote",
+        "requiredManual",
+        "dryRun",
+        "broadcast",
+        "verify",
+        "notes",
+        "notice"
+      ],
+      "properties": {
+        "target": {
+          "enum": [
+            "extensions",
+            "hunt-pool",
+            "test-vault"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "deployMode": {
+          "enum": [
+            "CREATE",
+            "CREATE2"
+          ]
+        },
+        "unsetEnv": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "env": {
+          "type": "object",
+          "required": [
+            "EXPECTED_CHAIN_ID"
+          ],
+          "properties": {
+            "DEPLOY_TRUST_GATE": {
+              "type": "string"
+            },
+            "HUNT_REGISTRY": {
+              "type": "string"
+            },
+            "HUNT_BOND_ID": {
+              "type": "string"
+            },
+            "HUNT_BOUNTY_TOKEN": {
+              "type": "string"
+            },
+            "HUNT_DEADLINE": {
+              "type": "string"
+            },
+            "EXPECTED_CHAIN_ID": {
+              "type": "string"
+            },
+            "DEPLOY_SALT": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "buildNote": {
+          "type": "string"
+        },
+        "requiredManual": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "dryRun": {
+          "type": "object",
+          "required": [
+            "command",
+            "note"
+          ],
+          "properties": {
+            "command": {
+              "type": "string"
+            },
+            "note": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "broadcast": {
+          "type": "object",
+          "required": [
+            "allowed",
+            "command",
+            "reason"
+          ],
+          "properties": {
+            "allowed": {
+              "const": true
+            },
+            "command": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "verify": {
+          "type": "object",
+          "required": [
+            "build",
+            "commands",
+            "placeholders"
+          ],
+          "properties": {
+            "build": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "commands": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "kind",
+                  "contract",
+                  "command"
+                ],
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "solvency-falsifier",
+                      "trust-gate",
+                      "hunt-pool"
+                    ]
+                  },
+                  "contract": {
+                    "enum": [
+                      "RegistrySolvencyFalsifier",
+                      "PopperTrustGate",
+                      "HuntPool"
+                    ]
+                  },
+                  "command": {
+                    "type": "string",
+                    "pattern": "^node tools/verify-extension\\.mjs .* --strict$"
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "placeholders": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "name",
+                  "source"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[A-Z][A-Z0-9_]*$"
+                  },
+                  "source": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "notice": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

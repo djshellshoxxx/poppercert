@@ -1,0 +1,377 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:config-check-report",
+  "title": "Popper config-check report",
+  "description": "The one JSON object of popper-config-check --json (tools/popper-config-check.mjs): a valid file, with the few public details that some kinds report; an invalid or unreadable one, with its errors; or the error object for a usage error, an unavailable kind or an unexpected failure. Passing this schema means the file is well formed, it is NOT verification: it is the shape of a report about some file, the report does not name that file, and even a true valid answer means only that the owning module accepts the file, not that it was checked against a chain or that any claim is true.",
+  "$defs": {
+    "validPlain": {
+      "type": "object",
+      "required": [
+        "ok",
+        "kind",
+        "errors",
+        "warnings"
+      ],
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "kind": {
+          "enum": [
+            "deploy",
+            "deploy-extensions",
+            "canary-backup",
+            "claim-doc",
+            "anchor",
+            "trust-policy",
+            "schema"
+          ]
+        },
+        "errors": {
+          "type": "array",
+          "maxItems": 0
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "valid-tiers": {
+      "type": "object",
+      "required": [
+        "ok",
+        "kind",
+        "errors",
+        "warnings",
+        "details"
+      ],
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "kind": {
+          "const": "tiers"
+        },
+        "errors": {
+          "type": "array",
+          "maxItems": 0
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "details": {
+          "type": "object",
+          "required": [
+            "registries",
+            "verifiers",
+            "vaults",
+            "rpcs"
+          ],
+          "properties": {
+            "registries": {
+              "type": "integer"
+            },
+            "verifiers": {
+              "type": "integer"
+            },
+            "vaults": {
+              "type": "integer"
+            },
+            "rpcs": {
+              "type": "integer"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "valid-commit-backup": {
+      "type": "object",
+      "required": [
+        "ok",
+        "kind",
+        "errors",
+        "warnings",
+        "details"
+      ],
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "kind": {
+          "const": "commit-backup"
+        },
+        "errors": {
+          "type": "array",
+          "maxItems": 0
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "details": {
+          "type": "object",
+          "required": [
+            "chainId",
+            "registry",
+            "bondId",
+            "hunter"
+          ],
+          "properties": {
+            "chainId": {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+            },
+            "registry": {
+              "type": "string",
+              "pattern": "^0x[0-9a-fA-F]{40}$"
+            },
+            "bondId": {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+            },
+            "hunter": {
+              "type": "string",
+              "pattern": "^0x[0-9a-fA-F]{40}$"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "valid-release-manifest": {
+      "type": "object",
+      "required": [
+        "ok",
+        "kind",
+        "errors",
+        "warnings",
+        "details"
+      ],
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "kind": {
+          "const": "release-manifest"
+        },
+        "errors": {
+          "type": "array",
+          "maxItems": 0
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "details": {
+          "type": "object",
+          "required": [
+            "entries"
+          ],
+          "properties": {
+            "entries": {
+              "type": "integer"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "valid-cert-manifest": {
+      "type": "object",
+      "required": [
+        "ok",
+        "kind",
+        "errors",
+        "warnings",
+        "details"
+      ],
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "kind": {
+          "const": "cert-manifest"
+        },
+        "errors": {
+          "type": "array",
+          "maxItems": 0
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "details": {
+          "type": "object",
+          "required": [
+            "entries",
+            "manifestId"
+          ],
+          "properties": {
+            "entries": {
+              "type": "integer"
+            },
+            "manifestId": {
+              "type": "string",
+              "pattern": "^0x[0-9a-f]{64}$"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "valid-evidence": {
+      "type": "object",
+      "required": [
+        "ok",
+        "kind",
+        "errors",
+        "warnings",
+        "details"
+      ],
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "kind": {
+          "const": "evidence"
+        },
+        "errors": {
+          "type": "array",
+          "maxItems": 0
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "details": {
+          "type": "object",
+          "required": [
+            "records",
+            "head"
+          ],
+          "properties": {
+            "records": {
+              "type": "integer"
+            },
+            "head": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "invalid": {
+      "type": "object",
+      "required": [
+        "ok",
+        "kind",
+        "error",
+        "errors",
+        "warnings"
+      ],
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "kind": {
+          "enum": [
+            "tiers",
+            "deploy",
+            "deploy-extensions",
+            "commit-backup",
+            "canary-backup",
+            "claim-doc",
+            "release-manifest",
+            "cert-manifest",
+            "anchor",
+            "trust-policy",
+            "evidence",
+            "schema"
+          ]
+        },
+        "error": {
+          "type": "string",
+          "pattern": "^invalid (tiers|deploy|deploy-extensions|commit-backup|canary-backup|claim-doc|release-manifest|cert-manifest|anchor|trust-policy|evidence|schema)$"
+        },
+        "errors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "error": {
+      "type": "object",
+      "required": [
+        "ok",
+        "error"
+      ],
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/validPlain"
+    },
+    {
+      "$ref": "#/$defs/valid-tiers"
+    },
+    {
+      "$ref": "#/$defs/valid-commit-backup"
+    },
+    {
+      "$ref": "#/$defs/valid-release-manifest"
+    },
+    {
+      "$ref": "#/$defs/valid-cert-manifest"
+    },
+    {
+      "$ref": "#/$defs/valid-evidence"
+    },
+    {
+      "$ref": "#/$defs/invalid"
+    },
+    {
+      "$ref": "#/$defs/error"
+    }
+  ]
+}

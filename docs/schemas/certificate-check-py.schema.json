@@ -1,0 +1,658 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:certificate-check-py",
+  "title": "popper-certificate-check-py/v1",
+  "description": "The one JSON line of the Python certificate verifier with --json (tools/py/popper_cert_verify.py), with every integer as a decimal string: an answer, or the error line when it cannot run at all. It is not the JavaScript verdict (certificate-verdict.schema.json): the two share status names and proven values but not their member sets. Passing this schema means the file is well formed, it is NOT verification: a saved answer is only as honest as whoever saved it, so rerun the verifier on the certificate with your own block hash and registry address. verified is true only with status PROVEN, PROVEN is about one block, and no status proves the claim itself.",
+  "$defs": {
+    "dec": {
+      "type": "string",
+      "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+    },
+    "address": {
+      "type": "string",
+      "pattern": "^0x[0-9a-f]{40}$"
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^0x[0-9a-f]{64}$"
+    },
+    "facts": {
+      "type": "object",
+      "required": [
+        "block",
+        "registry",
+        "bondId",
+        "bondCount",
+        "bond",
+        "survivalCapitalSeconds",
+        "verifier",
+        "vault"
+      ],
+      "properties": {
+        "block": {
+          "type": "object",
+          "required": [
+            "number",
+            "hash",
+            "timestamp",
+            "stateRoot"
+          ],
+          "properties": {
+            "number": {
+              "$ref": "#/$defs/dec"
+            },
+            "hash": {
+              "$ref": "#/$defs/hash"
+            },
+            "timestamp": {
+              "$ref": "#/$defs/dec"
+            },
+            "stateRoot": {
+              "$ref": "#/$defs/hash"
+            }
+          },
+          "additionalProperties": false
+        },
+        "registry": {
+          "type": "object",
+          "required": [
+            "address",
+            "codeHash",
+            "storageHash"
+          ],
+          "properties": {
+            "address": {
+              "$ref": "#/$defs/address"
+            },
+            "codeHash": {
+              "$ref": "#/$defs/hash"
+            },
+            "storageHash": {
+              "$ref": "#/$defs/hash"
+            }
+          },
+          "additionalProperties": false
+        },
+        "bondId": {
+          "$ref": "#/$defs/dec"
+        },
+        "bondCount": {
+          "$ref": "#/$defs/dec"
+        },
+        "bond": {
+          "type": "object",
+          "required": [
+            "claimant",
+            "state",
+            "createdAt",
+            "unbondReadyAt",
+            "unbondingPeriod",
+            "holdUntil",
+            "challengeDeadline",
+            "scdCheckpoint",
+            "closedAt",
+            "lastSkimAt",
+            "trancheBps",
+            "vault",
+            "verifier",
+            "asset",
+            "commitDepositWei",
+            "verifierCodehash",
+            "specHash",
+            "shares",
+            "principalAssets",
+            "baselineAssets",
+            "scdAccum",
+            "claimParams"
+          ],
+          "properties": {
+            "claimant": {
+              "$ref": "#/$defs/address"
+            },
+            "state": {
+              "$ref": "#/$defs/dec"
+            },
+            "createdAt": {
+              "$ref": "#/$defs/dec"
+            },
+            "unbondReadyAt": {
+              "$ref": "#/$defs/dec"
+            },
+            "unbondingPeriod": {
+              "$ref": "#/$defs/dec"
+            },
+            "holdUntil": {
+              "$ref": "#/$defs/dec"
+            },
+            "challengeDeadline": {
+              "$ref": "#/$defs/dec"
+            },
+            "scdCheckpoint": {
+              "$ref": "#/$defs/dec"
+            },
+            "closedAt": {
+              "$ref": "#/$defs/dec"
+            },
+            "lastSkimAt": {
+              "$ref": "#/$defs/dec"
+            },
+            "trancheBps": {
+              "$ref": "#/$defs/dec"
+            },
+            "vault": {
+              "$ref": "#/$defs/address"
+            },
+            "verifier": {
+              "$ref": "#/$defs/address"
+            },
+            "asset": {
+              "$ref": "#/$defs/address"
+            },
+            "commitDepositWei": {
+              "$ref": "#/$defs/dec"
+            },
+            "verifierCodehash": {
+              "$ref": "#/$defs/hash"
+            },
+            "specHash": {
+              "$ref": "#/$defs/hash"
+            },
+            "shares": {
+              "$ref": "#/$defs/dec"
+            },
+            "principalAssets": {
+              "$ref": "#/$defs/dec"
+            },
+            "baselineAssets": {
+              "$ref": "#/$defs/dec"
+            },
+            "scdAccum": {
+              "$ref": "#/$defs/dec"
+            },
+            "claimParams": {
+              "type": "string",
+              "pattern": "^0x(?:[0-9a-f]{2})*$"
+            }
+          },
+          "additionalProperties": false
+        },
+        "survivalCapitalSeconds": {
+          "$ref": "#/$defs/dec"
+        },
+        "verifier": {
+          "type": "object",
+          "required": [
+            "address",
+            "codeHash",
+            "codeHashAtCreation",
+            "unchanged"
+          ],
+          "properties": {
+            "address": {
+              "$ref": "#/$defs/address"
+            },
+            "codeHash": {
+              "$ref": "#/$defs/hash"
+            },
+            "codeHashAtCreation": {
+              "$ref": "#/$defs/hash"
+            },
+            "unchanged": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        "vault": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "required": [
+                "address",
+                "codeHash"
+              ],
+              "properties": {
+                "address": {
+                  "$ref": "#/$defs/address"
+                },
+                "codeHash": {
+                  "$ref": "#/$defs/hash"
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "protocol": {
+      "type": "object",
+      "required": [
+        "state",
+        "challengePending",
+        "settlementHeld",
+        "settleable",
+        "verifierCodeUnchanged"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "ACTIVE",
+            "UNBONDING",
+            "FALSIFIED",
+            "WITHDRAWN"
+          ]
+        },
+        "challengePending": {
+          "type": "boolean"
+        },
+        "settlementHeld": {
+          "type": "boolean"
+        },
+        "settleable": {
+          "type": "boolean"
+        },
+        "verifierCodeUnchanged": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "proven": {
+      "type": "object",
+      "required": [
+        "format",
+        "status",
+        "verified",
+        "failure",
+        "certificateId",
+        "inputs",
+        "proven",
+        "claimed",
+        "protocolState",
+        "declaredChainId",
+        "statements"
+      ],
+      "properties": {
+        "format": {
+          "const": "popper-certificate-check-py/v1"
+        },
+        "status": {
+          "const": "PROVEN"
+        },
+        "verified": {
+          "const": true
+        },
+        "failure": {
+          "type": "null"
+        },
+        "certificateId": {
+          "$ref": "#/$defs/hash"
+        },
+        "inputs": {
+          "type": "object",
+          "required": [
+            "blockHash",
+            "registryAddress",
+            "registryCodehash",
+            "chainId"
+          ],
+          "properties": {
+            "blockHash": {
+              "const": "matched"
+            },
+            "registryAddress": {
+              "const": "matched"
+            },
+            "registryCodehash": {
+              "enum": [
+                "not given",
+                "matched"
+              ]
+            },
+            "chainId": {
+              "enum": [
+                "not given",
+                "matched"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "proven": {
+          "$ref": "#/$defs/facts"
+        },
+        "claimed": {
+          "type": "null"
+        },
+        "protocolState": {
+          "$ref": "#/$defs/protocol"
+        },
+        "declaredChainId": {
+          "$ref": "#/$defs/dec"
+        },
+        "statements": {
+          "type": "object",
+          "required": [
+            "authenticity",
+            "stateAtBlock",
+            "currentState",
+            "claimTruth"
+          ],
+          "properties": {
+            "authenticity": {
+              "type": "string"
+            },
+            "stateAtBlock": {
+              "type": "string"
+            },
+            "currentState": {
+              "type": "string"
+            },
+            "claimTruth": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "unproven": {
+      "type": "object",
+      "required": [
+        "format",
+        "status",
+        "verified",
+        "failure",
+        "certificateId",
+        "inputs",
+        "proven",
+        "claimed",
+        "protocolState",
+        "declaredChainId",
+        "statements"
+      ],
+      "properties": {
+        "format": {
+          "const": "popper-certificate-check-py/v1"
+        },
+        "status": {
+          "enum": [
+            "UNKNOWN_REGISTRY",
+            "UNANCHORED"
+          ]
+        },
+        "verified": {
+          "const": false
+        },
+        "failure": {
+          "type": "null"
+        },
+        "certificateId": {
+          "$ref": "#/$defs/hash"
+        },
+        "inputs": {
+          "type": "object",
+          "required": [
+            "blockHash",
+            "registryAddress",
+            "registryCodehash",
+            "chainId"
+          ],
+          "properties": {
+            "blockHash": {
+              "enum": [
+                "not given",
+                "matched"
+              ]
+            },
+            "registryAddress": {
+              "enum": [
+                "not given",
+                "matched"
+              ]
+            },
+            "registryCodehash": {
+              "enum": [
+                "not given",
+                "matched"
+              ]
+            },
+            "chainId": {
+              "enum": [
+                "not given",
+                "matched"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "proven": {
+          "type": "null"
+        },
+        "claimed": {
+          "$ref": "#/$defs/facts"
+        },
+        "protocolState": {
+          "$ref": "#/$defs/protocol"
+        },
+        "declaredChainId": {
+          "$ref": "#/$defs/dec"
+        },
+        "statements": {
+          "type": "object",
+          "required": [
+            "authenticity",
+            "stateAtBlock",
+            "currentState",
+            "claimTruth"
+          ],
+          "properties": {
+            "authenticity": {
+              "type": "string"
+            },
+            "stateAtBlock": {
+              "type": "string"
+            },
+            "currentState": {
+              "type": "string"
+            },
+            "claimTruth": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "properties": {
+            "status": {
+              "const": "UNKNOWN_REGISTRY"
+            },
+            "inputs": {
+              "properties": {
+                "blockHash": {
+                  "const": "matched"
+                },
+                "registryAddress": {
+                  "const": "not given"
+                }
+              }
+            }
+          }
+        },
+        {
+          "properties": {
+            "status": {
+              "const": "UNANCHORED"
+            },
+            "inputs": {
+              "properties": {
+                "blockHash": {
+                  "const": "not given"
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "invalid": {
+      "type": "object",
+      "required": [
+        "format",
+        "status",
+        "verified",
+        "failure",
+        "certificateId",
+        "inputs",
+        "proven",
+        "claimed",
+        "protocolState",
+        "declaredChainId",
+        "statements"
+      ],
+      "properties": {
+        "format": {
+          "const": "popper-certificate-check-py/v1"
+        },
+        "status": {
+          "const": "INVALID"
+        },
+        "verified": {
+          "const": false
+        },
+        "failure": {
+          "type": "object",
+          "required": [
+            "code",
+            "message"
+          ],
+          "properties": {
+            "code": {
+              "type": "string",
+              "pattern": "^[A-Z][A-Z0-9_]*$"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "certificateId": {
+          "type": "null"
+        },
+        "inputs": {
+          "type": "object",
+          "required": [
+            "blockHash",
+            "registryAddress",
+            "registryCodehash",
+            "chainId"
+          ],
+          "properties": {
+            "blockHash": {
+              "enum": [
+                "not given",
+                "given"
+              ]
+            },
+            "registryAddress": {
+              "enum": [
+                "not given",
+                "given"
+              ]
+            },
+            "registryCodehash": {
+              "enum": [
+                "not given",
+                "given"
+              ]
+            },
+            "chainId": {
+              "enum": [
+                "not given",
+                "given"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "proven": {
+          "type": "null"
+        },
+        "claimed": {
+          "type": "null"
+        },
+        "protocolState": {
+          "type": "null"
+        },
+        "declaredChainId": {
+          "type": "null"
+        },
+        "statements": {
+          "type": "object",
+          "required": [
+            "authenticity",
+            "stateAtBlock",
+            "currentState",
+            "claimTruth"
+          ],
+          "properties": {
+            "authenticity": {
+              "type": "string"
+            },
+            "stateAtBlock": {
+              "type": "string"
+            },
+            "currentState": {
+              "type": "string"
+            },
+            "claimTruth": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "error": {
+      "type": "object",
+      "required": [
+        "ok",
+        "error"
+      ],
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/proven"
+    },
+    {
+      "$ref": "#/$defs/unproven"
+    },
+    {
+      "$ref": "#/$defs/invalid"
+    },
+    {
+      "$ref": "#/$defs/error"
+    }
+  ]
+}

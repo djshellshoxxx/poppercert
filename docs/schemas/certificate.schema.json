@@ -1,0 +1,184 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:certificate",
+  "title": "popper-certificate/v1",
+  "description": "A portable bond certificate, as written by popper-cert export and buildCertificate (client/js/certificate.js) and read by readCertificate (client/js/certificate.js). Numbers are decimal strings, bytes are lower-case 0x hex. Passing this schema means the file is well formed, it is NOT verification; canonical form (sorted unique keys, parseCertificate), integer bit widths, the header hash, every trie proof and every cross-field rule are checked by verifyCertificate (client/js/certificate.js), which also needs a block hash and registry address you got from somewhere else. A proven certificate is state at one block and never proves the claim.",
+  "$defs": {
+    "address": {
+      "type": "string",
+      "pattern": "^0x[0-9a-f]{40}$"
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^0x[0-9a-f]{64}$"
+    }
+  },
+  "type": "object",
+  "required": [
+    "format",
+    "chainId",
+    "registry",
+    "bondId",
+    "block",
+    "registryProof",
+    "verifierProof"
+  ],
+  "properties": {
+    "format": {
+      "const": "popper-certificate/v1"
+    },
+    "chainId": {
+      "type": "string",
+      "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+      "maxLength": 20
+    },
+    "registry": {
+      "$ref": "#/$defs/address"
+    },
+    "bondId": {
+      "type": "string",
+      "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+      "maxLength": 78
+    },
+    "block": {
+      "type": "object",
+      "required": [
+        "hash",
+        "headerRlp",
+        "number",
+        "timestamp"
+      ],
+      "properties": {
+        "hash": {
+          "$ref": "#/$defs/hash"
+        },
+        "headerRlp": {
+          "type": "string",
+          "pattern": "^0x(?:[0-9a-f]{2})*$",
+          "maxLength": 32770
+        },
+        "number": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 20
+        },
+        "timestamp": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 20
+        }
+      },
+      "additionalProperties": false
+    },
+    "registryProof": {
+      "type": "object",
+      "required": [
+        "accountProof",
+        "codeHash",
+        "storageHash",
+        "storageProof"
+      ],
+      "properties": {
+        "accountProof": {
+          "type": "array",
+          "maxItems": 65,
+          "items": {
+            "type": "string",
+            "pattern": "^0x(?:[0-9a-f]{2})*$",
+            "maxLength": 2050
+          }
+        },
+        "codeHash": {
+          "$ref": "#/$defs/hash"
+        },
+        "storageHash": {
+          "$ref": "#/$defs/hash"
+        },
+        "storageProof": {
+          "type": "array",
+          "maxItems": 77,
+          "items": {
+            "type": "object",
+            "required": [
+              "key",
+              "proof",
+              "value"
+            ],
+            "properties": {
+              "key": {
+                "$ref": "#/$defs/hash"
+              },
+              "proof": {
+                "type": "array",
+                "maxItems": 65,
+                "items": {
+                  "type": "string",
+                  "pattern": "^0x(?:[0-9a-f]{2})*$",
+                  "maxLength": 2050
+                }
+              },
+              "value": {
+                "$ref": "#/$defs/hash"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "verifierProof": {
+      "type": "object",
+      "required": [
+        "accountProof",
+        "address",
+        "codeHash"
+      ],
+      "properties": {
+        "accountProof": {
+          "type": "array",
+          "maxItems": 65,
+          "items": {
+            "type": "string",
+            "pattern": "^0x(?:[0-9a-f]{2})*$",
+            "maxLength": 2050
+          }
+        },
+        "address": {
+          "$ref": "#/$defs/address"
+        },
+        "codeHash": {
+          "$ref": "#/$defs/hash"
+        }
+      },
+      "additionalProperties": false
+    },
+    "vaultProof": {
+      "type": "object",
+      "required": [
+        "accountProof",
+        "address",
+        "codeHash"
+      ],
+      "properties": {
+        "accountProof": {
+          "type": "array",
+          "maxItems": 65,
+          "items": {
+            "type": "string",
+            "pattern": "^0x(?:[0-9a-f]{2})*$",
+            "maxLength": 2050
+          }
+        },
+        "address": {
+          "$ref": "#/$defs/address"
+        },
+        "codeHash": {
+          "$ref": "#/$defs/hash"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}
