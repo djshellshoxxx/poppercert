@@ -188,6 +188,7 @@
       ],
       "properties": {
         "ok": {
+          "description": "true: no blocker among the checks that could be made (or the blockers were forced) and, when transaction data was asked for, it was given. Items under facts.notChecked, listed as not checked, are not passes: read coreNotRead too.",
           "type": "boolean"
         },
         "command": {
@@ -277,7 +278,32 @@
           "$ref": "#/$defs/facts"
         },
         "forced": {
+          "description": "--force was given and there were blockers to override. It never makes up for a core read without a usable answer.",
           "type": "boolean"
+        },
+        "coreNotRead": {
+          "description": "The reads a createBond or topUp plan rests on that have no usable answer (CORE_READS in tools/popper-bond.mjs, in that order). Absent when every core read has a usable answer, from every endpoint in use: check.sources says how many that were. While it is present there are no transactions and no Safe file, and ok is false if either was asked for. A read that a blocker makes pointless is not listed.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 14,
+          "items": {
+            "enum": [
+              "the registry MIN_COMMIT_DEPOSIT",
+              "the registry MAX_COMMIT_DEPOSIT",
+              "the registry MAX_TRANCHE_BPS",
+              "the bond",
+              "the registry slashableAssets of the bond",
+              "the vault code",
+              "the verifier code",
+              "the verifier validateClaim answer",
+              "vault.asset()",
+              "vault.maxDeposit",
+              "the sender asset balance",
+              "the sender allowance",
+              "vault.previewDeposit",
+              "vault.convertToAssets"
+            ]
+          }
         },
         "transactions": {
           "type": "array",

@@ -3,8 +3,11 @@
 // request, prints the unsigned transactions; `terms` prints what a bond claims and the conditions on the stake; `mine`
 // lists one claimant's bonds and can watch them; `redeem`
 // prepares the ERC-4626 redeem that turns withdrawn vault shares into assets. It never holds a key, signs or sends. Every
-// read is at one pinned block; two endpoints that disagree are an error, and an unreadable answer is "not checked", never a
-// pass. Exit codes: 0 = ok, 1 = runtime / RPC / disagreement / blocker, 2 = usage. Licence: MIT.
+// read is at one pinned block and two endpoints that disagree are an error. In a plain preflight report `ok` and exit code 0
+// mean "no blocker among the checks that could be made": items listed as "not checked" are not passes, and `coreNotRead`
+// names the core reads (CORE_READS) without a usable answer. While there is one, --unsigned and --safe-out give no
+// transaction data and exit 1.
+// Exit codes: 0 = ok, 1 = runtime / RPC / disagreement / blocker / no transaction data, 2 = usage. Licence: MIT.
 // In no audit wave: needs an owner decision before real use.
 
 import { readFileSync, writeFileSync, chmodSync } from 'node:fs';
@@ -23,7 +26,7 @@ import { decodeClaim, claimCaveat } from '../client/js/claims.js';
 import { EMPTY_TIERS, parseTiers, claimKindForCodehash, CLAIM_KINDS } from '../client/js/tiers.js';
 import { buildUnsignedTx, buildSafeBatch } from '../client/js/tx-export.js';
 import { GAS_WITHDRAW_SHARES, PLACEHOLDER_RPC } from '../client/js/claimant.js';
-import { preflightCreate, preflightTopUp, ADVISORY, MAX_CLAIM_PARAMS } from '../client/js/preflight.js';
+import { preflightCreate, preflightTopUp, isDelegationDesignator, ADVISORY, MAX_AMOUNT, MAX_CLAIM_PARAMS } from '../client/js/preflight.js';
 import { bondConditions } from '../client/js/conditions.js';
 import { scanBonds, filterBonds, DEFAULT_SCAN_CAP, SCAN_CHUNK } from '../client/js/discover.js';
 import { deriveTimeline } from '../client/js/timeline.js';
@@ -48,6 +51,30 @@ const NOT_PROOF = 'A bond that has not been falsified is never proof that its cl
 
 class UsageError extends Error {}
 
+/**
+ * The reads a createBond / topUp plan rests on, as the fixed text shown to the user. Without a usable answer to one of them
+ * no transaction data is given. These are the reads client/js/create-tx.js (the #/create page) throws on, plus the bond, and
+ * the vault view behind its skim, for topup. Two differences from the page: it also needs YIELD_FEE_BPS and SLASH_FEE_BPS,
+ * for the terms it shows and this tool does not; and it counts an undecodable validateClaim answer as a revert, which is
+ * "not checked" there and a failed read here, because a script takes exit code 0 with transaction data as a pass.
+ */
+export const CORE_READS = Object.freeze({
+  minCommitDeposit: 'the registry MIN_COMMIT_DEPOSIT',
+  maxCommitDeposit: 'the registry MAX_COMMIT_DEPOSIT',
+  maxTrancheBps: 'the registry MAX_TRANCHE_BPS',
+  bond: 'the bond',
+  vaultView: 'the registry slashableAssets of the bond',
+  vaultCode: 'the vault code',
+  verifierCode: 'the verifier code',
+  claimValid: 'the verifier validateClaim answer',
+  vaultAsset: 'vault.asset()',
+  maxDeposit: 'vault.maxDeposit',
+  balance: 'the sender asset balance',
+  allowance: 'the sender allowance',
+  previewShares: 'vault.previewDeposit',
+  previewValue: 'vault.convertToAssets',
+});
+
 export const USAGE = [
   'popper-bond: check before you stake, read a bond\'s terms, follow your own bonds, redeem vault shares. Read-only: never signs or sends.',
   '',
@@ -64,6 +91,19 @@ export const USAGE = [
   '  --assets is in raw units of the vault asset; --shares and --min-shares-out are raw vault share units.',
   '  --unsigned prints the unsigned transactions in order (approve only when the allowance is short).',
   '  With a blocker no transaction data is printed or written unless --force. The registry may still revert it, or accept a bad bond.',
+  '',
+  'preflight: ok means no blocker among the checks that could be made. Items listed as "not checked" are not passes, and without',
+  '  --unsigned or --safe-out they do not change the exit code. With either option no transaction data is printed or written',
+  '  and the exit code is 1 while a core read has no usable answer. --force overrides blockers only, not this. Core reads:',
+  `    create: ${CORE_READS.vaultCode}, ${CORE_READS.verifierCode}, ${CORE_READS.claimValid} (a revert is an answer),`,
+  `      ${CORE_READS.minCommitDeposit}, ${CORE_READS.maxCommitDeposit}, ${CORE_READS.maxTrancheBps}`,
+  `    topup: ${CORE_READS.bond}, ${CORE_READS.verifierCode} (compared with the pinned codehash), ${CORE_READS.vaultView}`,
+  `    both: ${CORE_READS.vaultAsset} and ${CORE_READS.maxDeposit} (a revert is an answer), ${CORE_READS.balance}, ${CORE_READS.allowance},`,
+  `      ${CORE_READS.previewShares}, ${CORE_READS.previewValue}`,
+  '  With two endpoints in use, a read that only one of them served has no usable answer. A second endpoint that cannot be used',
+  '  at all is dropped: the run goes on with one source, warns NotCrossChecked and shows check.sources 1. A read that a blocker',
+  '  makes pointless (no code at the vault, for instance) does not count. A --json report lists the missing ones in coreNotRead;',
+  '  without that member none is missing.',
   '',
   `mine: lists the bonds whose claimant is that address among the newest ${DEFAULT_SCAN_CAP} bond ids, with state, live value, open`,
   '  challenge, unbond-ready time and next step. When there are more bonds than that, it says that some may be missing.',
@@ -197,9 +237,10 @@ async function openPlain(flags, env, warnings) {
 
 /**
  * One read on every endpoint. Returns the value, 'revert' (every endpoint gave a deterministic non-answer), or null when any
- * endpoint could not be read. Two different answers are an error, and so is a revert against malformed return data.
+ * endpoint could not be read. Two different answers are an error, and so is a revert against malformed return data. When
+ * every endpoint returned malformed data the result is `malformed`: 'revert' unless the caller has to tell the two apart.
  */
-async function agreed(at, read) {
+async function agreed(at, read, malformed = 'revert') {
   const settled = await Promise.allSettled(at.map(({ rpc, tag }) => read(rpc, tag)));
   const answers = settled.map((s) => {
     if (s.status === 'fulfilled') return { value: s.value };
@@ -211,7 +252,7 @@ async function agreed(at, read) {
   });
   if (answers.includes(null)) return null;
   if (answers.some((a) => a.value !== answers[0].value || a.malformed !== answers[0].malformed)) throw new Error('the RPC endpoints returned different answers to the same read: one of them is wrong or lying');
-  return answers[0].value;
+  return answers[0].malformed ? malformed : answers[0].value;
 }
 
 const view = (name, inputs, output = 'uint256') => ({ type: 'function', name, inputs: inputs.map((type, i) => ({ name: 'a' + i, type })), outputs: [{ name: '', type: output }], stateMutability: 'view' });
@@ -235,6 +276,35 @@ const wordCall = (at, to, fn, args = []) => agreed(at, async (rpc, tag) => {
 });
 const codeAt = (at, address) => agreed(at, (rpc, tag) => rpc.getCode(address, tag));
 const answered = (v) => v !== null && v !== 'revert';
+
+/**
+ * The registry bounds createBond checks that an endpoint did not serve. `connect` reports only what the first one lacks, so
+ * after a partial check they are read again: only the value the checks use, from every endpoint, counts.
+ */
+async function unreadBounds(net, constants) {
+  const partly = (net.info.agreement.caveats || []).includes('CONSTANTS_UNAVAILABLE');
+  const out = [];
+  for (const [key, name] of [['minCommitDeposit', 'MIN_COMMIT_DEPOSIT'], ['maxCommitDeposit', 'MAX_COMMIT_DEPOSIT'], ['maxTrancheBps', 'MAX_TRANCHE_BPS']]) {
+    const fn = REGISTRY_ABI.find((f) => f.name === name);
+    if (typeof constants[key] !== 'bigint' || (partly && (await call(net.at, net.registry, fn)) !== constants[key])) out.push(key);
+  }
+  return out;
+}
+
+/**
+ * The deposit reads without a usable answer. A revert of vault.asset() is a blocker and one of maxDeposit only "not checked"
+ * (a vault may lack it); everything else must give a value. Mirrors readForCreate in client/js/create-tx.js, including what
+ * it does not ask: nothing about the token or the preview without a usable asset, no preview of more than MAX_AMOUNT.
+ */
+function unreadDeposit(d, assets) {
+  const out = [];
+  if (d.vaultAsset === null) out.push('vaultAsset');
+  if (d.maxDeposit === null) out.push('maxDeposit');
+  if (d.vaultAsset === 'revert' || d.vaultAsset?.toLowerCase() === ZERO_ADDRESS) return out;
+  for (const k of ['balance', 'allowance']) if (!answered(d[k])) out.push(k);
+  if (assets <= MAX_AMOUNT) for (const k of ['previewShares', 'previewValue']) if (!answered(d[k])) out.push(k);
+  return out;
+}
 
 /** The sender side and vault side of a deposit, shared by create and topup. */
 async function depositReads(net, { vault, from, assets }) {
@@ -306,6 +376,7 @@ async function preflight(kindOfRun, flags, env) {
   const { info, at } = net;
   const constants = { minCommitDeposit: info.minCommitDeposit, maxCommitDeposit: info.maxCommitDeposit, maxTrancheBps: info.maxTrancheBps };
   let result;
+  let unread; // keys of CORE_READS without a usable answer
   if (kindOfRun === 'create') {
     const tiers = loadTiers(env, warnings);
     const [vaultCode, verifierCode, deposit] = await Promise.all([
@@ -314,20 +385,31 @@ async function preflight(kindOfRun, flags, env) {
       depositReads(net, { vault: input.vault, from, assets }),
     ]);
     const claim = input.claimParams || '0x';
+    const claimFits = (claim.length - 2) / 2 <= MAX_CLAIM_PARAMS;
     let claimValid = null;
-    if (answered(verifierCode) && verifierCode !== '0x' && (claim.length - 2) / 2 <= MAX_CLAIM_PARAMS) {
-      claimValid = await call(at, input.verifier, VALIDATE_CLAIM, [claim]);
+    if (answered(verifierCode) && verifierCode !== '0x' && claimFits) {
+      claimValid = await agreed(at, async (rpc, tag) => decodeOutputs(VALIDATE_CLAIM, await rpc.ethCall(input.verifier.toLowerCase(), encodeCall(VALIDATE_CLAIM, [claim]), tag))[0], 'malformed');
     }
+    unread = await unreadBounds(net, constants);
+    if (!answered(vaultCode)) unread.push('vaultCode');
+    if (!answered(verifierCode)) unread.push('verifierCode');
+    // Without code, with a delegated account or with oversized parameters there is a blocker already, whatever it would answer.
+    if ((claimValid === null || claimValid === 'malformed') && verifierCode !== '0x' && claimFits && !isDelegationDesignator(verifierCode)) unread.push('claimValid');
+    if (vaultCode !== '0x') unread.push(...unreadDeposit(deposit, assets));
     result = preflightCreate({ input: { ...input, kind: flags.kind }, reads: { ...deposit, vaultCode, verifierCode, claimValid }, constants, tiers });
   } else {
     const [bondView] = await net.sources.loadBonds([bondId]);
     const bond = bondView.bond;
-    if (!bond) throw new Error(`bond #${bondId} could not be read`);
+    if (!bond) throw new Error('the bond could not be read');
     if (bond.state === STATE.NONE) throw new Error(`bond #${bondId} does not exist`);
     const [verifierCode, deposit] = await Promise.all([codeAt(at, bond.verifier), depositReads(net, { vault: bond.vault, from, assets })]);
     partCheck(bondView, warnings);
     // A transient slashableAssets failure leaves `slashable` null: not checked, not a failure.
     const vaultViewOk = bondView.slashable && !bondView.unchecked.includes('slashable') ? bondView.slashable.ok : null;
+    unread = bondView.unchecked.includes('bond') ? ['bond'] : [];
+    if (vaultViewOk === null) unread.push('vaultView');
+    if (!answered(verifierCode)) unread.push('verifierCode');
+    unread.push(...unreadDeposit(deposit, assets));
     result = preflightTopUp({ bond, assets, minShares, reads: { ...deposit, verifierCode, vaultViewOk }, constants });
   }
 
@@ -335,9 +417,11 @@ async function preflight(kindOfRun, flags, env) {
   const allWarnings = clean([...warnings, ...result.warnings]);
   const forced = blockers.length > 0 && !!flags.force;
   const wantTx = !!flags.unsigned || flags['safe-out'] !== undefined;
+  const coreNotRead = Object.keys(CORE_READS).filter((k) => unread.includes(k)).map((k) => CORE_READS[k]);
+  const refused = wantTx && coreNotRead.length > 0; // never a plan built on a guess, whatever --force says
   let transactions = null;
   let buildError = null;
-  if (wantTx && (blockers.length === 0 || forced)) {
+  if (wantTx && !refused && (blockers.length === 0 || forced)) {
     try {
       transactions = buildPlan(kindOfRun, { net, input, bondId, assets, minShares, facts: result.facts, constants });
       if (flags['safe-out'] !== undefined) {
@@ -354,9 +438,11 @@ async function preflight(kindOfRun, flags, env) {
     }
   }
 
-  const code = buildError !== null || (blockers.length > 0 && !(forced && wantTx)) ? 1 : 0;
-  const error = buildError ?? (code === 0 ? null : blockerError(blockers));
-  if (forced && wantTx && buildError === null) {
+  const code = refused || buildError !== null || (blockers.length > 0 && !(forced && wantTx)) ? 1 : 0;
+  const refusal = `no transaction data: no usable answer to these core reads: ${coreNotRead.join(', ')}${flags.force ? ' (--force does not override this)' : ''}`;
+  const error = refused ? (blockers.length > 0 && !forced ? `${blockerError(blockers)}; ${refusal}` : refusal)
+    : buildError ?? (code === 0 ? null : blockerError(blockers));
+  if (forced && wantTx && !refused && buildError === null) {
     const reverts = blockers.some((b) => !ACCEPTED_BY_REGISTRY.includes(b.code));
     env.err(`WARNING: --force: ${blockerError(blockers)} ignored. ${reverts
       ? 'The registry is expected to revert these transactions, and an approve would still be mined.'
@@ -367,6 +453,7 @@ async function preflight(kindOfRun, flags, env) {
     env.out(JSON.stringify({
       ok: code === 0, command: 'preflight ' + kindOfRun, chainId: info.chainId, check: net.check, blockers, warnings: allWarnings,
       suggestedMinShares: result.suggestedMinShares, facts: result.facts, forced,
+      ...(coreNotRead.length > 0 ? { coreNotRead } : {}),
       ...(flags.unsigned && transactions ? { transactions } : {}),
       ...(flags['safe-out'] !== undefined && transactions ? { safeOut: flags['safe-out'] } : {}),
       ...(error ? { error } : {}),
@@ -377,6 +464,7 @@ async function preflight(kindOfRun, flags, env) {
     if (result.facts.claim?.ok) for (const [k, v] of result.facts.claim.rows) env.out(`  claim ${k}: ${sanitizeLine(String(v), 300)}`);
     if (result.facts.caveat) env.out(`  caveat: ${result.facts.caveat}`);
     if (result.suggestedMinShares !== null) env.out(`Suggested --min-shares-out ${result.suggestedMinShares} (not applied for you)`);
+    if (coreNotRead.length > 0) env.out(`Core reads without a usable answer: ${coreNotRead.join(', ')}. While one is missing, --unsigned and --safe-out give no transaction data.`);
     env.out(blockers.length ? `${blockers.length} blocker(s).` : `No blockers found by these checks (${result.facts.notChecked.length} not checked). ${ADVISORY}`);
     if (transactions && flags.unsigned) {
       transactions.forEach((t, i) => {
@@ -386,13 +474,13 @@ async function preflight(kindOfRun, flags, env) {
       });
     }
     if (transactions && flags['safe-out'] !== undefined) env.out('Wrote an unsigned Safe batch to the --safe-out file.');
-    if (wantTx && blockers.length > 0 && !forced) env.out('No transaction data because of the blockers (--force overrides).');
+    if (wantTx && !refused && blockers.length > 0 && !forced) env.out('No transaction data because of the blockers (--force overrides).');
   }
   if (error !== null) env.err('Error: ' + error);
   return code;
 }
 
-/** approve (only when the allowance is short or unknown), then the action. Built only through tx-export.js. */
+/** approve (only when the allowance is short), then the action. Built only through tx-export.js. */
 function buildPlan(kindOfRun, { net, input, bondId, assets, minShares, facts, constants }) {
   const common = { chainId: net.info.chainId, registry: net.registry };
   const txs = [];

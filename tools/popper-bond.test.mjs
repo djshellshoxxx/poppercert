@@ -6,8 +6,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { main, USAGE } from './popper-bond.mjs';
-import { prepareCreate } from '../client/js/create-tx.js';
+import { main, USAGE, CORE_READS } from './popper-bond.mjs';
+import { prepareCreate, CreateError } from '../client/js/create-tx.js';
 import { Sources } from '../client/js/sources.js';
 import { RegistryReader } from '../client/js/registry.js';
 import { parseTiers } from '../client/js/tiers.js';
@@ -426,6 +426,271 @@ test('the page and the command line gather the same createBond reads for the sam
     assert.deepEqual(facts, cli.json.facts);
     assert.deepEqual(page.blockers.map((b) => b.code), codes(cli));
   }
+});
+
+/* ------------------------------------------------------------------ preflight: core reads */
+
+/** `rpc`, but one function answers with exactly `result` (well-formed JSON-RPC, possibly undecodable data). */
+function answering(rpc, name, inputs, result) {
+  const inner = rpc.fetch;
+  const want = sel(name, ...inputs);
+  rpc.fetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    const reqs = [].concat(body);
+    const out = await Promise.all(reqs.map(async (r) => (r.method === 'eth_call' && r.params[0].data.startsWith(want)
+      ? { jsonrpc: '2.0', id: r.id, result } : (await inner(url, { body: JSON.stringify(r) })).json())));
+    return new Response(JSON.stringify(Array.isArray(body) ? out : out[0]));
+  };
+  return rpc;
+}
+const C = CORE_READS;
+/** The fake node compares addresses as sent: the tool asks for code with a checksummed address, the page in lower case. */
+const noCode = (...addresses) => ({ codeFails: addresses.flatMap((a) => [a, toChecksumAddress(a)]) });
+/** Vault side of a deposit, the same for create and topup: [what fails, (values, options) for the node, core items named]. */
+const DEPOSIT_CASES = [
+  ['asset unread', {}, { failCalls: ['asset'] }, [C.vaultAsset, C.balance, C.allowance]],
+  ['maxDeposit unread', { maxDeposit: 'fail' }, {}, [C.maxDeposit]],
+  ['balance unread', { assetBalance: 'fail' }, {}, [C.balance]],
+  ['balance reverts', { assetBalance: 'revert' }, {}, [C.balance]],
+  ['allowance unread', { allowance: 'fail' }, {}, [C.allowance]],
+  ['allowance reverts', { allowance: 'revert' }, {}, [C.allowance]],
+  ['previewDeposit unread', { previewDeposit: 'fail' }, {}, [C.previewShares, C.previewValue]],
+  ['previewDeposit reverts', { previewDeposit: 'revert' }, {}, [C.previewShares, C.previewValue]],
+  ['convertToAssets unread', { convertToAssets: 'fail' }, {}, [C.previewValue]],
+  ['convertToAssets undecodable', { convertToAssets: 'long' }, {}, [C.previewValue]],
+];
+/** Reads the #/create page treats as fatal too, each failing alone. */
+const CREATE_CASES = [
+  ['vault code unread', {}, noCode(VAULT), [C.vaultCode]],
+  ['verifier code unread', {}, noCode(VERIFIER), [C.verifierCode, C.claimValid]],
+  ['validateClaim unread', {}, { validate: 'error' }, [C.claimValid]],
+  ['MIN_COMMIT_DEPOSIT unread', {}, { failCalls: ['MIN_COMMIT_DEPOSIT'] }, [C.minCommitDeposit]],
+  ['MAX_COMMIT_DEPOSIT unread', {}, { failCalls: ['MAX_COMMIT_DEPOSIT'] }, [C.maxCommitDeposit]],
+  ['MAX_TRANCHE_BPS unread', {}, { failCalls: ['MAX_TRANCHE_BPS'] }, [C.maxTrancheBps]],
+  ['MAX_TRANCHE_BPS reverts', {}, { revertCalls: ['MAX_TRANCHE_BPS'] }, [C.maxTrancheBps]],
+  ...DEPOSIT_CASES,
+];
+const topupNode = (v = {}, opts = {}) => node({ previewDeposit: 1000n, convertToAssets: 1000n, ...v }, {}, { bondOverrides: { verifierCodehash: HASH }, ...opts });
+const TOPUP_CASES = [
+  ['verifier code unread', {}, noCode(VERIFIER), [C.verifierCode]],
+  ['slashableAssets unread', {}, { failCalls: ['slashableAssets'] }, [C.vaultView]],
+  ...DEPOSIT_CASES,
+];
+
+/** Transaction data: a "data" member, or any calldata of the three actions. */
+const TX_DATA = new RegExp(['"data"', '"transactions"', ...['approve(address,uint256)', 'topUp(uint256,uint256,uint256)'].map((s) => {
+  const [, name, args] = /^(\w+)\((.*)\)$/.exec(s);
+  return sel(name, ...args.split(',')).slice(2);
+}), buildUnsignedTx({ action: 'createBond', chainId: 31337n, registry: REG, params: { input: { vault: VAULT, verifier: VERIFIER, claimParams: '0x', specHash: '0x' + '33'.repeat(32), unbondingDays: '30', commitDepositWei: '1', assets: '1', minSharesOut: '1' } } }).data.slice(2, 10)].join('|'), 'i');
+
+/** Every way of asking for transaction data is refused, and nothing the caller typed comes back in the error. */
+async function refusesData(argv, mk, unread, label) {
+  for (const ask of [['--unsigned'], ['--safe-out', 'hand-typed.json'], ['--unsigned', '--safe-out', 'hand-typed.json'], ['--unsigned', '--safe-out', 'hand-typed.json', '--force']]) {
+    for (const json of [[], ['--json']]) {
+      const files = new Map();
+      const r = await run([...argv, ...ask, ...json], { nodes: mk(), files });
+      const at = `${label} ${[...ask, ...json].join(' ')}`;
+      assert.equal(r.code, 1, at);
+      assert.equal(files.size, 0, at);
+      assert.doesNotMatch(r.out, TX_DATA, at);
+      assert.match(r.err, /^Error: no transaction data/, at);
+      for (const what of unread) assert.ok(r.err.includes(what), `${at}: ${what}`);
+      for (const value of argv.filter((a, i) => i > 1 && !a.startsWith('--') && a.length > 1).concat('hand-typed.json')) assert.ok(!r.err.toLowerCase().includes(value.toLowerCase()), `${at}: echoes an argument`);
+      if (r.json) {
+        assert.equal(r.json.ok, false, at);
+        assert.deepEqual(r.json.coreNotRead, unread, at);
+        assert.equal(r.json.safeOut, undefined, at);
+        assert.equal(r.err, 'Error: ' + r.json.error, at);
+      }
+    }
+  }
+}
+
+test('create: each core read failing alone gives no transaction data and exit 1; the plain report still exits 0', async () => {
+  for (const [label, v, opts, unread] of CREATE_CASES) {
+    const mk = () => [node(v, {}, opts)];
+    await refusesData(CREATE(), mk, unread, label);
+    const plain = await run([...CREATE(), '--json'], { nodes: mk() });
+    assert.equal(plain.code, 0, label);
+    assert.equal(plain.json.ok, true, label);
+    assert.equal(plain.json.error, undefined, label);
+    assert.deepEqual(plain.json.coreNotRead, unread, label);
+    const human = await run(CREATE(), { nodes: mk() });
+    assert.equal(human.code, 0, label);
+    assert.match(human.out, /^Core reads without a usable answer: /m, label);
+  }
+});
+
+test('create: an undecodable validateClaim answer is a failed core read, a revert is an answer', async () => {
+  for (const result of ['0x', word(2), '0x01']) {
+    await refusesData(CREATE(), () => [answering(node(), 'validateClaim', ['bytes'], result)], [C.claimValid], 'validateClaim ' + result.length);
+  }
+  const reverts = await run([...CREATE(), '--unsigned', '--json'], { nodes: [node({}, {}, { validate: 'revert' })] });
+  assert.equal(reverts.code, 0, reverts.err);
+  assert.equal(reverts.json.coreNotRead, undefined);
+  assert.equal(reverts.json.transactions.length, 1);
+  assert.ok(reverts.json.facts.notChecked.some((n) => /validateClaim/.test(n)));
+  // a vault without maxDeposit is an answer too, here and on the page
+  const cap = await run([...CREATE(), '--unsigned', '--json'], { nodes: [node({ maxDeposit: 'revert' })] });
+  assert.equal(cap.code, 0, cap.err);
+  assert.equal(cap.json.coreNotRead, undefined);
+});
+
+test('create: everything but vault.asset() and the registry code unread (the reported case) is not a pass', async () => {
+  const mk = () => [node({ assetBalance: 'fail', allowance: 'fail', previewDeposit: 'fail', maxDeposit: 'fail' }, {}, {
+    ...noCode(VAULT, VERIFIER), validate: 'error', failCalls: ['MIN_COMMIT_DEPOSIT', 'MAX_COMMIT_DEPOSIT', 'MAX_TRANCHE_BPS'],
+  })];
+  const all = Object.entries(C).filter(([k]) => !['vaultAsset', 'bond', 'vaultView'].includes(k)).map(([, t]) => t);
+  await refusesData(CREATE(), mk, all, 'nearly everything');
+});
+
+test('topup: each core read failing alone gives no transaction data and exit 1; the plain report still exits 0', async () => {
+  for (const [label, v, opts, unread] of TOPUP_CASES) {
+    const mk = () => [topupNode(v, opts)];
+    await refusesData(TOPUP(), mk, unread, label);
+    const plain = await run(TOPUP('--json'), { nodes: mk() });
+    assert.equal(plain.code, 0, label + plain.err);
+    assert.equal(plain.json.ok, true, label);
+    assert.deepEqual(plain.json.coreNotRead, unread, label);
+  }
+});
+
+test('topup: a bond that could not be read is an error that names it and not its id', async () => {
+  const files = new Map();
+  const argv = ['preflight', 'topup', ...NET, '--from', ME, '--bond', '4711', '--assets', '1000', '--unsigned', '--safe-out', 'hand-typed.json', '--json'];
+  const r = await run(argv, { nodes: [topupNode({}, { failCalls: ['getBond'] })], files });
+  assert.equal(r.code, 1);
+  assert.deepEqual(Object.keys(r.json), ['ok', 'error']);
+  assert.match(r.err, /the bond could not be read/);
+  assert.doesNotMatch(r.err, /4711|hand-typed/);
+  assert.doesNotMatch(r.out, TX_DATA);
+  assert.equal(files.size, 0);
+});
+
+test('two endpoints: a core read that only one of them served is not read', async () => {
+  const second = ['--rpc2', 'https://b.example'];
+  for (const [label, v, opts, unread] of CREATE_CASES.filter(([l]) => !/reverts|undecodable/.test(l))) {
+    await refusesData([...CREATE(), ...second], () => [node(), node(v, {}, opts)], unread, 'second: ' + label);
+    await refusesData([...CREATE(), ...second], () => [node(v, {}, opts), node()], unread, 'first: ' + label);
+  }
+  for (const [name, item] of [['getBond', C.bond], ['slashableAssets', C.vaultView]]) {
+    await refusesData([...TOPUP(), ...second], () => [topupNode(), topupNode({}, { failCalls: [name] })], [item], 'topup second: ' + name);
+  }
+});
+
+test('two endpoints: a bound the first one served only once with another value is not read', async () => {
+  // First endpoint: 1 wei while connecting, the real bound afterwards. Second: fails once, so nothing was compared then.
+  const once = (rpc, answer) => {
+    const inner = rpc.fetch;
+    let asked = 0;
+    rpc.fetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      const out = await Promise.all([].concat(body).map(async (r) => (r.method === 'eth_call' && r.params[0].data.startsWith(sel('MIN_COMMIT_DEPOSIT')) && asked++ === 0
+        ? { jsonrpc: '2.0', id: r.id, ...answer } : (await inner(url, { body: JSON.stringify(r) })).json())));
+      return new Response(JSON.stringify(Array.isArray(body) ? out : out[0]));
+    };
+    return rpc;
+  };
+  const fail = { error: { code: -32000, message: 'upstream timeout' } };
+  const argv = [...CREATE({ 'commit-deposit-wei': '5' }), '--rpc2', 'https://b.example', '--unsigned', '--json'];
+  const r = await run(argv, { nodes: [once(node(), { result: word(1) }), once(node(), fail)] });
+  assert.equal(r.code, 1);
+  assert.deepEqual(r.json.coreNotRead, [C.minCommitDeposit]);
+  assert.doesNotMatch(r.out, TX_DATA);
+  // the same value again on both is a full answer
+  const same = await run([...CREATE(), ...argv.slice(-4)], { nodes: [node(), once(node(), fail)] });
+  assert.equal(same.code, 0, same.err);
+  assert.equal(same.json.coreNotRead, undefined);
+});
+
+test('a second endpoint that cannot be used at all leaves one source: the run says so, and so does the help', async () => {
+  const dead = node();
+  dead.fetch = async () => new Response('x', { status: 500 });
+  const r = await run([...CREATE(), '--rpc2', 'https://b.example', '--unsigned', '--json'], { nodes: [node(), dead] });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.json.check.sources, 1);
+  assert.equal(r.json.coreNotRead, undefined);
+  assert.ok(r.json.warnings.some((w) => w.code === 'NotCrossChecked' && /continuing with a single source/.test(w.message)));
+  assert.match(USAGE.replace(/\s+/g, ' '), /second endpoint that cannot be used at all is dropped: the run goes on with one source, warns NotCrossChecked and shows check.sources 1/);
+});
+
+test('--force overrides blockers and never an unread core read; a blocker does not count the reads behind it as unread', async () => {
+  // blocker and failed read together: both are named, and --force gives nothing
+  const both = () => [node({ assetBalance: 1n, allowance: 'fail' })];
+  const r = await run([...CREATE(), '--unsigned', '--json'], { nodes: both() });
+  assert.equal(r.code, 1);
+  assert.match(r.json.error, /^1 blocker\(s\): InsufficientBalance; no transaction data/);
+  const forced = await run([...CREATE(), '--unsigned', '--force', '--json'], { nodes: both() });
+  assert.equal(forced.code, 1);
+  assert.doesNotMatch(forced.out, TX_DATA);
+  assert.match(forced.json.error, /^no transaction data.*--force does not override/);
+  assert.doesNotMatch(forced.err, /WARNING: --force/);
+  // no code at the vault: what it cannot answer is explained by the blocker, so --force keeps its old meaning
+  for (const [nodes, code] of [
+    [[node({ previewDeposit: 'revert', maxDeposit: 'revert' }, { [VAULT]: '0x' })], 'NotAContract'],
+    [[node({}, { [VERIFIER]: '0x' }, { validate: 'error' })], 'NotAContract'],
+    [[node({}, { [VERIFIER]: '0xef0100' + '11'.repeat(20) }, { validate: 'error' })], 'DelegatedVerifier'],
+  ]) {
+    const f = await run([...CREATE(), '--unsigned', '--force', '--json'], { nodes });
+    assert.equal(f.code, 0, code + f.err);
+    assert.ok(codes(f).includes(code));
+    assert.equal(f.json.coreNotRead, undefined);
+    assert.ok(f.json.transactions.length > 0);
+  }
+});
+
+test('a read that a blocker makes pointless is not listed as a missing core read', async () => {
+  for (const [argv, nodes, code] of [
+    [CREATE(), [node({ asset: word(0) })], 'VaultCallFailed'],
+    [CREATE(), [node({}, {}, { assetReverts: true })], 'VaultCallFailed'],
+    [TOPUP(), [topupNode({}, { assetReverts: true })], 'VaultCallFailed'],
+    [CREATE({ assets: String(1n << 128n) }), [node({ previewDeposit: 'revert' })], 'AmountTooLarge'],
+    [CREATE({ 'claim-params': '0x' + '22'.repeat(20_000) }), [node({}, {}, { validate: 'error' })], 'ClaimParamsTooLarge'],
+  ]) {
+    const r = await run([...argv, '--json'], { nodes });
+    assert.equal(r.code, 1, code);
+    assert.ok(codes(r).includes(code), code + ' in ' + codes(r));
+    assert.equal(r.json.coreNotRead, undefined, code);
+  }
+});
+
+test('all core reads fine: the report has exactly the members it always had', async () => {
+  const base = ['ok', 'command', 'chainId', 'check', 'blockers', 'warnings', 'suggestedMinShares', 'facts', 'forced'];
+  for (const [argv, mk] of [[CREATE(), () => [node()]], [TOPUP(), () => [topupNode()]]]) {
+    assert.deepEqual(Object.keys((await run([...argv, '--json'], { nodes: mk() })).json), base);
+    const files = new Map();
+    assert.deepEqual(Object.keys((await run([...argv, '--unsigned', '--safe-out', 'x', '--json'], { nodes: mk(), files })).json), [...base, 'transactions', 'safeOut']);
+    assert.equal(files.size, 1);
+    assert.doesNotMatch((await run(argv, { nodes: mk() })).out, /Core reads/);
+  }
+});
+
+test('the page and this tool refuse to build a createBond on the same failed reads', async () => {
+  const input = { vault: VAULT, verifier: VERIFIER, claimParams: '0x' + '22'.repeat(32), specHash: '0x' + '33'.repeat(32), metadataRef: '', unbondingDays: '30', trancheBps: '0', commitDepositWei: '10000000000000000', assets: '1000000', minSharesOut: '990000' };
+  const page = async (rpc) => {
+    const reader = new Sources([new RegistryReader(rpc, REG)]);
+    const info = await reader.connect();
+    return prepareCreate({ reader, info, registry: REG, tiers: parseTiers(JSON.parse(TIERS)), from: ME, input });
+  };
+  for (const [label, v, opts] of CREATE_CASES) {
+    await assert.rejects(page(node(v, {}, opts)), (e) => e instanceof CreateError && e.kind === 'read', label);
+  }
+  assert.ok((await page(node({ maxDeposit: 'revert' }))).txs.length > 0); // an answer on both sides
+  // The two known differences. The page shows the terms, so it also needs the two fee constants. It counts an undecodable
+  // validateClaim answer as a revert ("not checked", shown to a person); here it is a failed read, because a script reads exit 0.
+  for (const name of ['YIELD_FEE_BPS', 'SLASH_FEE_BPS']) {
+    await assert.rejects(page(node({}, {}, { failCalls: [name] })), CreateError);
+    assert.equal((await run([...CREATE(), '--unsigned'], { nodes: [node({}, {}, { failCalls: [name] })] })).code, 0);
+  }
+  assert.ok((await page(answering(node(), 'validateClaim', ['bytes'], '0x'))).txs.length > 0);
+});
+
+test('the help names every core read, says what ok means and that --force does not reach them', () => {
+  const help = USAGE.replace(/\s+/g, ' ');
+  for (const text of Object.values(C)) assert.ok(help.includes(text), text);
+  assert.match(help, /ok means no blocker among the checks that could be made/);
+  assert.match(help, /"not checked" are not passes/);
+  assert.match(help, /--force overrides blockers only/);
 });
 
 /* ------------------------------------------------------------------ mine */
