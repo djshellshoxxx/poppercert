@@ -327,9 +327,25 @@ test('live: the readiness tools accept each other\'s output on one local chain',
       assert.ok(JSON.stringify(parsed, (_, v) => (v instanceof Map ? [...v] : typeof v === 'bigint' ? String(v) : v)).toLowerCase()
         .includes(core.registry.address.toLowerCase()), 'the client dropped the pin entry');
 
-      // the entry goes back into the bundle from step c
-      const added = await toolJson('tools/deploy-evidence.mjs', ['add', '--dir', join(tmp, 'bundle'), '--role', 'pin-check', file('pin-entry.json', r.stdout), '--json']);
-      assert.equal(added.json.record.role, 'pin-check');
+      // the entry goes back into the bundle from step c: the bare entry is kept but not counted, the --json output counts
+      const bundle = join(tmp, 'bundle');
+      const addPin = async (name, text) => (await toolJson('tools/deploy-evidence.mjs', ['add', '--dir', bundle, '--role', 'pin-check', file(name, text), '--json'])).json;
+      const pinning = async () => {
+        const status = (await toolJson('tools/deploy-evidence.mjs', ['status', '--dir', bundle, '--json'])).json;
+        const row = status.decisions.find((d) => d.id === 'verification-and-pinning');
+        return { missing: row.missing.map((m) => m.role), notCounted: status.notCounted };
+      };
+      assert.equal((await addPin('pin-entry.json', r.stdout)).record.role, 'pin-check');
+      const bare = await pinning();
+      assert.ok(bare.missing.includes('pin-check'));
+      assert.match(bare.notCounted[0].reason, /bare entry does not show/);
+      const wrapped = await node('client/tools/pin-registry.mjs', [...follow.pinArgs(reportFile), '--json']);
+      assert.equal(wrapped.code, 0, wrapped.stderr);
+      await addPin('pin-check.json', wrapped.stdout);
+      const counted = await pinning();
+      // the build check filed in step c is the real tool's output, so only the bare entry is left uncounted
+      assert.ok(!counted.missing.includes('pin-check') && !counted.missing.includes('build-check'));
+      assert.deepEqual(counted.notCounted.map((n) => n.role), ['pin-check']);
 
       // one failed check in an otherwise clean-looking report
       const doctored = structuredClone(goodReport);

@@ -25,6 +25,14 @@ export const USAGE = [
   'Roles:',
   ...ROLES.map((r) => '  ' + r),
   '',
+  '"Counted" means that status takes the file towards what a decision asks for. Three kinds of role:',
+  '  Refused by add when the content is wrong: deployment-report, target-probe-report, extension-report.',
+  '  Kept whatever they hold, but counted only when the content is right: build-check, pin-check. verify still',
+  '  passes, and status lists each build-check or pin-check that is not counted, with the reason. A single-source probe',
+  '  report is kept and not counted either; status --json gives their number as probeSingleSource.',
+  '  Every other role is counted on presence alone: the content is not looked at beyond the secret check.',
+  '  No decision asks for extension-report or note, so neither is ever counted.',
+  '',
   'deployment-report: verify-deployment --strict --json output with strictOk true, same chain id and registry as the',
   '  bundle (so the bundle needs --registry at init), covering all four Phase-1 verifiers. The creation transaction has',
   '  to be checked too: a report whose deploy_tx row is missing or not_checked is refused.',
@@ -36,6 +44,11 @@ export const USAGE = [
   '  An escrow report whose creation is covered by its pool is taken, and is only as good as the report of that pool.',
   '  Optional: status lists it, no decision asks for it. trust-gate and solvency-falsifier are bound to no registry, so',
   '  there the registry is only the one the check was started with.',
+  'build-check: the --json output of a passing build-manifest check (ok true), not its text line. The file names no commit',
+  '  and no chain, so nothing ties it to the commit of the bundle.',
+  'pin-check: the pin-registry entry for the chain id and registry of the bundle (so it needs --registry at init), filed',
+  '  as the --json output that says reportChecked true. A bare entry is not counted: it does not show that a deployment',
+  '  report was checked. The output is unsigned and nothing in it is checked again here.',
   'A failed or unrelated report can still be kept under the role "note".',
   '',
   'add refuses files that look like they hold secrets or API keys. That check reads plain text only and can miss things,',
@@ -109,6 +122,7 @@ function run(command, flags, files) {
     const missing = d.missing.map((m) => (m.need > 1 ? `${m.role} (${m.have} of ${m.need})` : m.role)).join(', ');
     text.push(`${d.state.padEnd(16)} ${d.title}${missing ? ': missing ' + missing : ''}`);
   }
+  for (const n of s.notCounted) text.push(`${'not counted'.padEnd(16)} ${sanitizeLine(n.path, 120)}: ${n.reason}`);
   for (const o of s.optional.filter((x) => x.have)) text.push(`${'optional'.padEnd(16)} ${o.role}: ${o.have} on file, for information only`);
   if (s.probeSingleSource && s.decisions.some((d) => d.missing.some((m) => m.role === 'target-probe-report'))) {
     text.push('', `${s.probeSingleSource} target probe report(s) are single-source (one endpoint gave a result alone), so they are on record but do not count. Rerun`,
@@ -119,7 +133,7 @@ function run(command, flags, files) {
     'was a local imitation.', CLOSING);
   return {
     code: s.ok ? 0 : 1,
-    json: { header: s.header, head: s.head, decisions: s.decisions, optional: s.optional, probeOpenItems: s.probeOpenItems, probeSingleSource: s.probeSingleSource, problems: s.problems, note: CLOSING },
+    json: { header: s.header, head: s.head, decisions: s.decisions, optional: s.optional, probeOpenItems: s.probeOpenItems, probeSingleSource: s.probeSingleSource, notCounted: s.notCounted, problems: s.problems, note: CLOSING },
     text,
   };
 }

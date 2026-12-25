@@ -21,6 +21,8 @@ import { HUNT_COMMIT_ESCROW_CREATION_CODE, HUNT_POOL_ABI } from '../client/js/ex
 import { keccak256Hex } from '../client/js/keccak.js';
 import { RpcClient } from '../client/js/rpc.js';
 import { buildUnsignedTx } from '../client/js/tx-export.js';
+import { buildRegistryEntry } from '../client/tools/pin-registry.mjs';
+import { PINNED_CONTRACTS } from './build-manifest.mjs';
 import { buildReveal } from './lib/cli-builders.mjs';
 import { createAddress } from './lib/deploy-tx-check.mjs';
 import { runProbe } from './target-probe.mjs';
@@ -789,4 +791,155 @@ test('extension-report: only an ok, strict report for this chain and registry, l
   force(bare, 'extension-report', good);
   assert.deepEqual(kinds(verifyBundle(bare.dir)), ['content']);
   assert.ok(!DECISIONS.some((d) => d.needs.some((n) => n.role === 'extension-report')));
+});
+
+/* ---- build-check and pin-check: kept whatever they hold, counted only when the content is right */
+
+const buildOk = (over = {}) => ({ ok: true, action: 'check', source: 'out/', manifestSha256: H64, contracts: PINNED_CONTRACTS.length, ...over });
+/** The entry the real builder of pin-registry makes, and the --json envelope its main prints around it. */
+const pinEntry = (over = {}) => ({ ...buildRegistryEntry({ chainId: 84532n, address: REG, codehash: '0x' + H64 }), ...over });
+const pinJson = (over = {}, entry = {}) => ({ ok: true, reportChecked: true, warnings: [], entry: pinEntry(entry), ...over });
+const UNCHECKED_SOURCE = 'deployment pinned with client/tools/pin-registry.mjs (no deployment report checked)';
+
+const MIXED = '0x5FbDB2315678afecb367f032d93F642f64180aa3';
+
+const NOT_COUNTED = [
+  ['build-check', buildOk({ ok: false }), /not the JSON of a passing build check/],
+  ['build-check', { ok: false }, /not the JSON of a passing build check/],
+  ['build-check', { ok: false, error: 'build differs from deploy/build-manifest.json: srcTree' }, /not the JSON of a passing build check/],
+  ['build-check', 'ok: 5 contracts match\n', /not valid JSON/],
+  ['build-check', buildOk({ ok: 'true' }), /not the JSON of a passing build check/],
+  ['build-check', buildOk({ action: 'write' }), /not the JSON of a passing build check/],
+  ['build-check', buildOk({ source: 'elsewhere' }), /not the JSON of a passing build check/],
+  ['build-check', buildOk({ manifestSha256: 'x' }), /not the JSON of a passing build check/],
+  ['build-check', buildOk({ contracts: 4 }), /not the JSON of a passing build check/],
+  ['build-check', buildOk({ extra: 1 }), /not the JSON of a passing build check/],
+  ['build-check', [buildOk()], /not the JSON of a passing build check/],
+  ['build-check', 'null', /not the JSON of a passing build check/],
+  ['build-check', JSON.stringify(buildOk()).replace('"ok":true', '"ok":false,"ok":true'), /duplicate JSON key/],
+  ['pin-check', { chainId: 1 }, /not a pin-registry entry/],
+  ['pin-check', 'pinned it, looks fine\n', /not valid JSON/],
+  ['pin-check', '[]', /not a pin-registry entry/],
+  ['pin-check', pinJson({}, { chainId: 1 }), /different chain id/],
+  ['pin-check', pinJson({}, { chainId: '84532' }), /not a pin-registry entry/],
+  ['pin-check', pinJson({}, { address: '0x2222222222222222222222222222222222222222' }), /different registry/],
+  // the tool only prints checksummed addresses: anything else was edited, or is a typo that still has the right letters
+  ['pin-check', pinJson({}, { address: MIXED.toLowerCase() }), /not a pin-registry entry/, MIXED],
+  ['pin-check', pinJson({}, { address: MIXED.replace('F', 'f') }), /not a pin-registry entry/, MIXED],
+  ['pin-check', pinJson({}, { codehash: '0x12' }), /not a pin-registry entry/],
+  ['pin-check', pinJson({}, { audited: true }), /not a pin-registry entry/],
+  ['pin-check', pinJson({}, { note: 'x' }), /not a pin-registry entry/],
+  ['pin-check', pinJson({}, { source: UNCHECKED_SOURCE }), /no deployment report was checked/],
+  ['pin-check', pinJson({ reportChecked: false }, { source: UNCHECKED_SOURCE }), /no deployment report was checked/],
+  ['pin-check', pinJson({ reportChecked: false }), /no deployment report was checked/],
+  ['pin-check', pinJson({ reportChecked: 'true' }), /not a pin-registry entry/],
+  ['pin-check', pinJson({ ok: false }), /not a pin-registry entry/],
+  ['pin-check', { ok: false, error: 'deployment report refused: it has a failed check' }, /not a pin-registry entry/],
+  ['pin-check', pinEntry({ source: UNCHECKED_SOURCE }), /no deployment report was checked/],
+  ['pin-check', pinEntry(), /bare entry does not show/],
+  ['pin-check', pinEntry({ chainId: 8453 }), /different chain id/],
+];
+
+const pinningRow = (dir) => bundleStatus(dir).decisions.find((d) => d.id === 'verification-and-pinning');
+const lacks = (dir, role) => bundleStatus(dir).decisions.some((d) => d.missing.some((m) => m.role === role));
+
+test('a build-check or pin-check file that fails the content check is kept, listed with the reason and not counted', async (t) => {
+  for (const [role, content, why, registry = REG] of NOT_COUNTED) {
+    const s = scratch(t);
+    initBundle(s.dir, { ...header, registry });
+    addEvidence(s.dir, role, s.file(content, 'json')); // add takes it: only counting is refused
+    const label = `${role} ${JSON.stringify(content).slice(0, 120)}`;
+    assert.equal(verifyBundle(s.dir).ok, true, label);
+    const status = bundleStatus(s.dir);
+    assert.equal(status.ok, true, label);
+    assert.equal(lacks(s.dir, role), true, label);
+    assert.deepEqual(status.notCounted.map((n) => [n.seq, n.role, n.path]), [[1, role, `evidence/0001-${role}.json`]], label);
+    assert.match(status.notCounted[0].reason, why, label);
+  }
+});
+
+test('status prints each file that does not count, and add says nothing is wrong with the bundle', async (t) => {
+  const s = scratch(t);
+  initBundle(s.dir, header);
+  assert.equal((await run('add', '--dir', s.dir, '--role', 'build-check', s.file({ ok: false }, 'json'))).code, 0);
+  assert.equal((await run('add', '--dir', s.dir, '--role', 'pin-check', s.file({ chainId: 1 }, 'json'))).code, 0);
+  const human = await run('status', '--dir', s.dir);
+  assert.equal(human.code, 0);
+  assert.match(human.out, /^not counted +evidence\/0001-build-check\.json: not the JSON of a passing build check/m);
+  assert.match(human.out, /^not counted +evidence\/0002-pin-check\.json: not a pin-registry entry/m);
+  assert.match(human.out, /missing build-check, ci-results, review-resolution/);
+  const json = JSON.parse((await run('status', '--dir', s.dir, '--json')).out);
+  assert.equal(json.notCounted.length, 2);
+  assert.equal((await run('verify', '--dir', s.dir)).code, 0);
+  // a good file next to the bad one counts, and the bad one stays listed
+  addEvidence(s.dir, 'build-check', s.file(buildOk(), 'json'));
+  assert.equal(lacks(s.dir, 'build-check'), false);
+  assert.equal(bundleStatus(s.dir).notCounted.length, 2);
+});
+
+test('a passing build check and a report-checked pin entry count', (t) => {
+  for (const [role, content, head] of [
+    ['build-check', buildOk(), header], ['build-check', buildOk({ source: 'clean copy' }), { commit: COMMIT, chainId: '1' }],
+    ['pin-check', pinJson(), header], ['pin-check', pinJson({ warnings: ['single RPC source'] }), header],
+    ['pin-check', pinJson({}, { address: MIXED }), { ...header, registry: MIXED.toLowerCase() }],
+  ]) {
+    const s = scratch(t);
+    initBundle(s.dir, head);
+    addEvidence(s.dir, role, s.file(JSON.stringify(content, null, 2) + '\n', 'json'));
+    assert.equal(lacks(s.dir, role), false, `${role} ${JSON.stringify(content)}`);
+    assert.deepEqual(bundleStatus(s.dir).notCounted, []);
+  }
+});
+
+test('a single-source probe is only left out as a probe: the same bytes count under a role judged on presence', (t) => {
+  const s = scratch(t);
+  initBundle(s.dir, header);
+  const file = s.file(probe({ independentSources: false }), 'json');
+  addEvidence(s.dir, 'target-probe-report', file);
+  addEvidence(s.dir, 'target-traces', file);
+  assert.equal(lacks(s.dir, 'target-probe-report'), true);
+  assert.equal(lacks(s.dir, 'target-traces'), false);
+});
+
+test('a pin entry cannot count in a bundle without a registry', (t) => {
+  const s = scratch(t);
+  initBundle(s.dir, { commit: COMMIT, chainId: '84532' });
+  addEvidence(s.dir, 'pin-check', s.file(pinJson(), 'json'));
+  assert.equal(pinningRow(s.dir).missing.some((m) => m.role === 'pin-check'), true);
+  assert.match(bundleStatus(s.dir).notCounted[0].reason, /no registry/);
+});
+
+test('an older bundle that holds such files still verifies, takes more files and keeps the other roles counted', async (t) => {
+  const s = bundle(scratch(t)); // its build check is a line of text, which earlier versions counted
+  assert.equal((await run('verify', '--dir', s.dir)).code, 0);
+  addEvidence(s.dir, 'note', s.file('more\n'));
+  const status = bundleStatus(s.dir);
+  assert.equal(status.ok, true);
+  assert.equal(lacks(s.dir, 'build-check'), true);
+  assert.equal(lacks(s.dir, 'deployment-report'), false);
+  assert.match(status.notCounted[0].reason, /not valid JSON/);
+  // the same bytes under a role that is judged on presence alone still count there
+  addEvidence(s.dir, 'ci-results', s.file('hashes matched\n'));
+  assert.equal(lacks(s.dir, 'ci-results'), false);
+});
+
+test('the words the pin rule looks for are still the ones pin-registry writes', () => {
+  assert.match(readFileSync(new URL('../client/tools/pin-registry.mjs', import.meta.url), 'utf8'), /const NO_REPORT = 'no deployment report checked';/);
+});
+
+test('a bundle that does not verify lists nothing as not counted', (t) => {
+  const s = bundle(scratch(t));
+  writeFileSync(evidencePath(s.dir, 0), 'changed\n');
+  assert.deepEqual(bundleStatus(s.dir).notCounted, []);
+});
+
+test('help says which roles are checked for content and what counted means', () => {
+  const flat = USAGE.replace(/\s+/g, ' ');
+  assert.match(flat, /Refused by add when the content is wrong: deployment-report, target-probe-report, extension-report\./);
+  assert.match(flat, /Kept whatever they hold, but counted only when the content is right: build-check, pin-check/);
+  assert.match(flat, /Every other role is counted on presence alone/);
+  // status names no single-source probe file, and is silent about it once another probe counts
+  assert.match(flat, /status lists each build-check or pin-check that is not counted, with the reason/);
+  assert.match(flat, /No decision asks for extension-report or note, so neither is ever counted/);
+  assert.match(flat, /"Counted" means that status takes the file towards what a decision asks for/);
 });

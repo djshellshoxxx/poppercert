@@ -35,7 +35,7 @@ exits 0. So use the short commands to look at one thing, and the full strict com
 | Commit-deposit bound verification | `node tools/verify-deployment.mjs --rpc "$RPC_URL" --registry "$REGISTRY" --min-deposit 5000000000000000 --max-deposit 1000000000000000000` | The deployed bounds equal those numbers | That the numbers are good economics | Matching values only |
 | Registry bytecode verification | the `registry_bytecode` and `artifact_pin` checks of `node tools/verify-deployment.mjs --rpc "$RPC_URL" --rpc2 "$RPC_URL_2" --registry "$REGISTRY"` | Runtime code equals the local build outside the immutable slots, and (`artifact_pin`) that local build is the pinned one. Without `--strict` an unpinned build is only a warning | Anything about storage, or that this is the canonical deployment. It is not explorer source verification | Yes, and again with `verifyRegistryCode` from `client/js/code-check.js` (no command line for that one) |
 | Verifier bytecode verification | `node tools/verify-deployment.mjs --rpc "$RPC_URL" --registry "$REGISTRY" --verifiers "CanaryPreimageFalsifier=$CANARY_VERIFIER,KeyCompromiseFalsifier=$KEY_VERIFIER,SignedReleaseFalsifier=$RELEASE_VERIFIER,OnChainInvariantFalsifier=$INVARIANT_VERIFIER"`; for an extension `node tools/verify-extension.mjs --kind solvency-falsifier --address "$SOLVENCY" --registry "$REGISTRY" --rpc "$RPC_URL"` | Each supplied address runs the code built from this checkout | That the verifier logic is correct | The four Phase-1 verifiers. `verify-extension` no |
-| Immutable parameter verification | the `constants_and_immutables` check of `node tools/verify-deployment.mjs --rpc "$RPC_URL" --registry "$REGISTRY" --fee-sink "$FEE_SINK" --min-deposit "$MIN_COMMIT_DEPOSIT" --max-deposit "$MAX_COMMIT_DEPOSIT"`; for extension instances `node tools/verify-extension.mjs --kind hunt-pool --address "$POOL" --registry "$REGISTRY" --rpc "$RPC_URL" --expect BOND_ID=1` | Protocol constants and immutables read from the chain are the expected ones. An immutable you give no expected value for is only shown to agree with the bytecode, so a wrong sink passes with a warning | That an extension's creation transaction was honest: `verify-extension` does not read it | Registry only |
+| Immutable parameter verification | the `constants_and_immutables` check of `node tools/verify-deployment.mjs --rpc "$RPC_URL" --registry "$REGISTRY" --fee-sink "$FEE_SINK" --min-deposit "$MIN_COMMIT_DEPOSIT" --max-deposit "$MAX_COMMIT_DEPOSIT"`; for extension instances `node tools/verify-extension.mjs --kind hunt-pool --address "$POOL" --registry "$REGISTRY" --rpc "$RPC_URL" --expect BOND_ID=1` | Protocol constants and immutables read from the chain are the expected ones. An immutable you give no expected value for is only shown to agree with the bytecode, so a wrong sink passes with a warning | That an extension's creation transaction was honest, unless `verify-extension` gets its hash with `--deploy-tx`. Without that the creation is not checked. With it the creation input is compared with the local creation code and the immutables (not for `hunt-escrow`, which its pool creates) | Registry only |
 | Proxy and delegation-slot verification | the `proxy_and_delegation` check of `node tools/verify-deployment.mjs --rpc "$RPC_URL" --registry "$REGISTRY"` | Known proxy slots are zero, no EIP-1167 clone or EIP-7702 designator | That no other upgrade pattern exists (the bytecode match covers the rest) | Passing case only; the failing cases are in `tools/verify-deployment.test.mjs` |
 | Forbidden opcode inspection | the `forbidden_opcodes` check of `node tools/verify-deployment.mjs --rpc "$RPC_URL" --registry "$REGISTRY"` | No `CREATE`, `CREATE2`, `CALLCODE`, `DELEGATECALL` or `SELFDESTRUCT` in the checked code | Anything about a verifier a claimant picks later | Passing case only, as above |
 | Independent RPC endpoint verification | `--rpc2` on `node tools/verify-deployment.mjs --rpc "$RPC_URL" --rpc2 "$RPC_URL_2" --registry "$REGISTRY" --chain 84532 --fee-sink "$FEE_SINK" --min-deposit "$MIN_COMMIT_DEPOSIT" --max-deposit "$MAX_COMMIT_DEPOSIT" --verifiers "CanaryPreimageFalsifier=$CANARY_VERIFIER,KeyCompromiseFalsifier=$KEY_VERIFIER,SignedReleaseFalsifier=$RELEASE_VERIFIER,OnChainInvariantFalsifier=$INVARIANT_VERIFIER" --strict`, and on `node tools/target-probe.mjs --rpc "$RPC_URL" --rpc2 "$RPC_URL_2"` | Both endpoints give the same answer and are on different hosts (another port counts only on loopback). On a shared host strict verification fails, while `target-probe` just reports a single source | That two different people run them. Picking independent providers is on you | Two-source code paths only: the forwarder is **not** independent |
@@ -60,7 +60,8 @@ Its `open` items stay open whatever the exit code says.
 The commands `deploy-plan` prints do carry them: both `forge script` commands start with `FOUNDRY_PROFILE=default`, the
 broadcast command ends in `--broadcast --slow`, the verify command
 has `--deploy-tx "$DEPLOY_TX"` and `--fee-sink-kind`, sends its report to `deployment-report.json`, and the pin command
-reads that file with `--report`. You fill in `DEPLOY_TX`, the hash of the transaction whose receipt created the registry.
+reads that file with `--report`. The pin command has no `--json`, so add that before you file the answer as `pin-check`.
+You fill in `DEPLOY_TX`, the hash of the transaction whose receipt created the registry.
 The walk-through below types the same options by hand, with its own file names.
 `deploy-plan-extensions` prints the same `unset` line before its forge commands.
 
@@ -200,13 +201,13 @@ the input is not the pinned creation code plus three constructor words (751 byte
 
 This prints an entry. It does not edit `client/tiers.json`, and you should not commit a local address into it.
 
-Run: print the registry entry, gated on the strict report
+Run: print the registry entry, gated on the strict report, and keep the JSON answer for the evidence bundle
 
 ```bash
 clear
 node client/tools/pin-registry.mjs --rpc "$RPC_URL" --rpc2 "$RPC_URL_2" --registry "$REGISTRY" --chain 84532 \
-  --name "Local rehearsal" --report "$WORK/deployment.json" > "$WORK/pin-entry.json"
-cat "$WORK/pin-entry.json"
+  --name "Local rehearsal" --report "$WORK/deployment.json" --json > "$WORK/pin-check.json"
+jq .entry "$WORK/pin-check.json"
 ```
 
 ```text
@@ -250,16 +251,32 @@ The order is `init`, `add` each file under its role, `verify`, write the head do
 `verify --head` whenever you need to know nothing changed. `status` lists what each readiness decision still lacks.
 `node tools/deploy-evidence.mjs --help` lists the roles.
 
-Three roles check content. `deployment-report` takes only a strict two-source report for the bundle's chain and registry.
-It also refuses a report whose creation transaction was not checked. `target-probe-report` takes only a probe with the
-same chain id and no failed item, so the failing probe above is refused (keep it as `note`). It keeps a probe in which
-one endpoint alone gave an engine, gas, vault, registry or account result, but `status` does not count it.
+`status` counts a file towards a readiness decision or leaves it out. The roles fall into three groups.
+
+`add` refuses a wrong file, and `verify` fails on one, for three roles. `deployment-report` takes only a strict
+two-source report for the bundle's chain and registry whose creation transaction was checked. `target-probe-report`
+takes only a probe with the same chain id and no failed item, so the failing probe above is refused (keep it as `note`).
 `extension-report` takes only an ok `verify-extension --strict --json` report for the bundle's chain and registry whose
 creation transaction was checked (an escrow that its pool vouches for counts); `status` lists it for information and no
-decision asks for it. The other roles store what you give them after a
-plain-text secret scan. The scan refuses JSON marked `"secret": true` and a reveal call with a literal proof or salt
-that carries no transaction hash, and it can miss things (a reveal inside a trace, for one), so read each file before
-you add it.
+decision asks for it.
+
+Some files are kept and not counted. `status` lists each `build-check` and `pin-check` left out this way, with the reason:
+
+- `build-check` counts only as the `--json` answer of a passing `build-manifest --check`. That file names no commit and no
+  chain, so nothing ties it to the bundle's commit.
+- `pin-check` counts only as the `pin-registry --json` answer with `reportChecked` true, for the bundle's chain id and
+  registry. A bare entry, the thing you paste into `client/tiers.json`, is not counted: it does not show that a report
+  was checked. `--report` is still optional for `pin-registry` itself.
+- `target-probe-report` does not count when one endpoint alone gave an engine, gas, vault, registry or account result.
+  `status` says how many such probes there are while no other probe counts, and always as `probeSingleSource` in its
+  `--json` answer.
+
+A bundle made before the `build-check` and `pin-check` rules still verifies; such a file in it just stops counting.
+
+Every other role is counted on presence alone (no decision asks for `note`): a `ci-results` file that says the run
+failed counts like any other. All files go through a plain-text secret scan. The scan refuses JSON marked `"secret":
+true` and a reveal call with a literal proof or salt that carries no transaction hash, and it can miss things (a reveal
+inside a trace, for one), so read each file before you add it.
 
 Run: create the bundle, add the outputs, verify and report
 
@@ -270,7 +287,7 @@ node tools/deploy-evidence.mjs add --dir "$WORK/bundle" --role build-check "$WOR
 node tools/deploy-evidence.mjs add --dir "$WORK/bundle" --role deployment-report "$WORK/deployment.json"
 node tools/deploy-evidence.mjs add --dir "$WORK/bundle" --role dry-run-log "$WORK/dry-run.txt"
 node tools/deploy-evidence.mjs add --dir "$WORK/bundle" --role broadcast-receipts "$RECORD"
-node tools/deploy-evidence.mjs add --dir "$WORK/bundle" --role pin-check "$WORK/pin-entry.json"
+node tools/deploy-evidence.mjs add --dir "$WORK/bundle" --role pin-check "$WORK/pin-check.json"
 node tools/deploy-evidence.mjs add --dir "$WORK/bundle" --role target-probe-report "$WORK/probe.json"
 node tools/deploy-evidence.mjs add --dir "$WORK/bundle" --role note "$WORK/probe.json"
 HEAD_DIGEST="$(node tools/deploy-evidence.mjs verify --dir "$WORK/bundle" --json | jq -r .head)"

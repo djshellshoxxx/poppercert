@@ -4,6 +4,8 @@
 // cannot do: it is not a signature. Anyone who can write the directory can rebuild the whole chain, so only a head digest
 // kept somewhere else (--head) catches a deliberate rewrite. It says nothing about whether the evidence is true, and a
 // present file never closes a release gate. No timestamps are recorded, so equal inputs give equal hashes.
+// Content: CONTENT_CHECKS refuses a wrong file at add and fails verify. COUNT_CHECKS (build check, pin entry) and the
+// single-source probe rule only decide what status counts. Every other role is taken on presence alone.
 // Never deploys, signs, sends or talks to a network. Every file system call goes through an injectable `fs` object.
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
@@ -20,6 +22,7 @@ import { extFunction, HUNT_ESCROW_ABI } from '../../client/js/ext-tx-export.js';
 import { HUNT_POOL_ABI } from '../../client/js/extensions-abi.js';
 import { validate } from '../../client/js/json-schema.js';
 import { WRITE_ABI } from '../../client/js/tx-export.js';
+import { PINNED_CONTRACTS } from '../build-manifest.mjs';
 import { HUNT_BACKUP_SCHEMA } from '../popper-pools.mjs';
 import { itemsConfirmed } from '../target-probe.mjs';
 import { CANARY_BACKUP_SCHEMA } from '../../client/js/claim-build.js';
@@ -451,6 +454,57 @@ export function contentProblem(role, bytes, header) {
   return CONTENT_CHECKS[role](report, header);
 }
 
+/* ------------------------------------------------------------------ what counts towards a row */
+
+// Unlike CONTENT_CHECKS these never refuse a file and never fail verify: bundles made before these rules stay usable, and a
+// file that does not pass stays on record. status only leaves it out of the count and says why, in fixed text.
+
+const exactKeys = (o, keys) => isObj(o) && Object.keys(o).length === keys.length && keys.every((k) => Object.hasOwn(o, k));
+const matches = (v, re) => typeof v === 'string' && re.test(v);
+
+/** What `build-manifest --check --json` writes when it passes. The file names no commit and no chain. */
+function buildCheckProblem(r) {
+  const passed = exactKeys(r, ['ok', 'action', 'source', 'manifestSha256', 'contracts']) && r.ok === true && r.action === 'check'
+    && (r.source === 'out/' || r.source === 'clean copy') && matches(r.manifestSha256, HEX32) && r.contracts === PINNED_CONTRACTS.length;
+  return passed ? null : 'not the JSON of a passing build check (build-manifest, checking, with JSON output and ok true)';
+}
+
+/** The words client/tools/pin-registry.mjs ends an entry's source text with when it was given no deployment report. */
+const UNCHECKED_PIN = /\(no deployment report checked\)$/;
+
+/**
+ * A pin-registry entry, bare or inside its --json output, for this chain and registry. Only the --json output says whether
+ * a deployment report was checked (reportChecked). A bare entry without the "no report" words may also come from an older
+ * version of the tool or from an editor, so it is not guessed to have been checked.
+ */
+function pinCheckProblem(r, header) {
+  const wrapped = isObj(r) && Object.hasOwn(r, 'entry');
+  const e = wrapped ? r.entry : r;
+  const isEnvelope = !wrapped || (exactKeys(r, ['ok', 'reportChecked', 'warnings', 'entry']) && r.ok === true
+    && typeof r.reportChecked === 'boolean' && Array.isArray(r.warnings) && r.warnings.every((w) => typeof w === 'string'));
+  if (!isEnvelope || !exactKeys(e, ['name', 'codehash', 'chainId', 'address', 'source', 'audited']) || typeof e.name !== 'string'
+    || typeof e.source !== 'string' || e.audited !== false || !Number.isSafeInteger(e.chainId)
+    || !matches(e.codehash, /^0x[0-9a-f]{64}$/) || typeof e.address !== 'string'
+    || parseAddress(e.address).checksum !== e.address) return 'not a pin-registry entry';
+  if (String(e.chainId) !== header.chainId) return 'the entry is for a different chain id than the bundle';
+  if (!header.registry) return 'the bundle header has no registry, so the entry cannot be matched to one (init the bundle with --registry)';
+  if (e.address !== header.registry) return 'the entry is for a different registry than the bundle';
+  if (UNCHECKED_PIN.test(e.source) || (wrapped && !r.reportChecked)) {
+    return 'no deployment report was checked for this entry (run pin-registry with --report and file its --json output)';
+  }
+  return wrapped ? null : 'a bare entry does not show whether a deployment report was checked (file the pin-registry --json output, made with --report)';
+}
+
+const COUNT_CHECKS = { 'build-check': buildCheckProblem, 'pin-check': pinCheckProblem };
+
+/** Why a recorded file is kept but not counted, or null (also null for roles that are counted on presence alone). */
+export function countProblem(role, bytes, header) {
+  if (!Object.hasOwn(COUNT_CHECKS, role)) return null;
+  let value;
+  try { value = parseStrictJson(bytes.toString('utf8')); } catch (e) { return e.message; }
+  return COUNT_CHECKS[role](value, header);
+}
+
 /* ------------------------------------------------------------------ manifest */
 
 /** Validate the operator-supplied header fields. Errors never echo the value. */
@@ -475,7 +529,6 @@ export function headOf(header, records) {
   return sha256Hex(canonicalJson({ header, count: records.length, last: records.length ? records[records.length - 1].recordHash : null }));
 }
 
-const exactKeys = (o, keys) => isObj(o) && Object.keys(o).length === keys.length && keys.every((k) => Object.hasOwn(o, k));
 const pathPattern = (seq, role) => new RegExp(`^${EVIDENCE}/${String(seq).padStart(4, '0')}-${role}(?:\\.[a-z0-9]{1,8})?$`);
 
 function parseManifest(text) {
@@ -634,31 +687,39 @@ export function addEvidence(dir, role, source, { fs = nodeFs } = {}) {
  * Which readiness rows have their evidence on file. A bundle that does not verify counts for nothing. A target probe report
  * made from a single RPC source stays on record but does not count: probeSingleSource says how many. Its own flag is not
  * enough, because older versions of the probe set it when the second endpoint had answered none of the engine checks.
+ * A build check or pin entry that fails its COUNT_CHECKS rule does not count either: `notCounted` lists each with the reason.
  * `optional` counts the files under OPTIONAL_ROLES, which no row asks for.
  */
 export function bundleStatus(dir, { fs = nodeFs } = {}) {
   const v = verifyBundle(dir, { fs });
   let probeOpenItems = 0;
   let probeSingleSource = 0;
-  const uncounted = new Set();
+  const uncounted = new Set(); // by record: the same bytes may be on file under another role
+  const notCounted = [];
   if (v.ok) {
+    for (const r of v.records.filter((x) => Object.hasOwn(COUNT_CHECKS, x.role))) {
+      const reason = countProblem(r.role, fs.readFile(join(dir, r.path), MAX_FILE_BYTES), v.header);
+      if (!reason) continue;
+      notCounted.push({ seq: r.seq, role: r.role, path: r.path, reason });
+      uncounted.add(r.seq);
+    }
     for (const r of v.records.filter((x) => x.role === 'target-probe-report')) {
       const probe = parseStrictJson(fs.readFile(join(dir, r.path), MAX_FILE_BYTES).toString('utf8'));
       probeOpenItems += probe.items.filter((i) => i.result === 'open').length;
       if (probe.independentSources !== true || !itemsConfirmed(probe.items)) {
         probeSingleSource += 1;
-        uncounted.add(r.sha256);
+        uncounted.add(r.seq);
       }
     }
   }
   const decisions = DECISIONS.map((d) => {
     const missing = [];
     for (const { role, count } of d.needs) {
-      const have = v.ok ? new Set(v.records.filter((r) => r.role === role && !uncounted.has(r.sha256)).map((r) => r.sha256)).size : 0;
+      const have = v.ok ? new Set(v.records.filter((r) => r.role === role && !uncounted.has(r.seq)).map((r) => r.sha256)).size : 0;
       if (have < count) missing.push({ role, have, need: count });
     }
     return { id: d.id, title: d.title, state: missing.length ? 'open' : 'evidence present', missing };
   });
   const optional = OPTIONAL_ROLES.map((role) => ({ role, have: v.ok ? v.records.filter((r) => r.role === role).length : 0 }));
-  return { ...v, decisions, optional, probeOpenItems, probeSingleSource };
+  return { ...v, decisions, optional, probeOpenItems, probeSingleSource, notCounted };
 }
