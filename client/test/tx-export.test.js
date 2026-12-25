@@ -127,3 +127,8 @@ test('a large reveal gets a gas limit that carries its calldata', () => {
   }
   assert.ok(last < 16_000_000);
 });
+
+test('commitChallenge says that a Safe which commits is also the one that has to reveal', () => {
+  const tx = make('commitChallenge', { bondId: '1', commitHash: H, depositWei: '10000' });
+  assert.match(tx.warnings.join(' '), /Only the signer of this commit can reveal it\. No Safe batch is made for a reveal/);
+});

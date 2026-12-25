@@ -116,10 +116,10 @@ export function buildBondActionCommands({ registry, bondId, bond, settleReady = 
   if (bond.state === STATE.ACTIVE) {
     cmds.push({
       title: 'Top up collateral (permissionless; credits bond claimant)',
-      note: 'Approve the underlying asset first. Explicit 3,000,000 gas limit gives SafeCalls room for the two 500k vault-view caps.',
+      note: 'Approve the underlying asset first, in the smallest unit of that token (not wei, unless it has 18 decimals). Explicit 3,000,000 gas limit gives SafeCalls room for the two 500k vault-view caps.',
       command:
-        `cast send ${asset} "approve(address,uint256)" ${reg} <assetsWei>${rpcFlags}\n` +
-        `cast send ${reg} "topUp(uint256,uint256,uint256)" ${id} <assetsWei> <minSharesOut> --gas-limit ${GAS_CREATE_OR_VAULT}${rpcFlags}`,
+        `cast send ${asset} "approve(address,uint256)" ${reg} <assetsBaseUnits>${rpcFlags}\n` +
+        `cast send ${reg} "topUp(uint256,uint256,uint256)" ${id} <assetsBaseUnits> <minSharesOut> --gas-limit ${GAS_CREATE_OR_VAULT}${rpcFlags}`,
     });
     cmds.push({
       title: 'Harvest accrued yield (claimant only)',

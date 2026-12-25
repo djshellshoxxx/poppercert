@@ -154,7 +154,8 @@ const BUILDERS = {
     const b = bondId(q.bondId);
     const hash = hex32(q.commitHash, 'Commit hash');
     const value = uint(q.depositWei, 'Commit deposit (wei)', { max: MAX_UINT96, positive: true });
-    warnings.push('The commit hash is bound to the signing address (for a Safe: the Safe). The deposit must equal the bond commitDepositWei exactly. A successful commit is not a falsification.');
+    warnings.push('The commit hash is bound to the signing address (for a Safe: the Safe). The deposit must equal the bond commitDepositWei exactly. A successful commit is not a falsification.',
+      'Only the signer of this commit can reveal it. No Safe batch is made for a reveal, because a Safe proposal shows proof and salt to others before execution: do not commit from a Safe unless you know how it will reveal.');
     return { args: [b, hash], value, description: `commitChallenge: post a blinded commitment on bond #${b} with a deposit of ${value} wei` };
   },
   resolveCommit(q, { warnings }) {
