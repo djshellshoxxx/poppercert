@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -212,6 +212,35 @@ test('schema: shape errors come without the value; unknown or traversing names a
     assert.equal(r.code, 2);
     assert.ok(!r.text.includes(MARK));
   }
+});
+
+test('schema: the list of names in the usage error is whole, or says how many it left out', async () => {
+  const listed = (text) => /\(one of: (.*)\)/.exec(text)[1];
+  // today's checkout: every schema name is there
+  const real = await run(['schema', 'nope', file(backup)]);
+  assert.equal(real.code, 2);
+  for (const f of readdirSync(join(ROOT, 'docs/schemas')).filter((x) => x.endsWith('.schema.json'))) {
+    assert.ok(listed(real.text).split(', ').includes(f.slice(0, -'.schema.json'.length)), f);
+  }
+  // more names than the old 600 character line held: still whole
+  const root = (count) => {
+    const r = mkdtempSync(join(dir, 'root-'));
+    mkdirSync(join(r, 'docs/schemas'), { recursive: true });
+    for (let i = 0; i < count; i++) writeFileSync(join(r, 'docs/schemas', `some-report-name-${String(i).padStart(3, '0')}.schema.json`), '{}');
+    return r;
+  };
+  const sixty = await run(['schema', 'nope', file(backup)], { root: root(60) });
+  assert.equal(sixty.code, 2);
+  assert.equal(listed(sixty.text).split(', ').length, 60);
+  assert.ok(listed(sixty.text).endsWith('some-report-name-059'));
+  // far too many: whole names only, and the rest is counted
+  const many = await run(['schema', 'nope', file(backup)], { root: root(400) });
+  assert.equal(many.code, 2);
+  const m = /^(.*), and (\d+) more in docs\/schemas$/.exec(listed(many.text));
+  assert.ok(m, listed(many.text).slice(-120));
+  const shown = m[1].split(', ');
+  assert.ok(shown.every((x) => /^some-report-name-\d{3}$/.test(x)));
+  assert.equal(shown.length + Number(m[2]), 400);
 });
 
 test('usage errors exit 2 and never repeat an argument', async () => {

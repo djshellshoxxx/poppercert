@@ -257,6 +257,21 @@ function schemaNames(root) {
   return files.filter((f) => f.endsWith('.schema.json')).map((f) => f.slice(0, -'.schema.json'.length)).sort();
 }
 
+/** Room for one usage error line. The list of schema names must fit in it whole, or say how many it left out. */
+const USAGE_LINE_MAX = 2000;
+
+/** The names for an error line: all of them while they fit, else as many as fit and a count, so a cut is never silent. */
+function nameList(names, budget = USAGE_LINE_MAX - 200) {
+  const shown = [];
+  let used = 0;
+  for (const n of names) {
+    if (used + n.length + 2 > budget) break;
+    shown.push(n);
+    used += n.length + 2;
+  }
+  return shown.length === names.length ? shown.join(', ') : `${shown.join(', ')}, and ${names.length - shown.length} more in ${SCHEMA_DIR}`;
+}
+
 /* ------------------------------------------------------------------ CLI */
 
 function parse(argv) {
@@ -301,7 +316,7 @@ export async function main(argv, io = {}) {
     if (kind === 'schema') {
       const names = schemaNames(ctx.root);
       name = rest[0];
-      if (!names.includes(name)) throw new UsageError(`unknown schema name (one of: ${names.join(', ')})`);
+      if (!names.includes(name)) throw new UsageError(`unknown schema name (one of: ${nameList(names)})`);
     }
     const owner = await loadOwners(ctx.root, kind);
     const { details } = await CHECKS[kind](ctx, owner, rest[rest.length - 1], name);
@@ -322,7 +337,7 @@ export async function main(argv, io = {}) {
       return 1;
     }
     const usage = e instanceof UsageError || e instanceof Unavailable;
-    const message = usage ? sanitizeLine(e.message, 600) : `unexpected failure (${sanitizeLine(String(e?.code || e?.name || 'error'), 40)})`;
+    const message = usage ? sanitizeLine(e.message, USAGE_LINE_MAX) : `unexpected failure (${sanitizeLine(String(e?.code || e?.name || 'error'), 40)})`;
     if (json) out(JSON.stringify({ ok: false, error: message }));
     err('Error: ' + message);
     return usage ? 2 : 1;
