@@ -83,6 +83,8 @@ node examples/hunter-journal.mjs --backup commit-backup.json --rpc https://rpc-a
 Reads the commit backup, keeps only its public part and asks both endpoints about that commit. It prints the phase, when a
 reveal opens and closes, warnings (one if the block read is old by your clock) and the next command. It never prints or sends the proof, salt or proof digest, and it never
 builds a reveal. It does not read your credit balances or warn about a readable backup file: `tools/popper-journal.mjs` does.
+For an onChainInvariant bond it also does not ask the verifier whether the predicate is violated now, so it can say reveal
+while a reveal would still revert. `tools/popper-journal.mjs` asks, and says wait while the predicate holds.
 Commit-reveal does not remove sequencer censorship, transaction-ordering risk or front-running of state-only verifiers.
 
 ## claimant-preflight.mjs

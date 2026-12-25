@@ -410,7 +410,7 @@ test('live: the readiness tools accept each other\'s output on one local chain',
       assert.equal(clean.json.strictOk, true);
       const refused = await toolJson('tools/deploy-evidence.mjs', ['add', '--dir', join(tmp, 'bundle'), '--role', 'deployment-report',
         file('second.json', clean.stdout), '--json'], 1);
-      assert.match(refused.json.error, /different registry than the bundle/);
+      assert.match(refused.json.error, /it is for a different registry/);
     });
   } finally {
     clearInterval(miner);

@@ -31,7 +31,7 @@ human audit, whatever its row says below.
 | `popper-doctor.mjs` | developer, deployer | is the checkout ready: Node, Foundry pin, locked dependencies, build output, generated files, frozen sources | offline; runs local `forge` and the generators' checks | no | none |
 | `popper-ext-tx.mjs` | pool users signing elsewhere | unsigned HuntPool, escrow and CoUnderwritingPool transaction or Safe batch (no reveal) | offline | the export with `--out` | none |
 | `popper-hunt.mjs` | hunter | which bonds are open (filter by claimant, vault or verifier), what they might pay, the claimant's unverified metadata reference, next step | node | no | none |
-| `popper-journal.mjs` | hunter | where your commitments stand, from their backup files | node; `verify` is offline | no | none |
+| `popper-journal.mjs` | hunter | where your commitments stand, from their backup files, or from the event logs with `commits` | node; `verify` is offline | no | none |
 | `popper-keeper.mjs` | keeper | which calls are due now, printed as `cast` lines | node | no | 2 |
 | `popper-pool-keeper.mjs` | pool keeper, pool users | which HuntPool and CoUnderwritingPool calls are due, where a HuntPool's commitments stand (no reveal) | node | no | none |
 | `popper-pools.mjs` | pool users, integrator | HuntPool, co-underwriting and trust gate commands and checks | optional node; `status` needs one | pool commit backup | 2 |

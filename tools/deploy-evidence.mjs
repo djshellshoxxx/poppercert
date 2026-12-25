@@ -32,6 +32,8 @@ export const USAGE = [
   '  single RPC source is kept, but status does not count it: probe with --rpc and --rpc2 on different hosts. One engine,',
   '  gas, vault, registry or account result that only one endpoint gave is enough to make it single-source.',
   'extension-report: verify-extension --strict --json output that is ok, same chain id and registry as the bundle.',
+  '  The creation transaction has to be checked too: a report whose deploy_tx row is missing or not_checked is refused.',
+  '  An escrow report whose creation is covered by its pool is taken, and is only as good as the report of that pool.',
   '  Optional: status lists it, no decision asks for it. trust-gate and solvency-falsifier are bound to no registry, so',
   '  there the registry is only the one the check was started with.',
   'A failed or unrelated report can still be kept under the role "note".',

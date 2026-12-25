@@ -249,11 +249,16 @@ The order is `init`, `add` each file under its role, `verify`, write the head do
 `verify --head` whenever you need to know nothing changed. `status` lists what each readiness decision still lacks.
 `node tools/deploy-evidence.mjs --help` lists the roles.
 
-Two roles check content. `deployment-report` takes only a strict two-source report for the bundle's chain and registry.
-`target-probe-report` takes only a probe with the same chain id and no failed item, so the failing probe above is
-refused (keep it as `note`). It does accept a probe that asked a single endpoint, so check `independentSources` in the
-report yourself. The other roles store what you give them after a plain-text secret scan that can miss
-things, so read each file before you add it.
+Three roles check content. `deployment-report` takes only a strict two-source report for the bundle's chain and registry.
+It also refuses a report whose creation transaction was not checked. `target-probe-report` takes only a probe with the
+same chain id and no failed item, so the failing probe above is refused (keep it as `note`). It keeps a probe in which
+one endpoint alone gave an engine, gas, vault, registry or account result, but `status` does not count it.
+`extension-report` takes only an ok `verify-extension --strict --json` report for the bundle's chain and registry whose
+creation transaction was checked (an escrow that its pool vouches for counts); `status` lists it for information and no
+decision asks for it. The other roles store what you give them after a
+plain-text secret scan. The scan refuses JSON marked `"secret": true` and a reveal call with a literal proof or salt
+that carries no transaction hash, and it can miss things (a reveal inside a trace, for one), so read each file before
+you add it.
 
 Run: create the bundle, add the outputs, verify and report
 

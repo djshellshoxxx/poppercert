@@ -11,7 +11,7 @@ import { commitBackup, format, huntJournal, registry, rpc, sources } from '../sd
 export const USAGE = [
   'usage: node examples/hunter-journal.mjs --backup <file> --rpc <url> --rpc2 <url>',
   '  Both endpoints must be on different hosts. Only the public commit hash and addresses reach them.',
-  '  The reveal itself is node tools/popper-cli.mjs hunter reveal, never this program.',
+  '  The reveal itself is node tools/popper-cli.mjs hunter reveal, never this program. No predicate check for onChainInvariant bonds here: tools/popper-journal.mjs has one.',
   'In no audit wave: needs an owner decision before real use.',
 ].join('\n');
 class UsageError extends Error {}

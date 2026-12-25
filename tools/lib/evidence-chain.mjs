@@ -413,8 +413,18 @@ function extensionReportProblem(r, header) {
   if (r.strict !== true) return r.ok === true ? 'the report was not made with --strict' : 'the report is not ok';
   if (r.ok !== true) return 'the report is not ok';
   const { summary, checks } = r;
+  // Only the deploy_tx row may be open (ok null): "covered" for an escrow its pool vouches for, "not_checked" otherwise.
+  const creation = checks.find((c) => c.id === 'deploy_tx');
+  const open = checks.filter((c) => c.ok !== true);
   if (r.strictOk !== true || r.checksPassed !== true || r.exitCode !== 0 || r.warnings.length !== 0 || checks.length === 0
-    || !checks.every((c) => c.ok) || new Set(summary.rpcHosts.map((h) => h.toLowerCase())).size !== 2) return 'the report contradicts its own result';
+    || open.some((c) => c !== creation || c.ok !== null || (c.state !== 'not_checked' && c.state !== 'covered'))
+    || (creation?.state === 'covered' && (summary.kind !== 'hunt-escrow' || !checks.some((c) => c.id === 'binding' && c.ok === true)))
+    || new Set(summary.rpcHosts.map((h) => h.toLowerCase())).size !== 2) return 'the report contradicts its own result';
+  // The same rule as for a deployment report: an ok result that leaves the creation open says nothing about the storage a
+  // constructor wrote (a pledge nobody made, for one), so it is not evidence that the instance was checked.
+  if (!creation || creation.state === 'not_checked') {
+    return 'the creation transaction of the instance was not checked, so nothing covers what its constructor wrote to storage (run verify-extension with --deploy-tx)';
+  }
   if (summary.chainId !== header.chainId) return 'the report is for a different chain id than the bundle';
   if (!header.registry) return NO_REGISTRY;
   // For kinds that are bound to no registry this is only what the operator passed as --registry.

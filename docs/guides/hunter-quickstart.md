@@ -270,17 +270,23 @@ Run `redeem` after the shares have actually arrived. The vault may gate or delay
 The backup file is all you need. It has the registry, chain id, bond, hunter, proof and salt.
 
 1. `popper-journal status --backup <file>` says where you are and prints the next command.
-2. `MATURING` or `REVEALABLE`: wait, then `hunter reveal --backup <file>`.
+2. `MATURING` or `REVEALABLE`: wait, then `hunter reveal --backup <file>`. For an onChainInvariant bond the journal says wait while the predicate still holds: a reveal then would revert.
 3. `REFUNDABLE`: `hunter resolve --backup <file>`, then withdraw the deposit.
 4. `FORFEITABLE`: the window is over and the deposit is lost. Don't reveal. `hunter resolve` only burns it, so there's nothing in it for you.
-5. `NOT_FOUND`: either the commit was never sent or mined, or it was already revealed or resolved. The journal doesn't read event logs, so check your own transaction history. After a successful reveal you'll see `NOT_FOUND` with `bond FALSIFIED` and the credits in your address:
+5. `NOT_FOUND`: either the commit was never sent or mined, or it was already revealed or resolved. `status` doesn't read event logs. `popper-journal commits` does, and shows how the commit ended. After a successful reveal you'll see `NOT_FOUND` with `bond FALSIFIED` and the credits in your address:
 
 ```text
   phase NOT_FOUND  (bond FALSIFIED)
-  WARNING: no record of this commit on chain. Either the commit transaction was not sent or is not mined yet, or it was already revealed or resolved (refunded or forfeited). The journal does not read event logs, so check your own transaction history.
+  WARNING: no record of this commit on chain. Either the commit transaction was not sent or is not mined yet, or it was already revealed or resolved (refunded or forfeited). This command does not read event logs: popper-journal commits does, and shows how a commit ended.
   WARNING: the bond is FALSIFIED: if your reveal was the one mined, your deposit and payout are credited to you in the registry; if someone else won and your commit was mined, its record would normally still be there until resolved
   WARNING: the hunter address has 0.01 (native token) credited in the registry. A mined reveal or a refunding resolve credits the deposit, but credits are per address and not per commit, so this does not prove it came from this one.
   WARNING: the hunter address has 18469275734244 vault shares credited in the registry (a successful falsification pays in shares)
 ```
 
-Lose the file and there is nothing to recover from: the chain holds only the hash.
+Lose the file and you can never reveal that commit, because the proof and the salt are not on the chain. The deposit is not always lost:
+
+```bash
+node tools/popper-journal.mjs commits --hunter "$ME" --registry "$REGISTRY" --from-block 12345678 --rpc https://rpc.example.org
+```
+
+Put the block of your first commit, or any earlier block, in place of `12345678`. That finds the commit again from the registry's event logs, says how it ended, and prints the `resolveCommit` command for one that is still live. Resolving refunds the deposit if the bond closed inside your reveal window or the verifier code changed. After the window it burns it otherwise. Add `--rpc2` with a second provider: a single node that pruned old logs, or leaves one out, answers with less than happened and only an empty answer carries a warning.

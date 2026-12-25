@@ -19,7 +19,7 @@ Shapes for the files PopperCert tools write and read, so you can check a file wi
 | `watcher-record.schema.json` | one NDJSON line | `watch-bonds --json` | your scripts |
 | `keeper-record.schema.json` | one NDJSON line | `popper-keeper --json` | your scripts |
 | `deployment-report.schema.json` | deployment check report | `verify-deployment --json` | you, your CI, `pin-registry --report`, `deploy-evidence` |
-| `target-probe-report.schema.json` | chain evidence record | `target-probe --json` | you |
+| `target-probe-report.schema.json` | chain evidence record | `target-probe --json` | you, `deploy-evidence` |
 | `deploy-config.schema.json` | deployment config | you (see `deploy/README.md`) | `deploy-plan --config` |
 | `claim-doc.schema.json` | `popper-claim-doc/v1`, which claim text a `specHash` stands for | `popper-claim-doc`, `serializeClaimDoc` | `parseClaimDoc` |
 | `certificate-manifest.schema.json` | `popper-certificate-manifest/v1` | `popper-cert-manifest`, `buildManifest` | `parseManifest` / `verifyManifest` (`client/js/cert-manifest.js`), `popper-verify report --manifest`, `popper-config-check` |
@@ -27,12 +27,12 @@ Shapes for the files PopperCert tools write and read, so you can check a file wi
 | `block-anchor.schema.json` | `popper-block-anchor/v1`, a run of block headers | `popper-anchor collect` | `popper-anchor verify`, `popper-verify report --anchor` |
 | `deploy-evidence.schema.json` | `popper-deploy-evidence/v1`, the `manifest.json` of an evidence bundle | `deploy-evidence` | `deploy-evidence` |
 | `build-manifest.schema.json` | `popper-build-manifest/v1`, `deploy/build-manifest.json` | `build-manifest --write` | `build-manifest --check`, `verify-deployment --strict` |
-| `journal-record.schema.json` | one JSON line | `popper-journal --json` | your scripts |
+| `journal-record.schema.json` | one JSON line: a status, a list, a watch event, a `commits` answer or an error | `popper-journal --json` | your scripts |
 | `hunt-list.schema.json` | the hunt list (not `inspect`) | `popper-hunt list --json` | your scripts |
 | `hunt-inspect.schema.json` | one bond as `inspect` shows it, with `specHash` and the claimant's unverified metadata reference | `popper-hunt inspect --json` | your scripts |
 | `preflight-report.schema.json` | preflight report | `popper-bond preflight --json` | you, your scripts |
 | `bond-watch.schema.json` | one JSON line: the bond list, or a watch status, event, warning or error | `popper-bond mine --json` | you, your scripts |
-| `extension-report.schema.json` | extension check report | `verify-extension --json` | you, your CI |
+| `extension-report.schema.json` | extension check report | `verify-extension --json` | you, your CI, `deploy-evidence` |
 | `track-record.schema.json` | `popper-track/v1`, one NDJSON line | `popper-track wait --json` | your scripts |
 | `deadlines-export.schema.json` | `popper-deadlines/v1` download | `buildDeadlinesExport` (`client/js/deadlines.js`) | you |
 | `verify-current-report.schema.json` | certificate against the bond as it is now | `popper-verify-current --json` | you, your scripts, `popper-verify report --current` |
@@ -80,7 +80,7 @@ Most objects refuse unknown members. Exceptions, on purpose:
 - `watcher-record` and `keeper-record`: `args`, `enrichment`, `verifierInfo`, `constants` and `details` are only loosely checked.
 - `track-record`: the `args` of a call are a free map of strings. `preflight-report`: the decoded `claim` under `facts` is only loosely checked. `extension-report`: `immutables` is a free map of strings.
 
-`journal-record` closes every object on purpose, so a proof, salt or digest member cannot slip into the journal output unnoticed. It does not look inside strings.
+`journal-record` closes every object on purpose, so a proof, salt or digest member cannot slip into the journal output unnoticed. It does not look inside strings. A file the journal could not check is a `NOT_CHECKED` line under `watch` and an entry of `notChecked` under `list`, never a silent skip.
 
 For the backups, the schema describes what the producer writes. Readers differ on extra members, which the schemas reject: the backup loaders of `popper-cli`, `popper-pools`, `popper-tx` and the canary reader ignore them, while `client/js/commit-backup.js` (used by `popper-journal` and `popper-config-check`) refuses them for a commit backup.
 

@@ -59,16 +59,26 @@ Roles:
   rehearsal-record
   owner-confirmation
   counsel-signoff
+  extension-report
   note
 
 deployment-report: verify-deployment --strict --json output with strictOk true, same chain id and registry as the
-  bundle (so the bundle needs --registry at init), covering all four Phase-1 verifiers.
+  bundle (so the bundle needs --registry at init), covering all four Phase-1 verifiers. The creation transaction has
+  to be checked too: a report whose deploy_tx row is missing or not_checked is refused.
 target-probe-report: target-probe --json output for the same chain id with no failed item. A report made from a
-  single RPC source is kept, but status does not count it: probe with --rpc and --rpc2 on different hosts.
+  single RPC source is kept, but status does not count it: probe with --rpc and --rpc2 on different hosts. One engine,
+  gas, vault, registry or account result that only one endpoint gave is enough to make it single-source.
+extension-report: verify-extension --strict --json output that is ok, same chain id and registry as the bundle.
+  The creation transaction has to be checked too: a report whose deploy_tx row is missing or not_checked is refused.
+  An escrow report whose creation is covered by its pool is taken, and is only as good as the report of that pool.
+  Optional: status lists it, no decision asks for it. trust-gate and solvency-falsifier are bound to no registry, so
+  there the registry is only the one the check was started with.
 A failed or unrelated report can still be kept under the role "note".
 
 add refuses files that look like they hold secrets or API keys. That check reads plain text only and can miss things,
 so look at every file before you add it. Files cannot be removed: start a new bundle instead.
+It refuses JSON marked "secret": true, and a revealAndFalsify call with a literal proof or salt unless the same record
+carries the transaction hash or receipt, because a mined reveal is public.
 "evidence present" means a file is on record, not that its content is right. Closing a gate is an operator decision.
 A bond that has not been falsified is never proof that its claim is true.
 
@@ -483,11 +493,22 @@ popper-journal: read-only status of your commitments, from their backup files. N
   node tools/popper-journal.mjs list   --dir <dir>     --rpc <url> [--rpc2 <url>] [--chain <id>] [--json]
   node tools/popper-journal.mjs watch  --dir <dir>     --rpc <url> [--rpc2 <url>] [--chain <id>] [--poll-ms n] [--once] [--soon-s n] [--json]
   node tools/popper-journal.mjs verify --backup <file> [--json]      (offline integrity check, no RPC)
+  node tools/popper-journal.mjs commits --hunter <0x..> --registry <0x..> --from-block <n> --rpc <url> [--rpc2 <url>] [--to-block <n>] [--chain <id>] [--json]
 
-Registry and chain id come from the backup and are checked against the endpoint. Two RPC endpoints that disagree is an error.
-list and watch look at up to 200 backups; other files are skipped and counted.
-watch prints each of REVEALABLE, DEADLINE_SOON (--soon-s, default 3600), REFUNDABLE, FORFEITABLE, BOND_UNBONDING and SETTLE_READY
-once per commit. It remembers nothing between runs. Ctrl-C stops it.
+For status, list and watch the registry and chain id come from the backup and are checked against the endpoint. Two RPC endpoints that disagree is an error.
+list and watch look at up to 200 backups; other files and subdirectories are skipped and counted.
+A file that cannot be read, a damaged commit backup and a hunt pool backup are named as NOT CHECKED and make the exit code 1.
+Pool backups belong in a directory of their own: see popper-pools.mjs and popper-pool-keeper.mjs.
+watch prints each of REVEALABLE, DEADLINE_SOON (--soon-s, default 3600), REFUNDABLE, FORFEITABLE, BOND_UNBONDING, SETTLE_READY and
+PREDICATE_VIOLATED once per commit. It remembers nothing between runs. Ctrl-C stops it. With --json a file that was not checked is one
+{"ok":false,"event":"NOT_CHECKED","file","error"} line, printed once and again if the problem comes back.
+For an onChainInvariant bond the journal asks the verifier whether the predicate is violated now. While it holds, the next step is to wait.
+PREDICATE_VIOLATED is printed again if the predicate held in between. It describes one block and does not say a reveal will get through.
+
+commits needs no backup: it reads the registry event logs from --from-block (at or before your first commit) and shows each commit that
+was mined up to --to-block (default: latest): bond, hash, deadlines, how it ended, and the resolveCommit command. At most 200 commits.
+The proof and the salt cannot be recovered from the chain. With a lost backup a commit can never be revealed: only resolveCommit remains. It returns the deposit if the bond closed inside the reveal window or its verifier code changed, and burns it after the window otherwise.
+
 A bond that has not been falsified is never proof that its claim is true.
 
 In no audit wave: needs an owner decision before real use.

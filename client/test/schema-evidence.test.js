@@ -11,6 +11,7 @@ import { validate } from '../js/json-schema.js';
 import { utf8ToBytes } from '../js/bytes.js';
 import { keccak256Hex } from '../js/keccak.js';
 import { RpcClient } from '../js/rpc.js';
+import { createAddress } from '../../tools/lib/deploy-tx-check.mjs';
 import { addEvidence, bundleStatus, initBundle, ROLES } from '../../tools/lib/evidence-chain.mjs';
 import { BASELINE_PROBE, CONTROL_PROBE, PRECOMPILE_CASES, PUSH0_PROBE, itemsConfirmed, runProbe, staticcallProbe } from '../../tools/target-probe.mjs';
 import { main as verifyExtension } from '../../tools/verify-extension.mjs';
@@ -61,23 +62,37 @@ function engine(method, params) {
 }
 const probe = (answer) => runProbe({ rpc: 'https://one.example', rpc2: 'https://two.example', chain: String(CHAIN), window: 4, mkClient: clients(answer) });
 
-/** The real verify-extension --strict --json on a stand-in PopperTrustGate build, which has no immutables. */
-async function extensionReport() {
+/**
+ * The real verify-extension --strict --json on a stand-in PopperTrustGate build, which has no immutables. The scripted node
+ * also knows the transaction that created the instance: `creation: false` leaves --deploy-tx out.
+ */
+async function extensionReport({ creation = true } = {}) {
   const root = join(tmp, 'gate');
   const source = '// stand-in';
   const code = '0x5f3560e01c00';
+  const creationCode = '0x65' + code.slice(2) + '5f5260066000f3'; // any bytes do: the check compares the input with the build
+  const deployer = '0x' + 'd1'.repeat(20);
+  const txHash = '0x' + 'e1'.repeat(32);
+  const address = createAddress(deployer, 0n);
+  const at = { blockNumber: '0x32', blockHash: HASH };
+  const mined = {
+    eth_getCode: code,
+    eth_getTransactionByHash: { hash: txHash, from: deployer, to: null, nonce: '0x0', value: '0x0', chainId: '0x' + CHAIN.toString(16), input: creationCode, ...at },
+    eth_getTransactionReceipt: { transactionHash: txHash, status: '0x1', from: deployer, to: null, contractAddress: address, ...at },
+  };
   mkdirSync(join(root, 'extensions'), { recursive: true });
   mkdirSync(join(root, 'out-extensions', 'PopperTrustGate.sol'), { recursive: true });
   writeFileSync(join(root, 'extensions', 'PopperTrustGate.sol'), source);
   writeFileSync(join(root, 'out-extensions', 'PopperTrustGate.sol', 'PopperTrustGate.json'), JSON.stringify({
     abi: [],
+    bytecode: { object: creationCode },
     deployedBytecode: { object: code, immutableReferences: {} },
     metadata: { compiler: { version: 'test' }, settings: { compilationTarget: { 'extensions/PopperTrustGate.sol': 'PopperTrustGate' } }, sources: { 'extensions/PopperTrustGate.sol': { keccak256: keccak256Hex(utf8ToBytes(source)) } } },
   }));
   const out = [];
-  const exit = await verifyExtension(['--kind', 'trust-gate', '--address', '0x' + 'a1'.repeat(20), '--registry', REG, '--rpc', 'https://one.example',
-    '--rpc2', 'https://two.example', '--chain', String(CHAIN), '--strict', '--json'],
-  { root, writeOut: (l) => out.push(l), writeErr: () => {}, mkClient: clients((m, p) => (m === 'eth_getCode' ? code : engine(m, p))) });
+  const exit = await verifyExtension(['--kind', 'trust-gate', '--address', address, '--registry', REG, '--rpc', 'https://one.example',
+    '--rpc2', 'https://two.example', '--chain', String(CHAIN), ...(creation ? ['--deploy-tx', txHash] : []), '--strict', '--json'],
+  { root, writeOut: (l) => out.push(l), writeErr: () => {}, mkClient: clients((m, p) => mined[m] ?? engine(m, p)) });
   assert.equal(exit, 0, out.join('\n'));
   return JSON.parse(out[0]);
 }
@@ -102,6 +117,10 @@ test('a bundle with a real extension report and real probe reports fits the mani
 
   const dir = join(tmp, 'bundle');
   initBundle(dir, HEADER);
+  // a report that fits the schema and is ok for the tool, but leaves the creation transaction open, is not evidence
+  const hurried = await extensionReport({ creation: false });
+  assert.deepEqual([errors(EXTENSION, hurried), hurried.ok, hurried.checks.find((c) => c.id === 'deploy_tx').state], [[], true, 'not_checked']);
+  assert.throws(() => addEvidence(dir, 'extension-report', file('hurried.json', hurried)), /creation transaction of the instance was not checked/);
   addEvidence(dir, 'extension-report', file('extension.json', extension));
   // a report an older version of the probe wrote: the flag says true, the items do not
   addEvidence(dir, 'target-probe-report', file('old-probe.json', { ...refuses, independentSources: true }));

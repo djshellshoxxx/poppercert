@@ -22,6 +22,7 @@ import { keccak256Hex } from '../client/js/keccak.js';
 import { RpcClient } from '../client/js/rpc.js';
 import { buildUnsignedTx } from '../client/js/tx-export.js';
 import { buildReveal } from './lib/cli-builders.mjs';
+import { createAddress } from './lib/deploy-tx-check.mjs';
 import { runProbe } from './target-probe.mjs';
 import { verifyDeployment } from './verify-deployment.mjs';
 import { main as verifyExtensionMain } from './verify-extension.mjs';
@@ -702,24 +703,39 @@ test('the real probe against dead endpoints has failed items, so it can not be f
 
 /* ------------------------------------------------------------------ extension reports */
 
-/** The real verify-extension on a stand-in PopperTrustGate build (it has no immutables) and a scripted node. */
-async function extensionReport(root, { strict = true, live, chain = 84532, registry = REG } = {}) {
+const EXT_DEPLOYER = '0x' + 'd1'.repeat(20);
+const EXT_TX = '0x' + 'e1'.repeat(32);
+
+/**
+ * The real verify-extension on a stand-in PopperTrustGate build (it has no immutables) and a scripted node. The instance sits
+ * where the scripted creation transaction puts it; `creation: false` leaves --deploy-tx out, as a report made in a hurry would.
+ */
+async function extensionReport(root, { strict = true, live, chain = 84532, registry = REG, creation = true } = {}) {
   const code = '0x5f3560e01c00';
+  const creationCode = '0x65' + code.slice(2) + '5f5260066000f3'; // any bytes do: the check compares the input with the build
+  const address = createAddress(EXT_DEPLOYER, 0n);
+  const at = { blockNumber: '0x64', blockHash: '0x' + H64 };
+  const tx = { hash: EXT_TX, from: EXT_DEPLOYER, to: null, nonce: '0x0', value: '0x0', chainId: '0x' + chain.toString(16), input: creationCode, ...at };
+  const receipt = { transactionHash: EXT_TX, status: '0x1', from: EXT_DEPLOYER, to: null, contractAddress: address, ...at };
   const source = '// stand-in';
   mkdirSync(join(root, 'extensions'), { recursive: true });
   mkdirSync(join(root, 'out-extensions', 'PopperTrustGate.sol'), { recursive: true });
   writeFileSync(join(root, 'extensions', 'PopperTrustGate.sol'), source);
   writeFileSync(join(root, 'out-extensions', 'PopperTrustGate.sol', 'PopperTrustGate.json'), JSON.stringify({
-    abi: [], deployedBytecode: { object: code, immutableReferences: {} },
+    abi: [], bytecode: { object: creationCode }, deployedBytecode: { object: code, immutableReferences: {} },
     metadata: { compiler: { version: 'test' }, settings: { compilationTarget: { 'extensions/PopperTrustGate.sol': 'PopperTrustGate' } }, sources: { 'extensions/PopperTrustGate.sol': { keccak256: keccak256Hex(utf8ToBytes(source)) } } },
   }));
-  const one = (r) => ({
-    jsonrpc: '2.0', id: r.id,
-    result: r.method === 'eth_chainId' ? '0x' + chain.toString(16) : r.method === 'eth_getBlockByNumber' ? { number: '0x64', hash: '0x' + H64, timestamp: '0x3e8' } : live ?? code,
-  });
+  const answer = (r) => {
+    if (r.method === 'eth_chainId') return '0x' + chain.toString(16);
+    if (r.method === 'eth_getBlockByNumber') return { number: '0x64', hash: '0x' + H64, timestamp: '0x3e8' };
+    if (r.method === 'eth_getTransactionByHash') return tx;
+    if (r.method === 'eth_getTransactionReceipt') return receipt;
+    return live ?? code;
+  };
+  const one = (r) => ({ jsonrpc: '2.0', id: r.id, result: answer(r) });
   const out = [];
-  await verifyExtensionMain(['--kind', 'trust-gate', '--address', '0x' + 'a1'.repeat(20), '--registry', registry, '--rpc', 'https://one.example', '--rpc2', 'https://two.example',
-    '--chain', String(chain), ...(strict ? ['--strict'] : []), '--json'], {
+  await verifyExtensionMain(['--kind', 'trust-gate', '--address', address, '--registry', registry, '--rpc', 'https://one.example', '--rpc2', 'https://two.example',
+    '--chain', String(chain), ...(creation ? ['--deploy-tx', EXT_TX] : []), ...(strict ? ['--strict'] : []), '--json'], {
     root, writeOut: (l) => out.push(l), writeErr: () => {},
     mkClient: (u) => new RpcClient(u, { fetch: async (_u, init) => { const b = JSON.parse(init.body); return new Response(JSON.stringify(Array.isArray(b) ? b.map(one) : one(b))); } }),
   });
@@ -732,7 +748,16 @@ test('extension-report: only an ok, strict report for this chain and registry, l
   const build = join(s.root, 'build');
   const good = await extensionReport(build);
   assert.equal(good.ok, true, JSON.stringify(good));
+  assert.deepEqual(good.checks.filter((c) => c.id === 'deploy_tx').map((c) => [c.ok, c.state]), [[true, 'passed']]);
+  // the same instance, checked without its creation transaction: ok and strictOk for the tool, not evidence for the bundle
+  const hurried = await extensionReport(build, { creation: false });
+  assert.deepEqual([hurried.ok, hurried.strictOk, hurried.exitCode], [true, true, 0]);
+  const open = (r, change) => ({ ...r, checks: r.checks.map((c) => (change(c) ?? c)) });
   const cases = [
+    [hurried, /creation transaction of the instance was not checked.*--deploy-tx/],
+    [{ ...good, checks: good.checks.filter((c) => c.id !== 'deploy_tx') }, /creation transaction of the instance was not checked|not a verify-extension/],
+    [open(good, (c) => (c.id === 'deploy_tx' ? null : { ...c, ok: null, state: 'not_checked' })), /contradicts|not a verify-extension/],
+    [open(hurried, (c) => (c.id === 'deploy_tx' ? { ...c, state: 'covered' } : null)), /not a verify-extension|contradicts/],
     [await extensionReport(build, { live: '0x' }), /the report is not ok/],
     [await extensionReport(build, { strict: false }), /not made with --strict/],
     [await extensionReport(build, { chain: 1 }), /different chain id/],
@@ -744,7 +769,7 @@ test('extension-report: only an ok, strict report for this chain and registry, l
     ['nope', /not valid JSON/],
     [JSON.stringify(good).replace('"ok":true', '"ok":false,"ok":true'), /duplicate JSON key/],
     [{ ...good, warnings: ['x'] }, /contradicts/], [{ ...good, strictOk: false }, /contradicts/], [{ ...good, exitCode: 1 }, /contradicts/],
-    [{ ...good, checks: [] }, /contradicts/], [{ ...good, checks: [{ ...good.checks[0], ok: false }] }, /contradicts/],
+    [{ ...good, checks: [] }, /not a verify-extension/], [{ ...good, checks: [{ ...good.checks[0], ok: false, state: 'failed' }] }, /contradicts/],
     [{ ...good, summary: { ...good.summary, rpcHosts: ['a', 'a'] } }, /contradicts/],
     [{ ...good, summary: { ...good.summary, chainId: null } }, /different chain id/],
   ];
