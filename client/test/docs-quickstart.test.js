@@ -240,6 +240,31 @@ test('the operator guide shows the skims the keeper lists', () => {
   assert.match(readFileSync(GUIDES[2], 'utf8'), /^DUE {6}skimYield /m);
 });
 
+// tools/docs-quickstart.e2e.test.mjs runs the two guides on a chain, but only in the job that has Foundry. These are the parts
+// of its contract that a documentation-only change can break.
+test('the walk-through guides keep the markers the chain test reads, and it may skip little', () => {
+  for (const path of GUIDES.slice(0, 2)) {
+    const lines = readFileSync(path, 'utf8').split('\n');
+    const blocks = lines.filter((l, i) => l === '```bash' && lines.slice(0, i).filter((x) => x.startsWith('```')).length % 2 === 0).length;
+    let skipped = 0;
+    lines.forEach((l, i) => {
+      if (!l.includes('quickstart-test')) return;
+      assert.match(l, /^<!-- quickstart-test: (skip: [^>]+|refuses|send-at-section-end) -->$/, `${path}:${i + 1}`);
+      assert.equal(lines[i + 1], '```bash', `${path}:${i + 1}: a marker stands right above its block`);
+      if (l.includes('skip:')) skipped++;
+    });
+    assert.ok(skipped >= 1 && skipped * 3 <= blocks, `${path}: ${skipped} of ${blocks} blocks skipped`);
+  }
+});
+
+test('the hunter guide resolves the second commit and redeems only after the withdrawal block', () => {
+  const text = readFileSync(GUIDES[1], 'utf8');
+  const blocks = [...text.matchAll(/^```bash\n([\s\S]*?)^```$/gm)].map((m) => m[1]);
+  assert.ok(blocks.some((b) => b.includes('hunter commit') && b.includes('"$WORK/second-backup.json"')), 'no second commit is made');
+  assert.match(blocks.find((b) => b.includes('hunter resolve')), /--backup "\$WORK\/second-backup\.json"/);
+  assert.ok(!blocks.some((b) => b.includes('claimant withdraw-shares') && b.includes('popper-bond.mjs redeem')), 'one block withdraws and redeems');
+});
+
 test('the hunter guide states its limits before the first command', () => {
   const text = readFileSync(GUIDES[1], 'utf8');
   const head = text.slice(0, text.indexOf('```'));

@@ -11,7 +11,7 @@ You find a bonded claim, show it is false, and take the stake. You commit to the
 > - A passing local check is not acceptance by the on-chain verifier.
 > - A bond that has not been falsified so far is not evidence its claim is true.
 
-Everything below ran on a local anvil chain (chain id 31337) seeded by `script/SeedLocal.s.sol` with mock vaults. It is not a deployment guide. The tools never sign or send: you sign every transaction in your own wallet, and printed commands use the placeholder RPC `https://rpc.example.org` and `--account <keystore>`. Never put a raw private key on a command line. `popper-hunt`, `popper-journal` and `popper-bond` are in no audit wave and need an owner decision before real use.
+Everything below runs on a local anvil chain (chain id 31337) seeded by `script/SeedLocal.s.sol` with mock vaults. `tools/docs-quickstart.e2e.test.mjs` runs these blocks against such a chain and checks the bond, the commits and the payout. It skips the one reference block for the other proof kinds. Bond ids, hashes and amounts in the sample output are from one run and yours will differ. It is not a deployment guide. The tools never sign or send: you sign every transaction in your own wallet, and printed commands use the placeholder RPC `https://rpc.example.org` and `--account <keystore>`. Never put a raw private key on a command line. `popper-hunt`, `popper-journal` and `popper-bond` are in no audit wave and need an owner decision before real use.
 
 The walkthrough falsifies a `canary` bond (bond #13, created for this run, see the [claimant quickstart](claimant-quickstart.md)). The "leaked secret" is the bond's own test secret.
 
@@ -97,6 +97,7 @@ Keep it offline until the reveal: do not paste it into a page or an RPC call, an
 
 The other kinds, for reference. `digest` prints what to sign with your own keystore and the `cast wallet sign` command for it. Save the signature as `$WORK/signature.txt`, and never sign a digest someone else sends you. `$SIGNED_HASH` is the artifact hash the release key signed, the one that differs from the manifest. Pick the pair of lines for your kind: an existing `--out` file is never overwritten.
 
+<!-- quickstart-test: skip: reference commands for the other proof kinds, they need your own signature and signed hash -->
 ```bash
 clear
 node tools/popper-claim.mjs digest keyCompromise --claim-params "$CLAIM"
@@ -120,6 +121,7 @@ The commit puts only a salted hash on chain. It also writes a backup file holdin
 
 Write the backup and print the commit transaction:
 
+<!-- quickstart-test: send-at-section-end -->
 ```bash
 clear
 node tools/popper-cli.mjs hunter commit --registry "$REGISTRY" --rpc https://rpc.example.org --bond "$BOND" --hunter "$ME" --proof-file "$WORK/proof.hex" --proof-format hex --out "$WORK/backup.json"
@@ -151,6 +153,13 @@ backup OK: commit 0x2e37b300e9b959eaee7de862e911211d94019b8b6c538fb5b3e5b1188e16
 
 Then sign it with the keystore of `--hunter`. The deposit must be exact.
 
+The local walk-through also makes a second commit on the same bond, to have something to resolve in step 7. Skip this on a real chain, it costs a second deposit. Sign it too:
+
+```bash
+clear
+node tools/popper-cli.mjs hunter commit --registry "$REGISTRY" --rpc https://rpc.example.org --bond "$BOND" --hunter "$ME" --proof-file "$WORK/proof.hex" --proof-format hex --out "$WORK/second-backup.json"
+```
+
 ## 5. Wait for maturity and watch the deadline
 
 You can reveal from 10 minutes after the commit is mined until 24 hours after that (both ends inclusive). `popper-journal` reads your backups and never prints the proof.
@@ -173,11 +182,34 @@ Trimmed output, right after the commit:
   WARNING: a reveal publishes the proof. Commit-reveal does not remove sequencer censorship, transaction ordering risk or state-only verifier front-running, and nothing here says the verifier will accept your proof.
 ```
 
-After 10 minutes `watch --once` prints:
+Asking for the reveal now is refused:
+
+<!-- quickstart-test: refuses -->
+```bash
+clear
+node tools/popper-cli.mjs hunter reveal --backup "$WORK/backup.json" --rpc https://rpc.example.org
+```
+
+```text
+error: commit MATURING: Commit is maturing (9m 59s left until 2027-01-07 15:07:45 UTC). Wait until maturity before revealing. (use --force to print the command anyway)
+```
+
+On the local chain only, skip the wait, then look again:
+
+```bash
+clear
+cast rpc evm_increaseTime 601 --rpc-url https://rpc.example.org
+cast rpc evm_mine --rpc-url https://rpc.example.org
+node tools/popper-journal.mjs watch --dir "$WORK" --rpc https://rpc.example.org --once
+```
+
+After 10 minutes `watch --once` prints a line like this for each commit:
 
 ```text
 REVEALABLE  bond #13  $WORK/backup.json  23h 59m left
 ```
+
+After that jump, `hunter reveal` and `popper-tx export` also warn that the newest block is ahead of your computer's clock. Here that is only the jump. On a real chain, take it seriously: the endpoint may be wrong and your reveal too early.
 
 Without `--once` it keeps polling. It remembers nothing between runs, and it can't alert you if it isn't running.
 
@@ -200,16 +232,13 @@ Do this only when the phase is `REVEALABLE`, and early rather than late. **Once 
 error: hunter reveal needs --rpc <url> (checks the commit is revealable) or an explicit --offline: a reveal publishes the proof
 ```
 
-With `--rpc` it checks that the commit exists, is mined, is mature and is still inside its window, and that the bond is open. Run too early, it refuses:
-
-```text
-error: commit MATURING: Commit is maturing (9m 59s left until 2027-01-07 15:07:45 UTC). Wait until maturity before revealing. (use --force to print the command anyway)
-```
+With `--rpc` it checks that the commit exists, is mined, is mature and is still inside its window, and that the bond is open. Run too early, it refuses, as you saw in step 5.
 
 `--offline` is the other way, for when you have no RPC. It prints the command with a `NOT CHECKED (--offline)` warning: nothing was read, so a reveal that is early, late or against a closed bond is on you.
 
-Print the reveal transaction:
+Print the reveal transaction. If you sign with `cast`, send what it prints. If you use another signer, read the next part before you send anything:
 
+<!-- quickstart-test: send-at-section-end -->
 ```bash
 clear
 node tools/popper-cli.mjs hunter reveal --backup "$WORK/backup.json" --rpc https://rpc.example.org
@@ -229,7 +258,7 @@ The local proof check there is the same offline check as at commit time. Passing
 
 `popper-tx export` writes the same actions as unsigned transaction data, for a hardware wallet or another signer. Still run `hunter commit` first: it writes the backup and prints the commit hash. `export` checks only your inputs for these, not the chain.
 
-Set the commit hash and the amounts (`status` in step 8 shows the credits):
+Set the commit hash and the amounts. The two credits exist only once your reveal is mined (`status` in step 8 shows them), so fill those in then:
 
 ```bash
 clear
@@ -264,7 +293,14 @@ node tools/popper-tx.mjs export revealAndFalsify --backup "$WORK/backup.json" --
 
 If the bond closed inside your window before you revealed, or the verifier code changed, don't reveal. `resolve` credits your deposit back. Anyone can send it. If the bond was still open when your window ended, `resolve` burns the deposit instead, even if the bond closes later.
 
-In the local run a second commit was made on the same bond, then the first one was revealed. The second commit then showed:
+In the local run a second commit was made on the same bond (step 4), then the first one was revealed. Check the second one:
+
+```bash
+clear
+node tools/popper-journal.mjs status --backup "$WORK/second-backup.json" --rpc https://rpc.example.org
+```
+
+It shows:
 
 ```text
   phase REFUNDABLE  (bond FALSIFIED)
@@ -272,11 +308,11 @@ In the local run a second commit was made on the same bond, then the first one w
   WARNING: the bond is FALSIFIED
 ```
 
-Print the resolve transaction:
+Print the resolve transaction for that second commit, and sign it:
 
 ```bash
 clear
-node tools/popper-cli.mjs hunter resolve --backup "$WORK/backup.json" --rpc https://rpc.example.org
+node tools/popper-cli.mjs hunter resolve --backup "$WORK/second-backup.json" --rpc https://rpc.example.org
 ```
 
 ```text
@@ -295,21 +331,27 @@ node tools/popper-cli.mjs status "$BOND" --registry "$REGISTRY" --rpc https://rp
 
 ```text
   ready   claimant withdraw-shares  credit holder share credit 18469275734244 available
-  ready   claimant withdraw-eth     credit holder ETH credit 10000000000000000 available
+  ready   claimant withdraw-eth     credit holder ETH credit 20000000000000000 available
 ```
 
 (The `claimant` group name is just where `popper-cli` keeps these pull payments. Hunters use it too.)
 
-Print the two withdrawals, then preview redeeming the shares at the vault:
+Print the two withdrawals and sign them:
 
 ```bash
 clear
 node tools/popper-cli.mjs claimant withdraw-shares --registry "$REGISTRY" --rpc https://rpc.example.org --vault "$VAULT" --to "$ME" --amount all --from "$ME"
 node tools/popper-cli.mjs claimant withdraw-eth --registry "$REGISTRY" --rpc https://rpc.example.org --to "$ME" --amount all --from "$ME"
+```
+
+Then, after the share withdrawal is mined, preview and print the redeem at the vault:
+
+```bash
+clear
 node tools/popper-bond.mjs redeem --vault "$VAULT" --owner "$ME" --rpc https://rpc.example.org
 ```
 
-Run `redeem` after the shares have actually arrived. The vault may gate or delay it, the shares may be worth less than you expect, and there is no minimum-amount protection.
+The vault may gate or delay it, the shares may be worth less than you expect, and there is no minimum-amount protection.
 
 ## Recovering after an interruption
 

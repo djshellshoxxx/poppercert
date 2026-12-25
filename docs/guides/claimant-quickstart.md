@@ -2,7 +2,7 @@
 
 You put collateral behind a claim. Anyone who can show the claim is false takes it (minus a fee and an optional burn). This walks one bond from nothing to redeemed shares.
 
-Everything below was run on a local anvil chain (chain id 31337) seeded by `script/SeedLocal.s.sol`, with mock vaults and a mock token. It is not a deployment guide. For a public testnet, the [Base Sepolia runbook](../base-sepolia-runbook.md) is the place to start.
+Everything below runs on a local anvil chain (chain id 31337) seeded by `script/SeedLocal.s.sol`, with mock vaults and a mock token. `tools/docs-quickstart.e2e.test.mjs` runs these blocks against such a chain and checks where the money ended up. It skips the one reference block for the other claim kinds. Bond ids, addresses and amounts in the sample output are from one run and yours will differ. It is not a deployment guide. For a public testnet, the [Base Sepolia runbook](../base-sepolia-runbook.md) is the place to start.
 
 Read this first:
 
@@ -111,6 +111,7 @@ What can go wrong: a lost secret means you can't prove your own canary leaked, a
 
 The other kinds take public inputs only. These are the matching commands, for reference (set `$KEY`, `$TARGET` and `$TARGET_CODEHASH` yourself; `signedRelease` needs the manifest from step 5 first):
 
+<!-- quickstart-test: skip: reference commands for the other claim kinds, they need your own key, target and codehash -->
 ```bash
 clear
 node tools/popper-claim.mjs claim keyCompromise --key "$KEY" --tag random
@@ -313,6 +314,7 @@ You sign the approve and the `topUp` yourself.
 
 Print the skim and harvest transactions:
 
+<!-- quickstart-test: refuses -->
 ```bash
 clear
 node tools/popper-cli.mjs claimant skim --registry "$REGISTRY" --rpc https://rpc.example.org --bond "$BOND"
@@ -330,6 +332,14 @@ To see it work on the local chain, give the mock vault some yield first (`simula
 ```bash
 clear
 cast send "$VAULT" "simulateYield(uint256)" 1000000000 --rpc-url https://rpc.example.org --account <keystore>
+```
+
+Send the skim printed above if you like, then run the same two commands again. This time both print a transaction. Sign the skim first, then the harvest:
+
+```bash
+clear
+node tools/popper-cli.mjs claimant skim --registry "$REGISTRY" --rpc https://rpc.example.org --bond "$BOND"
+node tools/popper-cli.mjs claimant harvest --registry "$REGISTRY" --rpc https://rpc.example.org --bond "$BOND"
 ```
 
 Don't expect much right after creation. Recognised yield is rate-capped by elapsed time (at most 100% a year), so a price jump a few seconds after creation is recognised in tiny amounts. A vault whose price can be pushed up for a moment is a real risk, see [the trust model](trust-model.md).
@@ -355,11 +365,25 @@ cast send 0x5FbDB2315678afecb367f032d93F642f64180aa3 "initiateUnbond(uint256)" 1
 
 Ask too early and the tool refuses:
 
+<!-- quickstart-test: refuses -->
+```bash
+clear
+node tools/popper-cli.mjs claimant settle --registry "$REGISTRY" --rpc https://rpc.example.org --bond "$BOND"
+```
+
 ```text
 error: bond #12 cannot be settled yet: block.timestamp must be strictly greater than unbondReadyAt (1799333736) and holdUntil (0); earliest 2027-01-07 14:55:37 UTC (14d 00h 00m after the pinned block) (use --force to print the command anyway)
 ```
 
-On the local chain you can jump ahead with `cast rpc evm_increaseTime` and `cast rpc evm_mine`. On a real chain you wait. A hunter's commit made during `UNBONDING` but before `unbondReadyAt` sets `holdUntil` to 24 hours and 10 minutes after that commit, so settling can slip by up to that much.
+On a real chain you wait. A hunter's commit made during `UNBONDING` but before `unbondReadyAt` sets `holdUntil` to 24 hours and 10 minutes after that commit, so settling can slip by up to that much.
+
+On the local chain only, jump past the 14 days:
+
+```bash
+clear
+cast rpc evm_increaseTime 1209601 --rpc-url https://rpc.example.org
+cast rpc evm_mine --rpc-url https://rpc.example.org
+```
 
 Print the settle transaction once it is due (anyone can send it):
 
