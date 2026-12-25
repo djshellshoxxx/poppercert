@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { buildPlan, formatPlan, parseArgs, main, BLOCKED_MESSAGE, BUILD_OVERRIDE_ENV } from './deploy-plan.mjs';
 import { foundryTestEnv } from './lib/test-env.mjs';
 
@@ -503,3 +504,95 @@ test('text and --json output for the committed example are byte for byte what th
     assert.equal(out, want);
   }
 });
+
+/* ------------------------------------------------------------------ the reserved names of rpcEnvVar */
+
+const SCRIPT_NAMES = [
+  'FEE_SINK', 'MIN_COMMIT_DEPOSIT', 'MAX_COMMIT_DEPOSIT', 'EXPECTED_CHAIN_ID', 'ALLOW_CONTRACT_SINK', 'DEPLOY_SALT',
+];
+
+test('rpcEnvVar cannot be a name the unset or export lines clear or overwrite', () => {
+  for (const name of [...BUILD_OVERRIDE_ENV, ...SCRIPT_NAMES, 'DEPLOYER_ACCOUNT', 'FOUNDRY_PROFILE', 'PATH', 'HOME']) {
+    for (const over of [{}, { deploySalt: SALT }, { allowContractSink: true }]) {
+      const res = buildPlan(base({ ...over, rpcEnvVar: name }));
+      assert.equal(res.ok, false, name);
+      assert.equal(res.plan, null);
+      assert.equal(res.errors.length, 1, name);
+      assert.match(res.errors[0], /^rpcEnvVar: /);
+    }
+  }
+  // nor one the printed verify and pin commands expand: the URL would be passed as an address or a hash
+  const { plan } = buildPlan(base({ allowContractSink: true, rpcEnvVar: 'MY_RPC' }));
+  const expanded = new Set([...`${plan.dryRun.command} ${plan.followUp.verify} ${plan.followUp.pin}`.matchAll(/\$([A-Z0-9_]+)/g)].map((m) => m[1]));
+  assert.ok(expanded.delete('MY_RPC'));
+  assert.ok(expanded.has('REGISTRY') && expanded.has('FEE_SINK_KIND') && expanded.has('KEY_VERIFIER'));
+  for (const name of expanded) {
+    const res = buildPlan(base({ rpcEnvVar: name }));
+    assert.equal(res.ok, false, name);
+    assert.match(res.errors[0], /^rpcEnvVar: /);
+  }
+  // every name the script reads is on the list
+  const script = readFileSync(resolve(here, '../script/Deploy.s.sol'), 'utf8');
+  const reads = [...script.matchAll(/vm\.env[A-Za-z0-9_]*\(\s*"([A-Z0-9_]+)"/g)].map((m) => m[1]);
+  assert.deepEqual([...new Set(reads)].sort(), [...SCRIPT_NAMES].sort());
+  for (const name of ['RPC_URL', 'BASE_RPC', 'MY_FEE_SINK', 'PATH_RPC', '_X']) assert.equal(buildPlan(base({ rpcEnvVar: name })).ok, true, name);
+});
+
+// The sha256 of JSON.stringify([exit code, stdout, stderr]) that the planner of commit 15ebb98 gave for each case, taken
+// before the reserved names were added: apart from that refusal nothing it prints has changed.
+const BEFORE = [
+  [{},
+    '015be4992ead7e489d7953aea1e9709d592ad52ca83d8246fd1753f826bfe3dc',
+    '474b6f28af6fbdf785af65619bf5cbcdf1c9b852c308143f7e513c13f158b9f3'],
+  [{ deploySalt: SALT },
+    '8e653cb02c5c32b92a4429e0f2e8d096f786bbbc3181a5876229f9e6ebda2831',
+    '4d9e8755f4dcc1ad2394c051ab18c2c41732f78186eb68781f7e67f4c7465ae5'],
+  [{ allowContractSink: true },
+    '735d731f5441259656b37efb736d2c0a4baa2c08328e8a8b38461140fb994b78',
+    '9738e781ecb366b03e40b253b11b32fd2c759af5ee5a01862c24c92774f0fc1b'],
+  [{ chainId: 31337 },
+    '138bfd1baf3cb81cb1534968b6ca040cad47790c10283a8724e4da0a3dfbc860',
+    '1e32476b19f13dceee9c74716948a32116d2fbec6d637d38b2d6a43e89100466'],
+  [{ chainId: 8453 },
+    'c3717d75310b1c9aa43a27982f0b0c04c1d5885e0ccc0866b27aac95e00ba612',
+    'b9f5f50da21a8261147799af4b6d37526ae819089b0a1adc08f923f8e30b4266'],
+  [{ feeSink: SINK.toLowerCase() },
+    'f87f048b47490704f0288f44a6cb022c765786b302cc7ddb0e2b583d044b91ef',
+    '82ad6fc6f6d31c6286d3dcac2c0d4ce03694d9113eebd1a32020d705050d33b0'],
+  [{ feeSink: '0x000000000000000000000000000000000000dEaD' },
+    '887d5854900fadff56309f82f9c86fd594d92ba62e286623554987a3cd87270e',
+    'dab288f3555fabe12d2426e682eb83fa3e9abdae7c6292c30f7e296505a17490'],
+  [{ feeSink: '0x1234' },
+    '45a1c58fd1718db190cb71477a2ab6f2c584df82ecf918c0b25164426d605eb3',
+    'bd116e0fd1b0a63d6620763624a30f2511a53d1bd9ba7de6f51db5f1093eb1ad'],
+  [{ minCommitDeposit: '0' },
+    '018f0801122338c4a2d1f1c764a019e9e8b4bb6c2bc496f8b131019193cf65bc',
+    '5086c4e0fd36da22c24e5041dcdb78802c80fc227d03e1b41c634d3733d89eb8'],
+  [{ rpcEnvVar: 'rpc-url' },
+    'd7786684af7ebc6c9731b106c63d31d2599fb876d1dc70334a353bd4ebce64e0',
+    '7fa950a57086323911fc3e02f61508759307a0928aab98f404bfcb5b194bae6e'],
+  [{ rpcEnvVar: 'MY_RPC' },
+    '22b9929e95f6bcd3a73af2fd4be2a0432bc3ce441dd3cd2afe19680377414a85',
+    '60fe9369f9b9bce2cf1f0d1b8b03dd1dfe184e531a19c743a8eff89d142b25a3'],
+  [{ surprise: 1, name: '' },
+    '8d4c85eb89dfed12adc85c74e53a6d8a7490b16c1b1fbcc4fe81a3e8767fb75c',
+    '266c6ec082de24b417be856421e9bcb5e705a9b2b6bfa595ccbf78b0174f7f24'],
+];
+
+test('apart from the reserved names, text and --json output are what they were', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'deploy-plan-diff-'));
+  for (const [over, plain, json] of BEFORE) {
+    const file = join(dir, 'c.json');
+    writeFileSync(file, JSON.stringify(base(over)));
+    for (const [flags, want] of [[[], plain], [['--json'], json]]) {
+      assert.equal(digest(main, ['--config', file, ...flags]), want, `${JSON.stringify(over)} ${flags}`);
+    }
+  }
+});
+
+function digest(run, argv) {
+  let out = '';
+  let err = '';
+  const code = run(argv, { out: (s) => { out += s; }, err: (s) => { err += s; } });
+  return createHash('sha256').update(JSON.stringify([code, out, err])).digest('hex');
+}

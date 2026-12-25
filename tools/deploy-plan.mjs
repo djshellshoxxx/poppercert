@@ -46,6 +46,18 @@ const KNOWN_KEYS = Object.freeze([
 const SAFE_NAME = /^[A-Za-z0-9 ._()-]{1,64}$/;
 const ENV_NAME = /^[A-Z_][A-Z0-9_]{0,63}$/;
 const BYTES32 = /^0x[0-9a-fA-F]{64}$/;
+/**
+ * Names rpcEnvVar may not take: the unset and export lines would clear or overwrite the RPC URL the commands are about to
+ * use (every name the script reads, and the build overrides), the verify and pin commands expand the next group, so the URL
+ * would be passed as an address or a hash, and the forge commands or the shell use the others.
+ * docs/schemas/deploy-config.schema.json repeats the list and client/test/schema-inputs.test.js holds the two together.
+ */
+const RESERVED_ENV = new Set([
+  'DEPLOYER_ACCOUNT', 'FOUNDRY_PROFILE', 'PATH', 'HOME',
+  'FEE_SINK', 'MIN_COMMIT_DEPOSIT', 'MAX_COMMIT_DEPOSIT', 'EXPECTED_CHAIN_ID', 'ALLOW_CONTRACT_SINK', 'DEPLOY_SALT',
+  'REGISTRY', 'RPC_URL_2', 'DEPLOY_TX', 'FEE_SINK_KIND', 'CANARY_VERIFIER', 'KEY_VERIFIER', 'RELEASE_VERIFIER', 'INVARIANT_VERIFIER',
+  ...BUILD_OVERRIDE_ENV,
+]);
 /** A real config is a few hundred bytes. */
 const MAX_CONFIG_BYTES = 64 * 1024;
 
@@ -148,6 +160,8 @@ export function buildPlan(config) {
   // rpcEnvVar
   if (typeof config.rpcEnvVar !== 'string' || !ENV_NAME.test(config.rpcEnvVar)) {
     errors.push('rpcEnvVar: must be an environment variable name (A-Z 0-9 _)');
+  } else if (RESERVED_ENV.has(config.rpcEnvVar)) {
+    errors.push('rpcEnvVar: the script, the printed commands, forge or the shell already use this name, so the RPC URL would be cleared, overwritten or mixed up with another value: pick another');
   }
 
   if (errors.length) return { ok: false, errors, warnings, plan: null };

@@ -3,7 +3,10 @@
 // script/DeployTestVault.s.sol. It prints text. It never runs forge, reads a key, touches the network, signs or sends.
 //
 // Reads a JSON config, validates it (mirroring what the scripts and the HuntPool constructor require, as far as that can
-// be done offline) and prints, per target, the environment the script reads, a simulation command and a broadcast command.
+// be done offline) and prints, per target, the environment the script reads, a simulation command, a broadcast command and,
+// for each instance verify-extension has a kind for, the tools/verify-extension.mjs command that checks it afterwards. What
+// the plan cannot know (addresses, transaction hashes) is left as a named shell variable with a line on where it comes from.
+// tools/deploy-plan-extensions.e2e.test.mjs runs the printed commands against a local anvil chain.
 // Only Base Sepolia (84532) and local anvil (31337) get a plan. Every other chain is refused.
 // CoUnderwritingPool is left out on purpose, as in the deploy script.
 // Each plan starts with an unset line for the names the script reads and the build settings forge takes from the
@@ -43,6 +46,21 @@ const SECTION_KEYS = Object.freeze({
 });
 const TOP_KEYS = Object.freeze(['_comments', 'chainId', 'rpcEnvVar', ...Object.values(SECTION)]);
 
+/** One entry per instance a target creates that verify-extension has a kind for. `variable` holds its address. */
+const INSTANCES = Object.freeze({
+  extensions: [
+    { kind: 'solvency-falsifier', contract: 'RegistrySolvencyFalsifier', variable: 'SOLVENCY_FALSIFIER' },
+    { kind: 'trust-gate', contract: 'PopperTrustGate', variable: 'TRUST_GATE' },
+  ],
+  'hunt-pool': [{ kind: 'hunt-pool', contract: 'HuntPool', variable: 'HUNT_POOL' }],
+  'test-vault': [],
+});
+/** The shell variables the printed verify-extension commands expand, apart from the RPC URL. */
+const VERIFY_ENV = Object.freeze([
+  'REGISTRY', 'RPC_URL_2', 'BOND_VAULT', ...Object.values(INSTANCES).flat().flatMap((i) => [i.variable, `${i.variable}_DEPLOY_TX`]),
+]);
+const VERIFY_BUILD = 'FOUNDRY_PROFILE=extensions forge build';
+
 /** Every environment name each entry point reads (the test compares this with the .s.sol files). */
 const SCRIPT_ENV = Object.freeze({
   extensions: ['DEPLOY_TRUST_GATE', 'EXPECTED_CHAIN_ID', 'DEPLOY_SALT'],
@@ -51,8 +69,9 @@ const SCRIPT_ENV = Object.freeze({
 });
 
 const ENV_NAME = /^[A-Z_][A-Z0-9_]{0,63}$/;
-// the override names are reserved too: the unset line would clear the RPC URL the command is about to use
-const RESERVED_ENV = new Set(['DEPLOYER_ACCOUNT', 'FOUNDRY_PROFILE', 'PATH', 'HOME', ...Object.values(SCRIPT_ENV).flat(), ...BUILD_OVERRIDE_ENV]);
+// the override names are reserved too: the unset line would clear the RPC URL the command is about to use. So are the names
+// the verify commands expand: the URL would be passed as an address, a hash or the second endpoint.
+const RESERVED_ENV = new Set(['DEPLOYER_ACCOUNT', 'FOUNDRY_PROFILE', 'PATH', 'HOME', ...Object.values(SCRIPT_ENV).flat(), ...VERIFY_ENV, ...BUILD_OVERRIDE_ENV]);
 const BYTES32 = /^0x[0-9a-fA-F]{64}$/;
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -129,6 +148,48 @@ function checkSection(name, s, now, errors, warnings) {
   return errors.length === before ? env : null;
 }
 
+/** The read-only checks to run once the broadcast is mined. Empty for the test vault: verify-extension has no kind for it. */
+function verifyPlan(target, env, chainId, rpcEnvVar) {
+  const instances = INSTANCES[target].filter((i) => i.kind !== 'trust-gate' || env.DEPLOY_TRUST_GATE === '1');
+  if (instances.length === 0) return { build: null, commands: [], placeholders: [] };
+  const hunt = target === 'hunt-pool';
+  // forge names the run record after the function it ran
+  const record = `broadcast/DeployExtensions.s.sol/${chainId}/${hunt ? 'runHuntPool' : 'run'}-latest.json`;
+  const placeholders = [
+    { name: 'RPC_URL_2', source: 'a second RPC endpoint for the same chain, on another host and run by someone else; --strict needs it' },
+  ];
+  if (!hunt) {
+    placeholders.push({ name: 'REGISTRY', source: 'the address of the registry you deployed or pinned; this config names none' });
+  }
+  for (const { contract, variable } of instances) {
+    placeholders.push(
+      { name: variable, source: `the address forge logs after "${contract}" in the broadcast run; it is contractAddress in ${record}` },
+      { name: `${variable}_DEPLOY_TX`, source: `the hash of the transaction that created ${variable}: the entry of ${record} with that contractAddress` },
+    );
+  }
+  if (hunt) {
+    placeholders.push({
+      name: 'BOND_VAULT',
+      source: `the "vault" line of: node tools/popper-cli.mjs status ${env.HUNT_BOND_ID} --registry ${env.HUNT_REGISTRY} --rpc "$${rpcEnvVar}"`,
+    });
+  }
+  // every immutable of HuntPool (--registry stands for REGISTRY). The other two contracts have none.
+  const expect = hunt
+    ? [`BOND_ID=${env.HUNT_BOND_ID}`, `BOUNTY_TOKEN=${env.HUNT_BOUNTY_TOKEN}`, `DEADLINE=${env.HUNT_DEADLINE}`,
+      'BOND_VAULT="$BOND_VAULT"', `COMMIT_MATURITY=${COMMIT_MATURITY_S}`, `REVEAL_WINDOW=${REVEAL_WINDOW_S}`]
+    : [];
+  const commands = instances.map(({ kind, contract, variable }) => ({
+    kind,
+    contract,
+    command: [
+      'node tools/verify-extension.mjs', `--kind ${kind}`, `--address "$${variable}"`,
+      `--registry ${hunt ? env.HUNT_REGISTRY : '"$REGISTRY"'}`, `--rpc "$${rpcEnvVar}"`, '--rpc2 "$RPC_URL_2"', `--chain ${chainId}`,
+      `--deploy-tx "$${variable}_DEPLOY_TX"`, ...expect.map((e) => `--expect ${e}`), '--strict',
+    ].join(' '),
+  }));
+  return { build: VERIFY_BUILD, commands, placeholders };
+}
+
 function targetPlan(target, sectionEnv, chainId, rpcEnvVar) {
   const env = { ...sectionEnv, EXPECTED_CHAIN_ID: String(chainId) };
   const vault = target === 'test-vault';
@@ -137,10 +198,20 @@ function targetPlan(target, sectionEnv, chainId, rpcEnvVar) {
   // The profile is set on the command itself, so a FOUNDRY_PROFILE left in the shell cannot change the build.
   const command = `FOUNDRY_PROFILE=${vault ? 'default' : 'extensions'} forge script ${script}` +
     `${hunt ? ' --sig "runHuntPool()"' : ''} --rpc-url "$${rpcEnvVar}" --account "$DEPLOYER_ACCOUNT" -vvv`;
+  const codehash = `cast codehash <address> --rpc-url "$${rpcEnvVar}" against the codehash the script logs only says the address holds ` +
+    'the code that run simulated. It compares nothing with this repository, the constructor arguments or the storage.';
   const notes = [
     'forge also reads a .env file in the project root. Make sure it sets none of the names above.',
-    'The script self-checks run in a simulation. Confirm on chain with cast codehash before relying on anything.',
+    vault
+      ? 'The script self-checks run in a simulation. verify-extension has no kind for the test token or the test vault, so this plan ' +
+        'has no check of them against this repository.'
+      : 'The script self-checks run in a simulation. Check what is on chain with the verify-extension commands of this plan before ' +
+        'relying on anything. A pass means the code matches the local build of this repository, which is unaudited.',
+    `Extra, and a narrower check: ${codehash}`,
   ];
+  if (target === 'extensions') {
+    notes.push('These contracts are not bound to a registry: verify-extension compares --registry with nothing for them.');
+  }
   if (hunt) {
     notes.push(
       'This offline check has not checked: that registry and token have code, that the bond exists and is ACTIVE or UNBONDING, ' +
@@ -161,7 +232,10 @@ function targetPlan(target, sectionEnv, chainId, rpcEnvVar) {
     buildNote: BUILD_NOTE,
     requiredManual: ['DEPLOYER_ACCOUNT (keystore name)', `${rpcEnvVar} (RPC URL, not committed)`],
     dryRun: { command, note: 'simulation only: no --broadcast' },
-    broadcast: { allowed: true, command: `${command} --broadcast`, reason: 'testnet or local chain; explicit operator approval still required' },
+    // --slow, as in deploy-plan: forge then waits for each transaction before it sends the next. Without it a hash can be filed
+    // under the wrong contract in the run record, which is where the --deploy-tx values are read from.
+    broadcast: { allowed: true, command: `${command} --broadcast --slow`, reason: 'testnet or local chain; explicit operator approval still required' },
+    verify: verifyPlan(target, env, chainId, rpcEnvVar),
     notes,
     notice: NOTICE,
   };
@@ -218,6 +292,13 @@ export function formatPlan(plan) {
     for (const m of t.requiredManual) out.push(`  # set manually: ${m}`);
     out.push('', 'Dry run (simulation, no broadcast):', `  ${t.dryRun.command}`);
     out.push('', 'Broadcast (run only after explicit operator approval of these inputs):', `  ${t.broadcast.command}`, '');
+    if (t.verify.commands.length) {
+      out.push('Once the broadcast is mined, check what it created (read-only; same shell, from the repository root):');
+      for (const p of t.verify.placeholders) out.push(`  # set ${p.name}: ${p.source}`);
+      out.push(`  ${t.verify.build}`);
+      for (const c of t.verify.commands) out.push(`  ${c.command}`);
+      out.push('');
+    }
     for (const n of t.notes) out.push(`Note: ${n}`);
     out.push(t.notice, '');
   }
@@ -231,6 +312,8 @@ const USAGE = `Usage: node tools/deploy-plan-extensions.mjs --config <file.json>
   --help            show this help
 Prints text only: no forge, no keys, no network. Chains other than 84532 and 31337 are refused.
 CoUnderwritingPool is not covered.
+After the broadcast command a plan prints the tools/verify-extension.mjs command for each instance (none for the test vault),
+with shell variables for what it cannot know.
 Each plan starts with an unset line for the names the script reads and the build settings forge takes from the environment.
 Note: ${BUILD_NOTE}.
 Exit: 0 config valid, 1 config invalid, 2 usage error or unreadable file.

@@ -66,7 +66,8 @@ test('extensions target: env, profile, dry run without --broadcast, broadcast co
   assert.deepEqual(p.env, { DEPLOY_TRUST_GATE: '0', EXPECTED_CHAIN_ID: '84532' });
   assert.equal(p.dryRun.command,
     'FOUNDRY_PROFILE=extensions forge script script/DeployExtensions.s.sol:DeployExtensions --rpc-url "$RPC_URL" --account "$DEPLOYER_ACCOUNT" -vvv');
-  assert.equal(p.broadcast.command, `${p.dryRun.command} --broadcast`);
+  // --slow keeps forge's run record right: the --deploy-tx values are read from it
+  assert.equal(p.broadcast.command, `${p.dryRun.command} --broadcast --slow`);
   const gate = only('extensions', base({ extensions: { deployTrustGate: true, deploySalt: SALT } }));
   assert.equal(gate.env.DEPLOY_TRUST_GATE, '1');
   assert.equal(gate.env.DEPLOY_SALT, SALT.toLowerCase());
@@ -84,7 +85,7 @@ test('hunt-pool target: runHuntPool() signature and HUNT_ values', () => {
 test('test-vault target: local chain, default profile, says rehearsal only', () => {
   const p = only('test-vault', base({ chainId: 31337, testVault: { deploySalt: SALT } }));
   assert.ok(p.dryRun.command.startsWith('FOUNDRY_PROFILE=default forge script script/DeployTestVault.s.sol:DeployTestVault '));
-  assert.ok(p.broadcast.command.endsWith(' --broadcast'));
+  assert.ok(p.broadcast.command.endsWith(' --broadcast --slow'));
   assert.deepEqual(p.env, { EXPECTED_CHAIN_ID: '31337', DEPLOY_SALT: SALT.toLowerCase() });
   assert.match(p.notes.join(' '), /local and testnet rehearsal only/);
 });
@@ -273,7 +274,7 @@ test('main: exit codes and --json shape', () => {
     assert.equal(j.ok, true);
     assert.equal(j.plan.chainId, '84532');
     assert.deepEqual(Object.keys(j.plan.targets[0]), [
-      'target', 'title', 'deployMode', 'unsetEnv', 'env', 'buildNote', 'requiredManual', 'dryRun', 'broadcast', 'notes', 'notice',
+      'target', 'title', 'deployMode', 'unsetEnv', 'env', 'buildNote', 'requiredManual', 'dryRun', 'broadcast', 'verify', 'notes', 'notice',
     ]);
     assert.equal(run(['--config', join(dir, 'missing.json')]).code, 2);
     assert.equal(run(['--config', dir]).code, 2);
@@ -425,4 +426,97 @@ test('foundry.toml: the extensions profile sets only where sources, tests, outpu
     .map((l) => l.split('=')[0].trim());
   // A compiler setting added here would have to be weighed against the unset line and the notes of this tool.
   assert.deepEqual(keys, ['src', 'test', 'out', 'cache_path']);
+});
+
+/* ------------------------------------------------------------------ the verify-extension commands */
+
+const gateBoth = base({ extensions: { deployTrustGate: true } });
+const words = (command) => command.split(' ');
+const valueOf = (command, flag) => words(command)[words(command).indexOf(flag) + 1];
+
+test('every instance a target creates gets a strict verify-extension command with the creation transaction', () => {
+  const plan = build(gateBoth).plan;
+  const commands = Object.fromEntries(plan.targets.map((t) => [t.target, t.verify.commands]));
+  assert.deepEqual(commands.extensions.map((c) => [c.kind, c.contract]), [['solvency-falsifier', 'RegistrySolvencyFalsifier'], ['trust-gate', 'PopperTrustGate']]);
+  assert.deepEqual(commands['hunt-pool'].map((c) => c.kind), ['hunt-pool']);
+  assert.deepEqual(commands['test-vault'], []);
+  assert.deepEqual(only('extensions').verify.commands.map((c) => c.kind), ['solvency-falsifier'], 'no trust gate, no command for it');
+  // what the two scripts report deploying is what gets a command
+  assert.deepEqual([...read('script/DeployExtensions.s.sol').matchAll(/_report\("([A-Za-z]+)"/g)].map((m) => m[1]).sort(),
+    [...commands.extensions, ...commands['hunt-pool']].map((c) => c.contract).sort());
+  for (const t of plan.targets) {
+    for (const c of t.verify.commands) {
+      assert.ok(c.command.startsWith(`node tools/verify-extension.mjs --kind ${c.kind} --address "$`), c.command);
+      assert.ok(words(c.command).includes('--strict'));
+      assert.equal(valueOf(c.command, '--chain'), '84532');
+      assert.equal(valueOf(c.command, '--rpc'), '"$RPC_URL"');
+      assert.equal(valueOf(c.command, '--rpc2'), '"$RPC_URL_2"');
+      assert.equal(valueOf(c.command, '--deploy-tx'), `${valueOf(c.command, '--address').slice(0, -1)}_DEPLOY_TX"`);
+    }
+  }
+});
+
+test('the registry is the configured one for a hunt pool and a named variable otherwise', () => {
+  assert.equal(valueOf(only('hunt-pool').verify.commands[0].command, '--registry'), ADDR);
+  assert.equal(valueOf(only('extensions').verify.commands[0].command, '--registry'), '"$REGISTRY"');
+});
+
+test('the hunt pool command expects every immutable of HuntPool', () => {
+  const immutables = [...read('extensions/HuntPool.sol').matchAll(/^\s*\S+ public immutable ([A-Z_]+);/gm)].map((m) => m[1]).sort();
+  assert.equal(immutables.length, 7);
+  const command = only('hunt-pool').verify.commands[0].command;
+  const expected = [...command.matchAll(/--expect ([A-Z_]+)=(\S+)/g)].map((m) => [m[1], m[2]]);
+  // --registry counts as the expectation for REGISTRY
+  assert.deepEqual([...expected.map(([n]) => n), 'REGISTRY'].sort(), immutables);
+  assert.deepEqual(Object.fromEntries(expected), {
+    BOND_ID: '1', BOUNTY_TOKEN: TOKEN, DEADLINE: '1900000000', BOND_VAULT: '"$BOND_VAULT"', COMMIT_MATURITY: '600', REVEAL_WINDOW: '86400',
+  });
+});
+
+test('every shell variable a verify command expands is explained on one line, and rpcEnvVar cannot take its name', () => {
+  for (const t of build(gateBoth).plan.targets) {
+    const used = new Set(t.verify.commands.flatMap((c) => [...c.command.matchAll(/\$([A-Z0-9_]+)/g)].map((m) => m[1])));
+    used.delete('RPC_URL');
+    assert.deepEqual([...used].sort(), t.verify.placeholders.map((p) => p.name).sort(), t.target);
+    const text = formatPlan({ chainId: '84532', targets: [t] });
+    for (const p of t.verify.placeholders) {
+      assert.ok(!p.source.includes('\n'));
+      assert.ok(text.includes(`\n  # set ${p.name}: ${p.source}\n`), p.name);
+      const r = build(base({ rpcEnvVar: p.name }));
+      assert.equal(r.ok, false, p.name);
+      assert.ok(r.errors.some((e) => e.startsWith('rpcEnvVar:')), p.name);
+    }
+  }
+});
+
+test('the text plan prints the build and the commands after the broadcast, and the code hash only as an extra', () => {
+  const text = formatPlan(build(gateBoth, 'extensions').plan);
+  const lines = text.split('\n');
+  const at = (s) => lines.findIndex((l) => l.includes(s));
+  assert.ok(at('--broadcast --slow') < at('FOUNDRY_PROFILE=extensions forge build'));
+  assert.ok(at('FOUNDRY_PROFILE=extensions forge build') < at('node tools/verify-extension.mjs'));
+  assert.ok(at('node tools/verify-extension.mjs') < at('cast codehash'));
+  assert.match(text, /Extra, and a narrower check: cast codehash/);
+  assert.doesNotMatch(text, /Confirm on chain with cast codehash/);
+  const vault = formatPlan(build(base(), 'test-vault').plan);
+  assert.match(vault, /verify-extension has no kind for the test token or the test vault/);
+  assert.doesNotMatch(vault, /node tools\/verify-extension/);
+});
+
+test('every printed verify command parses in verify-extension once the variables are filled', async () => {
+  const { parseCli } = await import('./verify-extension.mjs');
+  const env = {
+    RPC_URL: 'http://127.0.0.1:8545', RPC_URL_2: 'http://localhost:8546', REGISTRY: ADDR, BOND_VAULT: TOKEN,
+    SOLVENCY_FALSIFIER: ADDR, TRUST_GATE: ADDR, HUNT_POOL: ADDR,
+    SOLVENCY_FALSIFIER_DEPLOY_TX: SALT, TRUST_GATE_DEPLOY_TX: SALT, HUNT_POOL_DEPLOY_TX: SALT,
+  };
+  for (const t of build(gateBoth).plan.targets) {
+    for (const { command } of t.verify.commands) {
+      const argv = words(command).slice(2).map((w) => w.replace(/"?\$([A-Z0-9_]+)"?/, (_, n) => env[n]));
+      assert.ok(argv.every((a) => a !== 'undefined' && !a.includes('$')), command);
+      const opts = parseCli(argv);
+      assert.equal(opts.strict, true);
+      assert.ok(opts.deployTx);
+    }
+  }
 });

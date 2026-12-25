@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:deploy-config",
   "title": "deploy-plan config",
-  "description": "The input of deploy-plan --config (tools/deploy-plan.mjs, KNOWN_KEYS and buildPlan; see deploy/README.md). The tool refuses unknown keys, so this schema does too. Passing this schema means the file is well formed, it is NOT verification; buildPlan also checks the EIP-55 checksum, the zero address, positive chain id and deposit bounds, min not above max, the uint96 limit and the fixed bounds on Base chains. The committed example keeps a placeholder feeSink and fails on purpose until you replace it.",
+  "description": "The input of deploy-plan --config (tools/deploy-plan.mjs, KNOWN_KEYS and buildPlan; see deploy/README.md). The tool refuses unknown keys, so this schema does too. Passing this schema means the file is well formed, it is NOT verification; buildPlan also checks the EIP-55 checksum, the zero address, positive chain id and deposit bounds, min not above max, the uint96 limit and the fixed bounds on Base chains. rpcEnvVar may not be a name the script, the printed commands, forge or the shell already use. The committed example keeps a placeholder feeSink and fails on purpose until you replace it.",
   "type": "object",
   "required": [
     "name",
@@ -56,7 +56,7 @@
     },
     "rpcEnvVar": {
       "type": "string",
-      "pattern": "^[A-Z_][A-Z0-9_]{0,63}$"
+      "pattern": "^(?!(DEPLOYER_ACCOUNT|FOUNDRY_PROFILE|PATH|HOME|FEE_SINK|MIN_COMMIT_DEPOSIT|MAX_COMMIT_DEPOSIT|EXPECTED_CHAIN_ID|ALLOW_CONTRACT_SINK|DEPLOY_SALT|REGISTRY|RPC_URL_2|DEPLOY_TX|FEE_SINK_KIND|CANARY_VERIFIER|KEY_VERIFIER|RELEASE_VERIFIER|INVARIANT_VERIFIER|FOUNDRY_CONFIG|(FOUNDRY|DAPP)_(EVM_VERSION|OPTIMIZER|OPTIMIZER_RUNS|OPTIMIZER_DETAILS|VIA_IR|SOLC|SOLC_VERSION|BYTECODE_HASH|CBOR_METADATA|OUT|REMAPPINGS|REVERT_STRINGS|ADDITIONAL_COMPILER_PROFILES|COMPILATION_RESTRICTIONS))$)[A-Z_][A-Z0-9_]{0,63}$"
     }
   },
   "additionalProperties": false

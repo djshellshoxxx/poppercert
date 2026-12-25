@@ -1,7 +1,7 @@
-// schema-inputs.test.js - the schemas of the two files people write by hand, docs/schemas/tiers.schema.json and
-// docs/schemas/deploy-extensions.schema.json, held against the loaders that judge them: client/js/tiers.js and
-// tools/deploy-plan-extensions.mjs. Where a schema cannot say what a loader checks, a test here shows the gap. Offline and
-// without build output. Licence: MIT.
+// schema-inputs.test.js - the schemas of files people write by hand, docs/schemas/tiers.schema.json,
+// docs/schemas/deploy-extensions.schema.json and the rpcEnvVar rule of docs/schemas/deploy-config.schema.json, held against
+// the loaders that judge them: client/js/tiers.js, tools/deploy-plan-extensions.mjs and tools/deploy-plan.mjs. Where a schema
+// cannot say what a loader checks, a test here shows the gap. Offline and without build output. Licence: MIT.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
@@ -9,10 +9,12 @@ import { validate } from '../js/json-schema.js';
 import { CLAIM_CLASSES, CLAIM_KINDS, parseTiers } from '../js/tiers.js';
 import { toChecksumAddress } from '../js/address.js';
 import { TARGETS, buildPlan, parseConfigText } from '../../tools/deploy-plan-extensions.mjs';
+import { buildPlan as buildCorePlan } from '../../tools/deploy-plan.mjs';
 
 const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8');
 const TIERS_SCHEMA = JSON.parse(read('docs/schemas/tiers.schema.json'));
 const EXT_SCHEMA = JSON.parse(read('docs/schemas/deploy-extensions.schema.json'));
+const CORE_SCHEMA = JSON.parse(read('docs/schemas/deploy-config.schema.json'));
 const NOW = 1_800_000_000n;
 
 const loadsTiers = (value) => {
@@ -190,9 +192,30 @@ test('extensions: every reserved environment name is refused by both', () => {
   const plan = buildPlan({ ...filled(), testVault: {} }, { now: NOW }).plan;
   assert.deepEqual(plan.targets.map((p) => p.target), [...TARGETS]);
   const every = { ...filled(), extensions: { deployTrustGate: true, deploySalt: HASH }, huntPool: hunt({ deploySalt: HASH }), testVault: { deploySalt: HASH } };
-  const scriptNames = buildPlan(every, { now: NOW }).plan.targets.flatMap((p) => [...p.unsetEnv, ...Object.keys(p.env)]);
+  // and the shell variables its verify-extension commands expand
+  const scriptNames = buildPlan(every, { now: NOW }).plan.targets
+    .flatMap((p) => [...p.unsetEnv, ...Object.keys(p.env), ...p.verify.placeholders.map((v) => v.name)]);
+  assert.ok(scriptNames.includes('HUNT_POOL_DEPLOY_TX') && scriptNames.includes('RPC_URL_2'));
   for (const name of new Set([...scriptNames, 'DEPLOYER_ACCOUNT', 'FOUNDRY_PROFILE', 'PATH', 'HOME'])) x(ext({ rpcEnvVar: name }), false, name);
   for (const name of ['PATH_RPC', 'MY_HOME', 'HOMES', '_X']) x(ext({ rpcEnvVar: name }), true, name);
+});
+
+test('deploy config: every name its unset and export lines or its printed commands use is refused by both', () => {
+  const core = (over = {}) => ({
+    name: 'n', chainId: 31337, feeSink: REGISTRY, minCommitDeposit: '1', maxCommitDeposit: '2', allowContractSink: false,
+    rpcEnvVar: 'RPC_URL', ...over,
+  });
+  const loads = (value) => buildCorePlan(value).ok;
+  const names = new Set(['DEPLOYER_ACCOUNT', 'FOUNDRY_PROFILE', 'PATH', 'HOME']);
+  for (const over of [{}, { deploySalt: HASH }, { allowContractSink: true }]) {
+    const { plan } = buildCorePlan(core(over));
+    for (const n of [...plan.unsetEnv, ...Object.keys(plan.env), ...Object.keys(plan.neutralEnv)]) names.add(n);
+    // and the shell variables its verify and pin commands expand
+    for (const [, n] of `${plan.followUp.verify} ${plan.followUp.pin}`.matchAll(/\$([A-Z0-9_]+)/g)) if (n !== 'RPC_URL') names.add(n);
+  }
+  assert.ok(names.has('FEE_SINK') && names.has('ALLOW_CONTRACT_SINK') && names.has('FOUNDRY_OUT') && names.has('FEE_SINK_KIND'));
+  for (const name of names) agree(CORE_SCHEMA, loads, core({ rpcEnvVar: name }), false, name);
+  for (const name of ['RPC_URL', 'PATH_RPC', 'MY_FEE_SINK', 'HOMES', '_X']) agree(CORE_SCHEMA, loads, core({ rpcEnvVar: name }), true, name);
 });
 
 test('extensions: rules only the loader checks, which the description names', () => {
