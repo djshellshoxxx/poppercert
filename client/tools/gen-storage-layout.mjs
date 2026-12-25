@@ -14,6 +14,7 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isMain } from '../../tools/lib/is-main.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..', '..');
@@ -108,9 +109,11 @@ function main(args) {
   return 0;
 }
 
-try {
-  process.exitCode = main(process.argv.slice(2));
-} catch (e) {
-  console.error('error: ' + String(e && e.message ? e.message : e).split('\n')[0]);
-  process.exitCode = 1;
+if (isMain(import.meta.url)) {
+  try {
+    process.exitCode = main(process.argv.slice(2));
+  } catch (e) {
+    console.error('error: ' + String(e && e.message ? e.message : e).split('\n')[0]);
+    process.exitCode = 1;
+  }
 }

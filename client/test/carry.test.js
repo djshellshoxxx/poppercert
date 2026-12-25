@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { inputCarry, renderHunt, renderClaimant } from '../js/views.js';
+import { el, setChildren } from '../js/dom.js';
 import { withFakeDom, textOf, findAll, fire } from './helpers/fake-dom.js';
 
 const REGISTRY = '0x5fbdb2315678afecb367f032d93f642f64180aa3';
@@ -85,5 +86,47 @@ test('an untouched default follows the new page, a typed value and the claim bui
     assert.equal(byId(fresh, 'cb-kind'), builderNode, 'the same claim builder: a generated secret is not discarded');
     carry.clear();
     assert.notEqual(byId(redraw(carry, 'a', '#/claimant', render(7n)), 'cb-kind'), builderNode);
+  });
+});
+
+test('a field that the page rebuilds when a restored select changes is filled too', async () => {
+  await withFakeDom(async () => {
+    const render = () => {
+      const box = el('div', {});
+      const kind = el('select', { id: 'x-kind', value: 'a' });
+      const draw = () => setChildren(box, el('input', { id: 'x-only-' + kind.value, type: 'text' }), el('input', { id: 'x-both', type: 'text' }));
+      kind.addEventListener('change', draw);
+      draw();
+      return el('div', {}, kind, box);
+    };
+    const carry = inputCarry();
+    const old = redraw(carry, 'a', '#/x', render);
+    byId(old, 'x-kind').value = 'b';
+    fire(byId(old, 'x-kind'), 'change');
+    byId(old, 'x-only-b').value = 'typed';
+    byId(old, 'x-both').value = 'typed too';
+    const fresh = redraw(carry, 'a', '#/x', render);
+    assert.deepEqual(['x-kind', 'x-only-b', 'x-both'].map((id) => byId(fresh, id).value), ['b', 'typed', 'typed too']);
+  });
+});
+
+test('after a refresh the claim builder that came along talks to the new page: its commands are withdrawn there', async () => {
+  await withFakeDom(async () => {
+    const carry = inputCarry();
+    const render = (builder) => renderClaimant({ ...ctx(), claimBuilder: builder });
+    const button = (page, label) => findAll(page, (n) => n.tag === 'button' && n.text === label)[0];
+    const submit = (page, id) => fire(findAll(page, (n) => n.tag === 'form' && findAll(n, (x) => x === byId(page, id)).length > 0)[0], 'submit');
+    redraw(carry, 'a', '#/claimant', render);
+    const page = redraw(carry, 'a', '#/claimant', render);
+    fire(button(page, 'Generate a secret locally'), 'click');
+    submit(page, 'cb-kind');
+    const claim = byId(page, 'c-claim').value;
+    const address = '0x70997970C51812dc3A010C7d01b50e0d17dc79C8';
+    for (const [k, v] of Object.entries({ vault: address, verifier: address, spec: SALT, deposit: '10000000000000000', assets: '1000' })) byId(page, 'c-' + k).value = v;
+    submit(page, 'c-claim');
+    assert.ok(textOf(byId(page, 'c-out')).includes(claim.slice(2)));
+    fire(button(page, 'Generate a secret locally'), 'click');
+    assert.ok(!textOf(byId(page, 'c-out')).includes(claim.slice(2)));
+    assert.match(textOf(byId(page, 'c-out')), /discarded without a backup/);
   });
 });

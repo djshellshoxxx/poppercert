@@ -200,6 +200,21 @@ test('standing: a pending challenge is never worded as unchallenged', async () =
   });
 });
 
+test('a closed bond: the page says that its principal is history and that nothing is at stake, in the words of popper-cert', async () => {
+  await withFakeDom(async () => {
+    const verdict = verifyCertificate(parseCertificate(TEXT), { expectedRegistry: REG, trustedBlockHash: HASH });
+    const shown = (state) => textOf(renderVerdict(
+      { ...verdict, protocolState: { ...verdict.protocolState, state, challengePending: false } },
+      { registryFrom: 'typed', hashFrom: 'typed', hosts: [], registry: REG, hash: HASH },
+    ));
+    for (const state of ['FALSIFIED', 'WITHDRAWN']) {
+      assert.match(shown(state), /principalAssets \d+, staked until the bond closed; nothing is at stake any more/, state);
+      assert.match(shown(state).split('3. Standing of the claim')[1], /Nothing is at stake on the claim any more/, state);
+    }
+    for (const state of ['ACTIVE', 'UNBONDING']) assert.doesNotMatch(shown(state), /at stake/, state);
+  });
+});
+
 const delayed = () => {
   let release;
   const gate = new Promise((r) => (release = r));

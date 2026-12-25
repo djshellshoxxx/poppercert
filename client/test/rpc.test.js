@@ -4,6 +4,9 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
+import { decode, encode } from '../js/abi.js';
+import { bytesToHex, utf8ToBytes } from '../js/bytes.js';
+import { describeFailure, isTransientError } from '../js/registry.js';
 import { RpcClient, RpcError, validateRpcUrl, parseQuantity } from '../js/rpc.js';
 
 /** Build a fake fetch from a handler (body JSON -> response JSON | Response | throw). */
@@ -78,9 +81,164 @@ test('eth_call validates hex, normalises case, maps reverts', async () => {
   await assert.rejects(byPanicData.ethCall('0x' + '11'.repeat(20), '0x'), { kind: 'revert' });
 });
 
+test('only a method that runs contract code can revert: the same error to any other read is a failed read, never an answer of the chain', async () => {
+  const errors = [{ code: 3, message: 'execution reverted' }, { code: 3, message: 'upstream busy', data: '0x' }, { code: -32000, message: 'execution reverted: x' }, { code: -32015, message: 'err', data: '0x4e487b71' + '0'.repeat(62) + '11' }];
+  for (const error of errors) {
+    const answer = (b) => (Array.isArray(b) ? b.map((r) => ({ jsonrpc: '2.0', id: r.id, error })) : { jsonrpc: '2.0', id: b.id, error });
+    const single = (b) => (Array.isArray(b) ? { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'no batches' } } : answer(b));
+    for (const read of [(c) => c.chainId(), (c) => c.latestBlock(), (c) => c.getCode('0x' + '11'.repeat(20)), (c) => c.request('eth_getTransactionReceipt', ['0x']), (c) => c.request('eth_getProof', [])]) {
+      await assert.rejects(read(client(answer)), (e) => e.kind === 'rpc' && isTransientError(e) && describeFailure(e) === error.message, error.message);
+    }
+    for (const node of [answer, single]) {
+      const rs = await client(node).batch(['eth_getCode', 'eth_call', 'eth_getStorageAt'].map((method) => ({ method, params: [] })));
+      assert.deepEqual(rs.map((r) => r.error.kind), ['rpc', 'revert', 'rpc'], error.message);
+    }
+  }
+});
+
 test('RPC error text is sanitised and capped', async () => {
   const c = client((b) => ({ jsonrpc: '2.0', id: b.id, error: { code: -1, message: 'x‮<script>' + 'y'.repeat(1000) } }));
   await assert.rejects(c.request('eth_chainId', []), (e) => !e.message.includes('‮') && e.message.length < 300);
+});
+
+/* ------------------------------------------------------------------ an endpoint that quotes its own URL (it can hold an API key) */
+
+const LABEL_KEY = 'a1b2c3d4e5f6a7b8c9d0';
+/** Endpoints with a key in the path, in the query, in the host name, in a short and in a hyphenated form, and what must never be shown. */
+const KEYED = [
+  ['https://rpc.example/v2/PathSecretKey123', ['pathsecretkey123', 'secretke']],
+  ['https://rpc.example/base/rpc?network=base-sepolia&dkey=QuerySecretKey9', ['querysecretkey9', 'secretke']],
+  [`https://${LABEL_KEY}.rpc.example/`, [LABEL_KEY, 'c3d4e5f6']],
+  ['https://rpc.example/v1/k3y7', ['k3y7']],
+  ['https://rpc.example/1a2b3c4d-5e6f-7a8b-9c0d-112233445566/', ['1a2b3c4d', '5e6f', '112233445566']],
+  ['https://rpc.example/v3/caf%C3%A9-geheim77', ['geheim77', 'caf%c3%a9', 'caf\\u{e9}']],
+];
+/** Every way in which a node, a proxy or a JSON library may write a URL into a text. */
+const QUOTED = [
+  (u) => u, (u) => `(${u})`, (u) => `"${u}",`, (u) => u.toUpperCase(), (u) => encodeURIComponent(u), (u) => encodeURIComponent(encodeURIComponent(u)),
+  (u) => u.replaceAll('/', '\\/'), (u) => u.replaceAll('&', '&amp;'), (u) => u.slice(u.indexOf('://') + 3), (u) => new URL(u).pathname + new URL(u).search,
+  (u) => [...u].map((c) => '%' + c.charCodeAt(0).toString(16).padStart(2, '0')).join(''),
+];
+const refuse = (url, error) => new RpcClient(url, { fetch: fakeFetch((b) => ({ jsonrpc: '2.0', id: b.id, error })) });
+const errorOf = async (c) => {
+  try {
+    await c.ethCall('0x' + '11'.repeat(20), '0x');
+  } catch (e) {
+    return e;
+  }
+  return assert.fail('the endpoint answered with an error');
+};
+/** All that a caller can show of an error: its text, its fields, the described form and the decoded revert reason. */
+const shown = (e) => [String(e), JSON.stringify(e), describeFailure(e), e.data && Buffer.from(e.data.slice(2), 'hex').toString('utf8'), e.data].join('\n').toLowerCase();
+const revertData = (text) => '0x08c379a0' + bytesToHex(encode([{ type: 'string' }], [text])).slice(2);
+
+test('a node error that quotes the RPC URL is shown without it, however it is written', async () => {
+  for (const [url, secrets] of KEYED) {
+    for (const quoted of QUOTED.map((quote) => quote(url)).filter((q) => q !== '/')) { // a bare "/" is the path of a URL without one
+      const text = `denied for ${quoted} by policy`;
+      for (const error of [{ code: -32000, message: text }, { code: 3, message: 'execution reverted: ' + text }, { code: 3, message: 'execution reverted', data: revertData(text) }]) {
+        const e = await errorOf(refuse(url, error));
+        for (const s of secrets) assert.ok(!shown(e).includes(s), `${s} in ${shown(e)}`);
+        if (error.data) assert.equal(describeFailure(e), 'Error: "revert data hidden: it repeats the RPC URL"');
+        else assert.match(e.message, /denied for \[URL hidden\] by policy$/, text);
+        assert.equal(e.kind, error.code === 3 ? 'revert' : 'rpc');
+        assert.equal(e.code, error.code);
+      }
+    }
+  }
+});
+
+test('the key alone, cut short, broken up or in raw revert data is not shown either', async () => {
+  const url = 'https://rpc.example/v2/PathSecretKey123';
+  const say = async (message, data) => shown(await errorOf(refuse(url, { code: -32000, message, data })));
+  assert.match(await say('invalid key: PathSecretKey123.'), /invalid key: \[url hidden\]/);
+  assert.match(await say('no such project PathSecr...'), /no such project \[url hidden\]/);
+  assert.match(await say('x'.repeat(300) + ' /v2/PathSecretKey123'), /^rpcerror: x+/);
+  for (const text of ['key PathSe\ncretKey123', 'key Path Secret Key 123', 'key PathS\u200becretKey123', 'x'.repeat(190) + ' PathSecretKey123']) {
+    assert.doesNotMatch((await say(text)).replace(/[^a-z0-9]/g, ''), /pathse|secretk|etkey123/, text);
+  }
+  // data that is no Error(string): the bytes and, for a key that is hex, the hex text
+  assert.doesNotMatch(await say('execution reverted', bytesToHex(utf8ToBytes('abcd' + url))), /secretkey/);
+  const hexKey = 'https://rpc.example/deadbeefcafe0123';
+  assert.doesNotMatch(shown(await errorOf(refuse(hexKey, { code: 3, message: 'execution reverted', data: '0xdeadbeefcafe0123' }))), /deadbeef/);
+  // data that is a text or an object is not kept at all
+  for (const data of [url, encodeURIComponent(url), { url }, [url]]) assert.equal((await errorOf(refuse(url, { code: 3, message: 'execution reverted', data }))).data, null);
+});
+
+test('another URL in a node error is hidden too: behind a local proxy or a fork it is the upstream endpoint', async () => {
+  for (const upstream of ['https://up.example/v3/UpstreamKey99', 'wss://up.example/UpstreamKey99', encodeURIComponent('https://up.example/v3/UpstreamKey99')]) {
+    const e = await errorOf(refuse('http://127.0.0.1:8545', { code: -32603, message: `error sending request for url (${upstream}): timed out` }));
+    assert.equal(e.message, 'error sending request for url [URL hidden] timed out');
+  }
+});
+
+test('a node error that does not quote the URL stays as it is, also when it shares common words with it', async () => {
+  for (const text of ['header not found', 'missing trie node 9a1b2c3d4e5f (path 0f)', 'max fee per gas less than block base fee: address 0x00', 'query returned more than 10000 results', 'rate limit of the rpc network reached',
+    'chain 8453 is not enabled for this api key', 'execution reverted: v2 vault is paused', 'path /v3/ not found', 'state is pruned / not available', 'gas required exceeds allowance (550000000)']) {
+    for (const url of ['https://base-sepolia.g.provider.example/v2/PathSecretKey123', 'https://rpc.example/8453/base/rpc?network=base-sepolia&dkey=QuerySecretKey9', 'http://127.0.0.1:8545', 'https://node/rpc']) {
+      assert.equal((await errorOf(refuse(url, { code: -32000, message: text }))).message, text, url);
+    }
+  }
+  const data = revertData('Pausable: paused');
+  const e = await errorOf(refuse(KEYED[0][0], { code: 3, message: 'execution reverted', data }));
+  assert.equal(e.data, data, 'revert data is not touched');
+  assert.equal(decode([{ type: 'string' }], '0x' + e.data.slice(10))[0], 'Pausable: paused');
+});
+
+test('names of networks, of parts of a path and of parameters are kept in node errors when the URL holds them too, and a key next to them is not', async () => {
+  const key = 'AbCdEfGhIjKlMnOpQrStUvWx';
+  const urls = ['https://rpc.example/base_sepolia/KEY', 'https://rpc.example/rpc?network=base-sepolia&access_token=KEY', 'https://rpc.example/ethereum/execution/KEY', 'https://rpc.example/basesepolia/arbitrum-mainnet/KEY', 'https://blockchain1.com/KEY'];
+  for (const url of urls.map((u) => u.replace('KEY', key))) {
+    for (const text of ['base sepolia is not supported on this plan', 'block range is too large for network base-sepolia', 'ethereum node is syncing', 'arbitrum mainnet: header not found', 'invalid access token', 'blockchain is still syncing']) {
+      assert.equal((await errorOf(refuse(url, { code: -32000, message: text }))).message, text, url);
+      assert.equal((await errorOf(refuse(url, { code: -32000, message: `${text} (${key})` }))).message, `${text} [URL hidden]`);
+    }
+    for (const quoted of [url, url.slice(8), new URL(url).pathname + new URL(url).search]) {
+      assert.equal((await errorOf(refuse(url, { code: -32000, message: `no access to ${quoted} today` }))).message, 'no access to [URL hidden] today');
+    }
+  }
+  // a key that is glued to such words, and one that is all letters
+  for (const secret of ['ethereum-mainnet-zyxwvutsrq', 'mainnetzyxwvutsrq', 'zyxwvutsrqponmlk']) {
+    const e = await errorOf(refuse('https://rpc.example/' + secret, { code: -32000, message: 'unknown project ' + secret }));
+    assert.equal(e.message, 'unknown project [URL hidden]');
+  }
+});
+
+test('hiding the URL never changes what an error means: a revert stays a revert', async () => {
+  const words = ['execution reverted', 'execution reverted: paused', 'VM Exception while processing transaction: revert'];
+  for (const url of ['https://node.example/ethereum/execution', 'https://node.example/executionreverted/VMException', 'https://rpc.example/v2/PathSecretKey123']) {
+    for (const text of [...words, ...words.map((w) => `${url}:${w}`), ...words.map((w) => `[${url}]${w}`)]) {
+      const e = await errorOf(refuse(url, { code: -32000, message: text }));
+      assert.deepEqual([e.kind, isTransientError(e), describeFailure(e)], ['revert', false, 'reverted without reason'], text);
+      assert.doesNotMatch(shown(e), /secretkey|node\.example/);
+    }
+    for (const text of ['header not found', `${url}: header not found`]) assert.equal((await errorOf(refuse(url, { code: -32000, message: text }))).kind, 'rpc');
+  }
+});
+
+test('no other way to fail quotes the URL: HTTP error body, redirect, invalid JSON, wrong shape, oversize, network error, timeout, batch', async () => {
+  const url = 'https://rpc.example/v2/PathSecretKey123?token=QuerySecretKey9';
+  const body = `<h1>403</h1> ${url}`;
+  const fail = {
+    http: () => new Response(body, { status: 403, statusText: 'no ' + url.slice(8) }),
+    redirect: () => { throw new TypeError('unexpected redirect to ' + url); },
+    json: () => new Response(body),
+    shape: () => ({ url }),
+    error: (b) => ({ jsonrpc: '2.0', id: b.id, error: url }),
+    id: () => ({ jsonrpc: '2.0', id: url, result: url }),
+    result: (b) => ({ jsonrpc: '2.0', id: b.id, result: url }),
+    size: () => new Response(url.repeat(100)),
+    timeout: (_b, init) => new Promise((_, rej) => init.signal.addEventListener('abort', () => rej(new Error('timeout ' + url)))),
+  };
+  for (const [name, handler] of Object.entries(fail)) {
+    const c = () => new RpcClient(url, { fetch: fakeFetch(handler), timeoutMs: 30, maxResponseBytes: 1000 });
+    for (const call of [() => c().ethCall('0x' + '11'.repeat(20), '0x'), () => c().chainId(), () => c().latestBlock()]) {
+      await assert.rejects(call(), (e) => e instanceof RpcError && !/secretkey|rpc\.example/i.test(shown(e)), name);
+    }
+  }
+  const batch = new RpcClient(url, { fetch: fakeFetch((b) => [].concat(b).map((r) => ({ jsonrpc: '2.0', id: r.id, error: { code: 1, message: 'bad ' + url } }))) });
+  const rs = await batch.ethCallBatch([1, 2].map(() => ({ to: '0x' + '11'.repeat(20), data: '0x' })));
+  assert.deepEqual(rs.map((r) => r.error.message), ['bad [URL hidden]', 'bad [URL hidden]']);
 });
 
 test('response size guard: streamed body and UTF-8 fallback over the limit are cut off', async () => {

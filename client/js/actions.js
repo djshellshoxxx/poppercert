@@ -353,7 +353,7 @@ export function analyzeBond({ bond, bondId, nowSec, constants, yieldInfo, includ
       /* initiateUnbond (claimant only, ACTIVE, irreversible) -------------- */
       out.actions.push(mkAction(c, {
         action: ACTION.INITIATE_UNBOND, role: 'claimant', kind: 'optional', bondId: id, args: [id], signer: claimantAddr,
-        reason: `IRREVERSIBLE: freezes survival capital-seconds and starts the ${formatDuration(bond.unbondingPeriod)} unbonding clock; the bond stays fully slashable until unbondReadyAt (and any holdUntil), then settle() credits the shares`,
+        reason: `IRREVERSIBLE: freezes survival capital-seconds and starts the ${formatDuration(bond.unbondingPeriod)} unbonding clock; the bond stays fully slashable until settle() is called, which is possible only after unbondReadyAt (and any holdUntil) and credits the shares`,
         details: { unbondingPeriod: bond.unbondingPeriod },
       }));
     }
@@ -398,7 +398,7 @@ export function commitActions({ bondId, hunter, commitHash, commit, bond, nowSec
   need(typeof hunter === 'string' && isAddress(hunter), 'hunter must be an address');
   const c = resolveConstants(constants);
   const s = commitStatus({ commit, bond, nowSec, constants: c, verifierBroken });
-  if (s.status === 'live') return { actions: [], upcoming: [{ action: ACTION.RESOLVE_COMMIT, bondId: String(bondId), atSec: s.readyAt, reason: `commit live until ${s.deadline}` }] };
+  if (s.status === 'live') return { actions: [], upcoming: [{ action: ACTION.RESOLVE_COMMIT, bondId: String(bondId), hunter: toChecksumAddress(hunter), commitHash: commitHash.toLowerCase(), atSec: s.readyAt, reason: `commit ${commitHash.toLowerCase()} of ${toChecksumAddress(hunter)} live until ${s.deadline}` }] };
   const id = String(bondId);
   const hunterChecksum = toChecksumAddress(hunter);
   const refund = s.status === 'refund';

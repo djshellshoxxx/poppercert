@@ -13,7 +13,7 @@ import {HuntPool} from "../extensions/HuntPool.sol";
 ///         deploys one `HuntPool` instance. The extensions are unaudited and are not part of the core release.
 /// @dev Run under the extensions profile so the bytecode comes from the same build the client table is checked against:
 ///        FOUNDRY_PROFILE=extensions forge script script/DeployExtensions.s.sol:DeployExtensions \
-///          --rpc-url "$RPC_URL" --account "$DEPLOYER_ACCOUNT" -vvv          (dry run; add --broadcast to send)
+///          --rpc-url "$RPC_URL" --account "$DEPLOYER_ACCOUNT" -vvv          (dry run; add --broadcast --slow to send)
 ///      Optional environment, same meaning as in Deploy.s.sol:
 ///        DEPLOY_TRUST_GATE=1  also deploy PopperTrustGate. Unset or 0 skips it; any other value reverts.
 ///        EXPECTED_CHAIN_ID    if set, revert unless block.chainid equals it.

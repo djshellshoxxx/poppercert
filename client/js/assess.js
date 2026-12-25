@@ -2,9 +2,11 @@
 // Pure; every flag carries a severity ('red' | 'amber' | 'info') and exact text. Licence: MIT.
 
 import { MSG, classifyRegistry, classifyVerifier, classifyVault, effectiveRisk } from './tiers.js';
+import { toChecksumAddress } from './address.js';
 import { shortHex, formatRatio, formatDuration } from './format.js';
 import { STATE, unbondingProximity, unbondWarnThreshold } from './metrics.js';
 import { foreignRegistryWarning } from './claims.js';
+import { endpointsDifferText } from './registry.js';
 
 const deepFreeze = (o) => Object.freeze(Object.fromEntries(Object.entries(o).map(([k, v]) => [k, Object.freeze(v)])));
 
@@ -37,6 +39,7 @@ export const FLAGS = deepFreeze({
   // vault and token
   NO_VAULT_CODE: { level: 'red', badge: 'NO VAULT CODE' },
   VAULT_CODE_UNAVAILABLE: { level: 'amber', badge: 'VAULT CODE UNAVAILABLE' },
+  VAULT_DELEGATED: { level: 'amber', badge: 'VAULT CODE IS DELEGATED (EIP-7702)' },
   UNVETTED_VAULT: { level: 'amber', badge: 'UNVETTED VAULT' },
   VAULT_AUDIT_PENDING: { level: 'info', badge: null },
   VAULT_VIEW_FAILED: { level: 'red', badge: 'VAULT VALUE UNKNOWN' },
@@ -48,6 +51,8 @@ export const FLAGS = deepFreeze({
   // activity
   CHALLENGED: { level: 'info', badge: 'CHALLENGED' },
   UNBONDING_SOON: { level: 'amber', badge: 'UNBONDING SOON' },
+  // both RPC endpoints answered a part of this bond that a contract of its creator answers, and differently (sources.js `disputed`)
+  ENDPOINTS_DIFFER: { level: 'red', badge: 'RPC ENDPOINTS DIFFER ABOUT THIS BOND' },
   // the two RPC endpoints could not be compared on every part of this bond (a read failed on one of them: not a lie, so amber)
   PARTIAL_CROSS_CHECK: { level: 'amber', badge: 'NOT FULLY CROSS-CHECKED' },
 });
@@ -138,6 +143,10 @@ export function assessBond(tiers, chainId, view, opts = {}) {
   } else if (vaultCode.size === 0) {
     flags.push(flag('NO_VAULT_CODE', MSG.NO_VAULT_CODE));
   } else {
+    if (vaultCode.delegate !== undefined) { // also for a listed vault: the list holds addresses, not code
+      flags.push(flag('VAULT_DELEGATED', 'VAULT CODE IS DELEGATED (EIP-7702): the vault is an account that runs the code of '
+        + `${toChecksumAddress(vaultCode.delegate)}, and the holder of its key can change that at any time. The registry does not refuse such a vault.`));
+    }
     vault = classifyVault(tiers, chainId, bond.vault);
     if (!vault.known) flags.push(flag('UNVETTED_VAULT', MSG.UNVETTED_VAULT));
     else if (!vault.entry.audited) flags.push(flag('VAULT_AUDIT_PENDING', `Known vault "${vault.entry.name}" (independent audit: pending)`));
@@ -162,7 +171,11 @@ export function assessBond(tiers, chainId, view, opts = {}) {
   }
 
   const open = bond.state === STATE.ACTIVE || bond.state === STATE.UNBONDING;
-  if (open && !metrics.liveKnown) flags.push(flag('VAULT_VIEW_FAILED', 'VAULT VALUE UNAVAILABLE - the vault reverted on convertToAssets; slashable value unknown'));
+  const disputed = view.disputed ?? [];
+  if (open && !metrics.liveKnown) {
+    const why = disputed.includes('slashable') ? 'the two RPC endpoints report different values' : 'the vault reverted on convertToAssets';
+    flags.push(flag('VAULT_VIEW_FAILED', `VAULT VALUE UNAVAILABLE - ${why}; slashable value unknown`));
+  }
   if (metrics.drawdownBps !== null) {
     const pct = formatRatio(metrics.drawdownBps, 100n, 2) + '%';
     flags.push(flag('DRAWDOWN', `DRAWDOWN: live slashable value is ${pct} below nominal principal`, drawdownLevel(metrics.drawdownBps)));
@@ -182,8 +195,11 @@ export function assessBond(tiers, chainId, view, opts = {}) {
   }
   if (view.tokenProblem) flags.push(flag('TOKEN_METADATA', view.tokenProblem));
   // Parts that a second endpoint could not read (transport / RPC error) were NOT compared: amber, never green, retried on the next load.
-  if (Array.isArray(view.unchecked) && view.unchecked.length) {
-    flags.push(flag('PARTIAL_CROSS_CHECK', `NOT FULLY CROSS-CHECKED: ${view.unchecked.join(', ')} of this bond could not be read from one of the two RPC endpoints (network or RPC error), so ${view.unchecked.length > 1 ? 'they were' : 'it was'} not compared; open the bond again to retry`));
+  const differ = endpointsDifferText(view);
+  if (differ) flags.push(flag('ENDPOINTS_DIFFER', differ));
+  const unread = (view.unchecked ?? []).filter((k) => !disputed.includes(k));
+  if (unread.length) {
+    flags.push(flag('PARTIAL_CROSS_CHECK', `NOT FULLY CROSS-CHECKED: ${unread.join(', ')} of this bond could not be read from one of the two RPC endpoints (network or RPC error), so ${unread.length > 1 ? 'they were' : 'it was'} not compared; open the bond again to retry`));
   }
 
   return { verifier, vault, flags };

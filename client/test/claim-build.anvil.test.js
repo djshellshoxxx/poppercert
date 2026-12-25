@@ -16,8 +16,9 @@ import { bytesToHex, hexToBytes, utf8ToBytes } from '../js/bytes.js';
 import { keccak256Hex } from '../js/keccak.js';
 import { VERIFIER_ABI } from '../js/registry-abi.js';
 import { manifestRoot, merkleNode, MANIFEST_SCHEMA, nameHashOf, releaseLeaf, versionHashOf } from '../js/release-manifest.js';
+import { foundryTestEnv } from '../../tools/lib/test-env.mjs';
 
-const ENV = { ...process.env, PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}` };
+const ENV = foundryTestEnv();
 const has = (bin) => spawnSync(bin, ['--version'], { env: ENV }).status === 0;
 const missing = [
   ...SHIPPED_VERIFIERS.filter((v) => !existsSync(artifactPath(v.name, undefined, v.outDir || 'out'))).map((v) => v.name + ' build'),

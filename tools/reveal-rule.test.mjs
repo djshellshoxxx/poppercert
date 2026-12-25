@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { main as cliMain, USAGE as CLI_USAGE } from './popper-cli.mjs';
 import { main as txMain, USAGE as TX_USAGE } from './popper-tx.mjs';
 import { judgeReveal, revealModeProblem } from './lib/reveal-rule.mjs';
-import { fakeNode, REG, word } from '../client/test/helpers/fake-node.js';
+import { fakeNode, REG, strWord, word } from '../client/test/helpers/fake-node.js';
 import { hashCode } from '../client/js/registry.js';
 import { toChecksumAddress } from '../client/js/address.js';
 import { hexToBytes, utf8ToBytes } from '../client/js/bytes.js';
@@ -134,6 +134,51 @@ test('judgeReveal: what is not known is refused, not assumed', () => {
   assert.match(judgeReveal({ ...base, wallClock: NOW - 301n }).warnings.join(), /ahead of this computer's clock/);
 });
 
+/** An UNBONDING bond whose settlement opens after `lastSafe` (the later of unbondReadyAt and holdUntil). */
+const unbonding = (unbondReadyAt, holdUntil = 0n) => ({ state: STATE.UNBONDING, closedAt: 0n, unbondReadyAt, holdUntil });
+const warned = (over) => judgeReveal({ ...base, ...over }).warnings.join('\n');
+const DEADLINE = NOW - 700n + 87_000n; // of base.commit
+
+test('judgeReveal: warns exactly when settle() can land before the reveal, which the registry allows once now > unbondReadyAt and now > holdUntil', () => {
+  assert.equal(warned({}), '', 'ACTIVE: settle is not possible');
+  for (const [name, bond, re] of [
+    ['open since one second', unbonding(NOW - 1n), /SETTLE CAN LAND FIRST/],
+    ['open once the holdback of an earlier commit ended', unbonding(NOW - 1000n, NOW - 1n), /SETTLE CAN LAND FIRST/],
+    ['the last second of the timelock', unbonding(NOW), /NOT HOLD SETTLEMENT/],
+    ['the last second of the holdback', unbonding(NOW - 1000n, NOW), /NOT HOLD SETTLEMENT/],
+    ['open before the deadline', unbonding(NOW - 1000n, DEADLINE - 1n), /NOT HOLD SETTLEMENT/],
+  ]) {
+    const w = warned({ bond });
+    assert.match(w, re, name);
+    assert.match(w, /reverts.*publishes the proof and the salt/, name);
+    assert.deepEqual(codes({ bond }), [], `${name}: a warning, because waiting only makes it worse`);
+  }
+  assert.equal(warned({ bond: unbonding(NOW - 1000n, DEADLINE) }), '', 'holdUntil reaches the deadline: this commit holds settlement');
+  assert.equal(warned({ bond: unbonding(DEADLINE) }), '');
+  assert.match(warned({ bond: { state: STATE.UNBONDING, closedAt: 0n } }), /not known whether settle\(\) can land first/, 'an unread field is said, not assumed');
+});
+
+test('judgeReveal: a maturing commit is refused with the settle race in the reason, and never with advice to reveal at once', () => {
+  const early = (bond, over = {}) => {
+    const r = judgeReveal({ ...base, commit: { ...base.commit, committedAt: NOW - 100n }, bond, ...over });
+    assert.deepEqual([r.problems.map((p) => p.code), r.warnings], [['NOT_LEGAL'], []]);
+    assert.doesNotMatch(r.problems[0].message, /at once/);
+    return r.problems[0].message;
+  };
+  const matures = formatTimestamp(NOW + 500n);
+  for (const over of [{}, { wallClock: NOW + 290n }]) assert.ok(early(unbonding(NOW - 1n), over).includes(`Do not reveal before ${matures}`));
+  assert.ok(early(unbonding(NOW - 1n), { commit: { ...base.commit, committedAt: NOW - 590n }, wallClock: NOW + 200n }).includes('Do not reveal before'), 'the clock is past maturity, the chain is not');
+  assert.match(early(unbonding(NOW + 50n)), /commit MATURING.*NOT HOLD SETTLEMENT.*before it matures/);
+  assert.doesNotMatch(early(base.bond), /SETTLE/);
+});
+
+test('judgeReveal: a settle race and a short window are both said; a window that is over is refused without advice to reveal at once', () => {
+  const late = (left, over = {}) => judgeReveal({ ...base, commit: { ...base.commit, committedAt: NOW - 87_000n + left }, bond: unbonding(NOW - 1n), ...over });
+  assert.match(late(45n).warnings.join('\n'), /SETTLE CAN LAND FIRST[^]*only 45s left/);
+  const over = late(45n, { wallClock: NOW + 45n });
+  assert.deepEqual([over.problems.map((p) => p.code), over.warnings], [['WINDOW_OVER'], []]);
+});
+
 test('revealModeProblem: exactly one of --rpc and --offline', () => {
   assert.equal(revealModeProblem({ rpc: 'x' }, 'c'), null);
   assert.equal(revealModeProblem({ offline: true }, 'c'), null);
@@ -146,6 +191,7 @@ test('revealModeProblem: exactly one of --rpc and --offline', () => {
 const stamp = (t) => new RegExp(formatTimestamp(t).replace(/[()+]/g, '\\$&'));
 const CASES = [
   ['maturing: says when it matures', { one: { commits: commitAt(NOW - 100n) } }, [/commit MATURING/, stamp(NOW + 500n)]],
+  ['maturing while anyone can settle: do not reveal yet', { one: { commits: commitAt(NOW - 100n), bondOverrides: { state: STATE.UNBONDING, unbondReadyAt: NOW - 800n, holdUntil: 0n } } }, [/commit MATURING.*SETTLE CAN LAND FIRST.*Do not reveal before/]],
   ['window closed: says when', { one: { commits: commitAt(NOW - 90_000n) } }, [/commit FORFEITABLE/, stamp(NOW - 3_000n), /50m 00s ago/]],
   ['window closed by the clock while the newest block lags', { one: { commits: commitAt(NOW - 86_995n) }, now: NOW + 205n }, [/reveal window closed.*3m 20s ago.*this computer's clock/, stamp(NOW + 5n), /3m 25s old/]],
   ['the newest block is the last one of the window', { one: { commits: commitAt(NOW - 87_000n) } }, [/reveal window closes.*now/, stamp(NOW)]],
@@ -193,6 +239,21 @@ for (const [name, tool] of Object.entries(TOOLS)) {
     const two = await tool({ one: { commits: READY } }, ['--rpc', RPC1, '--rpc2', RPC2]);
     assert.equal(two.code, 0, two.text);
     assert.doesNotMatch(two.text, /not cross-checked/);
+  });
+
+  test(`${name}: a settlement that can land first is a warning, in the output and in the file`, async () => {
+    for (const [label, setup, says] of [
+      ['settle possible now', { commits: READY, bondOverrides: { state: STATE.UNBONDING, unbondReadyAt: NOW - 800n, holdUntil: 0n } }, /SETTLE CAN LAND FIRST/],
+      ['settle possible before the deadline', { commits: READY, bondOverrides: { state: STATE.UNBONDING, unbondReadyAt: NOW - 800n, holdUntil: NOW + 5_000n } }, /NOT HOLD SETTLEMENT/],
+    ]) {
+      const r = await tool({ one: setup }, ['--rpc', RPC1]);
+      assert.equal(r.code, 0, `${label}: ${r.text}`);
+      assert.equal(r.handed, true, label);
+      assert.match(r.text, says, label);
+      if (r.doc) assert.ok(r.doc.warnings.some((w) => says.test(w)), `${label}: the file carries the warning`);
+    }
+    const covered = await tool({ one: { commits: READY, bondOverrides: { state: STATE.UNBONDING, unbondReadyAt: NOW - 100n, holdUntil: NOW - 700n + 87_000n } } }, ['--rpc', RPC1]);
+    assert.doesNotMatch(covered.text, /SETTLE/);
   });
 
   test(`${name}: says when only minutes of the window are left`, async () => {
@@ -254,6 +315,18 @@ test('maturity, window and "a failed reveal is still public" are said in both --
   assert.ok(tx.doc.warnings.includes(REVEAL_RISK));
   assert.ok(tx.text.includes(REVEAL_RISK));
   assert.ok((await viaCli({ one: { commits: READY } }, ['--rpc', RPC1])).text.includes(REVEAL_RISK));
+});
+
+test('a bond whose token answers the endpoints differently can still be revealed: both tools name the difference', async () => {
+  const token = { commits: READY, symbol: strWord('AAA') };
+  for (const [name, via] of Object.entries(TOOLS)) {
+    const r = await via({ one: token, two: { ...token, decimals: word(18) } }, ['--rpc', RPC1, '--rpc2', RPC2, '--json']);
+    assert.equal(r.code, 0, r.text);
+    assert.match(r.text, /THE TWO RPC ENDPOINTS DIFFER ABOUT THIS BOND: token not shown/, name);
+    assert.match(r.text, /"disputed":\["token"\]/, name);
+    if (r.doc) assert.ok(r.doc.warnings.some((w) => w.includes('ENDPOINTS DIFFER')), 'the file says it too');
+    clean(r, name);
+  }
 });
 
 /* ------------------------------------------------------------------ popper-tx export only */

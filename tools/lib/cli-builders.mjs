@@ -19,9 +19,12 @@ import {
   shellQuote,
 } from '../../client/js/claimant.js';
 import { REVEAL_RISK } from '../../client/js/commit.js';
-import { skimOutcome, harvestOutcome, settleStatus, DEFAULT_COMMIT_MATURITY } from '../../client/js/actions.js';
+import { skimOutcome, harvestOutcome, settleStatus } from '../../client/js/actions.js';
+import { holdbackWarning } from '../../client/js/holdback.js';
 import { STATE, stateName } from '../../client/js/metrics.js';
 import { formatDuration } from '../../client/js/format.js';
+
+export { holdbackWarning }; // also imported from here by tools that print a commit
 
 export {
   GAS_CREATE_OR_VAULT,
@@ -192,31 +195,6 @@ export function buildResolve({ registry, bondId, hunter, commitHash, chainId = n
 
 /* ------------------------------------------------------------------ legal actions (status) */
 
-/** Seconds an old holdback must leave past `now + COMMIT_MATURITY`: the commit is mined after the pinned block, so less is no window. */
-const HOLDBACK_MARGIN = 300n;
-
-/**
- * commitChallenge extends holdUntil only while block.timestamp < unbondReadyAt (strict), and settle() needs a timestamp strictly
- * greater than BOTH. So a commit landing at or after unbondReadyAt can be shut out by settle() unless an earlier holdback still
- * reaches its maturity (holdUntil >= commit time + COMMIT_MATURITY). `now` is the pinned block time: the commit lands later, so an
- * earlier holdback counts only if it also leaves HOLDBACK_MARGIN.
- * @returns {string|null} a warning, or null when the commit is covered
- */
-export function holdbackWarning(bond, now, commitMaturity = DEFAULT_COMMIT_MATURITY) {
-  if (bond.state !== STATE.UNBONDING || typeof now !== 'bigint') return null;
-  if (now >= bond.unbondReadyAt) {
-    if (bond.holdUntil >= now + commitMaturity + HOLDBACK_MARGIN) {
-      return `NO NEW HOLDBACK: unbondReadyAt has passed, so your commit does not extend holdUntil (${bond.holdUntil}); reveal after maturity and no later than holdUntil, after which anyone can settle()`;
-    }
-    return `NO HOLDBACK: unbondReadyAt has passed and holdUntil (${bond.holdUntil}) does not leave ${HOLDBACK_MARGIN} s beyond your commit maturity (${commitMaturity} s), so settle() can close the bond before you can reveal; the deposit is then only refunded through resolveCommit and you cannot win`;
-  }
-  const left = bond.unbondReadyAt - now;
-  if (left <= commitMaturity && bond.holdUntil < bond.unbondReadyAt + commitMaturity) {
-    return `HOLDBACK AT RISK: only ${left} s until unbondReadyAt; a commit mined at or after it gets no holdback and settle() can close the bond before it matures`;
-  }
-  return null;
-}
-
 /**
  * Which actions the registry would accept RIGHT NOW for a bond, from decoded chain state only (no signer is known, so
  * claimant-only actions are marked with `who`). Settle, skim and harvest legality come from client/js/actions.js (the keeper's
@@ -277,7 +255,10 @@ export function legalActions({ bond, metrics, challenged = null, feeCredit = nul
   }
   if (!open) add('revealAndFalsify', 'hunter reveal', 'hunter', 'blocked', wrong('ACTIVE or UNBONDING'));
   else if (verifier === 'changed') add('revealAndFalsify', 'hunter reveal', 'hunter', 'blocked', dead);
-  else add('revealAndFalsify', 'hunter reveal', 'hunter', 'depends', 'needs YOUR commit that is mature (600 s) and inside its 24 h window, plus a proof the verifier accepts');
+  else {
+    add('revealAndFalsify', 'hunter reveal', 'hunter', 'depends', 'needs YOUR commit that is mature (600 s) and inside its 24 h window, plus a proof the verifier accepts'
+      + (settle.ready ? '; settle() can land first now, and then the reveal reverts and still publishes the proof' : ''));
+  }
   add('resolveCommit', 'hunter resolve', 'anyone', 'depends', 'needs an unrevealed commit that is refundable (bond closed in window / verifier changed) or past its reveal window');
 
   const credit = (name, cli, value, label) => {

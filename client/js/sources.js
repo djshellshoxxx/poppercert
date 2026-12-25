@@ -4,8 +4,8 @@
 // the client (a) learns each head block, rejects them if they are further apart than MAX_BLOCK_SKEW, (b) pins BOTH to the
 // same block (the lower of the two heads), (c) compares the block hash, the registry code hash and the global values,
 // and (d) for every page of bonds compares a keccak256 "bond-state hash" of everything it decoded. Any disagreement is
-// RED and nothing from the disagreeing source is shown. With one endpoint the result is "single source": amber, never
-// green. Two URLs on the same host count as one source.
+// RED and nothing from the disagreeing source is shown (one exception: answers of contracts that a bond creator chose, see
+// below). With one endpoint the result is "single source": amber, never green. Two URLs on the same host count as one source.
 //
 // Even two agreeing endpoints are only as independent as their origin: RPC URLs that merely arrived in a LINK are chosen by
 // whoever wrote the link, so the connection verdict is capped at AMBER unless every endpoint is saved by the user locally or
@@ -14,7 +14,13 @@
 // Only an ANSWER can be a lie. A read that failed with a transport or RPC error on either endpoint (timeout, HTTP error, a
 // node-side error such as "rate limited" or "header not found"; everything except an EVM revert) says nothing about the
 // chain, so the value is "could not be cross-checked": amber, never red (see compareViews). Two answers that differ, a revert
-// against a value included, are red. Licence: MIT.
+// against a value included, are red.
+//
+// The creator of a bond chooses its vault and token, and so the answers of asset(), decimals(), symbol() and slashableAssets: megabytes,
+// nothing for as long as the node lets them run, or another answer for each node (by its gas cap, or by the base fee it shows in an
+// eth_call). Such an answer must not cost anyone the other bonds, so it is kept to the bond it belongs to. A token that cannot be read is
+// unknown and "not cross-checked" (keepTokenApart). Two different answers of such a contract prove nothing about the endpoints: the value of
+// neither is shown, the bond says so (`disputed`, see creatorParts), and the session goes on. Any other difference is red. Licence: MIT.
 
 import { describeFailure, BlockMismatchError, isTransientError } from './registry.js';
 import { RpcError } from './rpc.js';
@@ -24,6 +30,7 @@ import { keccak256 } from './keccak.js';
 import { bytesToHex, utf8ToBytes } from './bytes.js';
 import { formatDuration, sanitizeText } from './format.js';
 import { agreeYieldReads } from './yield-reads.js';
+import { computeMetrics } from './metrics.js';
 
 /** Maximum distance in blocks between the heads of two endpoints before they are considered inconsistent. */
 export const MAX_BLOCK_SKEW = 12n;
@@ -110,7 +117,7 @@ function comparableParts(v) {
 
 /**
  * Compare two endpoints' views of the same bond part by part. `differing` are parts both endpoints answered differently
- * (red: one of them is wrong or lying); `unavailable` are parts that could not be read from at least one endpoint
+ * (red: one of them is wrong or lying; but see creatorParts); `unavailable` are parts that could not be read from at least one endpoint
  * because of a transport or RPC error and so were NOT compared (amber: "could not cross-check", never a lie). A part that
  * is unavailable never hides a difference in the parts that were compared.
  * @returns {{differing: string[], unavailable: string[]}}
@@ -159,6 +166,82 @@ const CONSTANT_KEYS = [
 
 function differing(a, b, keys) {
   return keys.filter((k) => canon(a[k]) !== canon(b[k]));
+}
+
+/**
+ * Which of the `parts` that differ between two views of a bond can a contract chosen by its creator make differ on two honest endpoints (see
+ * the header)? The token, and the value the vault reports through slashableAssets. That the registry itself reverts on one endpoint only
+ * is not the vault's doing (a vault that fails is `ok: false`, an answer), and no such contract is asked about the other parts.
+ */
+function creatorParts(parts, a, b) {
+  return parts.filter((k) => k === 'token' || (k === 'slashable' && a.slashable && b.slashable));
+}
+
+/**
+ * Gas of every token read: 500,000, what the registry itself gives a view of the vault, and the base cost of a call. The same amount on every
+ * endpoint, or a token could answer by the gas cap of the node. For this gas a contract cannot return more than 0.5 MB, and a batch of two
+ * such answers is below the size limit of RpcClient.
+ */
+const TOKEN_READ_GAS = '0x' + (530_000).toString(16);
+/** How nodes (geth, revm and others) word a call that the called contract brought to a halt. Anything else counts as the node's failure. */
+const EVM_HALT = /out ?of ?gas|memoryoog|gas uint64 overflow|opcode|not ?activated|invalid ?jump|stack ?(?:underflow|overflow|limit)|return ?data out|out ?of ?offset/i;
+/** `failure` kinds of a token read that a contract can cause on every endpoint: too much data, no answer in time, a halt. */
+const CONTRACT_FAILURES = new Set(['size', 'timeout', 'halt']);
+
+/** The same client, but each eth_call carries TOKEN_READ_GAS; `failed` gets every error that is not an answer. */
+function tokenRpc(rpc, failed) {
+  const batch = async (calls) => {
+    const rs = await rpc.batch(calls.map((c) => ({ ...c, params: [{ ...c.params[0], gas: TOKEN_READ_GAS }, ...c.params.slice(1)] })));
+    for (const r of rs) if (!r.ok && isTransientError(r.error)) failed.push(r.error);
+    return rs;
+  };
+  return Object.create(rpc, { batch: { value: batch } });
+}
+
+/**
+ * The same reader, but the token is read with a fixed amount of gas, and a token read that fails as a whole (an answer over the size limit, a
+ * timeout, a lost connection) leaves the token of that bond unknown instead of failing the load of every bond asked for with it. A read that
+ * failed says nothing about the chain, so the result is `transient` like any other: listed as not compared, never as equal or different.
+ * `failure` is the kind of the RpcError, or 'halt' when the called contract ended every failed call itself.
+ */
+function keepTokenApart(reader) {
+  const tokenInfo = async (vault, pinnedAsset = null) => {
+    const failed = [];
+    try {
+      const info = await Object.create(reader, { rpc: { value: tokenRpc(reader.rpc, failed) } }).tokenInfo(vault, pinnedAsset);
+      return failed.length && failed.every((e) => e.kind === 'rpc' && EVM_HALT.test(e.message)) ? { ...info, failure: 'halt' } : info;
+    } catch (e) {
+      if (!isTransientError(e)) throw e;
+      const why = `asset(), decimals() or symbol() could not be read (${describeFailure(e)})`;
+      return { ...unknownToken(pinnedAsset, why), transient: true, failure: e.kind };
+    }
+  };
+  return Object.create(reader, { tokenInfo: { value: tokenInfo } });
+}
+
+/** Token data of a bond when nothing but the asset pinned in the bond is known. */
+function unknownToken(asset, why) {
+  return { asset, vaultAsset: null, decimals: null, symbol: null, symbolRaw: null, transient: false, problem: `Token metadata problem: ${why} - amounts shown in raw units` };
+}
+
+/**
+ * Two endpoints answered `parts` (see creatorParts) of a bond differently: take the value of the primary back, so that neither is shown, and
+ * say why. The view then looks like one whose read failed, plus `disputed`. The token object can be shared with other views: replace it.
+ */
+function dispute(view, other, parts, now) {
+  view.disputed = parts;
+  if (parts.includes('token')) {
+    const fields = [['vaultAsset', 'vault.asset()'], ['decimals', 'decimals()'], ['symbolRaw', 'symbol()']]
+      .filter(([k]) => view.token[k] !== other.token[k]).map(([, name]) => name);
+    view.token = unknownToken(view.bond.asset.toLowerCase(), `the two RPC endpoints differ about ${fields.join(', ')} (contracts that the creator of this bond chose can answer each node differently, or one endpoint is wrong or lying)`);
+    view.tokenProblem = view.token.problem;
+  }
+  if (parts.includes('slashable')) {
+    view.slashable = null;
+    view.errors.push('slashableAssets: the two RPC endpoints differ (the vault, which the creator of this bond chose, can answer each node differently, or one endpoint is wrong or lying)');
+    if (view.metrics) view.metrics = computeMetrics(view.bond, now, false, 0n);
+    delete view.yieldReads; // they were computed from the value that is taken back
+  }
 }
 
 /* ------------------------------------------------------------------ the multi-source reader */
@@ -273,7 +356,7 @@ export class Sources {
     let lastBond = null;
     const count = ia.bondCount;
     if (typeof count === 'bigint' && count > 0n) {
-      const rs = await Promise.allSettled([p.loadBonds([count]), s.loadBonds([count])]);
+      const rs = await Promise.allSettled([p, s].map((r) => keepTokenApart(r).loadBonds([count])));
       if (rs[0].status === 'rejected') throw rs[0].reason;
       if (rs[1].status === 'rejected') {
         if (!isTransientError(rs[1].reason)) throw rs[1].reason;
@@ -281,26 +364,38 @@ export class Sources {
       }
       const [va, vb] = [rs[0].value[0], rs[1].value[0]];
       const cmp = compareViews(va, vb);
-      if (cmp.differing.length) {
+      const disputed = creatorParts(cmp.differing, va, vb);
+      if (cmp.differing.length > disputed.length) {
         const [da, db] = [viewDigest(va), viewDigest(vb)];
         return this._reject(ia, 'LAST_BOND_DISAGREE', `The two RPC endpoints return different data for the last bond (#${count}) at block ${common}: ${cmp.differing.join(', ')} differ (state hash ${shortHash(da)} vs ${shortHash(db)}). One of them is wrong or lying; nothing is shown.`);
+      }
+      if (disputed.length) {
+        caveats.push({ code: 'LAST_BOND_DISPUTED', text: `they differ about the last bond (#${count}): ${disputed.join(', ')} (contracts that the creator of that bond chose can answer each node differently, or one endpoint is wrong or lying); it is not shown for that bond, and other bonds are not affected` });
       }
       if (cmp.unavailable.length) {
         // What could be compared agrees; the rest could not be read from one endpoint. Not a lie: "could not cross-check".
         const which = whichSide((va.transient || []).length > 0, (vb.transient || []).length > 0);
-        caveats.push({ code: 'LAST_BOND_UNAVAILABLE', text: `the last bond (#${count}) could not be fully cross-checked: ${cmp.unavailable.join(', ')} could not be read from ${which} (network or RPC error); retry` });
-      } else {
-        lastBond = { id: count, stateHash: viewDigest(va) };
+        // Only the token is missing, and on both endpoints for a reason that lies with the contract: a fact about that bond, not about this
+        // connection. One endpoint alone that cannot read it is a fact about the endpoint.
+        const chosen = cmp.unavailable.join() === 'token' && [va, vb].every((v) => v.token && CONTRACT_FAILURES.has(v.token.failure));
+        const why = chosen
+          ? '(a contract that the creator of that bond chose answered with too much data, not in time or not at all); other bonds are not affected'
+          : '(network or RPC error); retry';
+        caveats.push({ code: 'LAST_BOND_UNAVAILABLE', bondOnly: chosen, text: `the last bond (#${count}) could not be fully cross-checked: ${cmp.unavailable.join(', ')} could not be read from ${which} ${why}` });
       }
+      if (!cmp.differing.length && !cmp.unavailable.length) lastBond = { id: count, stateHash: viewDigest(va) };
     }
 
     const info = { ...ia, lastBond };
     this.stateHash = infoDigest(info);
-    const compared = `headers, registry code and registry constants agree${lastBond ? `, and so does the last bond (#${lastBond.id})` : ''}; bond data is checked per bond when opened`;
-    if (caveats.length) {
-      this.agreement = { level: 'amber', code: 'PARTIAL_CHECK', caveats: caveats.map((c) => c.code), text: `2 RPC endpoints at block ${common} agree on what could be compared, but ${caveats.map((c) => c.text).join('; ')}; bond data is checked per bond when opened` };
+    const names = caveats.map((c) => c.code);
+    const texts = caveats.map((c) => c.text).join('; ');
+    if (caveats.every((c) => c.bondOnly)) {
+      const last = lastBond ? `, and so does the last bond (#${lastBond.id})` : '';
+      this.agreement = { level: 'ok', code: 'AGREE', caveats: names, text: `2 RPC endpoints agree on block ${common}: headers, registry code and registry constants agree${last}${texts && '; ' + texts}; bond data is checked per bond when opened` };
     } else {
-      this.agreement = { level: 'ok', code: 'AGREE', text: `2 RPC endpoints agree on block ${common}: ${compared}` };
+      const agreed = names.includes('LAST_BOND_DISPUTED') ? 'everything else that could be compared' : 'what could be compared';
+      this.agreement = { level: 'amber', code: 'PARTIAL_CHECK', caveats: names, text: `2 RPC endpoints at block ${common} agree on ${agreed}, but ${texts}; bond data is checked per bond when opened` };
     }
     return { ...info, sources: 2, agreement: this.agreement, stateHash: this.stateHash };
   }
@@ -320,20 +415,22 @@ export class Sources {
 
   /**
    * Load bonds from every active endpoint and compare them part by part (compareViews). Returns the primary's views, each
-   * tagged with `stateHash` (the primary's bond-state hash), `sources` (endpoints consulted) and `unchecked` (names of the
-   * parts that could NOT be compared because a read failed with a transport or RPC error on at least one endpoint).
+   * tagged with `stateHash` (the bond-state hash of what is shown), `sources` (endpoints consulted), `unchecked` (names of the parts
+   * the endpoints do NOT agree on: a read failed with a transport or RPC error on at least one of them, or the part is disputed) and
+   * `disputed` (those that both answered, differently; see creatorParts).
    *
    *  * two ANSWERS that differ (a revert against a value included) are a real disagreement: the session turns RED
    *    (BOND_DISAGREE) and a SourceDisagreement is thrown; nothing is shown. It stays red until the next connect;
+   *  * two answers that differ only in creatorParts concern that bond alone: these values are withheld (see dispute), the rest is shown;
    *  * a part that could not be read is "could not cross-check": amber, listed in `unchecked`, never a disagreement and never
    *    green (assessBond raises PARTIAL_CROSS_CHECK), and it is retried the next time the bond is loaded (nothing that
    *    failed is cached, see RegistryReader).
    * A second endpoint whose whole batch fails with a transport error is the same thing for every part (the primary alone is
-   * shown, amber); a failure of the primary is thrown.
+   * shown, amber); a failure of the primary is thrown. The token reads are the exception on both: see keepTokenApart.
    */
   async loadBonds(ids, opts = {}) {
     if (this.agreement.level === 'red') throw new SourceDisagreement(this.agreement.text, this.agreement);
-    const settled = await Promise.allSettled(this.active.map((r) => r.loadBonds(ids, opts)));
+    const settled = await Promise.allSettled(this.active.map((r) => keepTokenApart(r).loadBonds(ids, opts)));
     if (settled[0].status === 'rejected') throw settled[0].reason;
     for (let k = 1; k < settled.length; k++) {
       if (settled[k].status === 'rejected' && !isTransientError(settled[k].reason)) throw settled[k].reason;
@@ -341,8 +438,8 @@ export class Sources {
     const primary = settled[0].value;
     const n = this.active.length;
     for (let i = 0; i < primary.length; i++) {
-      primary[i].stateHash = viewDigest(primary[i]);
       primary[i].sources = n;
+      primary[i].disputed = [];
       const unchecked = new Set();
       for (let k = 1; k < n; k++) {
         if (settled[k].status === 'rejected') {
@@ -351,13 +448,16 @@ export class Sources {
         }
         const other = settled[k].value[i];
         const cmp = compareViews(primary[i], other);
-        if (cmp.differing.length) {
-          const text = `The two RPC endpoints return different data for bond #${primary[i].id} at block ${this.block.number}: ${cmp.differing.join(', ')} differ (state hash ${shortHash(primary[i].stateHash)} vs ${shortHash(viewDigest(other))}). One of them is wrong or lying; nothing is shown.`;
+        const disputed = creatorParts(cmp.differing, primary[i], other);
+        if (cmp.differing.length > disputed.length) {
+          const text = `The two RPC endpoints return different data for bond #${primary[i].id} at block ${this.block.number}: ${cmp.differing.join(', ')} differ (state hash ${shortHash(viewDigest(primary[i]))} vs ${shortHash(viewDigest(other))}). One of them is wrong or lying; nothing is shown.`;
           this._red('BOND_DISAGREE', text, { bondId: primary[i].id });
           throw new SourceDisagreement(text, this.agreement);
         }
-        for (const part of cmp.unavailable) unchecked.add(part);
+        if (disputed.length) dispute(primary[i], other, disputed, this.block.timestamp);
+        for (const part of [...disputed, ...cmp.unavailable]) unchecked.add(part);
       }
+      primary[i].stateHash = viewDigest(primary[i]);
       agreeYieldReads(primary[i], settled.slice(1).map((s) => (s.status === 'fulfilled' ? s.value[i] : null))); // vault reads must agree on every endpoint or are dropped
       primary[i].unchecked = [...unchecked];
     }

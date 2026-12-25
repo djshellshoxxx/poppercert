@@ -30,6 +30,11 @@ export function fakeDocument() {
     addEventListener(ev, fn) {
       (this.listeners[ev] ||= []).push(fn);
     },
+    /** The handlers of this node only: there is no bubbling. */
+    dispatchEvent(ev) {
+      for (const fn of this.listeners[ev.type] || []) fn(ev);
+      return true;
+    },
     focus() {},
     get firstChild() {
       return this.children[0] || null;

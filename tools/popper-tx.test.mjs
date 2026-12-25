@@ -1,12 +1,14 @@
-// popper-tx.test.mjs - CLI: export (including secret handling), status over a mocked RPC, usage errors.
+// popper-tx.test.mjs - CLI: export (including secret handling), status and its exit codes over a mocked RPC, usage errors.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { main } from './popper-tx.mjs';
+import { main, USAGE } from './popper-tx.mjs';
+import { encodeCall, topic0 } from '../client/js/abi.js';
 import { buildCommitBackup } from '../client/js/commit.js';
 import { hexToBytes } from '../client/js/bytes.js';
+import { buildUnsignedTx } from '../client/js/tx-export.js';
 
 const REG = '0x5FbDB2315678afecb367f032d93F642f64180aa3';
 const ME = '0x70997970C51812dc3A010C7d01b50e0d17dc79C8';
@@ -64,22 +66,71 @@ test('export reveal: only from a backup, only to a new file, secrets never on st
   assert.match(other.err, /another registry or chain/);
 });
 
-test('status over a mocked RPC: exit 0 for an answer, 1 for disagreement, failures and wrong chain', async () => {
-  const node = (chain, pending) => ({
-    chainId: async () => chain,
-    request: async (m) => (m === 'eth_getTransactionByHash' && pending
-      ? { hash: HASH, from: ME.toLowerCase(), to: REG.toLowerCase(), value: '0x0', gas: '0x1', input: '0x' }
-      : null),
-  });
-  const args = ['status', HASH, ...NET, '--rpc', 'http://127.0.0.1:1', '--json'];
-  const r = await run(args, { mkClient: () => node(31337n, false) });
-  assert.equal(r.code, 0, r.err);
-  assert.equal(JSON.parse(r.out).status.state, 'not-found');
-  assert.equal((await run(args, { mkClient: () => node(1n, false) })).code, 1);
-  assert.equal((await run(args, { mkClient: () => ({ chainId: async () => { throw new Error('down'); } }) })).code, 1);
-  const two = await run(['status', HASH, ...NET, '--rpc', 'http://127.0.0.1:1', '--rpc2', 'http://localhost:2'], { mkClient: (u) => node(31337n, u.includes('localhost')) });
-  assert.equal(two.code, 0);
-  assert.match(two.out, /PENDING/);
+/** An endpoint for one transaction. `receipt` null: not mined; `tx` null: unknown; `head` is the newest block, the transaction is in block 100. */
+function node({ chain = 31337n, tx = {}, receipt = {}, head = 111, blockHash = '0x' + 'bb'.repeat(32), canonical = blockHash, down = false } = {}) {
+  const q = (n) => '0x' + BigInt(n).toString(16);
+  const t = tx && { hash: HASH, from: ME.toLowerCase(), to: REG.toLowerCase(), value: '0x0', gas: q(3_000_000), input: '0x', ...tx };
+  const r = receipt && t && { transactionHash: HASH, status: '0x1', blockNumber: q(100), blockHash, from: t.from, to: t.to, gasUsed: '0x5208', logs: [], ...receipt };
+  const answer = {
+    eth_getTransactionReceipt: () => r, eth_getTransactionByHash: () => t, eth_call: () => '0x',
+    eth_getBlockByNumber: ([tag]) => (tag === 'latest' ? { number: q(head) } : canonical && { hash: canonical }),
+  };
+  return {
+    chainId: async () => {
+      if (down) throw new Error('down');
+      return chain;
+    },
+    request: async (m, params) => answer[m](params),
+  };
+}
+const STATUS = ['status', HASH, ...NET, '--rpc', 'http://127.0.0.1:1'];
+
+test('status exits 0 only for a success with the wanted confirmations, 3 while it is not final, 4 when it failed for good, 1 without a reliable answer', async () => {
+  const SAFE = '0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC';
+  const inner = buildUnsignedTx({ action: 'settle', chainId: 31337n, registry: REG, params: { bondId: '4' } });
+  const execFn = { type: 'function', name: 'execTransaction', inputs: ['address', 'uint256', 'bytes', 'uint8', 'uint256', 'uint256', 'uint256', 'address', 'address', 'bytes'].map((type) => ({ type })) };
+  const zero = '0x' + '00'.repeat(20);
+  const safeTx = { to: SAFE.toLowerCase(), input: encodeCall(execFn, [REG.toLowerCase(), 0n, inner.data, 0n, 0n, 0n, 0n, zero, zero, '0x']) };
+  const failedInside = [{ address: SAFE.toLowerCase(), topics: [topic0({ name: 'ExecutionFailure', inputs: [{ type: 'bytes32' }, { type: 'uint256' }] })] }];
+  for (const [name, nodes, extra, code, state] of [
+    ['success, exactly the wanted confirmations', [{ head: 111 }], [], 0, 'succeeded'],
+    ['success, one confirmation short', [{ head: 110 }], [], 3, 'succeeded'],
+    ['success, a lower target', [{ head: 101 }], ['--confirmations', '2'], 0, 'succeeded'],
+    ['pending', [{ receipt: null }], [], 3, 'pending'],
+    ['unknown', [{ tx: null }], [], 3, 'not-found'],
+    ['mined in a block that is no longer the one at that height', [{ canonical: '0x' + 'cc'.repeat(32) }], [], 3, 'reorged'],
+    ['reverted, still few confirmations', [{ head: 101, receipt: { status: '0x0' } }], [], 3, 'reverted'],
+    ['reverted for good', [{ receipt: { status: '0x0' } }], [], 4, 'reverted'],
+    ['a Safe whose inner call failed', [{ tx: safeTx, receipt: { logs: failedInside } }], [], 4, 'reverted'],
+    ['a Safe that does not say what its inner call did', [{ tx: safeTx }], [], 1, 'succeeded'],
+    ['two endpoints agree', [{}, {}], [], 0, 'succeeded'],
+    ['the second endpoint is behind', [{}, { head: 104 }], [], 3, 'succeeded'],
+    ['the second endpoint is down', [{}, { down: true }], [], 3, 'succeeded'],
+    ['two endpoints disagree', [{}, { receipt: { status: '0x0' } }], [], 1, 'disagree'],
+    ['wrong chain', [{ chain: 1n }], [], 1, 'wrong-chain'],
+  ]) {
+    const mkClient = (u) => node(nodes[u.includes('localhost') ? 1 : 0]);
+    const args = [...STATUS, ...(nodes.length > 1 ? ['--rpc2', 'http://localhost:2'] : []), ...extra];
+    const r = await run([...args, '--json'], { mkClient });
+    const body = JSON.parse(r.out);
+    assert.deepEqual([r.code, body.status.state, body.ok], [code, state, code === 0], name);
+    assert.equal((await run(args, { mkClient })).code, code, `${name}, as text`);
+  }
+  const down = await run([...STATUS, '--json'], { mkClient: () => node({ down: true }) });
+  assert.deepEqual([down.code, JSON.parse(down.out).ok], [1, false]);
+  for (const line of [/0 = .*confirmations/, /3 = .*not final yet/, /4 = .*failed/]) assert.match(USAGE, line);
+});
+
+test('status --confirmations: the target is the one asked for, or exit 2: a lower one would let `status && next` go on too early', async () => {
+  const mkClient = () => node({ head: 399 }); // 300 confirmations
+  const at = (n) => run([...STATUS, '--confirmations', n, '--json'], { mkClient });
+  for (const n of ['1000', '257', '']) {
+    const r = await at(n);
+    assert.equal(r.code, 2, n);
+    assert.match(r.err, /--confirmations must be an integer from 1 to 256/);
+  }
+  const most = await at('256');
+  assert.deepEqual([most.code, JSON.parse(most.out).status.target], [0, 256]);
 });
 
 test('usage errors exit 2 and never echo an unexpected argument', async () => {
@@ -102,4 +153,8 @@ test('a backup that is not a regular file is refused before it is read', { skip:
   const r = spawnSync(process.execPath, [cli, 'export', 'revealAndFalsify', ...NET, '--offline', '--backup', '/dev/zero', '--out', '/nonexistent/x'], { encoding: 'utf8', timeout: 10_000 });
   assert.equal(r.status, 1, r.stderr);
   assert.match(r.stderr, /not a readable/);
+  // the reason is named, so that a pipe does not look like a damaged backup; a file that is missing keeps the general message
+  const line = (backup) => spawnSync('bash', ['-c', `echo '{}' | "$0" "$1" export revealAndFalsify ${NET.join(' ')} --offline --backup ${backup} --out /nonexistent/x`, process.execPath, cli], { encoding: 'utf8', timeout: 10_000 });
+  for (const pipe of ['/dev/stdin', '<(echo x)']) assert.match(line(pipe).stderr, /--backup is not a readable regular file.*pipe/, pipe);
+  assert.match(line('/nonexistent/backup.json').stderr, /self-consistent popper-commit-backup/);
 });

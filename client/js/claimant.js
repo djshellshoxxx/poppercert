@@ -186,7 +186,7 @@ export function buildBondActionCommands({ registry, bondId, bond, settleReady = 
     });
     cmds.push({
       title: 'Withdraw refunded hunter ETH deposit',
-      note: 'Pull the commit deposit credited back on a successful reveal or expired-window refund.',
+      note: 'Pull the commit deposit credited back by the winning reveal, or by resolveCommit when the bond closed inside the reveal window or its verifier code changed. In any other case an expired window burns the deposit.',
       command:
         `cast call ${reg} "ethCredits(address)(uint256)" <hunter> --rpc-url ${PLACEHOLDER_RPC}\n` +
         `cast send ${reg} "withdrawEth(address,uint256)" <recipient> <weiAmount> --gas-limit ${GAS_WITHDRAW_ETH}${rpcFlags}`,

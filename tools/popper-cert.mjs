@@ -11,11 +11,13 @@
 // path, no export time, nothing about who made it. Error messages never echo an RPC URL (it may embed an API key).
 //
 // Exit codes: 0 = ok (verify: PROVEN, whatever the state of the bond), 1 = not proven, invalid or runtime / RPC error,
-// 2 = CLI usage error. Licence: MIT.
+// 2 = CLI usage error. verify --json always prints one JSON object. Its `status` is INVALID when the input was read and is not a valid
+// certificate (also when it is not JSON or too large), and ERROR when there is no verdict: file not readable, RPC failure, usage error.
+// Licence: MIT.
 
 import { createReadStream, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { isMain } from './lib/is-main.mjs';
+import { ignoreClosedOutput } from './lib/closed-output.mjs';
 import { RpcClient, RpcError, validateRpcUrl, parseQuantity } from '../client/js/rpc.js';
 import { describeFailure } from '../client/js/registry.js';
 import { hostKey } from '../client/js/sources.js';
@@ -29,6 +31,7 @@ import { parseBondId, sanitizeLine, formatTimestamp } from '../client/js/format.
 import {
   STATUS,
   MAX_CERTIFICATE_CHARS,
+  CertificateError,
   buildCertificate,
   canonicalJson,
   certificateId,
@@ -36,7 +39,9 @@ import {
   parseCertificate,
   verifyCertificate,
 } from '../client/js/certificate.js';
+import { principalNote, standingText } from '../client/js/cert-text.js';
 import { UsageError, CliError } from './popper-cli.mjs';
+import { unknownToken } from './lib/args.mjs';
 
 const DEFAULT_CONFIRMATIONS = 5n;
 const RPC_OPTIONS = Object.freeze({ maxResponseBytes: 8 * 1024 * 1024, timeoutMs: 30_000 }); // up to 77 storage proofs in one answer
@@ -66,7 +71,8 @@ export const USAGE = [
   '  --registry <0x..>          address of the Popper registry you expect, from anywhere but this file. Needed for PROVEN',
   '  --registry-codehash <0x..> also check its code hash. Not enough alone: the same code can be deployed with forged storage',
   '  --chain <id>               chain id the file must declare',
-  '  --json                     the full verdict as one JSON object',
+  '  --json                     the full verdict as one JSON object. Its status is PROVEN, UNKNOWN_REGISTRY or UNANCHORED (not proven),',
+  '                             INVALID (the input is not a valid certificate) or ERROR (no verdict: unreadable file, RPC or usage error)',
   '',
   'PROVEN is about chain state at one block. It never means that the claim behind the bond is true.',
   'Exit codes: 0 = ok / PROVEN, 1 = not proven, invalid or runtime error, 2 = usage error.',
@@ -97,7 +103,7 @@ export function parseArgs(argv) {
     }
     const name = token.slice(2);
     if (!token.startsWith('--') || !(spec.value.includes(name) || spec.bool.includes(name))) {
-      throw new UsageError(`unknown argument for "${command}": ${sanitizeLine(token.split('=')[0], 40)}`);
+      throw new UsageError(`unknown argument for "${command}"${unknownToken(token, i + 1)}`);
     }
     if (Object.hasOwn(flags, name)) throw new UsageError(`duplicate flag: --${name}`);
     if (spec.bool.includes(name)) {
@@ -112,7 +118,8 @@ export function parseArgs(argv) {
   return { command, positional, flags, help: false };
 }
 
-function readFlags(flags) {
+/** Validated --registry, --chain, --rpc and --rpc2 of any tool that reads one or two endpoints: two URLs must be two hosts. */
+export function readFlags(flags) {
   const out = { registry: null, chain: null, urls: [] };
   if (flags.registry !== undefined) {
     const p = parseAddress(flags.registry);
@@ -166,7 +173,7 @@ async function readBounded(path, max, stdin = process.stdin) {
   let total = 0;
   for await (const chunk of path === '-' ? stdin : createReadStream(path)) {
     total += chunk.length;
-    if (total > max) throw new CliError('certificate is too large', 'SIZE');
+    if (total > max) throw new CertificateError('SIZE', 'certificate is too large');
     chunks.push(chunk);
   }
   return Buffer.concat(chunks).toString('utf8');
@@ -183,12 +190,13 @@ function makeEnv(io) {
   };
 }
 
+/** A CertificateError is about the content of the file, a CliError about reading it. */
 async function loadCertificate(path, env) {
   let text;
   try {
     text = await env.readInput(path, MAX_CERTIFICATE_CHARS);
   } catch (e) {
-    if (e instanceof CliError) throw e;
+    if (e instanceof CertificateError) throw e;
     throw new CliError(`cannot read the certificate (${sanitizeLine(String(e?.code ?? 'error'), 20)})`, 'FILE');
   }
   return parseCertificate(text);
@@ -199,21 +207,22 @@ async function loadCertificate(path, env) {
 const quantity = (n) => '0x' + n.toString(16);
 const regFn = (name) => REGISTRY_ABI.find((i) => i.type === 'function' && i.name === name);
 
-function same(values, what) {
+/** The one value that every endpoint gave. */
+export function same(values, what) {
   if (values.some((v) => v !== values[0])) {
     throw new CliError(`the two RPC endpoints disagree on the ${what}: one of them is wrong, lying or on a fork`, 'DISAGREEMENT');
   }
   return values[0];
 }
 
-async function agreedChainId(clients, expected) {
+export async function agreedChainId(clients, expected) {
   const chainId = same(await Promise.all(clients.map((c) => c.chainId())), 'chain id');
   if (expected !== null && chainId !== expected) throw new CliError(`the RPC reports chain id ${chainId}, expected ${expected}`, 'CHAIN');
   return chainId;
 }
 
 /** Hash of block `number` on every endpoint; they must agree. */
-async function agreedBlockHash(clients, number) {
+export async function agreedBlockHash(clients, number) {
   const blocks = await Promise.all(clients.map((c) => c.blockAt(quantity(number))));
   if (blocks.some((b) => b.number !== number || b.hash === null)) throw new CliError('the RPC answered with a different block than the one asked for', 'RPC');
   return same(blocks.map((b) => b.hash), `hash of block ${number}`);
@@ -309,11 +318,19 @@ async function runVerify({ positional, flags }, env) {
   let trustedBlockHash = hash32Flag(flags, 'block-hash');
   const expectedRegistryCodehash = hash32Flag(flags, 'registry-codehash');
   if (trustedBlockHash !== undefined && urls.length > 0) throw new UsageError('give either --block-hash or --rpc, not both');
-  const cert = await loadCertificate(positional, env);
-
   const expected = { expectedRegistry: registry, expectedRegistryCodehash, expectedChainId: chain };
   let source = trustedBlockHash === undefined ? 'none' : 'user';
-  let verdict = verifyCertificate(cert, { ...expected, trustedBlockHash });
+  let cert = null;
+  let verdict;
+  try {
+    cert = await loadCertificate(positional, env);
+    verdict = verifyCertificate(cert, { ...expected, trustedBlockHash });
+  } catch (e) {
+    if (!flags.json || !(e instanceof CertificateError)) throw e;
+    // no certificate at all: the same INVALID verdict as for one that breaks the schema, with the reason it could not be parsed
+    const failure = { code: e.code, message: sanitizeLine(e.message, 200) };
+    verdict = { ...verifyCertificate(null, { ...expected, trustedBlockHash }), certificateId: null, failure };
+  }
   if (urls.length > 0 && verdict.status === STATUS.UNANCHORED) {
     const clients = urls.map((u) => env.mkClient(u));
     expected.expectedChainId = await agreedChainId(clients, chain);
@@ -373,12 +390,15 @@ export function renderVerdict(v, source) {
     row('block hash', `${f.block.hash} (${hashNote})`),
     row('protocol state', p.state + (p.settleable ? ', can be settled' : '')),
     row('challenge', challenge),
+    row('standing', standingText(p)),
   );
   if (p.state === 'UNBONDING') {
     lines.push(row('unbonding ends', time(p.unbondReadyAt) + (p.settlementHeld ? `, settlement held until ${time(p.holdUntil)}` : '')));
   }
+  const stake = `${b.principalAssets} base units of asset ${toChecksumAddress(b.asset)}`;
   lines.push(
-    row('principal', `${b.principalAssets} base units of asset ${toChecksumAddress(b.asset)}`),
+    row('principal', [stake, principalNote(p.state)].filter(Boolean).join(', ')),
+    row('vault', toChecksumAddress(b.vault)),
     row('survival', `${f.survivalCapitalSeconds} asset base-unit-seconds`),
     row('claimant', toChecksumAddress(b.claimant)),
     row('verifier', `${toChecksumAddress(b.verifier)}, ${verifierNote}`),
@@ -407,14 +427,15 @@ export async function main(argv, io = {}) {
   } catch (e) {
     const usage = e instanceof UsageError;
     const message = usage || e instanceof CliError ? sanitizeLine(e.message, 300) : describeFailure(e);
-    if (!usage && argv[0] === 'verify' && argv.includes('--json')) {
-      env.out(JSON.stringify({ status: 'ERROR', verified: false, failure: { code: String(e?.code ?? 'ERROR'), message } }));
+    if (argv[0] === 'verify' && argv.includes('--json')) {
+      env.out(JSON.stringify({ status: 'ERROR', verified: false, failure: { code: usage ? 'USAGE' : String(e?.code ?? 'ERROR'), message } }));
     }
     env.err(`error: ${message}` + (usage ? '\nrun with --help for usage' : ''));
     return usage ? 2 : 1;
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
+  ignoreClosedOutput();
   main(process.argv.slice(2)).then((code) => void (process.exitCode = code));
 }

@@ -10,6 +10,7 @@ import { WRITE_ABI } from '../js/tx-export.js';
 import { shapeActions, renderActions, appendActions, ACTION_STATUS } from '../js/views-actions.js';
 import { renderDetail, decorate } from '../js/views.js';
 import { RegistryReader, hashCode } from '../js/registry.js';
+import { Sources } from '../js/sources.js';
 import { parseTiers } from '../js/tiers.js';
 import { fakeNode, word, strWord, REG, VAULT, ASSET } from './helpers/fake-node.js';
 import { withFakeDom, textOf, findAll, walk, fire } from './helpers/fake-dom.js';
@@ -280,5 +281,31 @@ test('a legal action is offered as an unsigned transaction, folded; an action th
     const waiting = renderActions(mkView(mkBond({ state: STATE.UNBONDING, unbondReadyAt: NOW + 7200n }), NOW), ctx);
     assert.equal(exportOf(waiting, 'settle'), null);
     assert.equal(exportOf(renderActions(mkView(mkBond(), NOW), { ...ctx, info: { ...ctx.info, chainId: null }, settings: { ...ctx.settings, chainId: null } }), 'initiateUnbond'), null, 'no chain id, no transaction');
+  });
+});
+
+test('a live value the endpoints differ about: the skim, harvest and hash rows say that, not that it could not be read', async () => {
+  await withFakeDom(async () => {
+    const detail = async (second) => {
+      const nodes = [{}, second].map((o, i) => fakeNode({ decimals: word(6), symbol: strWord('mUSD'), url: `https://rpc-${i}.example`, ...o }));
+      const sources = new Sources(nodes.map((n) => new RegistryReader(n, REG)));
+      const info = await sources.connect();
+      const [view] = await sources.loadBonds([1n]);
+      const ctx = { reader: sources, info, settings: { chainId: 31337n, registry: REG }, tiers: parseTiers({ version: 1, registries: [], verifiers: [], vaults: [] }), regAssess: { known: true, flags: [] } };
+      decorate(ctx, [view]);
+      return { rows: byKey(shapeActions(view, ctx)), text: textOf(renderDetail(ctx, view)) };
+    };
+    const differ = await detail({ consts: { live: 2 } });
+    assert.equal(differ.rows.skimYield.reason, 'The two RPC endpoints differ about the live vault value (slashableAssets), so yield is unknown.');
+    assert.equal(differ.rows.harvestYield.reason, 'The two RPC endpoints differ about the live vault value (slashableAssets), so the harvestable shares are unknown.');
+    assert.match(differ.text, /identical on 2 RPC endpoints for every part except: DIFFERENT on the two endpoints and not shown: slashable(?!;)/);
+    assert.doesNotMatch(differ.text, /NOT compared/);
+
+    const both = await detail({ consts: { live: 2 }, codeFails: [VAULT] });
+    assert.match(both.text, /except: DIFFERENT on the two endpoints and not shown: slashable; NOT compared: vaultCode \(retry by opening the bond again\)/);
+    const unread = await detail({ failCalls: ['slashableAssets'] });
+    assert.match(unread.text, /except: NOT compared: slashable \(retry by opening the bond again\)/);
+    assert.doesNotMatch(unread.text, /DIFFER/);
+    assert.match((await detail({})).text, /identical on 2 independent RPC endpoints/);
   });
 });

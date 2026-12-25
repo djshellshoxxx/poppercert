@@ -6,8 +6,9 @@ import { fileURLToPath } from 'node:url';
 import { REGISTRY_SLOTS, BOND_LAYOUT, COMMIT_LAYOUT, BOND_STATES } from '../js/storage-layout.js';
 import { REGISTRY_ABI } from '../js/registry-abi.js';
 import { STATE_NAMES } from '../js/metrics.js';
+import { foundryTestEnv } from '../../tools/lib/test-env.mjs';
 
-const env = { ...process.env, PATH: `${process.env.PATH}:${process.env.HOME}/.foundry/bin` };
+const env = foundryTestEnv();
 const hasForge = spawnSync('forge', ['--version'], { env }).status === 0;
 const GEN = fileURLToPath(new URL('../tools/gen-storage-layout.mjs', import.meta.url));
 

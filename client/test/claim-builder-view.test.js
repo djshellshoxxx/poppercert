@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { renderClaimant } from '../js/views.js';
-import { CLAIM_FORMS } from '../js/views-claim-builder.js';
+import { CLAIM_FORMS, renderClaimBuilder } from '../js/views-claim-builder.js';
 import { buildClaimParams, parseCanaryBackup } from '../js/claim-build.js';
 import { claimCaveat } from '../js/claims.js';
 import { keccak256Hex } from '../js/keccak.js';
@@ -71,6 +71,15 @@ test('accessibility: one label per control, status and error regions, no form in
     for (const c of controls.slice(1)) for (const ref of c.attrs['aria-describedby'].split(' ')) assert.ok(p.id(ref), ref);
   }
   assert.equal(p.id('cb-status').attrs.role, 'status');
+  // the caveat changes with the kind, away from the focus: it is announced by itself, and the status line does not repeat it
+  const caveat = p.id('cb-caveat');
+  assert.deepEqual([caveat.attrs.role, caveat.attrs['aria-live']], ['status', 'polite']);
+  for (const kind of CLAIM_KINDS) {
+    p.choose(kind);
+    assert.equal(p.id('cb-caveat'), caveat, 'the same element: a live region that is replaced is not announced');
+    assert.equal(textOf(caveat), claimCaveat(kind).replace(/\s+/g, ' ').trim());
+    assert.equal(p.status(), '');
+  }
   for (const f of findAll(p.root, (n) => n.tag === 'form')) assert.equal(findAll(f, (n) => n.tag === 'form').length, 1);
   const ids = [...walk(p.root)].map((n) => n.attrs && n.attrs.id).filter(Boolean);
   assert.equal(new Set(ids).size, ids.length, 'ids are unique on the page');
@@ -102,10 +111,14 @@ test('Build removes the createBond commands of the earlier claim, so they cannot
   p.generateCommands();
   const old = p.claim();
   assert.ok(out().includes(old.slice(2)), 'the commands carry the first claim');
-  p.choose('keyCompromise');
-  p.fill({ key: KEY, tag: 'nonsense' });
+  p.fill({ canaryHash: 'nonsense' });
   p.build();
   assert.ok(out().includes(old.slice(2)), 'a refused Build changes nothing below');
+  p.choose('keyCompromise');
+  assert.ok(!out().includes(old.slice(2)), 'another kind of claim: they are no longer what the panel shows');
+  assert.match(out(), /commands were removed: you changed the claim fields/);
+  p.generateCommands();
+  assert.ok(out().includes(old.slice(2)), 'c-claim still holds the earlier claim, and they can be generated for it on purpose');
   p.fill(VALUES.keyCompromise);
   p.build();
   assert.ok(!out().includes(old.slice(2)), 'commands for the earlier claim are still on screen');
@@ -165,6 +178,72 @@ test('a generated secret that is discarded without a backup: the page keeps sayi
   p.choose('registrySolvency');
   assert.doesNotMatch(result(), /backup/, 'a downloaded secret is not lost');
   assert.notEqual(first, hash);
+}));
+
+test('the claimant page withdraws its commands as soon as the claim they carry is not the one in the panel any more', () => withPanel((p) => {
+  const out = () => textOf(p.id('c-out'));
+  const builderForm = () => findAll(p.root, (n) => n.tag === 'form' && findAll(n, (x) => x === p.id('cb-kind')).length > 0)[0];
+  const secret = () => { fire(p.button('Generate a secret locally'), 'click'); return p.id('cb-canaryHash').value; };
+  for (const [k, v] of Object.entries({ vault: KEY, verifier: KEY, spec: h('11'), deposit: '10000000000000000', assets: '1000' })) p.id('c-' + k).value = v;
+  /** Build what the panel shows and print the commands for it. */
+  const print = () => {
+    p.build();
+    p.generateCommands();
+    assert.ok(out().includes(p.claim().slice(2)), 'the commands carry the claim');
+    return p.claim();
+  };
+  const gone = (claim, why) => {
+    assert.ok(!out().includes(claim.slice(2)), 'the commands for the earlier claim are still on screen');
+    assert.equal(findAll(p.id('c-out'), (n) => n.tag === 'pre' || n.tag === 'button').length, 0);
+    assert.match(out(), why);
+  };
+  const LOST = /secret behind their claim was discarded without a backup.*Build another claim/;
+  const EDITED = /you changed the claim fields after the last Build/;
+
+  p.choose('canary');
+  secret();
+  let claim = print();
+  secret();
+  gone(claim, LOST); // a second secret replaced the first one, which was never downloaded
+  claim = print();
+  p.choose('keyCompromise');
+  gone(claim, LOST); // the kind changed: the secret went with it
+  p.choose('canary');
+  secret();
+  claim = print();
+  fire(p.button('Download secret backup (JSON)'), 'click');
+  assert.ok(out().includes(claim.slice(2)), 'a download changes nothing');
+  secret();
+  gone(claim, EDITED); // the first secret is safe in a file, but it is not the claim in the panel
+  p.fill(VALUES.canary);
+  claim = print();
+  fire(builderForm(), 'input');
+  gone(claim, EDITED);
+
+  // commands for a claim that was typed in below, past the panel, stay
+  p.id('c-claim').value = '0x1234';
+  p.generateCommands();
+  secret();
+  assert.match(out(), /createBond.*1234/);
+}));
+
+test('the claim builder works without onStale, and calls it for nothing but a claim that was handed over', () => withFakeDom(async () => {
+  const run = (callbacks) => {
+    const panel = renderClaimBuilder(callbacks);
+    const id = (x) => findAll(panel, (n) => n.attrs.id === x)[0];
+    const kind = (k) => { id('cb-kind').value = k; fire(id('cb-kind'), 'change'); };
+    kind('canary');
+    id('cb-canaryHash').value = h('ab');
+    kind('canary');
+    id('cb-canaryHash').value = h('ab');
+    fire(findAll(panel, (n) => n.tag === 'form')[0], 'submit');
+    kind('keyCompromise');
+  };
+  const [built, stale] = [[], []];
+  run({ onBuilt: (c) => built.push(c) });
+  run({ onBuilt: (c) => built.push(c), onStale: (s) => stale.push(s) });
+  assert.deepEqual(built, [h('ab'), h('ab')]);
+  assert.deepEqual(stale, [{ claimParams: h('ab'), secretLost: false }]);
 }));
 
 test('a generated canary secret: only its hash enters the page, the warning is shown, and the backup restores the secret', async () => {

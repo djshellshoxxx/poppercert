@@ -15,6 +15,7 @@ const fakeTimers = () => {
   return { pending, set: (f) => (pending.set(++n, f), n), clear: (t) => pending.delete(t) };
 };
 const byId = (node, id) => findAll(node, (n) => n.attrs.id === id)[0];
+const byLabel = (node, label) => findAll(node, (n) => n.attrs['aria-label'] === label)[0];
 const button = (node, text) => findAll(node, (n) => n.tag === 'button' && n.text === text)[0];
 const settled = () => new Promise((r) => setImmediate(r));
 
@@ -83,14 +84,38 @@ test('export panel: data shown for ordinary actions; a reveal puts nothing secre
     const panel = txExportPanel(reveal);
     assert.ok(!/dededede|efefefef/.test(JSON.stringify(panel)));
     assert.match(textOf(panel), /private mempool/);
+    // the pressed button leaves the page: the focus goes to the data, not to the body; the announcement is the focus, not a live region around it
+    const shown = byLabel(panel, 'Secret reveal data');
+    const focused = [];
+    shown.focus = () => focused.push(textOf(shown).includes(reveal.data));
     fire(button(panel, 'Show secret reveal data'), 'click');
-    assert.ok(textOf(panel).includes(reveal.data));
+    assert.ok(textOf(shown).includes(reveal.data));
+    assert.deepEqual(focused, [true], 'moved once, after the data was there');
+    assert.deepEqual([shown.attrs.role, shown.attrs.tabindex, shown.attrs['aria-live']], ['group', '-1', 'off']);
+    assert.equal(button(panel, 'Show secret reveal data'), undefined);
     assert.equal(button(panel, 'Download Safe batch'), undefined);
   });
 });
 
+test('tx page: the reason of a revert is in the announced line, and the red banner that repeats it is not announced a second time', async () => {
+  await withFakeDom(async () => {
+    const reason = '0x08c379a0' + '20'.padStart(64, '0') + '03'.padStart(64, '0') + '6e6f70'.padEnd(64, '0');
+    const node = mined({ status: '0x0', revertReason: reason });
+    const timers = fakeTimers();
+    const page = renderTx(ctx, { hash: HASH, clients: [node], timers });
+    await settled();
+    assert.match(textOf(byId(page, 'tx-live')), /^Reverted, .* Reason: Error: "nop"\. /);
+    const banner = findAll(byId(page, 'tx-out'), (n) => n.text === 'Reason: Error: "nop"');
+    assert.equal(banner.length, 1);
+    assert.deepEqual([banner[0].attrs.role, banner[0].attrs['aria-live']], ['note', undefined]);
+    const live = findAll(page, (n) => n.attrs['aria-live'] === 'polite' || ['status', 'alert'].includes(n.attrs.role));
+    assert.deepEqual(live.map((n) => n.attrs.id), ['tx-live']);
+    stopTxViews();
+  });
+});
+
 const BLOCK = '0x' + 'bb'.repeat(32);
-/** An endpoint that reports a mined, successful transaction until `state.fail` is set. */
+/** An endpoint that reports a mined transaction, successful unless `state` says otherwise, until `state.fail` is set. */
 function mined(state = {}) {
   const from = '0x' + '22'.repeat(20);
   return {
@@ -99,7 +124,7 @@ function mined(state = {}) {
       return 31337n;
     },
     request: async (m, p) => {
-      if (m === 'eth_getTransactionReceipt') return { transactionHash: p[0], status: '0x1', blockNumber: '0x64', blockHash: BLOCK, from, to: REG, gasUsed: '0x1', logs: [] };
+      if (m === 'eth_getTransactionReceipt') return { transactionHash: p[0], status: state.status ?? '0x1', revertReason: state.revertReason, blockNumber: '0x64', blockHash: BLOCK, from, to: REG, gasUsed: '0x1', logs: [] };
       if (m === 'eth_getTransactionByHash') return { hash: p[0], from, to: REG, value: '0x0', gas: '0x2dc6c0', input: '0x' };
       return p[0] === 'latest' ? { number: '0x' + (state.head ?? 101).toString(16) } : { hash: BLOCK };
     },

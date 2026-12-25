@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { parseTiers, loadTiers, classifyRegistry, classifyVerifier, classifyVault, classifyRpc, classifyRpcTrust, TiersError, EMPTY_TIERS, MSG } from '../js/tiers.js';
 import { toChecksumAddress } from '../js/address.js';
 import { assessRegistry, assessBond } from '../js/assess.js';
+import { hashCode } from '../js/registry.js';
 import { STATE } from '../js/metrics.js';
 
 const H1 = '0x' + '11'.repeat(32);
@@ -232,6 +233,15 @@ test('bond assessment: insider-provable / flip-contestable flags come from the v
   for (const c of ['CLAIM_INVALID', 'CLAIM_UNDECODED', 'CLAIM_TARGET_CHANGED']) assert.ok(bad.flags.some((x) => x.code === c), c);
   const unk = assessBond(t, 8453n, { bond: bond(), verifierCode: code(H2), vaultCode: code(H1), metrics: metrics(), claim: { kind: 'canary', validated: null, validateError: 'rate limited', decoded: { ok: true, rows: [] } } });
   assert.ok(unk.flags.some((x) => x.code === 'CLAIM_UNVALIDATED' && x.level === 'amber'));
+});
+
+test('bond assessment: a vault with EIP-7702 delegated code is amber and named, listed or not; no other vault code is', () => {
+  const at = '0x' + '22'.repeat(20);
+  const vaultFlags = (vaultCode) => assessBond(tiers, 8453n, { bond: bond(), verifierCode: code(H2), vaultCode, metrics: metrics() }).flags.filter((f) => /VAULT/.test(f.code));
+  const delegated = vaultFlags(hashCode('0xef0100' + '22'.repeat(20)));
+  assert.deepEqual(delegated.map((f) => [f.code, f.level]), [['VAULT_DELEGATED', 'amber']], 'the vault is listed: listed by address, so the list says nothing about this code');
+  assert.equal(delegated[0].text, `VAULT CODE IS DELEGATED (EIP-7702): the vault is an account that runs the code of ${at}, and the holder of its key can change that at any time. The registry does not refuse such a vault.`);
+  for (const plain of ['0xef0101' + '22'.repeat(20), '0xef0100' + '22'.repeat(21), '0x60016000']) assert.deepEqual(vaultFlags(hashCode(plain)), [], plain);
 });
 
 test('bond assessment: verifier / vault tiers and exact texts', () => {

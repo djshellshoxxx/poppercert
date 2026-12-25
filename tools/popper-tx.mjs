@@ -4,11 +4,13 @@
 // a key, never signs and never sends. A reveal is built only from a commitment backup file and written only to --out
 // (mode 0600, never overwritten), so the proof and salt never appear in argv or on stdout. Like popper-cli `hunter reveal` it needs --rpc,
 // which refuses a commit that is not revealable (tools/lib/reveal-rule.mjs), or an explicit --offline; only the commit hash is sent.
-// Exit codes: 0 = ok, 1 = runtime / RPC / disagreement / wrong chain / invalid input, 2 = usage. Licence: MIT.
+// Exit codes: 0 = ok (status: the transaction succeeded and has the wanted confirmations), 1 = runtime / RPC / disagreement / wrong chain /
+// invalid input, or a Safe transaction whose effect no event shows, 2 = usage. Only status: 3 = not final yet (pending, not found, reorged,
+// too few confirmations, or not confirmed by both endpoints), 4 = final and failed. Licence: MIT.
 
 import { readFileSync, writeFileSync, chmodSync, openSync, fstatSync, readSync, closeSync, constants } from 'node:fs';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { isMain } from './lib/is-main.mjs';
+import { ignoreClosedOutput } from './lib/closed-output.mjs';
 import { parseArgs } from 'node:util';
 import { RpcClient, RpcError, validateRpcUrl } from '../client/js/rpc.js';
 import { hostKey } from '../client/js/sources.js';
@@ -31,7 +33,7 @@ export const USAGE = [
   '  node tools/popper-tx.mjs status <txHash> --rpc <url> [--rpc2 <url>] --registry <0x..> --chain <id> [--confirmations n] [--json]',
   '  node tools/popper-tx.mjs export <action> --registry <0x..> --chain <id> [fields] [--safe [--safe-address <0x..>]] [--out <file>] [--json]',
   '',
-  `  --confirmations  target, default ${DEFAULT_CONFIRMATIONS}, capped at ${MAX_CONFIRMATIONS}`,
+  `  --confirmations  target, 1 to ${MAX_CONFIRMATIONS}, default ${DEFAULT_CONFIRMATIONS}; a larger number is refused`,
   '  actions and fields:',
   '    createBond       --vault --verifier --spec-hash --unbonding-days --commit-deposit-wei --assets [--claim-params] [--metadata-ref] [--tranche-bps] [--min-shares-out]',
   '    approve          --token --amount           (spender is always the registry)',
@@ -44,10 +46,18 @@ export const USAGE = [
   '    resolveCommit    --bond --hunter --commit-hash',
   '    revealAndFalsify --backup <commit backup json> --out <new file> [--bond] (--rpc <url> [--rpc2 <url>] [--force] | --offline)',
   '                     --rpc refuses a commit that is not revealable now; --force writes the file anyway; --offline checks nothing.',
+  '                     It warns when settle() can land before the reveal, or when little time is left.',
   '                     No Safe export: a proposal would publish the proof.',
   ...revealRiskHelp('                     '),
   '',
   'For every other action export checks the inputs only, not the chain state: the registry may still revert it.',
+  '',
+  'Exit codes:',
+  '  0 = ok; for status only when the transaction succeeded and has the wanted confirmations ("ok": true in --json)',
+  '  1 = runtime or RPC error, endpoints that disagree, wrong chain, invalid input, or a Safe transaction whose effect no event shows',
+  '  2 = usage error',
+  '  3 = status: not final yet (pending, not found, reorged, too few confirmations, or not confirmed by both endpoints): ask again later',
+  '  4 = status: final and failed (reverted, or the call inside a Safe transaction failed): asking again will not change it',
 ].join('\n');
 
 /** flag -> createBond input key / action parameter key. */
@@ -108,6 +118,14 @@ function rpcUrls(flags) {
   return urls;
 }
 
+/** Exit code of `status` for a checkTransaction result: 0 is only a success that can be relied on (see the header). */
+function statusExit(r) {
+  if (r.state === 'disagree' || r.state === 'wrong-chain') return 1;
+  if (!r.final) return 3;
+  if (r.state !== 'succeeded') return 4;
+  return r.unconfirmed ? 1 : 0;
+}
+
 async function status(flags, hashArg, env) {
   only(flags, ['rpc', 'rpc2', 'registry', 'chain', 'confirmations', 'json']);
   const hash = parseTxHash(hashArg);
@@ -116,9 +134,12 @@ async function status(flags, hashArg, env) {
   if (!flags.rpc) throw new UsageError('--rpc is required');
   const urls = rpcUrls(flags);
   const target = parseConfirmations(flags.confirmations);
-  if (target === null) throw new UsageError('--confirmations must be a positive integer');
+  // parseConfirmations lowers a larger number and reads an empty text as the default: exit 0 would then promise less than was asked for
+  if (target === null || (flags.confirmations !== undefined && Number(flags.confirmations) !== target)) {
+    throw new UsageError(`--confirmations must be an integer from 1 to ${MAX_CONFIRMATIONS}`);
+  }
   const r = await checkTransaction({ clients: urls.map(env.mkClient), hash, registry, chainId, confirmations: target });
-  const code = r.state === 'disagree' || r.state === 'wrong-chain' ? 1 : 0;
+  const code = statusExit(r);
   if (flags.json) env.out(JSON.stringify({ ok: code === 0, status: r }));
   else {
     env.out(`${r.state.toUpperCase()}: ${r.summary}`);
@@ -136,7 +157,9 @@ async function status(flags, hashArg, env) {
 function readBounded(path) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
-    if (!fstatSync(fd).isFile()) throw new Error('not a regular file');
+    if (!fstatSync(fd).isFile()) {
+      throw Object.assign(new Error('--backup is not a readable regular file: a pipe or a device is refused. Save the backup in a file only you can read (umask 077) and use that path'), { code: 'NOT_A_FILE' });
+    }
     const buf = Buffer.alloc(MAX_BACKUP_BYTES + 1);
     let n = 0;
     for (let got = -1; got !== 0 && n < buf.length; n += got) got = readSync(fd, buf, n, buf.length - n, null);
@@ -156,7 +179,8 @@ function readBackup(path, { registry, chainId }, bondId, env) {
     const again = buildCommitBackup({ ...b, proof: hexToBytes(b.proofHex, MAX_BACKUP_BYTES), proofDigest: undefined, commitHash: undefined });
     if (again.commitHash !== String(b.commitHash).toLowerCase()) throw new Error('hash');
     b = again;
-  } catch (_) {
+  } catch (e) {
+    if (e?.code === 'NOT_A_FILE') throw e;
     throw new Error('--backup is not a readable, self-consistent popper-commit-backup/v1 file');
   }
   if (b.registry !== registry || b.chainId !== chainId.toString()) throw new Error('--backup belongs to another registry or chain');
@@ -186,7 +210,7 @@ async function buildReveal(flags, net, env) {
     warnings.push(...r.warnings, `Commit ${r.status} at block ${ctx.check.block} (${formatTimestamp(ctx.check.blockTimestamp)}); ${ctx.check.text}.`
       + (r.status === 'REVEALABLE' ? ` The reveal window closes at ${formatTimestamp(r.deadline)}: do not send this later.` : ''));
     claimParams = r.bond?.claimParams ?? null;
-    checked = { status: r.status, summary: r.summary, maturesAt: r.maturesAt, deadline: r.deadline, block: ctx.check.block, sources: ctx.check.sources, proofCheck: r.proofCheck };
+    checked = { status: r.status, summary: r.summary, maturesAt: r.maturesAt, deadline: r.deadline, block: ctx.check.block, sources: ctx.check.sources, disputed: ctx.check.disputed, proofCheck: r.proofCheck };
   } else {
     warnings.push(REVEAL_NOT_CHECKED + '.');
   }
@@ -266,6 +290,7 @@ export async function main(argv, io = {}) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
+  ignoreClosedOutput();
   process.exitCode = await main(process.argv.slice(2));
 }

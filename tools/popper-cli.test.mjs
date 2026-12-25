@@ -4,14 +4,14 @@
 
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, writeFileSync, statSync, existsSync, rmSync, readdirSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, statSync, existsSync, rmSync, readdirSync, symlinkSync, openSync, closeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { parseArgs, main, USAGE, UsageError } from './popper-cli.mjs';
+import { parseArgs, main, USAGE, UsageError, isRereadable } from './popper-cli.mjs';
 import { GAS_REVEAL } from './lib/cli-builders.mjs';
-import { fakeNode, REG, VAULT, ASSET, VERIFIER, word } from '../client/test/helpers/fake-node.js';
+import { fakeNode, REG, VAULT, ASSET, VERIFIER, word, strWord } from '../client/test/helpers/fake-node.js';
 import { RpcClient } from '../client/js/rpc.js';
 import { hashCode } from '../client/js/registry.js';
 import { REGISTRY_ABI } from '../client/js/registry-abi.js';
@@ -50,17 +50,19 @@ const shareFn = { type: 'function', name: 'shareCredits', inputs: [{ type: 'addr
 const ethFn = { type: 'function', name: 'ethCredits', inputs: [{ type: 'address' }], outputs: [{ type: 'uint256' }] };
 
 /**
- * @param {object} opts fakeNode options plus: shareCredits {"vault:account": n}, ethCredits {"account": n}, badFormula (commitHashOf lies).
+ * @param {object} opts fakeNode options plus: shareCredits {"vault:account": n}, ethCredits {"account": n}, badFormula (commitHashOf lies),
+ * codes {address: hex} served by eth_getCode in place of the default code.
  * Every request body is appended to `log` (so tests can prove what was, and was not, sent to an RPC).
  */
 const VERIFIER_CODEHASH = hashCode('0x60016000').hash; // what the fake node serves as code for every non-registry address
 
-function mockNode({ shareCredits = {}, ethCredits = {}, badFormula = false, vaultBroken = false, log = [], bondOverrides = {}, ...opts } = {}) {
+function mockNode({ shareCredits = {}, ethCredits = {}, badFormula = false, vaultBroken = false, log = [], bondOverrides = {}, codes = {}, ...opts } = {}) {
   const base = fakeNode({ ...opts, bondOverrides: { verifierCodehash: VERIFIER_CODEHASH, ...bondOverrides } });
   const inner = base.fetch;
   const chainId = BigInt(opts.chainIdHex ?? '0x7a69');
   const answer = async (url, r) => {
     seenMethods.add(r.method);
+    if (r.method === 'eth_getCode' && codes[r.params[0]] !== undefined) return { jsonrpc: '2.0', id: r.id, result: codes[r.params[0]] };
     if (r.method === 'eth_call') {
       const { to, data } = r.params[0];
       const sel = data.slice(0, 10);
@@ -141,6 +143,23 @@ test('parseArgs rejects unknown, duplicate, empty and valueless flags and never 
   assert.throws(() => parseArgs(['hunter', 'commit', 'stray']), /unexpected argument/);
   const p = parseArgs(['claimant', 'harvest', '--bond', ' 7 ', '--json', '--force']);
   assert.deepEqual([p.group, p.action, p.flags.bond, p.json, p.force], ['claimant', 'harvest', '7', true, true]);
+});
+
+test('an unexpected argument is never echoed: it may be a pasted secret or passphrase; only the name of a flag is', async () => {
+  for (const secret of ['ab'.repeat(32), '0x' + 'ab'.repeat(32), 'correct horse battery staple', 'Tr0ub4dor']) {
+    for (const argv of [[secret], ['claimant', secret], ['hunter', 'commit', secret], ['status', '1', secret], ['status', secret, '--registry', REGISTRY], ['hunter', 'commit', `--${secret}`, 'x'],
+      ['hunter', 'commit', `-${secret}`], ['hunter', 'commit', `--${secret}=x`], ['hunter', 'commit', `--salt=${secret}`]]) {
+      for (const extra of [[], ['--json']]) {
+        const r = await run([...argv, ...extra]);
+        assert.equal(r.code, 2, argv.join(' '));
+        for (const piece of [secret.slice(0, 9), secret.slice(-9)]) assert.ok(!(r.err + r.out).includes(piece), r.err);
+      }
+    }
+  }
+  assert.match((await run(['hunter', 'commit', '--bonds=7'])).err, /unknown argument: --bonds \(position 3\)\n/);
+  assert.match((await run(['status', '1', '--' + 'ab'.repeat(11)])).err, /unknown argument at position 3\n/, 'longer than any flag');
+  assert.match((await run(['frobnicate'])).err, /unknown command, expected one of: claimant, hunter, status/);
+  assert.match((await run(['claimant', 'frobnicate'])).err, /unknown claimant action, expected one of: create, /);
 });
 
 test('a flag that does not belong to the action, or a key flag, is a usage error (exit 2) that does not echo its value', async () => {
@@ -243,6 +262,63 @@ test('claimant create with --rpc enforces the registry commit-deposit bounds and
   const nc = await run(noCode, { nodes });
   assert.equal(nc.code, 1);
   assert.match(nc.err, /no contract code at the vault/);
+});
+
+test('claimant create says exactly what was not checked when the verifier code was not read, offline or because the RPC failed', async () => {
+  const gap = await run([...CREATE_ARGS, '--rpc', RPC1], { nodes: one({ codeFails: [VERIFIER] }) });
+  assert.equal(gap.code, 0, gap.err);
+  assert.match(gap.out, /WARNING: the verifier code could not be read.*neither missing code nor EIP-7702 delegation.*createBond reverts on both, after the approve is mined.*validateClaim/);
+  const vault = await run([...CREATE_ARGS, '--rpc', RPC1], { nodes: one({ codeFails: [VAULT] }) });
+  assert.match(vault.out, /WARNING: the vault code could not be read.*neither missing code \(createBond reverts\) nor EIP-7702 delegation/);
+  const offline = await run(CREATE_ARGS);
+  assert.equal(offline.code, 0, offline.err);
+  assert.match(offline.out, /WARNING: offline: the code at the vault and verifier addresses was not read.*without code or with EIP-7702 delegated code.*approve.*--rpc/);
+});
+
+const DELEGATE = '0x' + '12'.repeat(20);
+const DELEGATED = '0xef0100' + '12'.repeat(20); // the code of an account under EIP-7702
+
+test('claimant create refuses a verifier with EIP-7702 delegated code, by the exact test of the registry; a delegated vault is accepted there and warned about', async () => {
+  const create = (codes, extra = []) => run([...CREATE_ARGS, '--rpc', RPC1, ...extra], { nodes: one({ codes }) });
+  const no = await create({ [VERIFIER]: DELEGATED });
+  assert.equal(no.code, 1);
+  assert.match(no.err, new RegExp(`verifier.*delegates its code to ${toChecksumAddress(DELEGATE)}.*EIP-7702.*DelegatedVerifier.*use --force`));
+  assert.ok(!no.out.includes('cast send'), 'the approve before createBond would still be mined');
+  const forced = await create({ [VERIFIER]: DELEGATED }, ['--force']);
+  assert.equal(forced.code, 0, forced.err);
+  assert.match(forced.out, /WARNING: .*DelegatedVerifier.*because of --force; the registry would revert this today/);
+  // _isDelegated: 23 bytes that start with 0xef0100. Anything else is an ordinary contract to the registry.
+  for (const code of [DELEGATED + '00', DELEGATED.slice(0, -2), '0xef0101' + '12'.repeat(20), '0x' + '12'.repeat(23)]) {
+    assert.equal((await create({ [VERIFIER]: code })).code, 0, code);
+  }
+  const vault = await create({ [VAULT]: DELEGATED });
+  assert.equal(vault.code, 0, 'the registry checks only the verifier');
+  assert.match(vault.out, new RegExp(`WARNING: the vault .*delegates its code to ${toChecksumAddress(DELEGATE)}.*the registry accepts it.*collateral`));
+});
+
+test('claimant create says which verifier it found: the known kind, or the code hash nobody here knows; two endpoints must agree on the code', async () => {
+  const argv = [...CREATE_ARGS, '--rpc', RPC1];
+  const unknown = await run(argv, { nodes: one() });
+  assert.match(unknown.out, new RegExp(`WARNING: .*UNKNOWN verifier code.*${VERIFIER_CODEHASH}`));
+  const known = await run(argv, { nodes: one(), files: canaryFiles });
+  assert.match(known.out, new RegExp(`# verifier code: CanaryPreimageFalsifier \\(canary claims\\), code hash ${VERIFIER_CODEHASH}`));
+  assert.doesNotMatch(known.out, /UNKNOWN verifier code/);
+  const json = parseJson((await run([...argv, '--json'], { nodes: one(), files: canaryFiles })).out);
+  assert.deepEqual(json.verifierCode, { hash: VERIFIER_CODEHASH, size: 4, name: 'CanaryPreimageFalsifier', claimKind: 'canary' });
+
+  // addresses that no bond uses yet: the comparison of the last bond on connect says nothing about their code
+  const fresh = { vault: '0x' + '51'.repeat(20), verifier: '0x' + '52'.repeat(20) };
+  const newArgv = argv.map((a) => (a === VAULT_C ? fresh.vault : a === VERIFIER_C ? fresh.verifier : a)).concat('--rpc2', RPC2);
+  const pair = (second) => ({ [RPC1]: mockNode({ url: RPC1 }), [RPC2]: mockNode({ url: RPC2, ...second }) });
+  assert.equal((await run(newArgv, { nodes: pair({}) })).code, 0);
+  for (const [label, at] of Object.entries(fresh)) {
+    const lie = await run([...newArgv, '--force'], { nodes: pair({ codes: { [at]: DELEGATED } }) });
+    assert.equal(lie.code, 1, 'a disagreement cannot be forced');
+    assert.match(lie.err, new RegExp(`different ${label} code`));
+    const down = await run(newArgv, { nodes: pair({ codeFails: [at] }) });
+    assert.equal(down.code, 0, down.err);
+    assert.match(down.out, new RegExp(`WARNING: the ${label} code came from one endpoint only`));
+  }
 });
 
 test('withdraw-shares / withdraw-eth / sweep print pull-payment commands; --amount all needs --from and --rpc', async () => {
@@ -576,6 +652,31 @@ test('hunter reveal --backup refuses a pipe or /dev/stdin, which the printed com
   assert.ok(resolved.stdout.includes(backup.commitHash));
 });
 
+test('hunter reveal --backup refuses a link of the user that leads to /dev/stdin or a file descriptor, through any number of hops', async () => {
+  const { path } = await makeBackup();
+  const at = mkdtempSync(join(dir, 'links-'));
+  const link = (name, target) => (symlinkSync(target, join(at, name)), join(at, name));
+  link('hop', '/dev/stdin');
+  const refused = [link('stdin', '/dev/stdin'), link('two', 'hop'), link('fd', '/dev/fd/0'), join(link('dev', '/dev'), 'stdin'), join(link('proc', '/proc/self/fd'), '0'), link('up', '../../../../../../../../../dev/stdin')];
+  const cli = fileURLToPath(new URL('./popper-cli.mjs', import.meta.url));
+  const reveal = (file) => {
+    const stdin = openSync(path, 'r'); // a regular file behind all of these paths: only the way there tells that it is gone later
+    const r = spawnSync(process.execPath, [cli, 'hunter', 'reveal', '--backup', file, '--offline'], { encoding: 'utf8', stdio: [stdin, 'pipe', 'pipe'] });
+    closeSync(stdin);
+    return r;
+  };
+  for (const file of refused) {
+    assert.equal(isRereadable(file), false, file);
+    const r = reveal(file);
+    assert.deepEqual([r.status, r.stdout], [1, ''], file);
+    assert.match(r.stderr, /^error: --backup must be a regular file.*reads this path again/, file);
+  }
+  // links to a real file stay usable, also through a linked folder; a loop or a missing file is left to the read that follows
+  for (const file of [link('file', path), link('again', 'file'), join(link('folder', dirname(path)), basename(path))]) assert.equal(reveal(file).status, 0, file);
+  assert.equal(isRereadable(link('loop', 'loop')), true);
+  assert.match(reveal(join(at, 'loop')).stderr, /^error: cannot read --backup \(ELOOP\)/);
+});
+
 test('hunter reveal with --rpc checks the commit window (maturing, revealable, forfeitable, unknown) using only public data', async () => {
   const { path, backup } = await makeBackup();
   const log = [];
@@ -903,6 +1004,32 @@ test('holdback: commit and status warn exactly where src/PopperRegistry.sol stop
   }
 });
 
+test('hunter commit judges the holdback by the later of the block time and this clock: the commit is mined after both', async () => {
+  const soon = one({ log: [], bondOverrides: { ...canaryBond, state: STATE.UNBONDING, unbondReadyAt: BigInt(NOW + 200), holdUntil: 0n } });
+  const out = tmpPath('late-clock.json');
+  const io = [];
+  const code = await main(['hunter', 'commit', ...withReg('--bond', '1', '--hunter', HUNTER, '--proof-file', writeProof('s3cret'), '--out', out, '--rpc', RPC1)],
+    { writeOut: (l) => io.push(l), writeErr: (l) => io.push(l), now: () => (NOW + 250) * 1000, mkClient: () => soon[RPC1], ...canaryFiles });
+  assert.equal(code, 0, io.join('\n'));
+  assert.match(io.join('\n'), /WARNING: NO HOLDBACK/, 'the block is 250 s old: unbondReadyAt has passed since');
+});
+
+test('status: a reveal while the bond can already be settled is a race, and status says so', async () => {
+  const row = async (o) => (await run(['status', '1', ...withReg('--rpc', RPC1)], { nodes: one({ bondOverrides: o }) })).out.split('\n').find((l) => l.includes('hunter reveal'));
+  assert.match(await row({ state: STATE.UNBONDING, unbondReadyAt: BigInt(NOW - 1), holdUntil: 0n }), /settle\(\) can land first/);
+  assert.doesNotMatch(await row({ state: STATE.UNBONDING, unbondReadyAt: BigInt(NOW), holdUntil: 0n }), /settle\(\) can land first/);
+});
+
+test('status flags a solvency claim that names another registry than the one that holds the bond', async () => {
+  const tiers = JSON.parse(CANARY_TIERS);
+  Object.assign(tiers.verifiers[0], { name: 'RegistrySolvencyFalsifier', claimKind: 'registrySolvency' });
+  const files = { readFile: (p, enc) => (p.endsWith('tiers.json') ? JSON.stringify(tiers) : readFileSync(p, enc)) };
+  const claimFor = (registry) => '0x' + registry.slice(2).toLowerCase().padStart(64, '0') + '0'.repeat(64);
+  const flags = async (registry) => parseJson((await run(['status', '1', ...withReg('--rpc', RPC1, '--json')], { nodes: one({ bondOverrides: { claimParams: claimFor(registry) } }), files })).out).flags.map((f) => f.code);
+  assert.ok((await flags(OTHER)).includes('CLAIM_OTHER_REGISTRY'));
+  assert.ok(!(await flags(REGISTRY)).includes('CLAIM_OTHER_REGISTRY'));
+});
+
 test('status and the claimant gates use the keeper legality engine: drawdown, broken vault and changed verifier are not "ready"', async () => {
   const row = (out, cli) => out.split('\n').find((l) => l.includes(` ${cli} `));
   const status = async (opts) => (await run(['status', '1', ...withReg('--rpc', RPC1)], { nodes: one(opts) })).out;
@@ -960,4 +1087,48 @@ test('read-only: only eth_chainId / eth_getBlockByNumber / eth_getCode / eth_cal
 
 test('an RpcClient built by default points at the given URL only (no fallback endpoints) and stays pinned to https/loopback', () => {
   assert.throws(() => new RpcClient('http://rpc.example.org'), /https/);
+});
+
+test('a bond whose own contracts answer the two endpoints differently: every command for it says so, in text and in --json, and is still printed', async () => {
+  const token = { decimals: word(6), symbol: strWord('AAA') };
+  const DIFFER = (part) => `THE TWO RPC ENDPOINTS DIFFER ABOUT THIS BOND: ${part} not shown`;
+  const proofFile = writeProof('flow-proof-bytes');
+  const { path, backup } = await makeBackup();
+  const commitOf = (seconds) => ({ commits: { [backup.commitHash]: { bondId: 1n, deposit: 10n ** 16n, committedAt: BigInt(NOW) - seconds } } });
+  const bond = ['--bond', '1', '--registry', REGISTRY];
+  const unbonding = { bondOverrides: { state: STATE.UNBONDING, unbondReadyAt: BigInt(NOW) - 5n } };
+  const commands = [
+    [['hunter', 'commit', ...bond, '--hunter', HUNTER, '--proof-file', proofFile], {}],
+    [['hunter', 'reveal', '--backup', path], commitOf(700n)],
+    [['hunter', 'resolve', '--backup', path], commitOf(700n + 86_400n)],
+    [['claimant', 'harvest', ...bond], { bondOverrides: YIELD }],
+    [['claimant', 'skim', ...bond], {}],
+    [['claimant', 'topup', ...bond, '--assets', '1000'], {}],
+    [['claimant', 'unbond', ...bond], {}],
+    [['claimant', 'settle', ...bond], unbonding],
+    [['status', '1', '--registry', REGISTRY], {}],
+  ];
+  const at = (chain, second) => ({ nodes: { [RPC1]: mockNode({ ...token, ...chain, url: RPC1 }), [RPC2]: mockNode({ ...token, ...chain, ...second, url: RPC2 }) } });
+  for (const [argv, chain] of commands) {
+    const name = argv.slice(0, 2).join(' ');
+    const call = (second, ...extra) => run([...argv, ...(name === 'hunter commit' ? ['--out', tmpPath('dispute.json')] : []), '--rpc', RPC1, '--rpc2', RPC2, ...extra], at(chain, second));
+    for (const [part, second] of [['slashable', { vaultBroken: true }], ['token', { decimals: word(18) }]]) {
+      const text = await call(second);
+      assert.deepEqual([text.code, text.err], [0, ''], name);
+      assert.equal(text.out.split(DIFFER(part)).length, 2, `${name}: said once`);
+      if (name !== 'status 1') assert.match(text.out, /^cast send /m, name);
+      const json = parseJson((await call(second, '--json')).out);
+      assert.deepEqual([json.ok, json.check.level, json.check.disputed], [true, 'amber', [part]], name);
+      const notices = name === 'status 1' ? json.flags.filter((f) => f.code === 'ENDPOINTS_DIFFER').map((f) => f.text) : json.warnings;
+      assert.equal(notices.filter((w) => w.startsWith(DIFFER(part))).length, 1, name);
+    }
+    const agreed = await call({}, '--json');
+    assert.deepEqual(parseJson(agreed.out).check.disputed, [], name);
+    assert.doesNotMatch(agreed.out, /ENDPOINTS DIFFER/);
+  }
+  const live = async (second) => /live slashable (.*?)(?: {3}|$)/m.exec((await run(['status', '1', '--registry', REGISTRY, '--rpc', RPC1, '--rpc2', RPC2], at({}, second))).out)[1];
+  assert.equal(await live({ vaultBroken: true }), 'unknown (the two endpoints differ)');
+  assert.match(await live({}), /^0\.9 AAA/);
+  const broken = await run(['status', '1', '--registry', REGISTRY, '--rpc', RPC1], { nodes: one({ vaultBroken: true }) });
+  assert.match(broken.out, /live slashable unknown \(vault view failed\)/);
 });

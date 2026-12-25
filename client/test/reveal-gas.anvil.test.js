@@ -18,9 +18,10 @@ import { GAS_REVEAL, revealGasLimit, buildPullWithdrawCommands } from '../js/cla
 import { commitHashLocal, proofDigestOf } from '../js/commit.js';
 import { REGISTRY_SLOTS } from '../js/storage-layout.js';
 import { WRITE_ABI, buildUnsignedTx } from '../js/tx-export.js';
+import { foundryTestEnv } from '../../tools/lib/test-env.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const ENV = { ...process.env, PATH: `${process.env.HOME}/.foundry/bin:${process.env.PATH || ''}` };
+const ENV = foundryTestEnv();
 const missing = [
   ...(existsSync(join(ROOT, 'out', 'PopperRegistry.sol', 'PopperRegistry.json')) ? [] : ['PopperRegistry build']),
   ...['anvil', 'forge', 'cast'].filter((b) => spawnSync(b, ['--version'], { env: ENV }).status !== 0),
