@@ -56,6 +56,8 @@ A bond that has not been falsified is not evidence its claim is true; listed tie
 
 `watch-bonds` prints one line per registry event, and without `--once` it keeps polling. Payouts are estimates at one block, paid in vault shares.
 
+In the browser, the `#/discover` page of the [static client](../../client/README.md#the-seven-newer-pages) scans bonds newest first with filters and links to each bond page. It only reads, and it says how far it got: bonds it has not scanned are unknown. It is in no audit wave and needs an owner decision before real use.
+
 ## 2. Look at the verifier and what it accepts
 
 Show one bond's claim, warnings and timeline:
@@ -73,7 +75,7 @@ The verifier decides what a proof is. The proof for each known kind:
 | `keyCompromise` | a 65-byte signature by the claim's key over the falsifying digest | the key holder can produce it |
 | `signedRelease` | the signature plus the manifest path for a hash that differs from the listed one | needs the published manifest |
 | `onChainInvariant` | empty | falsified only if the target breaks the predicate in the reveal block |
-| `registrySolvency` | a witness built by `tools/solvency-witness.mjs` | see that tool's `--help` |
+| `registrySolvency` | a witness built by `tools/solvency-witness.mjs` | `popper-hunt inspect` prints the command; [walk-through](extensions-guide.md#the-solvency-falsifier-witness) |
 
 An unknown verifier means you have to read its code yourself. A bond whose verifier code changed is refused.
 
@@ -179,6 +181,15 @@ REVEALABLE  bond #13  $WORK/backup.json  23h 59m left
 
 Without `--once` it keeps polling. It remembers nothing between runs, and it can't alert you if it isn't running.
 
+### When the bond starts unbonding
+
+The claimant can start unbonding at any time. Once the unbonding time (`unbondReadyAt`) and any hold have passed, anyone can `settle` the bond, and after that no reveal can win.
+
+- The watcher shows an `UnbondingStarted` event and raises an `UNBONDING_SOON` alert as the end gets close. Let it run without `--once` for that: a single scan only reports events inside its block range. It covers bonds you haven't committed to yet. See [the watcher](operator-quickstart.md#watcher).
+- `popper-journal watch` prints `BOND_UNBONDING` and then `SETTLE_READY` for the bonds in your backups.
+
+A commit made while the bond is still `ACTIVE` is not at risk from this: unbonding takes at least 14 days. A commit mined while the bond is `UNBONDING` and before `unbondReadyAt` holds settlement open until your reveal window ends. A commit mined at or after `unbondReadyAt` holds nothing open: `settle` can land during your 10 minute wait, and your reveal then reverts and still publishes the proof. So commit well before that time, and reveal as soon as the commit is `REVEALABLE`. Someone else's valid reveal can beat you either way.
+
 ## 6. Reveal
 
 Do this only when the phase is `REVEALABLE`, and early rather than late. **Once you send the reveal, your proof is public.** Use a private relay where you can.
@@ -213,6 +224,41 @@ With `--backup`, the printed `cast send` reads the proof and the salt from your 
 ```
 
 The local proof check there is the same offline check as at commit time. Passing it does not mean the on-chain verifier will accept the proof. The first valid reveal wins. If the reveal reverts (bond already closed, settled first, verifier returns false, outside the window), your proof is still out there.
+
+### A signer that isn't cast
+
+`popper-tx export` writes the same actions as unsigned transaction data, for a hardware wallet or another signer. Still run `hunter commit` first: it writes the backup and prints the commit hash. `export` checks only your inputs for these, not the chain.
+
+Set the commit hash and the amounts (`status` in step 8 shows the credits):
+
+```bash
+clear
+export COMMIT_HASH=<commitHash from the commit step>
+export DEPOSIT=<the bond's commit deposit in wei>
+export SHARES=<your share credit>
+export ETH_CREDIT=<your ETH credit in wei>
+```
+
+The commit and the reveal must be signed by the same address, the `--hunter` you gave `hunter commit`. **Don't commit from a Safe:** only that Safe could reveal, and a Safe proposal shares the proof before the reveal is mined. Anyone can send the resolve, and the address that holds the credit signs a withdrawal.
+
+Export the commit, a resolve and the two withdrawals:
+
+```bash
+clear
+node tools/popper-tx.mjs export commitChallenge --registry "$REGISTRY" --chain 31337 --bond "$BOND" --commit-hash "$COMMIT_HASH" --deposit-wei "$DEPOSIT"
+node tools/popper-tx.mjs export resolveCommit --registry "$REGISTRY" --chain 31337 --bond "$BOND" --hunter "$ME" --commit-hash "$COMMIT_HASH"
+node tools/popper-tx.mjs export withdrawShares --registry "$REGISTRY" --chain 31337 --vault "$VAULT" --to "$ME" --amount "$SHARES"
+node tools/popper-tx.mjs export withdrawEth --registry "$REGISTRY" --chain 31337 --to "$ME" --amount "$ETH_CREDIT"
+```
+
+For the resolve or a withdrawal, `--safe` gives you a Safe Transaction Builder batch instead.
+
+A reveal has no Safe batch: a Safe proposal shares the call data, so the proof and the salt, before anything executes. `--safe` is refused. What you can export is the raw transaction, only from the backup file and only into a new file (mode 0600). With `--rpc` it refuses a commit that is not revealable now. That file is as secret as the proof until the reveal is mined:
+
+```bash
+clear
+node tools/popper-tx.mjs export revealAndFalsify --backup "$WORK/backup.json" --registry "$REGISTRY" --chain 31337 --rpc https://rpc.example.org --out "$WORK/reveal-tx.json"
+```
 
 ## 7. Resolve an unrevealed commit
 

@@ -49,6 +49,19 @@ cast send "$ASSET" "mint(address,uint256)" "$ME" 100000000000 --rpc-url https://
 | settle | anyone |
 | withdraw shares, redeem | the address that holds the credit or the shares |
 
+## In the browser
+
+The static client has pages for part of this walk-through. [client/README.md](../../client/README.md#the-seven-newer-pages) says how to run it and what each page reads. They are in no audit wave and need an owner decision before real use. They never sign or send: you take an unsigned transaction to your own wallet or Safe.
+
+| Page | Covers | What it does not do |
+| --- | --- | --- |
+| `#/create` | steps 2 and 6: the claim builder, a preflight, the bond's terms, then the unsigned `approve` and `createBond` (and a Safe batch for both) | it never sees your claim text, so paste the spec hash from step 4; it makes no claim document or manifest (steps 4 and 5 stay on the command line), and nothing is simulated |
+| `#/prepare` | steps 8 to 11: `topUp`, `skimYield`, `harvestYield`, `initiateUnbond`, `settle` (and `approve`), one at a time | no `createBond`; a simulation that did not revert is not a promise, so for a top up still take the share minimum from the step 8 preflight |
+| `#/account` | step 12: your ETH and vault share credits and the unsigned withdrawal | no redeem at the vault (use `popper-bond redeem`), and only the vaults of the newest bonds plus the ones you type |
+| `#/deadlines` | what is due on a bond: unbond, hold, challenge and skim times | no reminders and no auto refresh |
+
+Checking a backup (step 3) and reading terms against your documents (step 7) stay on the command line. The bond page (`#/bond/<id>`) shows the chain side.
+
 ## 1. Pick a claim kind and verifier
 
 The verifier contract decides what "false" means. Pick it first, because the vault, verifier, claim parameters, unbonding period, tranche and deposit can't be changed later.

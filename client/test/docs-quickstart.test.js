@@ -72,7 +72,7 @@ function fakeVariables(work, argvText) {
   return {
     REGISTRY: addr('aa'), VAULT: addr('bb'), VERIFIER: addr('cc'), ME: addr('dd'), KEY: addr('22'), TARGET: addr('22'),
     FEE_SINK: addr('ee'), HUNTER: addr('dd'), POOL: addr('99'), ASSET: addr('77'), TARGET_CODEHASH: word('33'), SPEC: word('44'), SIGNED_HASH: word('55'), TX: word('66'),
-    BOND: '1', CLAIM: CLAIMS[kind], WORK: work, META: 'https://example.org/claim-doc.json', MIN_SHARES: '1',
+    BOND: '1', COMMIT_HASH: word('88'), DEPOSIT: '10000000000000000', SHARES: '1', ETH_CREDIT: '1', CLAIM: CLAIMS[kind], WORK: work, META: 'https://example.org/claim-doc.json', MIN_SHARES: '1',
     VERIFIERS: ['CanaryPreimageFalsifier', 'KeyCompromiseFalsifier', 'SignedReleaseFalsifier', 'OnChainInvariantFalsifier']
       .map((n, i) => `${n}=${addr(`0${i + 1}`)}`).join(','),
   };
@@ -112,6 +112,7 @@ const offline = (url) => new RpcClient(url, { fetch: async () => { throw new Err
 /** The only reasons a documented command may exit 1 here: no network, a file an earlier step would have made, or fake data. */
 const EXPECTED_STOP = new RegExp([
   'could not reach the RPC', 'cannot read (--backup|--manifest|the backup) \\(ENOENT\\)', 'timed out',
+  '--backup is not a readable, self-consistent', // popper-tx words a backup that was never written here this way
   'signature was not made by', 'refused as deployment-report: ', 'the file already exists and is not overwritten',
   'cannot read the Foundry artifact', // build-manifest without a forge build
   'invalid (deploy|evidence):', // the example config still has its placeholder; no bundle was made here
@@ -287,4 +288,49 @@ test('the operator guide names the new tools as being in no audit wave', () => {
 test('the claimant guide funds a fresh account, so that the approval it warns about is true', () => {
   const text = readFileSync(GUIDES[0], 'utf8');
   assert.match(text, /cast send "\$ASSET" "mint\(address,uint256\)" "\$ME" \d+ --rpc-url https:\/\/rpc\.example\.org --account <keystore>/);
+});
+
+test('the hunter guide covers unbonding notices, the solvency witness, a signer that is not cast and the browser list', () => {
+  const text = readFileSync(GUIDES[1], 'utf8');
+  for (const name of ['UNBONDING_SOON', 'BOND_UNBONDING', 'SETTLE_READY']) assert.ok(text.includes(name), name);
+  // the names are the tools' own
+  assert.match(readFileSync(join(ROOT, 'tools', 'watch-bonds.mjs'), 'utf8'), /'UNBONDING_SOON'/);
+  for (const name of ['BOND_UNBONDING', 'SETTLE_READY']) assert.ok(cli('tools/popper-journal.mjs', '--help').stdout.includes(name), name);
+  assert.match(text, /\(operator-quickstart\.md#watcher\)/);
+  assert.match(text, /popper-hunt inspect` prints the command.*\(extensions-guide\.md#the-solvency-falsifier-witness\)/);
+  assert.match(text, /`#\/discover`/);
+  const exported = commandsIn(text).filter((l) => l.includes('popper-tx.mjs export')).map((l) => split(l)[3]);
+  assert.deepEqual(exported.sort(), ['commitChallenge', 'resolveCommit', 'revealAndFalsify', 'withdrawEth', 'withdrawShares']);
+  assert.match(text, /A reveal has no Safe batch/);
+  assert.ok(!commandsIn(text).some((l) => / revealAndFalsify .*--safe/.test(l)));
+});
+
+test('the hunter guide never offers a Safe batch for the commit, and says who has to sign what', () => {
+  const text = readFileSync(GUIDES[1], 'utf8');
+  // a commit belongs to its sender: one made by a Safe can only be revealed by that Safe, whose proposal shares the proof
+  const blocks = text.split(/^```.*$/m);
+  const at = blocks.findIndex((b) => b.includes('export commitChallenge'));
+  assert.ok(at > 0);
+  const offer = (s) => /--safe/.test(s) && !/don't|never|refused/i.test(s);
+  assert.ok(!blocks[at - 1].split('\n').some(offer), 'the text above the commit export offers --safe');
+  assert.ok(!commandsIn(text).some((l) => / commitChallenge .*--safe/.test(l)));
+  assert.match(text, /Don't commit from a Safe/);
+  assert.match(text, /The commit and the reveal must be signed by the same address, the `--hunter`/);
+  assert.match(text, /Anyone can send the resolve/);
+});
+
+test('the hunter guide says UNBONDING_SOON needs the watcher to keep running', () => {
+  const line = readFileSync(GUIDES[1], 'utf8').split('\n').find((l) => l.includes('UNBONDING_SOON'));
+  assert.match(line, /without `--once`/);
+  assert.match(cli('tools/watch-bonds.mjs', '--help').stdout, /--once reports only events inside the scanned block range/);
+});
+
+test('the claimant guide says which browser page covers which step, and what each does not do', () => {
+  const text = readFileSync(GUIDES[0], 'utf8');
+  const part = text.slice(text.indexOf('\n## In the browser\n'), text.indexOf('\n## 1. '));
+  assert.match(part, /What it does not do/);
+  for (const page of ['#/create', '#/prepare', '#/account', '#/deadlines']) assert.match(part, new RegExp(`^\\| \`${page}\` \\|`, 'm'), page);
+  assert.match(part, /no audit wave/);
+  // the page has a spec hash field but never sees the claim text: the hash has to come from step 4
+  assert.match(part, /paste the spec hash from step 4/);
 });
