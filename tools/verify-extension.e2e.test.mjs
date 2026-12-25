@@ -11,10 +11,12 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 
-import { encode } from '../client/js/abi.js';
+import { encode, selector } from '../client/js/abi.js';
 import { bytesToHex, hexToBytes } from '../client/js/bytes.js';
+import { HUNT_POOL_ABI } from '../client/js/extensions-abi.js';
 import { keccak256Hex } from '../client/js/keccak.js';
 import { KINDS, listImmutables, loadExtensionArtifact } from './lib/ext-attest.mjs';
+import { CREATE2_FACTORY, CREATE2_FACTORY_CODE, create2Address } from './lib/deploy-tx-check.mjs';
 import { foundryTestEnv } from './lib/test-env.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -77,14 +79,19 @@ test('live: real instances pass, wrong ones fail', { skip: !ready && !process.en
     const usd = cast('call', seed.vaultA, 'asset()(address)');
     const now = BigInt((await rpc(url, 'eth_getBlockByNumber', ['latest', false])).timestamp);
 
-    const deploy = (kind, values = []) => {
+    const initCode = (kind, values = []) => {
       const art = loadExtensionArtifact(KINDS[kind].contract);
       const ctor = art.abi.find((f) => f.type === 'constructor');
-      const args = ctor ? bytesToHex(encode(ctor.inputs, values)).slice(2) : '';
-      const receipt = JSON.parse(cast('send', '--private-key', PK, '--json', '--create', art.bytecode.object + args));
-      assert.equal(receipt.status, '0x1', `deploy ${kind}`);
+      return art.bytecode.object + (ctor ? bytesToHex(encode(ctor.inputs, values)).slice(2) : '');
+    };
+    const txOf = new Map(); // instance -> the transaction that created it
+    const create = (code) => {
+      const receipt = JSON.parse(cast('send', '--private-key', PK, '--json', '--create', code));
+      assert.equal(receipt.status, '0x1');
+      txOf.set(receipt.contractAddress, receipt.transactionHash);
       return receipt.contractAddress;
     };
+    const deploy = (kind, values) => create(initCode(kind, values));
     const run = (args) => new Promise((done) => {
       execFile(process.execPath, [CLI, ...args, '--json'], { encoding: 'utf8', env: ENV }, (e, stdout, stderr) => {
         const body = stdout ? JSON.parse(stdout) : null;
@@ -127,6 +134,75 @@ test('live: real instances pass, wrong ones fail', { skip: !ready && !process.en
       }
     });
 
+    const poolValues = [REG.toLowerCase(), 3n, usd.toLowerCase(), deadline];
+    const row = (r) => [r.check('deploy_tx').ok, r.check('deploy_tx').state];
+    const strictArgs = (address, ...extra) => args('hunt-pool', address, '--strict', '--rpc2', url2, ...EXPECT, ...extra);
+
+    await t.test('--deploy-tx: the right hash passes for CREATE and CREATE2, a wrong or unknown hash fails', async () => {
+      const r = await run(strictArgs(pool, '--deploy-tx', txOf.get(pool)));
+      assert.equal(r.code, 0, r.stdout + r.stderr);
+      assert.deepEqual([row(r), r.body.warnings], [[true, 'passed'], []]);
+      const bare = await run(strictArgs(pool));
+      assert.deepEqual([bare.code, row(bare)], [0, [null, 'not_checked']]);
+
+      assert.equal(await rpc(url, 'eth_getCode', [CREATE2_FACTORY, 'latest']), CREATE2_FACTORY_CODE);
+      const salt = '0x' + '07'.repeat(32);
+      const init = initCode('hunt-pool', poolValues);
+      const salted = create2Address(CREATE2_FACTORY, salt, keccak256Hex(hexToBytes(init)));
+      const sent = JSON.parse(cast('send', CREATE2_FACTORY, salt + init.slice(2), '--private-key', PK, '--json'));
+      const viaFactory = await run(strictArgs(salted, '--deploy-tx', sent.transactionHash));
+      assert.equal(viaFactory.code, 0, viaFactory.stdout + viaFactory.stderr);
+      assert.match(viaFactory.check('deploy_tx').detail, /^CREATE2 through the standard factory/);
+
+      const twin = deploy('hunt-pool', poolValues);
+      const later = deploy('hunt-pool', [...poolValues.slice(0, 3), deadline + 1n]);
+      for (const [hash, re] of [
+        [txOf.get(twin), /the transaction created 0x\w+, not the instance/],
+        [txOf.get(later), /constructor argument DEADLINE is not the expected value/],
+        [sent.transactionHash, /not the instance/],
+        ['0x' + '12'.repeat(32), /no endpoint knows/],
+      ]) {
+        const w = await run(strictArgs(pool, '--deploy-tx', hash));
+        assert.equal(w.code, 1, String(re));
+        assert.deepEqual(w.body.checks.filter((c) => c.ok !== true).map((c) => c.id), ['deploy_tx']);
+        assert.match(w.check('deploy_tx').detail, re);
+      }
+    });
+
+    await t.test('--deploy-tx: code from anvil_setCode and init code that writes storage first pass every other check and fail this one', async () => {
+      const runtime = await rpc(url, 'eth_getCode', [pool, 'latest']);
+      const planted = '0x' + '9a'.repeat(20);
+      await rpc(url, 'anvil_setCode', [planted, runtime]);
+      assert.equal((await run(strictArgs(planted))).code, 0, 'without --deploy-tx planted code cannot be told apart');
+      for (const hash of [txOf.get(pool), '0x' + '12'.repeat(32)]) {
+        const r = await run(strictArgs(planted, '--deploy-tx', hash));
+        assert.deepEqual([r.code, row(r)], [1, [false, 'failed']]);
+      }
+      // Code put over a contract whose creation transaction is real.
+      const other = deploy('trust-gate');
+      await rpc(url, 'anvil_setCode', [other, runtime]);
+      const over = await run(strictArgs(other, '--deploy-tx', txOf.get(other)));
+      assert.equal(over.code, 1);
+      assert.match(over.check('deploy_tx').detail, /creation code in the transaction is not the expected one/);
+
+      // The review finding: init code that writes 123456 into slots 0 to 7 and returns the runtime code of the honest pool.
+      const size = (runtime.length - 2) / 2;
+      const writes = Array.from({ length: 8 }, (_, i) => '6201e240' + '60' + i.toString(16).padStart(2, '0') + '55').join('');
+      const head = writes.length / 2 + 13;
+      const hostile = create('0x' + writes + '61' + size.toString(16).padStart(4, '0') + '80' + '60' + head.toString(16) + '5f39' + '5ff3' + '00'.repeat(3) + runtime.slice(2));
+      assert.equal(await rpc(url, 'eth_getCode', [hostile, 'latest']), runtime);
+      const totalPledged = selector(HUNT_POOL_ABI.find((f) => f.name === 'totalPledged'));
+      assert.equal(BigInt(await rpc(url, 'eth_call', [{ to: hostile, data: totalPledged }, 'latest'])), 123456n);
+      const loose = await run(args('hunt-pool', hostile));
+      assert.equal(loose.code, 0);
+      assert.ok(loose.body.warnings.some((w) => /holds LESS of the bounty token than totalPledged \(0 < 123456/.test(w)), loose.stdout);
+      const strict = await run(strictArgs(hostile));
+      assert.deepEqual([strict.code, strict.body.checksPassed], [1, true], 'unbacked pledges are a warning, which --strict does not accept');
+      const caught = await run(args('hunt-pool', hostile, '--deploy-tx', txOf.get(hostile)));
+      assert.deepEqual([caught.code, row(caught)], [1, [false, 'failed']]);
+      assert.match(caught.check('deploy_tx').detail, /creation code in the transaction is not the expected one/);
+    });
+
     const nonce = '0x' + '5c'.repeat(32);
     const hunter = seed.hunter;
     let escrow;
@@ -137,6 +213,7 @@ test('live: real instances pass, wrong ones fail', { skip: !ready && !process.en
       const r = await run(args('hunt-escrow', escrow, ...trio, '--expect', 'BOND_ID=3', '--strict', '--rpc2', url2));
       assert.equal(r.code, 0, r.stdout + r.stderr);
       assert.match(Object.fromEntries(r.body.facts)['Recorded by the pool'], /^yes/);
+      assert.deepEqual(row(r), [null, 'covered']);
       const other = await run(args('hunt-escrow', escrow, '--pool', pool, '--owner', hunter, '--nonce', '7'));
       assert.equal(other.code, 1);
       assert.match(other.check('binding').detail, /NOT this address/);
@@ -170,9 +247,14 @@ test('live: real instances pass, wrong ones fail', { skip: !ready && !process.en
       const imm = listImmutables(art);
       assert.deepEqual(Object.keys(seen.body.summary.immutables), imm.map((i) => i.name));
       const expect = Object.entries(seen.body.summary.immutables).flatMap(([k, v]) => ['--expect', `${k}=${v}`]);
-      const strict = await run(args('co-underwriting', co, '--strict', '--rpc2', url2, ...expect));
+      const strict = await run(args('co-underwriting', co, '--strict', '--rpc2', url2, ...expect, '--deploy-tx', txOf.get(co)));
       assert.equal(strict.code, 0, strict.stdout + strict.stderr);
       assert.match(Object.fromEntries(strict.body.facts).Claim, /^UNKNOWN/);
+      assert.match(strict.check('deploy_tx').detail, /REGISTRY, VAULT, SPONSOR, .*COMMIT_DEPOSIT_WEI equal to the immutables/);
+      const longer = create(initCode('co-underwriting', [{ ...values, termSeconds: values.termSeconds + 1n }]));
+      const mixed = await run(args('co-underwriting', co, '--deploy-tx', txOf.get(longer)));
+      assert.equal(mixed.code, 1);
+      assert.match(mixed.check('deploy_tx').detail, /constructor argument TERM_SECONDS is not/);
       const wrong = await run(args('co-underwriting', co, '--claim-params', '0x' + 'cd'.repeat(32)));
       assert.equal(wrong.code, 1);
       assert.match(wrong.check('binding').detail, /is NOT/);
@@ -182,8 +264,9 @@ test('live: real instances pass, wrong ones fail', { skip: !ready && !process.en
       const gate = deploy('trust-gate');
       const solvency = deploy('solvency-falsifier');
       for (const [kind, address] of [['trust-gate', gate], ['solvency-falsifier', solvency]]) {
-        const r = await run(args(kind, address, '--strict', '--rpc2', url2));
+        const r = await run(args(kind, address, '--strict', '--rpc2', url2, '--deploy-tx', txOf.get(address)));
         assert.equal(r.code, 0, r.stdout + r.stderr);
+        assert.deepEqual(row(r), [true, 'passed']);
       }
       assert.equal((await run(args('trust-gate', solvency))).code, 1);
     });

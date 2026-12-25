@@ -1,11 +1,15 @@
-// deploy-tx-check.mjs - read-only checks on the transaction that created a PopperRegistry, and on what kind of account its fee
-// sink is. Used by tools/verify-deployment.mjs (--deploy-tx, --fee-sink-kind). Every endpoint is asked and all of them must
-// give the same answer; anything unreadable, malformed or different fails the check. Nothing is signed or sent.
+// deploy-tx-check.mjs - read-only checks on the transaction that created a contract, and on what kind of account a fee sink is.
+//   checkDeployTx    the creation of a PopperRegistry, against the pinned creation code hash (tools/verify-deployment.mjs --deploy-tx)
+//   checkCreationTx  the creation of any contract, against the full creation code and arguments of the caller
+//                    (tools/verify-extension.mjs --deploy-tx)
+//   checkFeeSink     tools/verify-deployment.mjs --fee-sink-kind
+// Every endpoint is asked and all of them must give the same answer; anything unreadable, malformed or different fails the
+// check. Nothing is signed or sent.
 //
-// script/Deploy.s.sol has exactly two creation paths, and only these two are accepted:
-//   CREATE   a contract-creation transaction whose input is creationCode ++ abi.encode(FEE_SINK, MIN, MAX)
+// The deploy scripts have exactly two creation paths, and only these two are accepted:
+//   CREATE   a contract-creation transaction whose input is creationCode ++ abi.encode(constructor arguments)
 //   CREATE2  a call to the standard deterministic factory whose input is salt ++ creationCode ++ the same arguments
-// A registry created any other way (a Safe, another factory, an internal call) fails here even if its code is right.
+// A contract created any other way (a Safe, another factory, an internal call) fails here even if its code is right.
 //
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
@@ -125,11 +129,11 @@ async function agreed(clients, read, what) {
 /* ------------------------------------------------------------------ checks */
 
 /**
- * Was `registry` created by transaction `hash`, from the pinned creation code and exactly these constructor arguments?
- * `creation` is {keccak256, size} of the creation code without arguments. `expected` is {feeSink, minDeposit, maxDeposit}.
- * @returns {Promise<{ok: boolean, reasons: string[], deployment: object|null}>}
+ * The part both creation checks share: read the transaction, accept only the two creation paths, let `judgeInit` compare the init
+ * code (hex without 0x, without the CREATE2 salt), and require the address that follows from the transaction to be `address`.
+ * `noun` names the contract in messages.
  */
-export async function checkDeployTx({ clients, hash, registry, chainId, creation, expected, pinnedBlock }) {
+async function checkCreation({ clients, hash, address, chainId, pinnedBlock }, noun, judgeInit) {
   const fail = (...reasons) => ({ ok: false, reasons, deployment: null });
   const id = parseTxHash(hash);
   if (id === null) return fail('the deployment transaction hash is malformed');
@@ -161,27 +165,15 @@ export async function checkDeployTx({ clients, hash, registry, chainId, creation
     return { ok: false, reasons, deployment: null };
   }
 
-  // 1. input == [salt] ++ pinned creation code ++ constructor arguments, nothing missing and nothing appended
-  const codeChars = creation.size * 2;
-  if (init.length !== codeChars + 3 * 64) {
-    reasons.push(`the input is not the pinned creation code plus three constructor words (${Math.floor(init.length / 2)} bytes, expected ${creation.size + 96})`);
-  } else {
-    if (keccakHex(hexToBytes('0x' + init.slice(0, codeChars))) !== creation.keccak256.toLowerCase()) {
-      reasons.push('the creation code in the transaction is not the pinned one');
-    }
-    const args = init.slice(codeChars);
-    const want = encodeConstructorArgs(expected);
-    ARG_NAMES.forEach((name, i) => {
-      if (args.slice(i * 64, i * 64 + 64) !== want.slice(i * 64, i * 64 + 64)) reasons.push(`constructor argument ${name} is not the expected value`);
-    });
-  }
+  // 1. input == [salt] ++ creation code ++ constructor arguments, nothing missing and nothing appended
+  reasons.push(...judgeInit(init));
 
   // 2. the address follows from the transaction itself; for CREATE the receipt has to say the same
   const initHash = keccakHex(hexToBytes('0x' + init));
   const created = mode === 'CREATE' ? createAddress(tx.from, tx.nonce) : salt && create2Address(CREATE2_FACTORY, salt, initHash);
   if (mode === 'CREATE' && tx.contractAddress !== created) reasons.push('the receipt names another created address than the sender and nonce give');
-  if (created !== registry.toLowerCase()) {
-    reasons.push(created ? `the transaction created ${toChecksumAddress(created)}, not the registry` : 'the factory call is too short to hold a salt');
+  if (created !== address.toLowerCase()) {
+    reasons.push(created ? `the transaction created ${toChecksumAddress(created)}, not the ${noun}` : 'the factory call is too short to hold a salt');
   }
 
   return {
@@ -189,6 +181,51 @@ export async function checkDeployTx({ clients, hash, registry, chainId, creation
     reasons,
     deployment: { txHash: id, mode, deployer: toChecksumAddress(tx.from), block: tx.block, blockHash: tx.blockHash, salt },
   };
+}
+
+/** Names of the argument words in which two equally long encodings differ. */
+const differingArgs = (args, want, names) => names.filter((_, i) => args.slice(i * 64, i * 64 + 64) !== want.slice(i * 64, i * 64 + 64));
+
+/**
+ * Was `registry` created by transaction `hash`, from the pinned creation code and exactly these constructor arguments?
+ * `creation` is {keccak256, size} of the creation code without arguments. `expected` is {feeSink, minDeposit, maxDeposit}.
+ * @returns {Promise<{ok: boolean, reasons: string[], deployment: object|null}>}
+ */
+export async function checkDeployTx({ clients, hash, registry, chainId, creation, expected, pinnedBlock }) {
+  return checkCreation({ clients, hash, address: registry, chainId, pinnedBlock }, 'registry', (init) => {
+    const codeChars = creation.size * 2;
+    if (init.length !== codeChars + 3 * 64) {
+      return [`the input is not the pinned creation code plus three constructor words (${Math.floor(init.length / 2)} bytes, expected ${creation.size + 96})`];
+    }
+    const reasons = [];
+    if (keccakHex(hexToBytes('0x' + init.slice(0, codeChars))) !== creation.keccak256.toLowerCase()) {
+      reasons.push('the creation code in the transaction is not the pinned one');
+    }
+    const wrong = differingArgs(init.slice(codeChars), encodeConstructorArgs(expected), ARG_NAMES);
+    return [...reasons, ...wrong.map((name) => `constructor argument ${name} is not the expected value`)];
+  });
+}
+
+/**
+ * Was the contract at `address` created by transaction `hash`, from exactly `creationCode` (0x hex) followed by exactly `args` (0x hex,
+ * the ABI-encoded constructor arguments)? Every byte is compared. `argNames` only improves messages: one name per argument word, used
+ * when the encoding is that many words. A pass means this constructor, with these arguments, wrote the first storage of the contract.
+ * @returns {Promise<{ok: boolean, reasons: string[], deployment: object|null}>}
+ */
+export async function checkCreationTx({ clients, hash, address, chainId, creationCode, args = '0x', argNames = [], pinnedBlock }) {
+  if (!isHex(creationCode) || creationCode.length <= 2) throw new TypeError('creationCode must be non-empty 0x hex');
+  if (!isHex(args)) throw new TypeError('args must be 0x hex');
+  const code = creationCode.slice(2).toLowerCase();
+  const want = args.slice(2).toLowerCase();
+  return checkCreation({ clients, hash, address, chainId, pinnedBlock }, 'instance', (init) => {
+    if (init === code + want) return [];
+    if (!init.startsWith(code)) return ['the creation code in the transaction is not the expected one'];
+    if (init.length !== code.length + want.length) {
+      return [`the constructor arguments in the transaction are ${Math.floor((init.length - code.length) / 2)} bytes, expected ${want.length / 2}`];
+    }
+    const wrong = argNames.length * 64 === want.length ? differingArgs(init.slice(code.length), want, argNames) : [];
+    return wrong.length ? wrong.map((name) => `constructor argument ${name} is not the expected value`) : ['the constructor arguments in the transaction are not the expected ones'];
+  });
 }
 
 /**

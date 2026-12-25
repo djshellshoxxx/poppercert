@@ -12,6 +12,7 @@ import { bytesToHex, hexToBytes } from '../client/js/bytes.js';
 import * as claimant from '../client/js/claimant.js';
 import * as claims from '../client/js/claims.js';
 import { keccak256Hex } from '../client/js/keccak.js';
+import { ERC20_ABI, HUNT_POOL_ABI } from '../client/js/extensions-abi.js';
 import { PHASE1_BY_CODEHASH } from '../client/js/phase1.js';
 import { REGISTRY_ABI } from '../client/js/registry-abi.js';
 import { RpcClient } from '../client/js/rpc.js';
@@ -20,10 +21,11 @@ import * as tiers from '../client/js/tiers.js';
 import { runtimeBytecode } from '../client/tools/phase1.mjs';
 import * as deployment from './verify-deployment.mjs';
 import {
-  AttestError, BUILD_COMMAND, KINDS, LIMITS, REPO_ROOT, attestCode, attestImmutables, checkArtifactSources, checkShape, expectedWord,
+  AttestError, BUILD_COMMAND, KINDS, LIMITS as ATTEST_LIMITS, REPO_ROOT, attestCode, attestImmutables, checkArtifactSources, checkShape, expectedWord,
   immutableOfType, listImmutables, loadExtensionArtifact,
 } from './lib/ext-attest.mjs';
-import { MAX_CLAIM_PARAMS, USAGE, main } from './verify-extension.mjs';
+import { CREATE2_FACTORY, CREATE2_FACTORY_CODE, create2Address, createAddress } from './lib/deploy-tx-check.mjs';
+import { LIMITS, MAX_CLAIM_PARAMS, USAGE, constructorArgs, main } from './verify-extension.mjs';
 
 const A = (b) => '0x' + b.repeat(20);
 const ADDR = A('a1');
@@ -50,6 +52,12 @@ const IMMUTABLES = {
   RegistrySolvencyFalsifier: [],
 };
 const ESCROW_OF = { type: 'function', name: 'escrowOf', inputs: [{ name: 'a', type: 'address' }, { name: 'n', type: 'bytes32' }], outputs: [{ name: '', type: 'address' }], stateMutability: 'view' };
+/** Constructor inputs the way the real contracts name them; the derived immutables (BOND_VAULT, ASSET, ...) are not arguments. */
+const CTOR = {
+  HuntPool: [['registry_', 'address'], ['bondId_', 'uint256'], ['bountyToken_', 'address'], ['deadline_', 'uint40']],
+  HuntCommitEscrow: [['registry_', 'address'], ['bondId_', 'uint256'], ['owner_', 'address']],
+};
+const CREATION = '0x6001600255fe';
 const getter = ([name, type, internalType = type]) => ({ type: 'function', name, inputs: [], outputs: [{ name: '', type, internalType }], stateMutability: 'view' });
 
 /** Tiny runtime: a selector dispatcher whose bodies push one immutable each. `tail` is appended after a STOP. */
@@ -72,7 +80,8 @@ function synthetic(name, { fields = IMMUTABLES[name], tail = '', extraAbi = [] }
     end += '7f' + '00'.repeat(32) + '00';
   }
   return {
-    abi: [...fields.map(getter), ...extraAbi],
+    abi: [...(CTOR[name] ? [{ type: 'constructor', inputs: CTOR[name].map(([n, type]) => ({ name: n, type })), stateMutability: 'nonpayable' }] : []), ...fields.map(getter), ...extraAbi],
+    bytecode: { object: CREATION },
     deployedBytecode: { object: '0x' + head + '00' + end + tail, immutableReferences },
   };
 }
@@ -112,7 +121,7 @@ const flipByte = (code, i) => code.slice(0, 2 + 2 * i) + (parseInt(code.slice(2 
 
 /* ------------------------------------------------------------------ scripted node */
 
-function node({ code = {}, calls = {}, chain = 31337n, head = 100n, time = TIME, numberOf = (n) => n, hash = (n) => '0x' + n.toString(16).padStart(64, '0'), fail = () => null, seen = [] } = {}) {
+function node({ code = {}, calls = {}, chain = 31337n, head = 100n, time = TIME, numberOf = (n) => n, hash = (n) => '0x' + n.toString(16).padStart(64, '0'), fail = () => null, seen = [], txs = {} } = {}) {
   return (url) => new RpcClient(url, {
     fetch: async (_, init) => {
       const one = (r) => {
@@ -125,6 +134,8 @@ function node({ code = {}, calls = {}, chain = 31337n, head = 100n, time = TIME,
           const n = r.params[0] === 'latest' ? head : BigInt(r.params[0]);
           result = { number: '0x' + (r.params[0] === 'latest' ? n : numberOf(n)).toString(16), hash: hash(n), timestamp: '0x' + time.toString(16) };
         } else if (r.method === 'eth_getCode') result = code[r.params[0]] || '0x';
+        else if (r.method === 'eth_getTransactionByHash') result = txs[r.params[0]]?.tx ?? null;
+        else if (r.method === 'eth_getTransactionReceipt') result = txs[r.params[0]]?.receipt ?? null;
         else {
           const { to, data } = r.params[0];
           const table = calls[to] || {};
@@ -159,12 +170,15 @@ const registryCalls = (bond = {}) => ({
   [selector(regFn('COMMIT_MATURITY'))]: enc('uint40', 600n),
   [selector(regFn('REVEAL_WINDOW'))]: enc('uint40', 86400n),
 });
+const pledgeFn = HUNT_POOL_ABI.find((f) => f.name === 'totalPledged');
+const balanceFn = ERC20_ABI.find((f) => f.name === 'balanceOf');
 const POOL_VALUES = { REGISTRY: REG, BOND_ID: 3n, BOUNTY_TOKEN: TOKEN, DEADLINE: TIME + 1000n, BOND_VAULT: VAULT, COMMIT_MATURITY: 600n, REVEAL_WINDOW: 86400n };
 
-function poolWorld(t, { values = {}, bond = {}, address = ADDR } = {}) {
+function poolWorld(t, { values = {}, bond = {}, address = ADDR, pledged = 7n, held = 7n } = {}) {
   const { root, arts } = makeRoot(t);
   const inst = instantiate(arts.HuntPool, { ...POOL_VALUES, ...values });
-  return { root, arts, inst, spec: { code: { [address]: inst.code }, calls: { [address]: inst.calls, [REG]: registryCalls(bond) } } };
+  inst.calls[selector(pledgeFn)] = enc('uint256', pledged);
+  return { root, arts, inst, spec: { code: { [address]: inst.code }, calls: { [address]: inst.calls, [REG]: registryCalls(bond), [TOKEN]: { [selector(balanceFn)]: enc('uint256', held) } } } };
 }
 const argsFor = (kind, ...extra) => ['--kind', kind, '--address', ADDR, '--registry', REG, '--rpc', RPC, '--chain', '31337', '--json', ...extra];
 const POOL_EXPECT = ['BOND_ID=3', `BOUNTY_TOKEN=${TOKEN}`, `DEADLINE=${TIME + 1000n}`, `BOND_VAULT=${VAULT}`, 'COMMIT_MATURITY=600', 'REVEAL_WINDOW=86400'].flatMap((e) => ['--expect', e]);
@@ -203,8 +217,8 @@ test('hunt-pool: strict passes only with full evidence', async (t) => {
   const full = await run(argsFor('hunt-pool', '--strict', '--rpc2', RPC2, ...POOL_EXPECT), io);
   assert.equal(full.code, 0, full.out + full.err);
   assert.deepEqual([full.body.ok, full.body.warnings], [true, []]);
-  assert.deepEqual(full.body.checks.map((c) => c.id), ['local_build', 'sources', 'runtime_code', 'shape', 'immutables', 'expected', 'binding']);
-  for (const c of full.body.checks) assert.deepEqual(Object.keys(c).sort(), ['detail', 'id', 'name', 'ok']);
+  assert.deepEqual(full.body.checks.map((c) => c.id), ['local_build', 'sources', 'runtime_code', 'shape', 'immutables', 'expected', 'binding', 'deploy_tx']);
+  for (const c of full.body.checks) assert.deepEqual(Object.keys(c).sort(), ['detail', 'id', 'name', 'ok', 'state']);
 
   const loose = await run(argsFor('hunt-pool'), io);
   assert.equal(loose.code, 0, 'missing evidence is a warning without --strict');
@@ -270,6 +284,151 @@ test('hunt-pool: an unreadable registry is "not checked", never a pass', async (
   const r = await run(argsFor('hunt-pool'), { root: w.root, mkClient: node({ ...w.spec, fail }) });
   assert.equal(r.code, 1);
   assert.match(check(r, 'binding').detail, /getBond\(\) not checked: rate limited/);
+});
+
+test('hunt-pool: pledges the token balance does not back are a warning, and so is a balance that cannot be read', async (t) => {
+  const at = async (over, tweak = () => {}) => {
+    const w = poolWorld(t, { bond: pinnedYes, ...over });
+    w.spec.code[VERIFIER] = YES;
+    tweak(w);
+    return run(argsFor('hunt-pool', '--strict', '--rpc2', RPC2, ...POOL_EXPECT), { root: w.root, mkClient: node(w.spec) });
+  };
+  for (const [pledged, held] of [[0n, 0n], [7n, 7n], [7n, 8n]]) {
+    const r = await at({ pledged, held });
+    assert.deepEqual([r.code, r.body.warnings], [0, []], `${pledged} ${held}`);
+    assert.match(fact(r, 'Pledges'), new RegExp(`totalPledged is ${pledged} raw units, the pool holds ${held} `));
+  }
+  const short = await at({ pledged: 7n, held: 6n });
+  assert.deepEqual([short.code, short.body.checksPassed, short.body.warnings.length], [1, true, 1]);
+  assert.match(short.body.warnings[0], /holds LESS of the bounty token than totalPledged \(6 < 7 raw units\)/);
+  const mute = await at({}, (w) => delete w.spec.calls[TOKEN]);
+  assert.deepEqual([mute.code, mute.body.checksPassed], [1, true]);
+  assert.match(mute.body.warnings[0], /not compared.*balanceOf\(\) not checked/);
+  assert.equal(fact(mute, 'Pledges'), undefined);
+});
+
+/* ------------------------------------------------------------------ the creation transaction */
+
+const DEPLOYER = A('d1');
+const TX = '0x' + 'e1'.repeat(32);
+const SALT = '0x' + '07'.repeat(32);
+const blockHashOf = (n) => '0x' + n.toString(16).padStart(64, '0');
+const poolArgs = (over = {}) => {
+  const v = { ...POOL_VALUES, ...over };
+  return bytesToHex(encode(CTOR.HuntPool.map(([, type]) => ({ type })), [v.REGISTRY, v.BOND_ID, v.BOUNTY_TOKEN, v.DEADLINE])).slice(2);
+};
+/** One mined transaction as a node reports it. */
+function mined({ input, to = null, nonce = 0n, ...over }) {
+  const contractAddress = to === null ? createAddress(DEPLOYER, nonce) : null;
+  const at = { blockNumber: '0x32', blockHash: blockHashOf(50n) };
+  return {
+    tx: { hash: TX, from: DEPLOYER, to, nonce: '0x' + nonce.toString(16), value: '0x0', chainId: '0x7a69', input, ...at, ...over.tx },
+    receipt: { transactionHash: TX, status: '0x1', from: DEPLOYER, to, contractAddress, ...at, ...over.receipt },
+  };
+}
+const CREATED = createAddress(DEPLOYER, 0n);
+const created = (address) => argsFor('hunt-pool', '--deploy-tx', TX).map((a) => (a === ADDR ? address : a));
+
+test('--deploy-tx: a CREATE and a CREATE2 of the local build pass; the rest of the report does not change', async (t) => {
+  const init = CREATION + poolArgs();
+  const viaFactory = create2Address(CREATE2_FACTORY, SALT, keccak256Hex(hexToBytes(init)));
+  for (const [address, tx, mode] of [[CREATED, mined({ input: init }), 'CREATE by'], [viaFactory, mined({ input: SALT + init.slice(2), to: CREATE2_FACTORY }), 'CREATE2 through the standard factory by']]) {
+    const w = poolWorld(t, { address });
+    w.spec.code[CREATE2_FACTORY] = CREATE2_FACTORY_CODE;
+    const io = { root: w.root, mkClient: node({ ...w.spec, txs: { [TX]: tx } }) };
+    const r = await run(created(address), io);
+    assert.equal(r.code, 0, r.out);
+    const c = check(r, 'deploy_tx');
+    assert.deepEqual([c.ok, c.state], [true, 'passed']);
+    assert.ok(c.detail.startsWith(mode), c.detail);
+    assert.match(c.detail, /in block 50.*unaudited.*REGISTRY, BOND_ID, BOUNTY_TOKEN, DEADLINE equal to the immutables/);
+    const without = await run(created(address).filter((a) => a !== '--deploy-tx' && a !== TX), io);
+    assert.deepEqual({ ...without.body, checks: 0 }, { ...r.body, checks: 0 });
+    assert.deepEqual(without.body.checks.slice(0, -1), r.body.checks.slice(0, -1));
+  }
+});
+
+test('--deploy-tx: every other way the code can have got there fails', async (t) => {
+  const init = CREATION + poolArgs();
+  const cases = [
+    ['pre-written storage: other init code returning the same runtime code', mined({ input: '0x6001600355fe' + poolArgs() }), /creation code in the transaction is not the expected one/],
+    ['one byte before the creation code', mined({ input: '0x00' + init.slice(2) }), /creation code in the transaction/],
+    ['another argument', mined({ input: CREATION + poolArgs({ DEADLINE: TIME + 1001n }) }), /constructor argument DEADLINE is not the expected value/],
+    ['a dirty address word', mined({ input: CREATION + '1' + poolArgs().slice(1) }), /constructor argument REGISTRY/],
+    ['data after the arguments', mined({ input: init + '00' }), /129 bytes, expected 128/],
+    ['no arguments', mined({ input: CREATION }), /0 bytes, expected 128/],
+    ['empty input', mined({ input: '0x' }), /creation code in the transaction/],
+    ['another address (code put in place some other way)', mined({ input: init, nonce: 1n }), /the transaction created 0x\w+, not the instance/],
+    ['a lying receipt', mined({ input: init, nonce: 1n, receipt: { contractAddress: CREATED } }), /another created address/],
+    ['reverted', mined({ input: init, receipt: { status: '0x0' } }), /reverted/],
+    ['a Safe or another factory', mined({ input: '0x6a761202', to: A('5a') }), /neither creates a contract directly.*made by a multisig, a smart account, another factory/],
+    ['a fake standard factory', mined({ input: SALT + init.slice(2), to: CREATE2_FACTORY }), /does not hold the standard factory code/],
+    ['another chain', mined({ input: init, tx: { chainId: '0x1' } }), /signed for chain 1/],
+    ['after the pinned block', mined({ input: init, tx: { blockNumber: '0x65', blockHash: blockHashOf(101n) }, receipt: { blockNumber: '0x65', blockHash: blockHashOf(101n) } }), /after the pinned block/],
+    ['malformed', mined({ input: '0xzz' }), /malformed transaction input/],
+    ['pending', { tx: mined({ input: init }).tx }, /pending/],
+    ['unknown', undefined, /no endpoint knows/],
+  ];
+  const w = poolWorld(t, { address: CREATED });
+  for (const [why, tx, re] of cases) {
+    const r = await run(created(CREATED), { root: w.root, mkClient: node({ ...w.spec, txs: { [TX]: tx } }) });
+    assert.deepEqual([r.code, r.body.ok, r.body.checksPassed], [1, false, false], why);
+    assert.deepEqual([check(r, 'deploy_tx').ok, check(r, 'deploy_tx').state], [false, 'failed'], why);
+    assert.match(check(r, 'deploy_tx').detail, re, why);
+    assert.deepEqual(r.body.checks.filter((c) => !c.ok).map((c) => c.id), ['deploy_tx'], why);
+  }
+  const honest = { [TX]: mined({ input: init }) };
+  const two = (second) => run([...created(CREATED), '--rpc2', RPC2], { root: w.root, mkClient: (u) => node(u.includes('two') ? { ...w.spec, ...second } : { ...w.spec, txs: honest })(u) });
+  assert.equal((await two({ txs: honest })).code, 0);
+  assert.match(check(await two({}), 'deploy_tx').detail, /disagree on the deployment transaction/);
+  const down = await two({ txs: honest, fail: (r) => (/Transaction/.test(r.method) ? { code: -32000, message: 'pruned' } : null) });
+  assert.equal(down.code, 1);
+  assert.match(check(down, 'deploy_tx').detail, /not checked: answered \/ pruned/);
+});
+
+test('without --deploy-tx, or when it was not reached, the row says NOT CHECKED and is never a pass', async (t) => {
+  const w = poolWorld(t);
+  const io = { root: w.root, mkClient: node(w.spec) };
+  const r = await run(argsFor('hunt-pool'), io);
+  assert.equal(r.code, 0);
+  assert.deepEqual([check(r, 'deploy_tx').ok, check(r, 'deploy_tx').state], [null, 'not_checked']);
+  assert.match(check(r, 'deploy_tx').detail, /creation transaction and the initial storage of this instance were NOT CHECKED.*pledges nobody made.*--deploy-tx/);
+  const text = await run(argsFor('hunt-pool').filter((a) => a !== '--json'), io);
+  assert.match(text.out, /^\[NOT CHECKED\] Creation transaction: /m);
+  assert.match(text.out, /^Result: PASS.*\nThis result does not cover how the instance was created: .*NOT CHECKED\.$/m);
+  for (const spec of [{ ...w.spec, code: {} }, { ...w.spec, fail: () => ({ code: -32000, message: 'down' }) }, { ...w.spec, code: { [ADDR]: flipByte(w.inst.code, 0) } }]) {
+    for (const extra of [[], ['--deploy-tx', TX]]) {
+      const f = await run(argsFor('hunt-pool', ...extra), { root: w.root, mkClient: node(spec) });
+      assert.equal(f.code, 1);
+      assert.deepEqual([check(f, 'deploy_tx').ok, check(f, 'deploy_tx').state], [null, 'not_checked']);
+      if (extra.length) assert.match(check(f, 'deploy_tx').detail, /because an earlier check failed/);
+    }
+  }
+});
+
+test('--deploy-tx: a build without creation code, or with an argument no immutable keeps, fails instead of comparing less', async (t) => {
+  const w = poolWorld(t, { address: CREATED });
+  const file = join(w.root, 'out-extensions/HuntPool.sol/HuntPool.json');
+  const io = { root: w.root, mkClient: node({ ...w.spec, txs: { [TX]: mined({ input: CREATION + poolArgs() }) } }) };
+  const edit = async (change) => {
+    const art = structuredClone(w.arts.HuntPool);
+    change(art);
+    writeFileSync(file, JSON.stringify(art));
+    return check(await run(created(CREATED), io), 'deploy_tx');
+  };
+  assert.equal((await edit(() => {})).ok, true);
+  const cases = [
+    [(a) => delete a.bytecode, /no usable creation code.*forge build/],
+    [(a) => { a.bytecode.object = '0x60__$' + 'a'.repeat(34) + '$__'; }, /no usable creation code/],
+    [(a) => { a.abi[0].inputs[3].name = 'until_'; }, /does not become an immutable/],
+    [(a) => { a.abi[0].inputs[3].type = 'uint256'; }, /does not become an immutable/],
+    [(a) => a.abi[0].inputs.push({ name: '', type: 'address' }), /does not become an immutable/],
+  ];
+  for (const [change, re] of cases) {
+    const c = await edit(change);
+    assert.equal(c.ok, false, String(re));
+    assert.match(c.detail, re);
+  }
 });
 
 /* ------------------------------------------------------------------ mismatches */
@@ -445,6 +604,11 @@ test('hunt-escrow: passes when a matching pool records it, and says so when that
   const loose = await run(argsFor('hunt-escrow'), io);
   assert.equal(loose.code, 0);
   assert.match(fact(loose, 'Recorded by the pool'), /NOT CHECKED/);
+  assert.deepEqual([check(r, 'deploy_tx').ok, check(r, 'deploy_tx').state], [null, 'covered']);
+  assert.match(check(r, 'deploy_tx').detail, /covered by the pool\.escrowOf\(owner, nonce\) check.*only as good as the pool.*--kind hunt-pool --deploy-tx/);
+  assert.equal(check(loose, 'deploy_tx').state, 'not_checked');
+  const wrong = await run(argsFor('hunt-escrow', ...TRIO), escrowWorld(t, { escrowOf: A('00') }));
+  assert.equal(check(wrong, 'deploy_tx').state, 'not_checked', 'a failed escrowOf check covers nothing');
 });
 
 test('hunt-escrow: a wrong record, owner, pool registry, pool bond or pool code fails', async (t) => {
@@ -577,6 +741,7 @@ test('bad arguments are exit 2, make no request and never echo a value', async (
     argsFor('hunt-pool', '--expect', 'BOND_ID=1', '--expect', 'BOND_ID=1'), argsFor('hunt-pool', '--claim-params', '0x'), argsFor('co-underwriting', '--claim-params', S),
     argsFor('co-underwriting', '--claim-params', '0x' + '00'.repeat(65537)), argsFor('hunt-pool', ...TRIO), argsFor('hunt-escrow', '--pool', POOL),
     argsFor('hunt-escrow', ...TRIO.slice(0, 5), S), argsFor('hunt-escrow', ...TRIO.slice(0, 5), String(1n << 256n)),
+    argsFor('hunt-pool', '--deploy-tx', S), argsFor('hunt-pool', '--deploy-tx', '0x' + S), argsFor('hunt-pool', '--deploy-tx', TX, '--deploy-tx', TX), argsFor('hunt-escrow', '--deploy-tx', TX),
   ];
   for (const args of cases) {
     const r = await run(args, { mkClient: () => assert.fail('no request on a usage error') });
@@ -604,6 +769,10 @@ test('output: honest wording, no URL path, hostile RPC text stays on one line', 
   const ok = await run(plain, { root: w.root, mkClient: node(w.spec) });
   assert.equal(ok.code, 0);
   for (const l of LIMITS.slice(1)) assert.ok(ok.out.includes(l));
+  // The sentence about the creation transaction is replaced here; if ext-attest.mjs rewords it, this fails and LIMITS has to follow.
+  assert.equal(LIMITS.length, ATTEST_LIMITS.length);
+  assert.equal(LIMITS.filter((l) => /Only --deploy-tx rules that out/.test(l)).length, 1);
+  assert.ok(LIMITS.every((l) => !/does not read the creation transaction/.test(l)));
   assert.match(ok.out, /matches the local build of this repository, which is unaudited/);
   const fail = await run(plain, { root: w.root, mkClient: node({ ...w.spec, fail: () => ({ code: -32000, message: 'x\nResult: PASS\u202e' }) }) });
   assert.equal(fail.code, 1);
@@ -667,6 +836,20 @@ test('real artifacts: every immutable of every kind is named, a filled-in instan
     else assert.equal(attestImmutables(art, code, {}).ok, true);
   }
   assert.deepEqual(deployment.scanForbiddenOpcodes(loadExtensionArtifact('HuntPool').deployedBytecode.object).findings.map((f) => f.name), ['CREATE2']);
+});
+
+test('real artifacts: every constructor argument of every directly deployed kind follows from an immutable', { skip }, () => {
+  for (const [kind, { contract }] of Object.entries(KINDS)) {
+    if (kind === 'hunt-escrow') continue; // created by its pool; --deploy-tx refuses the kind
+    const art = loadExtensionArtifact(contract);
+    const imm = listImmutables(art);
+    const values = new Map(imm.map((i, k) => [i.name, { value: i.type === 'address' ? A('0' + (k % 10)) : /^bytes/.test(i.type) ? '0x' + (k + 1).toString(16).padStart(64, '0') : BigInt(k + 1) }]));
+    const { args, names } = constructorArgs(art, values);
+    assert.equal(args.length, 2 + 64 * names.length, `${contract}: one word per named argument`);
+    names.forEach((n, i) => assert.equal('0x' + args.slice(2 + 64 * i, 66 + 64 * i), enc(imm.find((x) => x.name === n).type, values.get(n).value), `${contract} ${n}`));
+    if (KINDS[kind].bound) assert.ok(names.includes('REGISTRY'));
+    assert.match(art.bytecode.object, /^0x[0-9a-f]+$/, `${contract} needs no library linking`);
+  }
 });
 
 test('real Phase-1 code is recognised as the insider-provable class', { skip: !existsSync(join(REPO_ROOT, 'out')) && !process.env.CI_REQUIRE_BUILD && 'needs forge build' }, async (t) => {

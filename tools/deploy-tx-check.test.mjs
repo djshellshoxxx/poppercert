@@ -16,7 +16,7 @@ import { keccak256 } from '../client/js/keccak.js';
 import { bytesToHex, hexToBytes } from '../client/js/bytes.js';
 import { PHASE1_VERIFIERS, artifactPath } from '../client/tools/phase1.mjs';
 import {
-  CREATE2_FACTORY, CREATE2_FACTORY_CODE, checkDeployTx, checkFeeSink, classifyAccountCode, create2Address, createAddress, encodeConstructorArgs, parseTxHash,
+  CREATE2_FACTORY, CREATE2_FACTORY_CODE, checkCreationTx, checkDeployTx, checkFeeSink, classifyAccountCode, create2Address, createAddress, encodeConstructorArgs, parseTxHash,
 } from './lib/deploy-tx-check.mjs';
 import { formatReport, verifyDeployment } from './verify-deployment.mjs';
 import { foundryTestEnv } from './lib/test-env.mjs';
@@ -120,6 +120,35 @@ test('every deviation from the deploy script fails', async () => {
     assert.equal(r.ok, false, name);
     assert.match(r.reasons.join('; '), re, name);
   }
+});
+
+test('checkCreationTx compares every byte of the init code and the address, for any contract', async () => {
+  const generic = (over = {}, opts = {}) => checkCreationTx({
+    clients: [node(over), node(over)], hash: HASH, address: REG_CREATE, chainId: 84532n, creationCode: '0x' + CODE, args: '0x' + ARGS, argNames: ['A', 'B', 'C'], pinnedBlock: 10n, ...opts,
+  });
+  const ok = await generic();
+  assert.deepEqual([ok.ok, ok.reasons, ok.deployment.mode], [true, [], 'CREATE']);
+  assert.deepEqual((await generic(c2(), { address: REG_CREATE2 })).reasons, []);
+  assert.deepEqual((await generic({ tx: { input: '0x' + CODE } }, { args: undefined, argNames: undefined })).reasons, [], 'a constructor without arguments');
+  const cases = [
+    [{ tx: { input: '0x6001600355' + ARGS } }, {}, /^the creation code in the transaction is not the expected one$/],
+    [{ tx: { input: '0x' + CODE + ARGS + '00' } }, {}, /97 bytes, expected 96/],
+    [{ tx: { input: '0x' + CODE + ARGS.slice(0, -1) + 'f' } }, {}, /^constructor argument C is not/],
+    [{ tx: { input: '0x' + CODE + ARGS.slice(0, -1) + 'f' } }, { argNames: ['A'] }, /^the constructor arguments in the transaction are not/],
+    [{}, { address: '0x' + '11'.repeat(20) }, /not the instance/],
+    [{ receipt: { status: '0x0' } }, {}, /reverted/],
+    [{ tx: { to: '0x' + '22'.repeat(20) } }, {}, /neither creates a contract directly/],
+    [{ unknown: true }, {}, /no endpoint knows/],
+    [{}, { clients: [node(), node({ down: true })] }, /not checked: answered/],
+    [{}, { clients: [] }, /no endpoint/],
+    [{}, { hash: '0x12' }, /malformed/],
+  ];
+  for (const [over, opts, re] of cases) {
+    const r = await generic(over, opts);
+    assert.equal(r.ok, false, String(re));
+    assert.match(r.reasons.join('; '), re);
+  }
+  for (const opts of [{ creationCode: '0x' }, { creationCode: undefined }, { args: 'zz' }]) await assert.rejects(checkCreationTx({ clients: [node()], hash: HASH, address: REG_CREATE, creationCode: '0x00', ...opts }), TypeError);
 });
 
 test('two endpoints must agree, and one that cannot answer is not a pass', async () => {

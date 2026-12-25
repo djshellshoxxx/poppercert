@@ -4,7 +4,8 @@
 // It never holds a key, signs or sends. Every read is pinned to one block; with two endpoints both must give the same answer.
 //
 // A pass means "matches the local build of this repository, which is unaudited". It is not a statement about the tokens, the vault or the
-// bond behind the instance, and it cannot see how the instance was constructed (LIMITS in lib/ext-attest.mjs).
+// bond behind the instance. Runtime code cannot show how the instance was constructed or what storage it started with: --deploy-tx checks
+// that against the creation transaction, and without it the report carries a row that says so.
 // In no audit wave: needs an owner decision before real use.
 //
 // Exit codes: 0 = every check passed (with --strict: and nothing is missing), 1 = a check failed or could not be made, 2 = usage. Licence: MIT.
@@ -19,6 +20,7 @@ import { parseChainId } from '../client/js/config.js';
 import { formatTimestamp, sanitizeLine } from '../client/js/format.js';
 import { keccak256Hex } from '../client/js/keccak.js';
 import { STATE, stateName } from '../client/js/metrics.js';
+import { ERC20_ABI, HUNT_POOL_ABI } from '../client/js/extensions-abi.js';
 import { REGISTRY_ABI, VAULT_ABI } from '../client/js/registry-abi.js';
 import { describeFailure, hashCode } from '../client/js/registry.js';
 import { RpcClient, validateRpcUrl } from '../client/js/rpc.js';
@@ -26,15 +28,20 @@ import { MAX_BLOCK_SKEW, hostKey } from '../client/js/sources.js';
 import { RISK_DEFAULTS, phase1Verifier } from '../client/js/tiers.js';
 import { parseUint } from './verify-deployment.mjs';
 import {
-  AttestError, KINDS, LIMITS, REPO_ROOT, attestCode, attestImmutables, checkArtifactSources, checkShape, claimHashImmutable, expectedWord,
+  AttestError, BUILD_COMMAND, KINDS, LIMITS as ATTEST_LIMITS, REPO_ROOT, attestCode, attestImmutables, checkArtifactSources, checkShape, claimHashImmutable, expectedWord,
   immutableOfType, listImmutables, loadExtensionArtifact, showValue,
 } from './lib/ext-attest.mjs';
+import { checkCreationTx, parseTxHash } from './lib/deploy-tx-check.mjs';
 import { isMain } from './lib/is-main.mjs';
 
 /** PopperRegistry.MAX_CLAIM_PARAMS (claimant.js): createBond refuses anything longer, so a pool pinned to it could never launch. */
 export { MAX_CLAIM_PARAMS };
 /** Longest --claim-params this tool reads at all; between the two limits the report says why the claim cannot be used. */
 const MAX_CLAIM_ARG_BYTES = 1 << 16;
+
+/** The limits of ext-attest.mjs, with the one sentence that --deploy-tx changes. The sentence is true with and without that option. */
+export const LIMITS = Object.freeze(ATTEST_LIMITS.map((l) => l.replace('This tool does not read the creation transaction.',
+  'Only --deploy-tx rules that out, and only for an instance created directly by a transaction or through the standard CREATE2 factory.')));
 
 export class UsageError extends Error {}
 
@@ -54,6 +61,11 @@ export const USAGE = [
   '  --pool <0x..> --owner <0x..> --nonce <n>',
   '                        hunt-escrow: also check that pool.escrowOf(owner, nonce) is this address (all three together;',
   '                        the nonce is the 32-byte hex value popper-pools printed, or a decimal number)',
+  '  --deploy-tx <hash>    the transaction that created the instance: its input must be the local creation code plus constructor arguments',
+  '                        equal to the immutables, and the address it creates must be --address. Only a direct contract creation and',
+  '                        the standard CREATE2 factory are covered: an instance made by a multisig, a smart account, another factory or any',
+  '                        other internal call fails. Not for hunt-escrow, which its pool creates (use --pool, --owner and --nonce).',
+  '                        Without this option the report says NOT CHECKED; the exit code does not change, with --strict neither',
   '  --strict              fail unless there are two endpoints on different hosts, --chain and an expectation for every immutable',
   '  --json                one JSON line on stdout',
   '',
@@ -66,7 +78,7 @@ export const USAGE = [
 
 /* ------------------------------------------------------------------ arguments */
 
-const STRING_FLAGS = ['kind', 'address', 'registry', 'rpc', 'rpc2', 'chain', 'claim-params', 'pool', 'owner', 'nonce'];
+const STRING_FLAGS = ['kind', 'address', 'registry', 'rpc', 'rpc2', 'chain', 'claim-params', 'pool', 'owner', 'nonce', 'deploy-tx'];
 
 function addressArg(raw, flag) {
   const p = parseAddress(raw);
@@ -99,7 +111,7 @@ export function parseCli(argv) {
   for (const f of ['kind', 'address', 'registry', 'rpc']) if (v[f] === undefined) throw new UsageError(`--${f} is required (see --help)`);
   if (!Object.prototype.hasOwnProperty.call(KINDS, v.kind)) throw new UsageError(`--kind must be one of ${Object.keys(KINDS).join(', ')}`);
 
-  const out = { kind: v.kind, json: !!v.json, strict: !!v.strict, rpc: urlArg(v.rpc, 'rpc'), rpc2: null, chain: null, claimParams: null, escrow: null, expect: new Map() };
+  const out = { kind: v.kind, json: !!v.json, strict: !!v.strict, rpc: urlArg(v.rpc, 'rpc'), rpc2: null, chain: null, claimParams: null, escrow: null, deployTx: null, expect: new Map() };
   out.address = addressArg(v.address, 'address');
   out.registry = addressArg(v.registry, 'registry');
   if (v.rpc2 !== undefined) {
@@ -122,6 +134,11 @@ export function parseCli(argv) {
     if (!isHex(v['claim-params'])) throw new UsageError('--claim-params must be 0x hex with an even number of digits');
     if (v['claim-params'].length > 2 + 2 * MAX_CLAIM_ARG_BYTES) throw new UsageError('--claim-params is too long');
     out.claimParams = v['claim-params'].toLowerCase();
+  }
+  if (v['deploy-tx'] !== undefined) {
+    if (v.kind === 'hunt-escrow') throw new UsageError('--deploy-tx does not apply to hunt-escrow: its pool creates it inside another call. Use --pool, --owner and --nonce');
+    out.deployTx = parseTxHash(v['deploy-tx']);
+    if (out.deployTx === null) throw new UsageError('--deploy-tx must be a transaction hash (0x and 64 hex digits)');
   }
   const trio = ['pool', 'owner', 'nonce'].filter((f) => v[f] !== undefined);
   if (trio.length > 0) {
@@ -231,6 +248,24 @@ function verifierFacts(cls) {
   return [['Verifier kind', cls.name], ['Insider class', risk], ['Limits of this verifier', claimCaveat(cls.claimKind)]];
 }
 
+/**
+ * HuntPool owes totalPledged in the bounty token until the winner claims it (then it is 0) or pledgers take refunds (then both sides
+ * fall), so a balance below it means the ledger was not built by pledges, or the token took something back.
+ */
+async function pledgeCover({ read, opts, facts, warnings }, token) {
+  const [owed, held] = await read.calls([
+    { to: opts.address, fn: HUNT_POOL_ABI.find((f) => f.type === 'function' && f.name === 'totalPledged') },
+    { to: token, fn: ERC20_ABI.find((f) => f.type === 'function' && f.name === 'balanceOf'), args: [opts.address] },
+  ]);
+  const failed = [owed, held].find((r) => !r.ok);
+  if (failed) {
+    warnings.push(`the pledges were not compared with the token balance of the pool: ${failed.error}`);
+    return;
+  }
+  facts.push(['Pledges', `totalPledged is ${owed.value} raw units, the pool holds ${held.value} (the answer of the bounty token)`]);
+  if (held.value < owed.value) warnings.push(`the pool holds LESS of the bounty token than totalPledged (${held.value} < ${owed.value} raw units): not every pledge it records is backed`);
+}
+
 async function huntPoolBinding(ctx) {
   const { read, values, opts, facts, warnings, block, root } = ctx;
   const missing = ['BOND_ID', 'BOND_VAULT', 'DEADLINE', 'BOUNTY_TOKEN', 'COMMIT_MATURITY', 'REVEAL_WINDOW'].filter((n) => !values.has(n));
@@ -258,6 +293,7 @@ async function huntPoolBinding(ctx) {
     ['Bounty token', toChecksumAddress(val('BOUNTY_TOKEN')) + ' (token code not checked)'],
   );
   if (!intact) warnings.push('the code at the bond verifier is no longer the code the bond pinned: this bond cannot be falsified while that is so');
+  await pledgeCover(ctx, val('BOUNTY_TOKEN'));
   // The constructor copies these from the registry, but runtime code does not prove that the constructor ran.
   const wrong = [];
   if (val('BOND_VAULT') !== bond.vault) wrong.push('BOND_VAULT is not the vault of the bond');
@@ -379,6 +415,67 @@ const BINDINGS = {
   'solvency-falsifier': statelessBinding,
 };
 
+/* ------------------------------------------------------------------ the creation transaction */
+
+const upperSnake = (name) => name.replace(/^_+|_+$/g, '').replace(/([a-z0-9])([A-Z])/g, '$1_$2').toUpperCase();
+
+/**
+ * Constructor arguments rebuilt from the immutables: {args, names}, one name per word. The constructors here name each argument (or
+ * config field) after the immutable it becomes: deadline_ -> DEADLINE, cfg.claimParamsHash -> CLAIM_PARAMS_HASH. An argument that follows
+ * no immutable of the same type cannot be compared with anything, so it throws instead of being skipped.
+ */
+export function constructorArgs(artifact, values) {
+  const inputs = artifact.abi.find((f) => f.type === 'constructor')?.inputs || [];
+  const types = new Map(artifact.abi.filter((f) => f.type === 'function' && values.has(f.name)).map((f) => [f.name, f.outputs[0].type]));
+  const names = [];
+  const valueOf = (p) => {
+    if (p.type === 'tuple') return Object.fromEntries((p.components || []).map((c) => [c.name, valueOf(c)]));
+    const name = upperSnake(String(p.name || ''));
+    if (types.get(name) !== p.type) throw new AttestError('a constructor argument of the local build does not become an immutable of the same type, so it cannot be compared');
+    names.push(name);
+    return values.get(name).value;
+  };
+  return { args: bytesToHex(encode(inputs, inputs.map(valueOf))), names };
+}
+
+const NOT_COVERED = 'An instance made by a multisig, a smart account, another factory or any other internal call is not covered by this check';
+
+async function creationRow({ clients, opts, artifact, contract, values, block }) {
+  const failed = (detail) => ({ ok: false, detail });
+  const creationCode = artifact.bytecode?.object;
+  if (!isHex(creationCode) || creationCode === '0x') return failed(`the local build of ${contract} has no usable creation code. Rebuild: ${BUILD_COMMAND}`);
+  let built;
+  try {
+    built = constructorArgs(artifact, values);
+  } catch (e) {
+    return failed(e instanceof AttestError ? e.message : 'the constructor arguments could not be rebuilt from the immutables');
+  }
+  const r = await checkCreationTx({
+    clients, hash: opts.deployTx, address: opts.address, chainId: block.chainId, creationCode, args: built.args, argNames: built.names, pinnedBlock: block.number,
+  });
+  if (!r.ok) return failed(`${r.reasons.join('; ')}. ${NOT_COVERED}`);
+  const d = r.deployment;
+  return {
+    ok: true,
+    detail: `${d.mode}${d.mode === 'CREATE2' ? ' through the standard factory' : ''} by ${d.deployer} in block ${d.block}: the input is the local creation code of ${contract} (unaudited)${built.names.length ? ` with ${built.names.join(', ')} equal to the immutables` : ', which takes no constructor arguments'}, and it creates this address. So that constructor wrote the initial storage`,
+  };
+}
+
+const NOT_CHECKED = 'the creation transaction and the initial storage of this instance were NOT CHECKED';
+
+/** The deploy_tx row when no transaction was compared. ok is null: this row neither passes nor fails anything. */
+function uncheckedCreation({ kind, deployTx, escrow }, checks) {
+  const row = (state, detail) => ({ id: 'deploy_tx', name: 'Creation transaction', ok: null, state, detail });
+  if (kind === 'hunt-escrow') {
+    const bound = escrow !== null && checks.some((c) => c.id === 'binding' && c.ok);
+    return bound
+      ? row('covered', 'an escrow is created by its pool, so this is covered by the pool.escrowOf(owner, nonce) check above. That record is only as good as the pool: check the pool with --kind hunt-pool --deploy-tx')
+      : row('not_checked', `${NOT_CHECKED}. An escrow is created by its pool: ${escrow === null ? 'give --pool, --owner and --nonce to compare it with pool.escrowOf' : 'the pool.escrowOf(owner, nonce) check did not pass or was not reached'}`);
+  }
+  if (deployTx !== null) return row('not_checked', `${NOT_CHECKED}, because an earlier check failed`);
+  return row('not_checked', `${NOT_CHECKED}. The same code can carry ${kind === 'hunt-pool' ? 'pledges nobody made' : 'storage somebody wrote in advance'}. Give the hash of the creation transaction with --deploy-tx`);
+}
+
 /* ------------------------------------------------------------------ the check */
 
 /**
@@ -420,11 +517,13 @@ export async function verifyExtension(opts, { root = REPO_ROOT, mkClient = (u) =
   const facts = [];
   const summary = { kind, contract, address: toChecksumAddress(opts.address), registry: toChecksumAddress(opts.registry), rpcHosts: hosts, chainId: null, block: null, blockHash: null, codehash: null, immutables: {} };
   const add = (id, name, r) => {
-    checks.push({ id, name, ok: r.ok, detail: r.detail });
+    checks.push({ id, name, ok: r.ok, state: r.ok ? 'passed' : 'failed', detail: r.detail });
     return r.ok;
   };
   const finish = () => {
-    const ok = checks.every((c) => c.ok);
+    // Every report has a deploy_tx row, and that row is the only one that may be open: it does not change ok or strictOk.
+    if (!checks.some((c) => c.id === 'deploy_tx')) checks.push(uncheckedCreation(opts, checks));
+    const ok = checks.every((c) => c.ok || (c.ok === null && c.id === 'deploy_tx' && opts.deployTx === null));
     const strictOk = ok && warnings.length === 0;
     return { ok: opts.strict ? strictOk : ok, exitCode: (opts.strict ? strictOk : ok) ? 0 : 1, checksPassed: ok, strict: opts.strict, strictOk, summary, checks, facts, warnings, notes, limits: LIMITS };
   };
@@ -498,11 +597,13 @@ export async function verifyExtension(opts, { root = REPO_ROOT, mkClient = (u) =
     return finish();
   }
   add('binding', 'What it points at', await BINDINGS[kind]({ kind, opts, artifact, immutables, registryImmutable, values, read, facts, warnings, notes, block, root }));
+  if (opts.deployTx !== null) add('deploy_tx', 'Creation transaction', await creationRow({ clients, opts, artifact, contract, values, block }));
   return finish();
 }
 
 /* ------------------------------------------------------------------ output */
 
+const LABELS = Object.freeze({ passed: 'PASS', failed: 'FAIL', not_checked: 'NOT CHECKED', covered: 'COVERED' });
 const line = (s) => sanitizeLine(String(s), 1500);
 
 export function formatReport(r) {
@@ -510,7 +611,7 @@ export function formatReport(r) {
   const out = [`${s.contract} at ${s.address}`];
   if (s.chainId !== null) out.push(`  chain ${s.chainId}, block ${s.block}, sources ${s.rpcHosts.map((h) => line(h)).join(', ')}`);
   out.push('');
-  for (const c of r.checks) out.push(`[${c.ok ? 'PASS' : 'FAIL'}] ${c.name}: ${line(c.detail)}`);
+  for (const c of r.checks) out.push(`[${LABELS[c.state]}] ${c.name}: ${line(c.detail)}`);
   if (Object.keys(s.immutables).length) out.push('', 'Immutables:', ...Object.entries(s.immutables).map(([k, v]) => `  ${k} = ${line(v)}`));
   if (r.facts.length) out.push('', 'What it points at:', ...r.facts.map(([k, v]) => `  ${line(k)}: ${line(v)}`));
   if (r.warnings.length || r.notes.length) out.push('', ...r.warnings.map((w) => `[WARN] ${line(w)}`), ...r.notes.map((w) => `[NOTE] ${line(w)}`));
@@ -518,6 +619,7 @@ export function formatReport(r) {
   if (r.exitCode === 0) out.push(`Result: PASS${r.warnings.length ? ' (with warnings)' : ''}: the code matches the local build of this repository, which is unaudited.`);
   else if (r.checksPassed) out.push('Result: FAIL: the checks passed, but --strict needs the evidence named in the warnings.');
   else out.push('Result: FAIL: do not treat this instance as the code in this repository.');
+  if (r.exitCode === 0 && r.checks.some((c) => c.id === 'deploy_tx' && c.state === 'not_checked')) out.push(`This result does not cover how the instance was created: ${NOT_CHECKED}.`);
   out.push(...r.limits.slice(1));
   return out.join('\n');
 }
