@@ -440,10 +440,10 @@ deploying with real value.
       `tools/verify-deployment.mjs` + `client/`.
     - **Audit Wave 2:** `extensions/HuntPool.sol` + `extensions/HuntCommitEscrow.sol` (518 LOC) +
       `extensions/RegistrySolvencyFalsifier.sol` (544 LOC) + `extensions/CoUnderwritingPool.sol` (722 LOC) before
-      promoting those extensions for real value; and, since 2026-12-24 (item 19), `tools/popper-cli.mjs` (1,307 LOC),
+      promoting those extensions for real value; and, since 2026-12-24 (item 19), `tools/popper-cli.mjs` (1,330 LOC),
       `tools/popper-keeper.mjs` (698 LOC), `tools/deploy-plan.mjs` (258 LOC), `tools/lib/cli-builders.mjs` (283 LOC),
       `tools/popper-claim.mjs` (426 LOC), `tools/popper-cert.mjs` (441 LOC), `tools/popper-tx.mjs` (296 LOC),
-      `tools/popper-pools.mjs` (1,625 LOC), `tools/solvency-witness.mjs` (847 LOC), `tools/target-probe.mjs` (839 LOC),
+      `tools/popper-pools.mjs` (1,637 LOC), `tools/solvency-witness.mjs` (847 LOC), `tools/target-probe.mjs` (839 LOC),
       `tools/rehearse-local.mjs` (681 LOC), `script/DeployExtensions.s.sol` (87 LOC) and
       `script/DeployTestVault.s.sol` (230 LOC), and `tools/watch-bonds.mjs` (2,625 LOC).
 13. **Q12 skim constants — DECIDED:** Keep `MAX_SKIM_ELAPSED = 90 days` and `MAX_YIELD_BPS_PER_YEAR = 10_000` (zero
