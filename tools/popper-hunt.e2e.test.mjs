@@ -84,7 +84,9 @@ test('popper-hunt live: lists the seeded bonds, checks the invariant both ways a
     assert.deepEqual(hunt(['list', '--claimant', HUNTER]).bonds, []);
     assert.ok(hunt(['list', '--vault', by(7).vault]).bonds.some((b) => b.id === '7'));
 
-    assert.equal(hunt(['inspect', '10']).predicate, 'holds');
+    const holds = hunt(['inspect', '10']);
+    assert.equal(holds.predicate, 'holds');
+    assert.match(holds.predicateReason, /isFalsified answered false/);
     cast('send', seed.vaultA, 'simulateLoss(uint256)', '2000000000000', '--private-key', PK_CLAIMANT);
     assert.equal(hunt(['inspect', '10']).predicate, 'violated');
     assert.equal(hunt(['inspect', '7']).predicate, null);

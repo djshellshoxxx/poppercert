@@ -13,6 +13,7 @@ import { selector, encode } from '../client/js/abi.js';
 import { bytesToHex } from '../client/js/bytes.js';
 
 const SEL = selector({ name: 'isFalsified', inputs: [{ type: 'bytes' }, { type: 'bytes' }] });
+const SEL_VALIDATE = selector({ name: 'validateClaim', inputs: [{ type: 'bytes' }] });
 const CODE_HASH = hashCode('0x60016000').hash; // what the fake node serves for every contract but the registry
 const TARGET = '0x' + 'bb'.repeat(20);
 const params = (target = TARGET, hash = CODE_HASH) => bytesToHex(encode(
@@ -21,13 +22,16 @@ const params = (target = TARGET, hash = CODE_HASH) => bytesToHex(encode(
 const BOND = Object.freeze({ state: 1n, verifier: VERIFIER, verifierCodehash: CODE_HASH, claimParams: params() });
 const TIERS = { verifiers: [{ codehash: CODE_HASH, claimKind: 'onChainInvariant' }], registries: [], vaults: [] };
 
-/** fake node that answers isFalsified with `predicate` ('true' | 'false' | 'revert' | 'error' | 'junk'). */
+/** fake node that answers isFalsified with `predicate` ('true' | 'false' | 'revert' | 'error' | 'junk'); `validateRaw` replaces the result of validateClaim. */
 function client(predicate = 'false', opts = {}, log = []) {
   const c = fakeNode(opts);
   const inner = c.fetch;
   c.fetch = async (url, init) => {
     const req = JSON.parse(init.body);
     log.push(...[req].flat());
+    if (opts.validateRaw !== undefined && req.method === 'eth_call' && req.params[0].data.startsWith(SEL_VALIDATE)) {
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: opts.validateRaw }));
+    }
     if (!Array.isArray(req) && req.method === 'eth_call' && req.params[0].data.startsWith(SEL)) {
       const body = predicate === 'revert' || predicate === 'error'
         ? { error: { code: predicate === 'revert' ? 3 : -32000, message: predicate === 'revert' ? 'execution reverted' : 'rate limited' } }
@@ -75,16 +79,61 @@ test('isFalsified is not asked unless every guard passes', async () => {
   assert.equal((await checkInvariant(reader('true'), VERIFIER, BOND, { tiers: TIERS })).state, 'not_checked', 'another registry');
 });
 
-test('two endpoints: agreement is used, a disagreement throws, one unreadable answer is not_checked', async () => {
-  const two = async (a, b) => {
-    const s = new Sources([new RegistryReader(a, REG), new RegistryReader(Object.assign(b, { url: 'https://other.example' }), REG)]);
-    await s.connect();
-    assert.equal(s.active.length, 2);
-    return s;
-  };
+/** What validateClaim can answer without saying true or false, and the reason each one gets. */
+const UNREAD = [
+  ['an RPC error', { validate: 'error' }, /validateClaim was not answered/],
+  ['a text', { validateRaw: 'rate limited' }, /validateClaim was not answered/],
+  ['a word of 7', { validateRaw: word(7) }, /validateClaim returned data that could not be read/],
+  ['0x', { validateRaw: '0x' }, /validateClaim returned data that could not be read/],
+];
+
+test('holds needs a validateClaim that answered true: anything unread is not_checked, with its reason', async () => {
+  for (const [name, opts, reason] of UNREAD) {
+    const r = await check(reader('false', opts));
+    assert.equal(r.state, 'not_checked', name);
+    assert.match(r.reason, reason, name);
+    assert.doesNotMatch(r.reason, /rate limited|holds/, name);
+  }
+});
+
+test('violated is decisive: isFalsified true counts also when validateClaim was not read', async () => {
+  for (const [name, opts] of UNREAD) assert.equal((await check(reader('true', opts))).state, 'violated', name);
+  for (const [name, opts] of UNREAD) assert.equal((await check(reader('error', opts))).state, 'not_checked', name);
+});
+
+const two = async (a, b) => {
+  const s = new Sources([new RegistryReader(a, REG), new RegistryReader(Object.assign(b, { url: 'https://other.example' }), REG)]);
+  await s.connect();
+  assert.equal(s.active.length, 2);
+  return s;
+};
+
+test('two endpoints and validateClaim: one true is enough unless the other answers something else', async () => {
+  const at = async (predicate, a, b) => check(await two(client(predicate, a), client(predicate, b)));
+  for (const pair of [[{}, { validate: 'error' }], [{ validate: 'error' }, {}]]) assert.equal((await at('false', ...pair)).state, 'holds');
+  const cases = [
+    [{}, { validate: 'false' }, /different answers to validateClaim/],
+    [{ validate: 'revert' }, {}, /different answers to validateClaim/],
+    [{}, { validateRaw: '0x' }, /could not be read/],
+    [{ validateRaw: word(7) }, {}, /could not be read/],
+    [{ validateRaw: word(7) }, { validate: 'false' }, /could not be read/],
+    [{ validate: 'error' }, { validate: 'error' }, /was not answered/],
+  ];
+  for (const [a, b, reason] of cases) {
+    const r = await at('false', a, b);
+    assert.equal(r.state, 'not_checked', String(reason));
+    assert.match(r.reason, reason);
+    assert.equal((await at('true', a, b)).state, 'violated', 'both endpoints answered isFalsified with true');
+  }
+  for (const b of [{ validate: 'false' }, { validate: 'error' }]) {
+    const r = await at('false', { validate: 'false' }, b);
+    assert.deepEqual([r.state, /validateClaim rejects this claim/.test(r.reason)], ['not_checked', true]);
+  }
+});
+
+test('two endpoints: agreement is used, a disagreement about isFalsified throws, one unreadable answer is not_checked', async () => {
   assert.equal((await check(await two(client('true'), client('true')))).state, 'violated');
   await assert.rejects(async () => check(await two(client('true'), client('false'))), SourceDisagreement);
-  await assert.rejects(async () => check(await two(client('false'), client('false', { validate: 'false' }))), SourceDisagreement);
   assert.equal((await check(await two(client('true'), client('error')))).state, 'not_checked');
   // code that differs between the endpoints: the verifier's, then the target's
   const otherCode = (address) => {

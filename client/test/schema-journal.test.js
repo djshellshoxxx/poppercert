@@ -88,7 +88,8 @@ const NET = ['--rpc', 'https://rpc-one.example'];
 
 test('status: predicate and withdraw members', async () => {
   for (const [opts, predicate, credits] of [
-    [{ commits: records, predicate: true }, 'violated', 0], [{ commits: records }, 'holds', 0], [{ commits: records, validate: 'false' }, 'not_checked', 0], [{ credit: 5n }, null, 2],
+    [{ commits: records, predicate: true }, 'violated', 0], [{ commits: records }, 'holds', 0], [{ commits: records, validate: 'false' }, 'not_checked', 0],
+    [{ commits: records, validate: 'error' }, 'not_checked', 0], [{ commits: records, validate: 'error', predicate: true }, 'violated', 0], [{ credit: 5n }, null, 2],
   ]) {
     const { code, json: [r] } = await lines(['status', '--backup', good, ...NET], opts);
     assert.equal(code, 0);

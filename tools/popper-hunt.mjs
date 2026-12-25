@@ -518,7 +518,7 @@ function metadataLine(metadata) {
 
 const PREDICATE_TEXT = Object.freeze({
   violated: 'predicate violated now (falsifiable now, though any mature commit can race)',
-  holds: 'predicate holds now (a reveal now would revert)',
+  holds: 'not violated now (a reveal now would revert; this does not show that the claim is true)',
   'not checked': 'could not check',
 });
 
@@ -608,11 +608,11 @@ async function runInspect(cfg, env, tiers, ctx) {
   if (s.claimKind === 'onChainInvariant' && isOpen(b)) {
     const checked = await checkInvariant(ctx.sources, cfg.registry, b, { tiers });
     predicate = checked.state === 'not_checked' ? 'not checked' : checked.state;
-    predicateReason = checked.state === 'violated' ? null : checked.reason;
+    predicateReason = checked.reason;
   }
   const next = nextSteps(cfg, ctx, s, decoded);
   const warnings = [];
-  if (predicate === 'holds' && next.commands.length) warnings.push('the predicate holds now: a commit only pays off if it is violated while your reveal window is open, and you lose the deposit if it never is');
+  if (predicate === 'holds' && next.commands.length) warnings.push('the predicate is not violated now: a commit only pays off if it becomes violated while your reveal window is open, and you lose the deposit if it never is');
   if (s.verifierCodeMatch === 'unknown' && isOpen(b)) warnings.push('the verifier code could not be read: do not commit until it can be compared with the creation codehash');
 
   const lines = summaryLines(s);
@@ -624,7 +624,7 @@ async function runInspect(cfg, env, tiers, ctx) {
   if (claim.decodeError) lines.push(`    not decoded: ${claim.decodeError}`);
   if (claim.caveat) lines.push(`    caveat: ${claim.caveat}`);
   if (predicate !== null) {
-    lines.push(`    predicate check: ${PREDICATE_TEXT[predicate]}${predicateReason ? ': ' + predicateReason : ''}`);
+    lines.push(`    predicate check: ${PREDICATE_TEXT[predicate]}: ${predicateReason}`);
     lines.push('    (a simulation at the pinned block, not acceptance by the registry)');
   }
   for (const f of assessBond(tiers, ctx.info.chainId, view, { forcedInclusionSeconds: ctx.forcedInclusionSeconds }).flags) lines.push(`    [${f.level}] ${f.code}: ${sanitizeLine(f.text, 400)}`);
@@ -639,7 +639,7 @@ async function runInspect(cfg, env, tiers, ctx) {
   for (const c of next.commands) lines.push(`    ${c}`);
 
   return {
-    data: { bond: summary, claim, metadata, predicate, timeline, holdbackWarning: holdback, nextSteps: next },
+    data: { bond: summary, claim, metadata, predicate, predicateReason, timeline, holdbackWarning: holdback, nextSteps: next },
     lines,
     warnings,
   };

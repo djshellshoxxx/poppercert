@@ -385,6 +385,12 @@ test('status: an invariant that holds means wait, violated means reveal, unanswe
     assert.equal(r.body.next.action, 'retry');
     assert.match(r.body.warnings.join('\n'), /was not checked/);
   }
+  // isFalsified false says nothing when validateClaim was not read; isFalsified true still does
+  const unread = await at(false, {}, { validate: 'error' });
+  assert.deepEqual([unread.body.predicate, unread.body.next.action], ['not_checked', 'retry']);
+  assert.match(unread.body.warnings.join('\n'), /was not checked \(validateClaim was not answered/);
+  assert.doesNotMatch(unread.out, /reveal now would revert/);
+  assert.deepEqual(await at(true, {}, { validate: 'error' }).then((r) => [r.body.predicate, r.body.next.action]), ['violated', 'reveal']);
   assert.equal((await at(false, {}, { timestamp: DEADLINE })).body.predicate, 'holds', 'the deadline itself is still inside the window');
   const early = await at(false, {}, { timestamp: MATURE - 1 });
   assert.deepEqual([early.body.phase, early.body.predicate, early.body.next.action], ['MATURING', 'holds', 'wait']);
@@ -423,6 +429,34 @@ test('two endpoints that disagree about the predicate are an error', async () =>
   assert.equal(r.code, 1);
   assert.equal(r.out, '');
   assert.match(r.err, /different answers to isFalsified/);
+});
+
+test('two endpoints that differ about validateClaim: not checked with one line of text, never a reason to wait or to reveal', async () => {
+  const b = backupFor();
+  const path = save(tmp(), 'b.json', b);
+  const opts = { records: [[b]], bond: { claimParams: claim }, predicate: false };
+  const r = await run(['status', '--backup', path, '--rpc', RPC, '--rpc2', RPC2], {
+    nodes: { [RPC]: (log) => node({ log, ...opts }), [RPC2]: (log) => node({ log, ...opts, validate: 'false' }) }, io: invariantIo,
+  });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /predicate NOT CHECKED/);
+  assert.match(r.out, /different answers to validateClaim/);
+  assert.match(r.out, /next \(retry\)/);
+});
+
+test('watch: a false isFalsified with validateClaim unread does not re-arm PREDICATE_VIOLATED', async () => {
+  const dir = tmp();
+  const b = backupFor();
+  save(dir, 'b.json', b);
+  const rounds = [{ predicate: true }, { predicate: false, validate: 'error' }, { predicate: true }];
+  let i = 0;
+  const stop = new AbortController();
+  const r = await run(['watch', '--dir', dir, '--rpc', RPC, '--json'], {
+    nodes: { [RPC]: (log) => node({ log, records: [[b]], bond: { claimParams: claim }, ...rounds[i] }) },
+    io: { ...invariantIo, signal: stop.signal, sleep: async () => { if (++i === rounds.length) stop.abort(); } },
+  });
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(r.lines.map((l) => JSON.parse(l).event), ['REVEALABLE', 'PREDICATE_VIOLATED']);
 });
 
 test('watch: PREDICATE_VIOLATED once, and again only after the predicate held in between', async () => {

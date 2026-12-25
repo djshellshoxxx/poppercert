@@ -83,6 +83,8 @@ test('hunt-inspect: with no metadata read, found, not found, and the error line'
   const closed = await run(['inspect', '2', ...NET]);
   assert.equal(plain.json.metadata, null);
   assert.equal(plain.json.predicate, 'holds');
+  assert.match(plain.json.predicateReason, /isFalsified answered false/);
+  assert.equal(closed.json.predicateReason, null);
   assert.equal(found.json.metadata.status, 'found');
   assert.equal(missing.json.metadata.status, 'not_found');
   for (const [label, r] of Object.entries({ plain, found, missing, closed })) {
@@ -96,6 +98,9 @@ test('hunt-inspect: with no metadata read, found, not found, and the error line'
   invalid(INSPECT, { ...plain.json, surprise: '1' }, 'extra member');
   invalid(INSPECT, { ...plain.json, claim: { ...plain.json.claim, specHash: '0x12' } }, 'a short specHash');
   invalid(INSPECT, { ...found.json, metadata: { ...found.json.metadata, status: 'none' } }, '"none" is not a status');
+  invalid(INSPECT, { ...plain.json, predicateReason: 7 }, 'a reason that is no text');
+  const { predicateReason, ...unexplained } = plain.json;
+  invalid(INSPECT, unexplained, 'without predicateReason');
   const { metadata, ...without } = plain.json;
   invalid(INSPECT, without, 'without metadata');
 });

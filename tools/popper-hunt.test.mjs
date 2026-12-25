@@ -24,6 +24,7 @@ const NOW = 100 + 86400 * 3;
 const ALLOWED = new Set(['eth_chainId', 'eth_getBlockByNumber', 'eth_getCode', 'eth_call']); // inspect --metadata adds eth_getLogs
 const SEL_FALSIFIED = selector({ name: 'isFalsified', inputs: [{ type: 'bytes' }, { type: 'bytes' }] });
 const SEL_SLASHABLE = selector(REGISTRY_ABI.find((f) => f.name === 'slashableAssets'));
+const SEL_VALIDATE = selector(VERIFIER_ABI.find((f) => f.name === 'validateClaim'));
 const SEL_GETBOND = selector(REGISTRY_ABI.find((f) => f.name === 'getBond'));
 
 // One fake verifier per claim kind, each with its own code, listed in an injected tiers.json.
@@ -65,10 +66,10 @@ const BONDS = {
 };
 
 /**
- * fakeNode plus: per-verifier code, isFalsified answers ('true' | 'false' | 'revert' | 'error' | 'junk'), slashableAssets ok=false
+ * fakeNode plus: per-verifier code, isFalsified answers ('true' | 'false' | 'revert' | 'error' | 'junk'), a raw validateClaim result, slashableAssets ok=false
  * per bond id, and a log of every request.
  */
-function node({ log = [], predicate = 'false', vaultBroken = [], bonds = BONDS, bondCount = 9, logs = null, ...opts } = {}) {
+function node({ log = [], predicate = 'false', vaultBroken = [], bonds = BONDS, bondCount = 9, logs = null, validateRaw = null, ...opts } = {}) {
   const base = fakeNode({ bondOverridesById: bonds, consts: { bondCount }, ...opts });
   const inner = base.fetch;
   const answer = async (url, r) => {
@@ -85,6 +86,7 @@ function node({ log = [], predicate = 'false', vaultBroken = [], bonds = BONDS, 
         if (predicate === 'error') return { jsonrpc: '2.0', id: r.id, error: { code: -32000, message: 'rate limited' } };
         return reply(word(predicate === 'junk' ? 7 : predicate === 'true' ? 1 : 0));
       }
+      if (validateRaw !== null && data.startsWith(SEL_VALIDATE)) return reply(validateRaw);
       if (data.startsWith(SEL_SLASHABLE) && vaultBroken.includes(Number(BigInt('0x' + data.slice(10, 74))))) return reply(word(0) + word(0).slice(2));
     }
     return (await inner(url, { body: JSON.stringify(r) })).json();
@@ -263,6 +265,7 @@ test('inspect: no isFalsified call for any proof-carrying, solvency or unknown k
     const log = [];
     const j = await inspect(id, { nodes: { [RPC1]: node({ log, predicate: 'true' }) } });
     assert.equal(j.predicate, null, `bond ${id}`);
+    assert.equal(j.predicateReason, null, `bond ${id}`);
     assert.equal(isFalsifiedCalls(log).length, 0, `bond ${id}`);
     assert.ok(!log.map((x) => JSON.stringify(x)).join().includes(SEL_FALSIFIED.slice(2)), `bond ${id}`);
     for (const r of calls(log)) assert.ok(ALLOWED.has(r.method), r.method);
@@ -275,6 +278,7 @@ test('inspect onChainInvariant calls isFalsified once with an empty proof at the
     const log = [];
     const j = await inspect(4, { nodes: { [RPC1]: node({ log, predicate }) } });
     assert.equal(j.predicate, expected, predicate);
+    assert.match(j.predicateReason, /isFalsified/, predicate);
     const made = isFalsifiedCalls(log);
     assert.equal(made.length, 1);
     assert.equal(made[0].params[0].to, verifierOf(3));
@@ -283,7 +287,7 @@ test('inspect onChainInvariant calls isFalsified once with an empty proof at the
   }
   const text = async (predicate) => (await run(['inspect', '4', ...NET], { nodes: { [RPC1]: node({ predicate }) } })).out;
   assert.match(await text('true'), /predicate violated now \(falsifiable now, though any mature commit can race\)/);
-  assert.match(await text('false'), /predicate holds now \(a reveal now would revert\)/);
+  assert.match(await text('false'), /not violated now \(a reveal now would revert; this does not show that the claim is true\): isFalsified answered false/);
   assert.match(await text('revert'), /could not check/);
 });
 
@@ -437,6 +441,22 @@ test('inspect onChainInvariant: a claim the verifier cannot evaluate is never re
     assert.ok(j.bond.blocked.length > 0);
     assert.equal(j.predicate, 'not checked');
     assert.equal(isFalsifiedCalls(log).length, 0);
+  }
+});
+
+test('inspect onChainInvariant: with validateClaim unread a false isFalsified is "not checked", a true one is still "violated"', async () => {
+  const unread = [[{ validate: 'error' }, 'was not answered'], [{ validateRaw: 'rate limited' }, 'was not answered'],
+    [{ validateRaw: word(7) }, 'could not be read'], [{ validateRaw: '0x' }, 'could not be read']];
+  for (const [opts, reason] of unread) {
+    const nodes = () => ({ nodes: { [RPC1]: node({ predicate: 'false', ...opts }) } });
+    const j = await inspect(4, nodes());
+    assert.equal(j.predicate, 'not checked', JSON.stringify(opts));
+    assert.ok(j.predicateReason.includes(reason), j.predicateReason);
+    assert.doesNotMatch(j.warnings.join('\n'), /not violated now/);
+    const text = (await run(['inspect', '4', ...NET], nodes())).out;
+    assert.ok(text.includes(`predicate check: could not check: ${j.predicateReason}`), text);
+    assert.doesNotMatch(text, /reveal now would revert|predicate holds now/);
+    assert.equal((await inspect(4, { nodes: { [RPC1]: node({ predicate: 'true', ...opts }) } })).predicate, 'violated');
   }
 });
 

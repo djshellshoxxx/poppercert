@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:popper:schema:hunt-inspect",
   "title": "Popper hunt inspect",
-  "description": "The one JSON object of popper-hunt inspect --json (tools/popper-hunt.mjs), or its error line. claim.specHash is what the claimant committed to; metadata.reference is the claimant's own unverified text from the BondMetadata log, never fetched, and the status not_found never means there is none. predicate describes one block and says nothing about whether a reveal gets through. Passing this schema means the file is well formed, it is NOT verification: nothing is read from the chain again, and a bond that has not been falsified is never proof that its claim is true.",
+  "description": "The one JSON object of popper-hunt inspect --json (tools/popper-hunt.mjs), or its error line. claim.specHash is what the claimant committed to; metadata.reference is the claimant's own unverified text from the BondMetadata log, never fetched, and the status not_found never means there is none. predicate describes one block and says nothing about whether a reveal gets through; holds only means that isFalsified answered false for a claim validateClaim accepts, and predicateReason says what was answered or why it was not checked (null when no predicate was asked for). Passing this schema means the file is well formed, it is NOT verification: nothing is read from the chain again, and a bond that has not been falsified is never proof that its claim is true.",
   "$defs": {
     "bond": {
       "type": "object",
@@ -239,6 +239,7 @@
         "claim",
         "metadata",
         "predicate",
+        "predicateReason",
         "timeline",
         "holdbackWarning",
         "nextSteps",
@@ -424,6 +425,12 @@
             "holds",
             "not checked",
             null
+          ]
+        },
+        "predicateReason": {
+          "type": [
+            "string",
+            "null"
           ]
         },
         "timeline": {
