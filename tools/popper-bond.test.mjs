@@ -427,3 +427,347 @@ test('the page and the command line gather the same createBond reads for the sam
     assert.deepEqual(page.blockers.map((b) => b.code), codes(cli));
   }
 });
+
+/* ------------------------------------------------------------------ mine */
+
+const CL = '0x' + '01'.repeat(20);
+const OTHER = '0x' + '09'.repeat(20);
+const NOW = 100n + 86400n * 3n; // the fake node's block time
+const PERIOD = 1209600n;
+
+/** A chain the test may change between two looks. Bonds not named in `bonds` belong to somebody else. */
+const chainOf = (over = {}) => ({ count: 3n, bonds: { 2: {} }, latest: 5n, timestamp: Number(NOW), shares: 0n, eth: 0n, failCalls: [], revertCalls: [], failCredits: false, hang: 0, ...over });
+
+/** A client that answers from whatever the chain says now. `seen` collects every eth_call. `own` overrides `chain` for one endpoint. */
+function mineNode(chain, { seen = [], own = {} } = {}) {
+  const rpc = fakeNode({});
+  rpc.fetch = async (url, init) => {
+    const c = { ...chain, ...own };
+    if (c.hang) await new Promise((r) => setTimeout(r, c.hang));
+    const bonds = Object.fromEntries(Object.entries(c.bonds).map(([id, o]) => [id, { claimant: CL, ...o }]));
+    const inner = fakeNode({
+      decimals: word(6), symbol: strWord('mUSD'), latest: c.latest, timestamp: c.timestamp, consts: { bondCount: c.count },
+      failCalls: c.failCalls, revertCalls: c.revertCalls,
+      bondOverrides: { claimant: OTHER, verifierCodehash: HASH }, bondOverridesById: bonds,
+    });
+    const answer = async (r) => {
+      if (r.method === 'eth_call') {
+        const { data } = r.params[0];
+        seen.push(data);
+        const s = data.slice(0, 10);
+        if (s === sel('isChallenged', 'uint256') && !c.failCalls.includes('isChallenged')) {
+          const o = bonds[String(BigInt('0x' + data.slice(10)))] || {};
+          const live = (o.state ?? 1n) === 1n || o.state === 2n;
+          return { jsonrpc: '2.0', id: r.id, result: word(live && BigInt(c.timestamp) <= (o.challengeDeadline ?? 0n) ? 1 : 0) };
+        }
+        const credit = s === sel('shareCredits', 'address', 'address') ? c.shares : s === sel('ethCredits', 'address') ? c.eth : null;
+        if (credit !== null) {
+          return c.failCredits ? { jsonrpc: '2.0', id: r.id, error: { code: -32000, message: 'upstream timeout' } } : { jsonrpc: '2.0', id: r.id, result: word(credit) };
+        }
+      }
+      return (await inner.fetch(url, { body: JSON.stringify(r) })).json();
+    };
+    const body = JSON.parse(init.body);
+    return new Response(JSON.stringify(Array.isArray(body) ? await Promise.all(body.map(answer)) : await answer(body)));
+  };
+  return rpc;
+}
+
+/** mineNode whose whole transport (`dead`) or verifier code read (`noCode`) can fail. */
+function flakyNode(chain, how) {
+  const rpc = mineNode(chain);
+  const inner = rpc.fetch;
+  rpc.fetch = async (url, init) => {
+    if (how.dead) throw new TypeError('connection refused');
+    const body = JSON.parse(init.body);
+    const isCode = (q) => how.noCode && q.method === 'eth_getCode' && q.params[0].toLowerCase() !== REG.toLowerCase();
+    const reqs = Array.isArray(body) ? body : [body];
+    if (!reqs.some(isCode)) return inner(url, init);
+    const out = await Promise.all(reqs.map(async (q) => (isCode(q)
+      ? { jsonrpc: '2.0', id: q.id, error: { code: -32000, message: 'upstream timeout' } }
+      : (await inner(url, { body: JSON.stringify(q) })).json())));
+    return new Response(JSON.stringify(Array.isArray(body) ? out : out[0]));
+  };
+  return rpc;
+}
+
+const MINE = (...extra) => ['mine', '--claimant', CL, ...NET, ...extra];
+const callsFor = (seen, sig, id) => seen.filter((d) => d === sel(sig, 'uint256') + word(id).slice(2)).length;
+
+async function runMine(argv, chain, { steps = null, nodes, io = {}, seen } = {}) {
+  const out = [];
+  const err = [];
+  const stop = new AbortController();
+  let i = 0;
+  let n = 0;
+  const made = nodes || [mineNode(chain, { seen })];
+  const code = await main(argv, {
+    writeOut: (l) => out.push(l),
+    writeErr: (l) => err.push(l),
+    mkClient: () => made[n++ % made.length],
+    signal: stop.signal,
+    sleep: async () => {
+      const step = steps?.[i++];
+      if (step) step(chain);
+      else stop.abort();
+    },
+    ...io,
+  });
+  const json = argv.includes('--json') ? out.map((l) => JSON.parse(l)) : null;
+  return { code, out: out.join('\n'), err: err.join('\n'), json, events: (json || []).filter((l) => l.type === 'event') };
+}
+
+test('mine lists only the claimant\'s bonds, and reads vault and token data only for those', async () => {
+  const seen = [];
+  const r = await runMine(MINE('--json'), chainOf({ bonds: { 1: {}, 3: { state: 2n, unbondReadyAt: NOW + 1000n } } }), { seen });
+  assert.equal(r.code, 0, r.err);
+  const [list] = r.json;
+  assert.deepEqual(list.bonds.map((b) => [b.bondId, b.state]), [['3', 'UNBONDING'], ['1', 'ACTIVE']]);
+  assert.equal(list.capped, false);
+  assert.equal(list.bonds[0].unbondReadyAt, String(NOW + 1000n));
+  assert.equal(list.bonds[0].settleFrom, String(NOW + 1001n));
+  assert.equal(list.bonds[0].next.command, null);
+  assert.equal(list.bonds[1].liveValue.assets, '900000');
+  assert.equal(list.bonds[1].liveValue.symbol, 'mUSD');
+  assert.match(list.bonds[1].liveValue.text, /0\.9 mUSD/);
+  assert.equal(list.bonds[1].challengeOpen, false);
+  assert.match(list.bonds[1].next.command, /^cast send .* "initiateUnbond\(uint256\)" 1 .*--account <keystore>$/);
+  assert.match(list.bonds[1].next.text, /IRREVERSIBLE/);
+  // bond 2 is somebody else's: the only per-bond read it got is the last-bond check's, never a full load
+  assert.equal(callsFor(seen, 'survivalCapitalSeconds', 2), 0);
+  assert.equal(callsFor(seen, 'survivalCapitalSeconds', 1), 1);
+});
+
+test('mine in text: unit, open challenge, unbond-ready time, next step with a placeholder command, never a reveal', async () => {
+  const chain = chainOf({
+    bonds: { 2: { state: 2n, unbondReadyAt: NOW - 10n, challengeDeadline: NOW + 500n }, 3: { state: 4n, closedAt: 200n, unbondReadyAt: 150n } },
+    shares: 77n,
+  });
+  const r = await runMine(MINE(), chain);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /#2 UNBONDING  live value: 0\.9 mUSD/);
+  assert.match(r.out, /challenge open: yes, latest window closes /);
+  assert.match(r.out, /settle\(\) can be called now/);
+  assert.match(r.out, /\$ cast send .* "settle\(uint256\)" 2 .*--account <keystore>/);
+  assert.match(r.out, /#3 WITHDRAWN/);
+  assert.match(r.out, /"withdrawShares\(address,address,uint256\)" .* 77 .*--account <keystore>/);
+  assert.match(r.out, /not falsified is not proof|not been falsified is never proof/);
+  assert.doesNotMatch(r.out, /revealAndFalsify|--private-key/);
+});
+
+test('mine says bonds may be missing when the scan is cut by its cap', async () => {
+  const chain = chainOf({ count: 250n, bonds: { 1: {}, 249: {} } });
+  const r = await runMine(MINE('--json'), chain);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.json[0].capped, true);
+  assert.deepEqual(r.json[0].scanned, { from: '51', to: '250' });
+  assert.deepEqual(r.json[0].bonds.map((b) => b.bondId), ['249']);
+  assert.match(r.json[0].warnings.find((w) => w.code === 'ScanCut').message, /below #51 may be missing/);
+  const text = await runMine(MINE(), chain);
+  assert.match(text.out, /INCOMPLETE: .*may be missing/);
+});
+
+test('mine with no bonds says so, and an unreadable credit is "not checked"', async () => {
+  const none = await runMine(MINE(), chainOf({ bonds: {} }));
+  assert.equal(none.code, 0);
+  assert.match(none.out, /No bond of this claimant among all 3 bonds/);
+  const r = await runMine(MINE('--json'), chainOf({ failCredits: true }));
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.json[0].ethCredit, null);
+  assert.equal(r.json[0].shareCredits[0].shares, null);
+});
+
+test('mine --watch reports every transition once', async () => {
+  const bond = (o) => (c) => { c.bonds = { 2: o }; c.latest += 1n; };
+  const open = { challengeDeadline: NOW + 87000n };
+  const unbonding = { ...open, state: 2n, unbondReadyAt: NOW + PERIOD };
+  const later = (c) => { c.timestamp = Number(NOW + PERIOD + 1n); c.latest += 1n; };
+  const r = await runMine(MINE('--watch', '--json'), chainOf(), {
+    steps: [
+      bond(open), bond(open), // the same challenge window is not reported twice
+      bond({ challengeDeadline: NOW + 87500n }), // a further commit inside the window is not news
+      bond(unbonding), bond(unbonding),
+      later, later,
+      (c) => { c.shares = 5n; c.eth = 9n; c.latest += 1n; }, (c) => { c.latest += 1n; },
+      bond({ ...unbonding, state: 3n, closedAt: NOW + PERIOD + 1n }), bond({ ...unbonding, state: 3n, closedAt: NOW + PERIOD + 1n }),
+    ],
+  });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.json[0].type, 'status');
+  assert.deepEqual(r.json[0].watching, ['2']);
+  assert.deepEqual(r.events.map((e) => [e.event, e.bondId]), [
+    ['CHALLENGED', '2'], ['UNBONDING', '2'], ['SETTLE_READY', '2'], ['CREDIT_WAITING', '2'], ['CREDIT_WAITING', null], ['FALSIFIED', '2'],
+  ]);
+  const by = (name) => r.events.find((e) => e.event === name);
+  assert.match(by('SETTLE_READY').command, /"settle\(uint256\)" 2 /);
+  assert.match(by('CREDIT_WAITING').command, /"withdrawShares\(address,address,uint256\)"/);
+  assert.equal(r.events[4].wei, '9');
+  assert.match(r.events[4].command, /"withdrawEth\(address,uint256\)"/);
+  assert.equal(by('CHALLENGED').atStart, false);
+  assert.doesNotMatch(r.out, /revealAndFalsify/);
+});
+
+test('mine --watch: a new window after the last one closed is a new CHALLENGED, and the first look reports what already is', async () => {
+  const at = (deadline, time) => (c) => { c.bonds = { 2: { challengeDeadline: deadline } }; c.timestamp = Number(time); c.latest += 1n; };
+  const chain = chainOf({ bonds: { 2: { challengeDeadline: NOW + 87000n } } });
+  const second = NOW + 100_000n;
+  const r = await runMine(MINE('--watch', '--json'), chain, { steps: [at(NOW + 87000n, NOW + 90000n), at(second + 87000n, second + 10n)] });
+  assert.deepEqual(r.events.map((e) => [e.event, e.atStart]), [['CHALLENGED', true], ['CHALLENGED', false]]);
+});
+
+test('mine --watch in text prints the list once and then the events', async () => {
+  const r = await runMine(MINE('--watch', '--interval', '5'), chainOf(), {
+    steps: [(c) => { c.bonds = { 2: { state: 2n, unbondReadyAt: NOW + PERIOD } }; c.latest += 1n; }],
+  });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.out.split('#2 ACTIVE').length, 2);
+  assert.match(r.out, /Watching every 5 s/);
+  assert.match(r.out, /\[block 6\] UNBONDING bond #2: unbonding started/);
+});
+
+test('mine --watch keeps a bond it has found after it falls out of the scan window', async () => {
+  const chain = chainOf({ count: 200n, bonds: { 1: {} } });
+  const r = await runMine(MINE('--watch', '--json'), chain, {
+    steps: [(c) => { c.count = 210n; c.bonds = { 1: { state: 3n, closedAt: 200n } }; c.latest += 1n; }],
+  });
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(r.events.map((e) => [e.event, e.bondId]), [['FALSIFIED', '1']]);
+  assert.ok(r.json.some((l) => l.type === 'warning' && l.code === 'ScanCut'));
+});
+
+test('mine --watch: a failed read is an error line and exit 1 at the end, and nothing is lost by it', async () => {
+  const r = await runMine(MINE('--watch', '--json'), chainOf(), {
+    steps: [
+      (c) => { c.failCalls = ['getBond']; c.latest += 1n; },
+      (c) => { c.failCalls = []; c.failCredits = true; c.latest += 1n; },
+      (c) => { c.failCredits = false; c.bonds = { 2: { state: 2n, unbondReadyAt: NOW + PERIOD } }; c.latest += 1n; },
+    ],
+  });
+  assert.equal(r.code, 1);
+  const errors = r.json.filter((l) => l.type === 'error');
+  assert.equal(errors.length, 2);
+  assert.match(errors[1].error, /not checked: .*ETH credit.*share credit/);
+  assert.deepEqual(r.events.map((e) => e.event), ['UNBONDING']);
+  assert.match(r.err, /Error: /);
+});
+
+test('mine --watch ends at once when the first look fails, and refuses an older block later', async () => {
+  const dead = await runMine(MINE('--watch', '--json'), chainOf({ failCalls: ['getBond'] }), { steps: [() => assert.fail('must not sleep')] });
+  assert.equal(dead.code, 1);
+  assert.equal(dead.json.at(-1).type, 'error');
+  const back = await runMine(MINE('--watch', '--json'), chainOf(), { steps: [(c) => { c.latest = 4n; c.bonds = { 2: { state: 3n } }; }] });
+  assert.equal(back.code, 1);
+  assert.match(back.json.at(-1).error, /older than block 5/);
+  assert.deepEqual(back.events, []);
+});
+
+test('mine --watch: a round has a deadline, and an abort ends a round that hangs', async () => {
+  const slow = await runMine(MINE('--watch', '--json'), chainOf(), {
+    steps: [(c) => { c.hang = 300; }],
+    io: { roundDeadlineMs: 150 },
+  });
+  assert.equal(slow.code, 1);
+  assert.match(slow.json.at(-1).error, /did not finish within 150 ms/);
+  const stop = new AbortController();
+  // the second round hangs far longer than the test may take: only the abort can end it
+  const r = await runMine(MINE('--watch', '--json'), chainOf(), { steps: [(c) => { c.hang = 300; setTimeout(() => stop.abort(), 30); }], io: { signal: stop.signal } });
+  assert.equal(r.code, 0);
+  assert.deepEqual(r.json.map((l) => l.type), ['status', 'warning']);
+});
+
+test('mine: two endpoints that disagree is an error, one-shot and watching', async () => {
+  const chain = chainOf();
+  const two = () => [mineNode(chain), mineNode(chain, { own: { bonds: {} } })];
+  const argv = MINE('--rpc2', 'https://b.example', '--json');
+  const once = await runMine(argv, chain, { nodes: two() });
+  assert.equal(once.code, 1);
+  assert.equal(once.json[0].ok, false);
+  assert.match(once.json[0].error, /different|disagree/i);
+  assert.equal(once.json[0].bonds, undefined);
+  const watch = await runMine([...argv, '--watch'], chain, { nodes: two() });
+  assert.equal(watch.code, 1);
+  assert.match(watch.json[0].error, /different|disagree/i);
+  const credit = await runMine(argv, chain, { nodes: [mineNode(chain), mineNode(chain, { own: { shares: 3n } })] });
+  assert.equal(credit.code, 1);
+  assert.match(credit.json[0].error, /credit/);
+});
+
+test('mine usage errors do not echo the value', async () => {
+  for (const extra of [['--interval', '5'], ['--watch', '--interval', '0'], ['--watch', '--interval', '3601'], ['--watch', '--interval', '1.5'], ['--private-key', 'sekrit'], ['--claimant', CL], ['sekrit'], ['--unsigned']]) {
+    const r = await runMine(MINE(...extra), chainOf());
+    assert.equal(r.code, 2, extra.join(' '));
+    assert.doesNotMatch(r.err + r.out, /sekrit/);
+  }
+  assert.equal((await runMine(['mine', ...NET], chainOf())).code, 2);
+  assert.equal((await runMine(['mine', '--claimant', '0x' + 'Ab'.repeat(20), ...NET], chainOf())).code, 2);
+});
+
+test('mine --watch stopped before the first look finished says that nothing was checked, exit 1', async () => {
+  const stop = new AbortController();
+  const chain = chainOf({ hang: 300 });
+  setTimeout(() => stop.abort(), 30);
+  const r = await runMine(MINE('--watch', '--json'), chain, { io: { signal: stop.signal } });
+  assert.equal(r.code, 1);
+  assert.match(r.json.at(-1).error, /nothing was checked/);
+});
+
+test('mine --watch: a commit and its reveal between two looks never reads as a window that closed in the future', async () => {
+  const r = await runMine(MINE('--watch', '--json'), chainOf(), {
+    steps: [(c) => { c.bonds = { 2: { state: 3n, closedAt: NOW, challengeDeadline: NOW + 85000n } }; c.latest += 1n; }],
+  });
+  assert.deepEqual(r.events.map((e) => e.event), ['CHALLENGED', 'FALSIFIED']);
+  assert.doesNotMatch(r.events[0].message, /window closed/);
+  assert.match(r.events[0].message, /bond closed before its window ended/);
+});
+
+test('mine --watch in text prints a warning once, and again when the condition comes back', async () => {
+  const single = await runMine(MINE('--watch'), chainOf(), { steps: [(c) => { c.latest += 1n; }] });
+  assert.equal(single.out.split('[NotCrossChecked]').length, 2, single.out);
+
+  const chain = chainOf();
+  const second = { dead: false };
+  const set = (dead) => (c) => { second.dead = dead; c.latest += 1n; };
+  const two = await runMine(MINE('--rpc2', 'https://b.example', '--watch', '--json'), chain, {
+    nodes: [mineNode(chain), flakyNode(chain, second)],
+    steps: [set(true), set(true), set(false), set(true)],
+  });
+  assert.equal(two.json.filter((l) => l.code === 'NotCrossChecked').length, 2, two.out);
+});
+
+test('mine says so when the verifier code or a credit could not be read, and names the bond', async () => {
+  const chain = chainOf();
+  const r = await runMine(MINE('--json'), chain, { nodes: [flakyNode(chain, { noCode: true })] });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.json[0].warnings.map((w) => w.message).join('\n'), /not checked: whether the verifier code of bond #2 still matches/);
+  const credits = await runMine(MINE('--json'), chainOf({ failCredits: true }));
+  assert.match(credits.json[0].warnings.map((w) => w.message).join('\n'), /not checked: your ETH credit, your share credit in vault 0x\w+ could not be read/);
+});
+
+test('mine never drops a bond silently: a failed second read, or a watched bond that is gone, is an error', async () => {
+  const chain = chainOf();
+  const rpc = mineNode(chain);
+  const inner = rpc.fetch;
+  let reads = 0;
+  rpc.fetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    if (!Array.isArray(body)) return inner(url, init);
+    const out = await (await inner(url, init)).json();
+    return new Response(JSON.stringify(out.map((o, i) => (body[i].params[0].data === sel('getBond', 'uint256') + word(2).slice(2) && ++reads === 2
+      ? { jsonrpc: '2.0', id: o.id, error: { code: -32000, message: 'upstream timeout' } } : o))));
+  };
+  const r = await runMine(MINE('--json'), chain, { nodes: [rpc] });
+  assert.equal(r.code, 1);
+  assert.equal(reads, 2);
+  assert.match(r.json[0].error, /bond #2 could not be read/);
+
+  const gone = await runMine(MINE('--watch', '--json'), chainOf(), { steps: [(c) => { c.bonds = {}; c.latest += 1n; }] });
+  assert.equal(gone.code, 1);
+  assert.match(gone.json.at(-1).error, /bond #2 was seen before and is not there/);
+});
+
+test('the topup usage names every network option the parser accepts', () => {
+  const lines = USAGE.split('\n');
+  const at = lines.findIndex((l) => l.includes('preflight topup'));
+  const topup = lines.slice(at, at + 2).join(' ');
+  for (const flag of ['--rpc2', '--chain']) assert.ok(topup.includes(`[${flag} <`), flag);
+});

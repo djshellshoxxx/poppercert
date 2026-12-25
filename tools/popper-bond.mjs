@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // popper-bond.mjs - READ-ONLY helpers around one bond: `preflight` says what createBond / topUp would refuse today and, on
-// request, prints the unsigned transactions; `terms` prints what a bond claims and the conditions on the stake; `redeem`
+// request, prints the unsigned transactions; `terms` prints what a bond claims and the conditions on the stake; `mine`
+// lists one claimant's bonds and can watch them; `redeem`
 // prepares the ERC-4626 redeem that turns withdrawn vault shares into assets. It never holds a key, signs or sends. Every
 // read is at one pinned block; two endpoints that disagree are an error, and an unreadable answer is "not checked", never a
 // pass. Exit codes: 0 = ok, 1 = runtime / RPC / disagreement / blocker, 2 = usage. Licence: MIT.
@@ -24,6 +25,13 @@ import { buildUnsignedTx, buildSafeBatch } from '../client/js/tx-export.js';
 import { GAS_WITHDRAW_SHARES, PLACEHOLDER_RPC } from '../client/js/claimant.js';
 import { preflightCreate, preflightTopUp, ADVISORY, MAX_CLAIM_PARAMS } from '../client/js/preflight.js';
 import { bondConditions } from '../client/js/conditions.js';
+import { scanBonds, filterBonds, DEFAULT_SCAN_CAP, SCAN_CHUNK } from '../client/js/discover.js';
+import { deriveTimeline } from '../client/js/timeline.js';
+import { analyzeBond, pullActions } from '../client/js/actions.js';
+import { bondSnapshot, newWatch, watchStep, BOND_EVENT } from '../client/js/bond-watch.js';
+import { readCredits } from '../client/js/account.js';
+import { amountText } from '../client/js/display.js';
+import { REGISTRY_ABI } from '../client/js/registry-abi.js';
 import { isMain } from './lib/is-main.mjs';
 
 const AUDIT_NOTE = 'In no audit wave: needs an owner decision before real use.';
@@ -31,22 +39,43 @@ const TIERS_URL = new URL('../client/tiers.json', import.meta.url);
 const MAX_UINT256 = (1n << 256n) - 1n;
 const UINT = /^(?:0|[1-9][0-9]{0,77})$/;
 
+const GET_BOND = REGISTRY_ABI.find((f) => f.name === 'getBond');
+const DEFAULT_INTERVAL_S = 30;
+const MAX_INTERVAL_S = 3600;
+/** Longest one round of `mine --watch` may take before it counts as a failed read. */
+const ROUND_DEADLINE_MS = 60_000;
+const NOT_PROOF = 'A bond that has not been falsified is never proof that its claim is true.';
+
 class UsageError extends Error {}
 
 export const USAGE = [
-  'popper-bond: check before you stake, read a bond\'s terms, redeem vault shares. Read-only: never signs or sends.',
+  'popper-bond: check before you stake, read a bond\'s terms, follow your own bonds, redeem vault shares. Read-only: never signs or sends.',
   '',
   '  node tools/popper-bond.mjs preflight create --registry <0x..> --rpc <url> [--rpc2 <url>] [--chain <id>] --from <0x..>',
   '        --vault <0x..> --verifier <0x..> --spec-hash <0x..32> --unbonding-days <n> --commit-deposit-wei <n> --assets <n>',
   '        [--claim-params <0x..>] [--metadata-ref <text>] [--tranche-bps <n>] [--min-shares-out <n>] [--kind <kind>]',
   '  node tools/popper-bond.mjs preflight topup --registry <0x..> --rpc <url> --from <0x..> --bond <id> --assets <n> [--min-shares-out <n>]',
+  '        [--rpc2 <url>] [--chain <id>]',
   '        preflight also takes: [--unsigned] [--safe-out <new file>] [--force] [--json]',
   '  node tools/popper-bond.mjs terms <bondId> --registry <0x..> --rpc <url> [--rpc2 <url>] [--chain <id>] [--json]',
+  '  node tools/popper-bond.mjs mine --claimant <0x..> --registry <0x..> --rpc <url> [--rpc2 <url>] [--chain <id>] [--watch [--interval <seconds>]] [--json]',
   '  node tools/popper-bond.mjs redeem --vault <0x..> --owner <0x..> [--shares <n|all>] [--receiver <0x..>] --rpc <url> [--rpc2 <url>] [--chain <id>] [--json]',
   '',
   '  --assets is in raw units of the vault asset; --shares and --min-shares-out are raw vault share units.',
   '  --unsigned prints the unsigned transactions in order (approve only when the allowance is short).',
   '  With a blocker no transaction data is printed or written unless --force. The registry may still revert it, or accept a bad bond.',
+  '',
+  `mine: lists the bonds whose claimant is that address among the newest ${DEFAULT_SCAN_CAP} bond ids, with state, live value, open`,
+  '  challenge, unbond-ready time and next step. When there are more bonds than that, it says that some may be missing.',
+  `  --watch looks again every --interval seconds (default ${DEFAULT_INTERVAL_S}, 1 to ${MAX_INTERVAL_S}) until Ctrl-C and reports CHALLENGED, FALSIFIED,`,
+  '  UNBONDING, SETTLE_READY and CREDIT_WAITING, each once per bond (CHALLENGED once per challenge window; a credit again only',
+  '  when it grows). The first look reports what is already the case. A bond it has found stays watched. Nothing is saved, so',
+  '  a restart reports the current situation again. With --json there is one line per event, plus status, warning and error',
+  '  lines. A failed or disagreeing read is an error line and exit code 1 when the watch ends; if the first look fails, it ends at once.',
+  '  What it cannot see: the bond record only holds the close of the latest challenge window. It does not say who committed,',
+  '  how many commits there are, whether they are still pending or whether anyone holds a valid proof, and a commit cannot',
+  '  be seen before it is mined. A further commit inside an open window is not reported again. Share credits are kept per',
+  '  vault and address, not per bond, and are only read for vaults of the bonds listed. Watching does not protect the bond.',
   '',
   'redeem: withdrawShares pays out vault SHARES, not the underlying asset. Redeeming at the vault turns them into assets.',
   'The vault may gate, delay or refuse it, the shares may be worth less than you expect, and ERC-4626 redeem has no minimum',
@@ -66,9 +95,10 @@ const COMMANDS = {
   'preflight create': { flags: [...PREFLIGHT, 'kind', ...Object.keys(CREATE_FLAGS)], required: ['registry', 'rpc', 'from', 'vault', 'verifier', 'spec-hash', 'unbonding-days', 'commit-deposit-wei', 'assets'] },
   'preflight topup': { flags: [...PREFLIGHT, 'bond', 'assets', 'min-shares-out'], required: ['registry', 'rpc', 'from', 'bond', 'assets'] },
   terms: { flags: [...NET, 'registry'], required: ['registry', 'rpc'] },
+  mine: { flags: [...NET, 'registry', 'claimant', 'watch', 'interval'], required: ['claimant', 'registry', 'rpc'] },
   redeem: { flags: [...NET, 'vault', 'owner', 'shares', 'receiver'], required: ['vault', 'owner', 'rpc'] },
 };
-const BOOLEANS = ['json', 'unsigned', 'force', 'help'];
+const BOOLEANS = ['json', 'unsigned', 'force', 'watch', 'help'];
 
 function parse(argv) {
   const options = { help: { type: 'boolean', short: 'h' } };
@@ -246,8 +276,8 @@ const blockerError = (blockers) => `${blockers.length} blocker(s): ${[...new Set
 const ACCEPTED_BY_REGISTRY = ['Unfalsifiable', 'KindMismatch'];
 
 /** A bond view part that one of two endpoints could not serve was not cross-checked: say so. */
-function partCheck(v, warnings) {
-  if (v.unchecked.length) warnings.push({ code: 'NotChecked', message: 'not checked: these parts of the bond were read from one endpoint only: ' + v.unchecked.join(', ') });
+function partCheck(v, warnings, which = 'the bond') {
+  if (v.unchecked.length) warnings.push({ code: 'NotChecked', message: `not checked: these parts of ${which} were read from one endpoint only: ${v.unchecked.join(', ')}` });
 }
 
 /* ------------------------------------------------------------------ preflight */
@@ -419,6 +449,306 @@ async function terms(flags, bondArg, env) {
   return 0;
 }
 
+/* ------------------------------------------------------------------ mine */
+
+/**
+ * A loader for scanBonds that does the cheap getBond read first, on every endpoint, and the expensive reads (vault, token,
+ * code) only for the claimant's bonds. The other ids come back as empty views. `mine` collects the ids that matched.
+ */
+function claimantLoader(net, claimant, mine) {
+  return {
+    async loadBonds(ids) {
+      const calls = ids.map((id) => ({ to: net.registry.toLowerCase(), data: encodeCall(GET_BOND, [id]) }));
+      const raw = await agreed(net.at, async (rpc, tag) => {
+        const results = await rpc.ethCallBatch(calls, tag);
+        return results.map((r) => {
+          if (!r.ok) throw r.error;
+          return r.data.toLowerCase();
+        }).join(',');
+      });
+      if (raw === null || raw === 'revert') throw new Error(`the bonds #${ids.at(-1)} to #${ids[0]} could not be read; retry`);
+      const parts = raw.split(',');
+      const wanted = ids.filter((_, i) => decodeOutputs(GET_BOND, parts[i])[0].claimant.toLowerCase() === claimant);
+      const full = wanted.length ? await net.sources.loadBonds(wanted) : [];
+      const byId = new Map(full.map((v) => [v.id, v]));
+      for (const id of wanted) {
+        // never drop one of the claimant's bonds silently because its second read failed
+        if (!byId.get(id)?.bond) throw new Error(`bond #${id} could not be read; retry`);
+        mine.add(id);
+      }
+      return ids.map((id) => byId.get(id) || { id, bond: null });
+    },
+  };
+}
+
+/** One look: the claimant's bonds and credits at one pinned block. `known` ids stay included after they leave the scan. */
+async function lookMine(flags, env, claimant, known) {
+  const warnings = [];
+  const net = await openRegistry(flags, env, warnings);
+  const { info } = net;
+  if (typeof info.bondCount !== 'bigint') throw new Error('the bond count could not be read; retry');
+  const ids = new Set();
+  const loader = claimantLoader(net, claimant, ids);
+  const scan = await scanBonds(loader, info.bondCount);
+  const older = [...known].filter((id) => scan.scannedFrom === null || id < scan.scannedFrom).sort((a, b) => (a < b ? 1 : -1));
+  const extra = [];
+  for (let i = 0; i < older.length; i += SCAN_CHUNK) extra.push(...(await loader.loadBonds(older.slice(i, i + SCAN_CHUNK))));
+  for (const id of known) if (!ids.has(id)) throw new Error(`bond #${id} was seen before and is not there at this block; retry`);
+  const views = filterBonds([...scan.views, ...extra], { claimant }).views;
+  for (const v of views) {
+    partCheck(v, warnings, `bond #${v.id}`);
+    if (!v.verifierCode) warnings.push({ code: 'NotChecked', message: `not checked: whether the verifier code of bond #${v.id} still matches the one pinned in it` });
+  }
+  const vaults = [...new Set(views.map((v) => v.bond.vault.toLowerCase()))];
+  const credits = await readCredits(net.sources, { account: claimant, vaults });
+  const byVault = new Map(credits.shares.map((c) => [c.vault, c.amount]));
+  const unread = [
+    ...(credits.eth.amount === null ? ['your ETH credit'] : []),
+    ...credits.shares.filter((c) => c.amount === null).map((c) => `your share credit in vault ${c.vault}`),
+  ];
+  return { net, info, views, ids, scan, byVault, ethCredit: credits.eth.amount, unread, warnings };
+}
+
+const unreadText = (look) => `not checked: ${look.unread.join(', ')} could not be read`;
+
+/** What the claimant can do next about one bond. Commands come from actions.js; a reveal is never among them. */
+function nextStep(look, v, t) {
+  const { info, net } = look;
+  const bond = v.bond;
+  const constants = { registry: net.registry, chainId: BigInt(info.chainId), commitMaturity: info.commitMaturity, revealWindow: info.revealWindow };
+  const actions = analyzeBond({ bond, bondId: v.id, nowSec: info.block.timestamp, constants, includeClaimant: true }).actions;
+  const of = (name) => actions.find((a) => a.action === name)?.cast ?? null;
+  if (bond.state === STATE.ACTIVE) {
+    if (t.challenged) return { text: 'A challenge window is open. You cannot cancel the commit or block a reveal; check your claim.', command: null };
+    return { text: 'Nothing is required. To leave: initiateUnbond, which is IRREVERSIBLE and keeps the stake slashable until settle. popper-keeper --accounts shows yield to skim or harvest.', command: of('initiateUnbond') };
+  }
+  if (bond.state === STATE.UNBONDING) {
+    if (t.settleReady) return { text: 'settle() can be called now (by anyone). Until it executes a valid proof still wins.', command: of('settle') };
+    return { text: `Wait: settle() opens at ${formatTimestamp(t.settleFrom)} at the earliest.${t.commitExtendsHold ? ' A new commit can push that back.' : ''}`, command: null };
+  }
+  const shares = look.byVault.get(bond.vault.toLowerCase());
+  const pull = typeof shares === 'bigint' && shares > 0n
+    ? pullActions({ constants, shareCredits: [{ vault: bond.vault, account: bond.claimant, amount: shares }] })[0]
+    : null;
+  const credit = shares === null || shares === undefined
+    ? 'Your share credit in its vault was not checked.'
+    : pull ? 'You have share credit in its vault (per vault, not per bond): withdraw it.' : 'No share credit is waiting in its vault.';
+  return { text: `${bond.state === STATE.FALSIFIED ? 'The stake was slashed: nothing to do on the bond itself. ' : 'The bond is settled. '}${credit}`, command: pull ? pull.cast : null };
+}
+
+function mineRow(look, v) {
+  const { info } = look;
+  const bond = v.bond;
+  const now = info.block.timestamp;
+  const t = deriveTimeline(bond, now, { challenged: v.challenged, commitMaturity: info.commitMaturity, revealWindow: info.revealWindow });
+  const verifierChanged = !!v.verifierCode && v.verifierCode.hash !== bond.verifierCodehash.toLowerCase();
+  const stake = bondConditions({ bond, info, now, verifierChanged }).find((c) => c.id === 'slashable').text;
+  const value = v.slashable && v.slashable.ok ? v.slashable.assets : null;
+  return {
+    bondId: v.id,
+    state: stateName(bond.state),
+    vault: bond.vault,
+    liveValue: {
+      assets: value,
+      asset: bond.asset,
+      symbol: v.token?.symbol ?? null,
+      decimals: v.token?.decimals ?? null,
+      text: value === null ? 'not checked' : sanitizeLine(amountText(v.token, value, false), 200),
+    },
+    challengeOpen: t.challenged,
+    challengeDeadline: bond.challengeDeadline > 0n ? bond.challengeDeadline : null,
+    unbondReadyAt: bond.unbondReadyAt > 0n ? bond.unbondReadyAt : null,
+    settleFrom: bond.state === STATE.UNBONDING ? t.settleFrom : null,
+    stake,
+    next: nextStep(look, v, t),
+  };
+}
+
+/** "bonds may be missing" when the scan did not reach bond #1. */
+const cutNote = (scan) => (scan.complete ? null : `only bond ids ${scan.scannedFrom} to ${scan.scannedTo} of ${scan.total} were scanned: bonds below #${scan.scannedFrom} may be missing`);
+
+function printMine(env, look, claimant, rows) {
+  const { info, scan } = look;
+  env.out(`Bonds of claimant ${claimant} on chain ${info.chainId} at block ${info.block.number} (${formatTimestamp(info.block.timestamp)})`);
+  printIssues(env, [], clean(look.warnings));
+  if (cutNote(scan)) env.out(`INCOMPLETE: ${cutNote(scan)}`);
+  if (!rows.length) env.out(`No bond of this claimant among ${scan.complete ? 'all ' + scan.total : 'the scanned'} bonds.`);
+  for (const r of rows) {
+    env.out(`#${r.bondId} ${r.state}  live value: ${r.liveValue.text}`);
+    env.out(`  challenge open: ${r.challengeOpen ? `yes, latest window closes ${formatTimestamp(r.challengeDeadline)}` : 'no'}`);
+    env.out(`  unbond ready: ${r.unbondReadyAt === null ? 'unbonding not started' : formatTimestamp(r.unbondReadyAt)}${r.settleFrom === null ? '' : `; settle() opens ${formatTimestamp(r.settleFrom)}`}`);
+    env.out(`  ${r.stake}`);
+    env.out(`  next: ${r.next.text}`);
+    if (r.next.command) env.out(`  $ ${r.next.command}`);
+  }
+  for (const [vault, shares] of look.byVault) if (shares === null || shares > 0n) env.out(`share credit in vault ${vault}: ${shares === null ? 'not checked' : `${shares} raw vault shares`}`);
+  if (look.ethCredit === null || look.ethCredit > 0n) env.out(`ETH credit: ${look.ethCredit === null ? 'not checked' : `${look.ethCredit} wei`}`);
+  env.out(NOT_PROOF);
+}
+
+async function mine(flags, env) {
+  const warnings = [];
+  const claimant = addr(flags, 'claimant', warnings);
+  let interval = DEFAULT_INTERVAL_S;
+  if (flags.interval !== undefined) {
+    if (!flags.watch) throw new UsageError('--interval only applies with --watch');
+    if (!UINT.test(flags.interval) || BigInt(flags.interval) < 1n || BigInt(flags.interval) > BigInt(MAX_INTERVAL_S)) {
+      throw new UsageError(`--interval must be 1 to ${MAX_INTERVAL_S} seconds`);
+    }
+    interval = Number(flags.interval);
+  }
+  addr(flags, 'registry', []); // bad flags are usage errors before the first read
+  network(flags);
+  const lower = claimant.toLowerCase();
+  if (flags.watch) return watchMine(flags, env, claimant, warnings, interval * 1000);
+
+  const look = await lookMine(flags, env, lower, new Set());
+  look.warnings.unshift(...warnings);
+  if (look.unread.length) look.warnings.push({ code: 'NotChecked', message: unreadText(look) });
+  const rows = look.views.map((v) => mineRow(look, v));
+  if (!flags.json) {
+    printMine(env, look, claimant, rows);
+    return 0;
+  }
+  const { info, scan } = look;
+  env.out(JSON.stringify({
+    ok: true, command: 'mine', chainId: info.chainId, registry: look.net.registry, claimant, block: info.block.number,
+    blockTimestamp: info.block.timestamp, check: look.net.check, bondCount: scan.total,
+    scanned: { from: scan.scannedFrom, to: scan.scannedTo }, capped: !scan.complete, bonds: rows,
+    shareCredits: [...look.byVault].map(([vault, shares]) => ({ vault, shares })), ethCredit: look.ethCredit,
+    warnings: clean([...look.warnings, ...(cutNote(scan) ? [{ code: 'ScanCut', message: cutNote(scan) }] : [])]),
+    notice: NOT_PROOF,
+  }, jsonReplacer));
+  return 0;
+}
+
+/* ------------------------------------------------------------------ mine --watch */
+
+/** `work`, or `null` as soon as the signal aborts; a round that takes longer than `ms` is a failed read. */
+async function withDeadline(work, ms, signal) {
+  let timer;
+  let stop;
+  const limit = new Promise((resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`the round did not finish within ${ms} ms; retry or use another endpoint`)), ms);
+    stop = () => resolve(null);
+    if (signal?.aborted) stop();
+    else signal?.addEventListener('abort', stop);
+  });
+  try {
+    return await Promise.race([work, limit]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', stop);
+  }
+}
+
+function eventText(e, now) {
+  switch (e.event) {
+    case BOND_EVENT.CHALLENGED:
+      return `a challenge commit was made; ${e.challengeOpen ? `the latest window closes ${formatTimestamp(e.challengeDeadline)}`
+        : e.challengeDeadline < now ? `the latest window closed ${formatTimestamp(e.challengeDeadline)}`
+          : `the bond closed before its window ended (${formatTimestamp(e.challengeDeadline)})`}. Who committed and whether they hold a valid proof is not visible`;
+    case BOND_EVENT.UNBONDING:
+      return `unbonding started; the timelock ends ${formatTimestamp(e.unbondReadyAt)}. The stake stays slashable until settle`;
+    case BOND_EVENT.FALSIFIED:
+      return 'the bond was falsified: the stake was slashed';
+    case BOND_EVENT.SETTLE_READY:
+      return 'settle() can be called now';
+    default:
+      return e.bondId === null
+        ? `${e.wei} wei of ETH credit is waiting for you in the registry (withdrawEth)`
+        : `${e.shares} raw vault shares are credited to you in vault ${e.vault} (per vault, not per bond; withdrawShares)`;
+  }
+}
+
+/** The command that goes with an event, when there is one to run. */
+function eventCommand(look, e) {
+  if (e.event === BOND_EVENT.SETTLE_READY) {
+    const v = look.views.find((x) => String(x.id) === e.bondId);
+    return mineRow(look, v).next.command;
+  }
+  if (e.event !== BOND_EVENT.CREDIT_WAITING) return null;
+  const constants = { registry: look.net.registry, chainId: BigInt(look.info.chainId) };
+  const credits = e.bondId === null
+    ? { ethCredits: [{ account: e.account, amount: e.wei }] }
+    : { shareCredits: [{ vault: e.vault, account: e.account, amount: e.shares }] };
+  return pullActions({ constants, ...credits })[0]?.cast ?? null;
+}
+
+async function watchMine(flags, env, claimant, flagWarnings, intervalMs) {
+  const lower = claimant.toLowerCase();
+  const known = new Set();
+  let told = new Set(); // warnings that still hold: each is said when it starts, not on every round
+  let current = new Set();
+  let state = newWatch();
+  let lastBlock = 0n;
+  let failed = false;
+  const line = (o) => env.out(JSON.stringify(o, jsonReplacer));
+  const fail = (message) => {
+    failed = true;
+    if (flags.json) line({ ok: false, type: 'error', error: message });
+    env.err('Error: ' + message);
+  };
+  const warn = (w) => {
+    const key = w.code + ' ' + w.message;
+    current.add(key);
+    if (told.has(key)) return;
+    told.add(key);
+    if (flags.json) line({ type: 'warning', code: w.code, message: sanitizeLine(w.message, 400) });
+    else env.out(`warning [${w.code}] ${sanitizeLine(w.message, 400)}`);
+  };
+
+  while (!env.signal?.aborted) {
+    try {
+      const look = await withDeadline(lookMine(flags, env, lower, known), env.roundDeadlineMs, env.signal);
+      if (look === null) break;
+      const { info, scan } = look;
+      if (info.block.number < lastBlock) throw new Error(`the RPC served block ${info.block.number}, older than block ${lastBlock} seen before: not checked`);
+      const bonds = look.views.map((v) => bondSnapshot({
+        bondId: v.id, bond: v.bond, now: info.block.timestamp, challenged: v.challenged, commitMaturity: info.commitMaturity,
+        revealWindow: info.revealWindow, shareCredit: look.byVault.get(v.bond.vault.toLowerCase()) ?? null,
+      }));
+      const step = watchStep(state, { bonds, ethCredit: look.ethCredit });
+      const first = !state.started;
+      current = new Set();
+      const before = known.size;
+      for (const id of look.ids) known.add(id);
+      lastBlock = info.block.number;
+      state = step.state;
+      if (first) {
+        if (flags.json) {
+          line({ type: 'status', chainId: info.chainId, block: info.block.number, claimant, watching: [...known].map(String), capped: !scan.complete, ...(cutNote(scan) ? { note: cutNote(scan) } : {}) });
+        } else {
+          printMine(env, { ...look, warnings: [] }, claimant, look.views.map((v) => mineRow(look, v))); // the warnings follow below
+          env.out(`Watching every ${intervalMs / 1000} s. Ctrl-C stops.`);
+        }
+      } else if (known.size > before && !flags.json) env.out(`now watching ${known.size} bond(s)`);
+      for (const w of [...flagWarnings, ...look.warnings]) warn(w);
+      if (cutNote(scan) && !first) warn({ code: 'ScanCut', message: `more than ${DEFAULT_SCAN_CAP} bonds exist: a bond of yours that was never found by the scan may be missing` });
+      told = current; // a warning that went away is said again if it comes back
+      for (const e of step.events) {
+        const command = eventCommand(look, { ...e, account: lower });
+        const message = eventText(e, info.block.timestamp);
+        if (flags.json) {
+          line({ type: 'event', chainId: info.chainId, block: info.block.number, blockTimestamp: info.block.timestamp, ...e, command, message });
+        } else {
+          env.out(`[block ${info.block.number}] ${e.event}${e.bondId === null ? '' : ` bond #${e.bondId}`}: ${message}`);
+          if (command) env.out(`  $ ${command}`);
+        }
+      }
+      if (look.unread.length) fail(unreadText(look));
+    } catch (e) {
+      if (e instanceof UsageError) throw e;
+      fail(sanitizeLine(e instanceof RpcError ? describeFailure(e) : String(e?.message || 'failed'), 400));
+      if (!state.started) return 1; // nothing is being watched yet
+    }
+    if (env.signal?.aborted) break;
+    await env.sleep(intervalMs, env.signal);
+  }
+  if (!state.started) fail('stopped before the first look finished: nothing was checked');
+  return failed ? 1 : 0;
+}
+
 /* ------------------------------------------------------------------ redeem */
 
 async function redeem(flags, env) {
@@ -488,6 +818,20 @@ async function redeem(flags, env) {
 
 /* ------------------------------------------------------------------ main */
 
+/** Wait `ms`, or less when the signal aborts. */
+function sleep(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const finish = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal?.addEventListener('abort', finish);
+  });
+}
+
 /** Run the CLI; returns the exit code. `io` overrides for tests. */
 export async function main(argv, io = {}) {
   const env = {
@@ -495,6 +839,9 @@ export async function main(argv, io = {}) {
     err: io.writeErr || ((l) => process.stderr.write(l + '\n')),
     mkClient: io.mkClient || ((u) => new RpcClient(u)),
     now: io.now || (() => Date.now()),
+    signal: io.signal,
+    sleep: io.sleep || sleep,
+    roundDeadlineMs: io.roundDeadlineMs || ROUND_DEADLINE_MS,
     readTiers: io.readTiers || (() => readFileSync(TIERS_URL, 'utf8')),
     writeNew: io.writeNew || ((p, data) => {
       writeFileSync(p, data, { flag: 'wx', mode: 0o600 });
@@ -511,8 +858,8 @@ export async function main(argv, io = {}) {
     }
     const [command, sub, extra] = positionals;
     const key = command === 'preflight' ? `preflight ${sub}` : command;
-    if (!Object.hasOwn(COMMANDS, key || '')) throw new UsageError('expected `preflight create`, `preflight topup`, `terms` or `redeem` (see --help)');
-    const maxPositionals = command === 'redeem' ? 1 : 2;
+    if (!Object.hasOwn(COMMANDS, key || '')) throw new UsageError('expected `preflight create`, `preflight topup`, `terms`, `mine` or `redeem` (see --help)');
+    const maxPositionals = command === 'redeem' || command === 'mine' ? 1 : 2;
     if (positionals.length > maxPositionals || extra !== undefined) throw new UsageError('too many arguments');
     const spec = COMMANDS[key];
     if (Object.keys(flags).some((f) => !spec.flags.includes(f))) throw new UsageError(`an option does not apply to \`${key}\` (see --help)`);
@@ -520,6 +867,7 @@ export async function main(argv, io = {}) {
     if (missing) throw new UsageError(`--${missing} is required for \`${key}\``);
     if (command === 'preflight') return await preflight(sub, flags, env);
     if (command === 'terms') return await terms(flags, sub, env);
+    if (command === 'mine') return await mine(flags, env);
     return await redeem(flags, env);
   } catch (e) {
     const usage = e instanceof UsageError;
@@ -531,5 +879,11 @@ export async function main(argv, io = {}) {
 }
 
 if (isMain(import.meta.url)) {
-  process.exitCode = await main(process.argv.slice(2));
+  const argv = process.argv.slice(2);
+  const stop = new AbortController();
+  // only a watch is stopped by hand; every other command keeps the default signal handling
+  if (argv.includes('--watch')) for (const s of ['SIGINT', 'SIGTERM']) process.once(s, () => stop.abort());
+  process.exitCode = await main(argv, { signal: stop.signal });
+  // a read that was abandoned on Ctrl-C must not keep the process alive
+  if (stop.signal.aborted) process.stdout.write('', () => process.exit());
 }
