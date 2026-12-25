@@ -161,7 +161,8 @@ const BUILDERS = {
   resolveCommit(q, { warnings }) {
     const b = bondId(q.bondId);
     const hunter = address(q.hunter, 'Hunter', warnings);
-    return { args: [b, hunter, hex32(q.commitHash, 'Commit hash')], description: `resolveCommit: refund or forfeit the unrevealed commit of ${hunter} on bond #${b}` };
+    return { args: [b, hunter, hex32(q.commitHash, 'Commit hash')], 
+      description: `resolveCommit: refund the deposit of the unrevealed commit of ${hunter} on bond #${b} if the bond closed inside its reveal window or the verifier code changed, else burn it once the window is over` };
   },
   revealAndFalsify(q, { warnings }) {
     const b = bondId(q.bondId);

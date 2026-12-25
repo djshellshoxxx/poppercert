@@ -4,7 +4,7 @@
 
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, writeFileSync, statSync, existsSync, rmSync, readdirSync, symlinkSync, openSync, closeSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, statSync, existsSync, rmSync, readdirSync, symlinkSync, openSync, closeSync, truncateSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1131,4 +1131,27 @@ test('a bond whose own contracts answer the two endpoints differently: every com
   assert.match(await live({}), /^0\.9 AAA/);
   const broken = await run(['status', '1', '--registry', REGISTRY, '--rpc', RPC1], { nodes: one({ vaultBroken: true }) });
   assert.match(broken.out, /live slashable unknown \(vault view failed\)/);
+});
+
+test('an endless --proof-file and a huge --backup are refused after a few MiB, not loaded', { skip: !existsSync('/dev/zero') && 'needs /dev/zero' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'popper-cli-huge-'));
+  try {
+    const huge = join(dir, 'backup.json');
+    writeFileSync(huge, '');
+    truncateSync(huge, 2 ** 40); // sparse: 1 TiB that takes no space, more than a tool could load
+    const commit = withReg('hunter', 'commit', '--bond', '1', '--hunter', HUNTER, '--chain', '31337', '--deposit-wei', '1000', '--proof-file', '/dev/zero', '--out', join(dir, 'out.json'));
+    for (const [argv, why] of [
+      [commit, /--proof-file is larger than 1 MiB/],
+      [[...commit, '--proof-format', 'hex'], /--proof-file is larger than 3 MiB/],
+      [['hunter', 'reveal', '--offline', '--backup', huge], /--backup is larger than 3 MiB/],
+    ]) {
+      const r = await run(argv);
+      assert.equal(r.code, 1, argv.join(' ') + r.err);
+      assert.match(r.err, why);
+      assert.equal(r.out, '');
+      assert.deepEqual(readdirSync(dir), ['backup.json'], 'nothing was written');
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
