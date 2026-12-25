@@ -3,8 +3,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   registerRoute, listExtraRoutes, matchExtraRoute, resolveRoute, renderRouted, renderNotFound, extraNavLinks, addExtraNav, stopExtraRoutes,
-  RESERVED,
+  RESERVED, PUBLISH_EXTRA_PAGES,
 } from '../js/routes.js';
+import { readFileSync } from 'node:fs';
 import { route as discoverRoute } from '../js/views-discover.js';
 import { route as prepareRoute } from '../js/views-prepare.js';
 import { route as createRoute } from '../js/views-create.js';
@@ -108,7 +109,7 @@ test('the shipped pages: unique paths and names, a title and a render function e
 test('every shipped page draws one title with a minimal ctx, shows its error state when the reader fails, and stops', async () => {
   await withFakeDom(async () => {
     for (const r of REAL) {
-      const page = renderRouted(resolveRoute(r.path, new URLSearchParams()), brokenCtx());
+      const page = renderRouted(resolveRoute(r.path, new URLSearchParams(), true), brokenCtx());
       assert.doesNotMatch(textOf(page), /could not be drawn/, r.path);
       const titles = findAll(page, (x) => x.attrs.id === 'view-title');
       assert.equal(titles.length, 1, r.path);
@@ -123,7 +124,7 @@ test('every shipped page draws one title with a minimal ctx, shows its error sta
 test('every shipped page with no usable ctx at all still draws a titled page, not an exception', async () => {
   await withFakeDom(() => {
     for (const r of REAL) {
-      const page = renderRouted(resolveRoute(r.path, new URLSearchParams()), {});
+      const page = renderRouted(resolveRoute(r.path, new URLSearchParams(), true), {});
       assert.ok(title(page), r.path);
     }
     stopExtraRoutes();
@@ -132,7 +133,7 @@ test('every shipped page with no usable ctx at all still draws a titled page, no
 
 test('the query of the address reaches the prepare page', async () => {
   await withFakeDom(() => {
-    const page = renderRouted(resolveRoute('/prepare', new URLSearchParams('action=skimYield&bond=2')), brokenCtx());
+    const page = renderRouted(resolveRoute('/prepare', new URLSearchParams('action=skimYield&bond=2'), true), brokenCtx());
     assert.equal(byId(page, 'prep-action').value, 'skimYield');
     assert.equal(byId(page, 'prep-bondId').value, '2');
   });
@@ -153,9 +154,9 @@ test('registerRoute refuses bad, built-in and duplicate routes', () => {
 test('matching is exact, parameters must be non-empty, resolveRoute leaves built-ins and anchors alone', () => {
   assert.equal(matchExtraRoute('/demo/7').params.item, '7');
   for (const p of ['/demo/', '/demo/1/2', '/dem', 'demo', 'x'.repeat(600)]) assert.equal(matchExtraRoute(p), null, p);
-  for (const p of ['', '/', 'main', '/bond/', '/hunt/x', '/tx/a/b']) assert.equal(resolveRoute(p, new URLSearchParams()), null, p);
+  for (const p of ['', '/', 'main', '/bond/', '/hunt/x', '/tx/a/b']) assert.equal(resolveRoute(p, new URLSearchParams(), true), null, p);
   assert.equal(resolveRoute('/nope', new URLSearchParams()).match, null);
-  assert.equal(resolveRoute('/demo', new URLSearchParams()).match.route.name, 'demo');
+  assert.equal(resolveRoute('/demo', new URLSearchParams(), true).match.route.name, 'demo');
 });
 
 test('an unknown page says so, links home and does not repeat the address', async () => {
@@ -172,10 +173,10 @@ test('an unknown page says so, links home and does not repeat the address', asyn
 test('a registered page renders with its params and query; a failing or async one shows a fixed error', async () => {
   await withFakeDom(() => {
     const q = new URLSearchParams('a=1');
-    assert.equal(textOf(renderRouted(resolveRoute('/demo', q), { who: 'me' })), 'demo 1 me');
-    assert.equal(textOf(renderRouted(resolveRoute('/demo/9', q), {})), 'item 9');
+    assert.equal(textOf(renderRouted(resolveRoute('/demo', q, true), { who: 'me' })), 'demo 1 me');
+    assert.equal(textOf(renderRouted(resolveRoute('/demo/9', q, true), {})), 'item 9');
     for (const p of ['/broken', '/slow']) {
-      const page = renderRouted(resolveRoute(p, q), {});
+      const page = renderRouted(resolveRoute(p, q, true), {});
       assert.match(textOf(page), /could not be drawn/);
       assert.doesNotMatch(textOf(page), /deadbeef/);
       assert.ok(title(page));
@@ -195,7 +196,7 @@ test('nav links: registered pages only without parameters, the current one has a
       home.setAttribute('href', '#/');
       const hunt = el('a', { text: 'Hunt' });
       hunt.setAttribute('href', '#/hunt');
-      const nav = addExtraNav(el('nav', {}, home, ' | ', hunt), hash);
+      const nav = addExtraNav(el('nav', {}, home, ' | ', hunt), hash, true);
       assert.deepEqual(anchors(nav).filter((a) => a.attrs['aria-current'] === 'page').map((a) => a.attrs.href), [want]);
     }
   });
@@ -205,4 +206,59 @@ test('stopExtraRoutes calls every stop even when one throws', () => {
   stopped = 0;
   stopExtraRoutes();
   assert.equal(stopped, 1);
+});
+
+/* ---------------------------------------------------------------- the holdback switch */
+
+test('held back: a registered page resolves exactly like a path that was never registered', async () => {
+  await withFakeDom(() => {
+    const q = () => new URLSearchParams('published=true&PUBLISH_EXTRA_PAGES=1'); // nothing in the address switches it
+    const never = resolveRoute('/never-registered', q(), false);
+    assert.equal(never.match, null);
+    for (const path of [...REAL.map((r) => r.path), '/demo', '/demo/9']) {
+      assert.deepEqual(resolveRoute(path, q(), false), { ...never, path }, path);
+      const page = renderRouted(resolveRoute(path, q(), false), brokenCtx());
+      assert.equal(textOf(page), textOf(renderNotFound('/never-registered')), path);
+    }
+    // what app.js owns stays with app.js: null, as in the published state
+    for (const p of ['', '/', 'main', '/bond/1', '/hunt', '/tx', '/claimant', '/certificate']) assert.equal(resolveRoute(p, q(), false), null, p);
+  });
+});
+
+test('held back: no extra menu link, the built-in links are still marked, and stopping stays harmless', async () => {
+  await withFakeDom(() => {
+    for (const [hash, want] of [['#/hunt', ['#/hunt']], ['#/account', []], ['', ['#/']]]) {
+      const home = el('a', { text: 'Bonds' });
+      home.setAttribute('href', '#/');
+      const hunt = el('a', { text: 'Hunt' });
+      hunt.setAttribute('href', '#/hunt');
+      const nav = addExtraNav(el('nav', {}, home, ' | ', hunt), hash, false);
+      assert.deepEqual(anchors(nav).map((a) => a.attrs.href), ['#/', '#/hunt'], hash);
+      assert.equal(textOf(nav), 'Bonds | Hunt');
+      assert.deepEqual(anchors(nav).filter((a) => a.attrs['aria-current'] === 'page').map((a) => a.attrs.href), want);
+    }
+    assert.doesNotThrow(() => stopExtraRoutes());
+  });
+});
+
+test('the switch is one constant, app.js gets it by default, and nothing at run time can change it', async () => {
+  assert.equal(typeof PUBLISH_EXTRA_PAGES, 'boolean');
+  await withFakeDom(() => {
+    // app.js passes no third argument, so it gets whatever the constant says
+    const q = new URLSearchParams();
+    assert.deepEqual(resolveRoute('/account', q), resolveRoute('/account', q, PUBLISH_EXTRA_PAGES));
+    assert.equal(anchors(addExtraNav(el('nav', {}), '')).length, anchors(addExtraNav(el('nav', {}), '', PUBLISH_EXTRA_PAGES)).length);
+  });
+  const app = readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
+  assert.ok(app.includes('resolveRoute(path, q);'), 'app.js passes resolveRoute something new');
+  assert.ok(app.includes('addExtraNav(nav, location.hash)'), 'app.js passes addExtraNav something new');
+  const source = readFileSync(new URL('../js/routes.js', import.meta.url), 'utf8');
+  assert.match(source, /^export const PUBLISH_EXTRA_PAGES = (true|false);$/m);
+  // Compared with the text: while the constant is true, a default of plain `true` behaves the same and would only show
+  // up as a dead switch on the day the pages are held back.
+  for (const fn of ['resolveRoute(path, query', 'addExtraNav(nav, hash']) {
+    assert.ok(source.includes(`export function ${fn}, published = PUBLISH_EXTRA_PAGES) {`), `${fn}: the default is not the constant`);
+  }
+  const code = source.split('\n').filter((l) => !['//', '/*', '*'].some((c) => l.trimStart().startsWith(c))).join('\n'); // the header quotes app.js
+  assert.doesNotMatch(code, /URLSearchParams|location\.|loadSaved|config\.js/);
 });

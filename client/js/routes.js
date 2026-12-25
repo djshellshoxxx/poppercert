@@ -1,6 +1,9 @@
 // routes.js - the registry for extra pages, so a new view is one registerRoute() call here and never another app.js edit.
 // Also the "no such page" state and aria-current on the section links. No network, no storage. Licence: MIT.
 //
+// TO HOLD THE EXTRA PAGES BACK: set PUBLISH_EXTRA_PAGES below to false: no menu link, and their addresses show "No such
+// page". The files stay published. CI also runs client/e2e/routes-e2e.mjs, which opens these pages: skip it while held back.
+//
 // ONE-TIME HOOK for app.js (six lines):
 //   1. with the imports:
 //        import { resolveRoute, renderRouted, addExtraNav, stopExtraRoutes } from './routes.js';
@@ -24,6 +27,9 @@ import { route as prepareRoute } from './views-prepare.js';
 import { route as createRoute } from './views-create.js';
 import { route as extensionsRoute } from './views-extensions.js';
 import { route as verifyRoute } from './views-verify.js';
+
+/** Whether the client offers the pages registered here: the publisher's switch, read from nowhere at run time. */
+export const PUBLISH_EXTRA_PAGES = true;
 
 /** First path segments app.js owns itself. */
 export const RESERVED = Object.freeze(['', 'bond', 'hunt', 'claimant', 'tx', 'certificate']);
@@ -74,10 +80,11 @@ export function matchExtraRoute(path) {
 
 /**
  * For parseRoute: a registered page, the not-found page, or null (leave it to the built-ins, including the list and
- * plain anchors such as #main).
+ * plain anchors such as #main). Held back, a registered page is not found, like any unknown address. app.js passes no
+ * `published`; tests do.
  */
-export function resolveRoute(path, query) {
-  const match = matchExtraRoute(path);
+export function resolveRoute(path, query, published = PUBLISH_EXTRA_PAGES) {
+  const match = published ? matchExtraRoute(path) : null;
   if (!match && (!path.startsWith('/') || RESERVED.includes(firstSegment(path)))) return null;
   return { name: 'extra', path, query, match };
 }
@@ -120,14 +127,14 @@ export function extraNavLinks(currentPath = '') {
   });
 }
 
-/** Mark the current link in an existing nav and append the extra links to it. */
-export function addExtraNav(nav, hash) {
+/** Mark the current link in an existing nav and append the extra links to it (none while the pages are held back). */
+export function addExtraNav(nav, hash, published = PUBLISH_EXTRA_PAGES) {
   const path = bare(hash) || '/';
   const current = '#' + path;
   for (const a of Array.from(nav.children)) {
     if (typeof a.getAttribute === 'function' && a.getAttribute('href') === current) a.setAttribute('aria-current', 'page');
   }
-  for (const a of extraNavLinks(path)) append(nav, [' | ', a]);
+  for (const a of published ? extraNavLinks(path) : []) append(nav, [' | ', a]);
   return nav;
 }
 
