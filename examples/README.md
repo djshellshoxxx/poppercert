@@ -1,6 +1,6 @@
 # Examples
 
-Seven small programs that show the SDK (`../sdk/README.md`). All are read-only or print unsigned data: no keys, nothing is
+Eight small programs that show the SDK (`../sdk/README.md`). All are read-only or print unsigned data: no keys, nothing is
 signed or sent. In no audit wave: needs an owner decision before real use.
 
 Each takes `--help`, needs Node 22 or later and has no dependencies. Exit codes: 0 ok, 1 runtime, disagreement or "not
@@ -16,6 +16,19 @@ node examples/read-bond.mjs --rpc https://rpc-a.example.com --rpc2 https://rpc-b
 Shows the bond only if both endpoints agree. If one is down, lags too far or answers differently, you get "not checked" and
 exit 1. Two URLs on one host count as one source and are refused. A bond that was not falsified is not proof that its claim
 is true.
+
+## read-hunt-pool.mjs
+
+```bash
+# phase and next actions of one hunt pool, cross-checked
+node examples/read-hunt-pool.mjs --rpc https://rpc-a.example.com --rpc2 https://rpc-b.example.com --registry 0x0000000000000000000000000000000000000001 --pool 0x0000000000000000000000000000000000000002
+```
+
+Reads a `HuntPool` through `extRead` from the SDK. Add `--from <your address>` to see what you can do, and `--nonce` for one
+of your commits. Actions are marked `yes`, `no` or `?` (could not tell) as of the block read. A reveal is never built here:
+when one is due it points at `tools/popper-pools.mjs hunt reveal`. Anything unread, or a pool that belongs to another
+registry or contradicts itself, is exit 1 with nothing shown. `HuntPool` is a separate unaudited contract outside the frozen
+registry, and the code at the address is not verified, so a look-alike that answers every getter would pass.
 
 ## verify-certificate.mjs
 

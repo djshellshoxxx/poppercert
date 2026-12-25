@@ -39,6 +39,7 @@ export async function main(argv, io = {}) {
     const id = format.parseBondId(o.bond);
     if (!o.rpc || !o.rpc2 || !reg.ok || id === null) throw new UsageError('need --rpc, --rpc2, a valid --registry and --bond (see --help)');
     if (o.chain !== undefined && !/^[1-9][0-9]{0,18}$/.test(o.chain)) throw new UsageError('--chain must be a positive integer');
+    try { [o.rpc, o.rpc2].forEach((u) => rpc.validateRpcUrl(u)); } catch (e) { throw new UsageError(e.message); }
     if (sources.hostKey(o.rpc) === sources.hostKey(o.rpc2)) throw new UsageError('--rpc2 shares a host with --rpc: that is one source, not two');
 
     const src = new sources.Sources([o.rpc, o.rpc2].map((u) => new registry.RegistryReader(mkClient(u), reg.address)));

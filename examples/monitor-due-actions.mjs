@@ -39,6 +39,7 @@ export async function main(argv, io = {}) {
     if (!o.rpc || !address.parseAddress(o.registry).ok) throw new UsageError('need --rpc and a valid --registry (see --help)');
     if (o.chain !== undefined && !/^[1-9][0-9]{0,18}$/.test(o.chain)) throw new UsageError('--chain must be a positive integer');
     if (o.rpc2 !== undefined && !o.rpc2.trim()) throw new UsageError('--rpc2 is empty: leave it out for a single source');
+    try { [o.rpc, ...(o.rpc2 === undefined ? [] : [o.rpc2])].forEach((u) => rpc.validateRpcUrl(u)); } catch (e) { throw new UsageError(e.message); }
     if (o.rpc2 !== undefined && sources.hostKey(o.rpc) === sources.hostKey(o.rpc2)) throw new UsageError('--rpc2 shares a host with --rpc: that is one source, not two');
     const cfg = validateConfig({ rpc: o.rpc, rpc2: o.rpc2, registry: o.registry, chain: o.chain, once: true });
     const report = await scanKeeper(cfg.rpcs.map((u) => mkClient(u)), cfg);

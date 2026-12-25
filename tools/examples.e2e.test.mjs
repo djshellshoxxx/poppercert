@@ -1,10 +1,10 @@
 // examples.e2e.test.mjs - live Anvil: examples/read-bond.mjs and examples/claimant-preflight.mjs and hunter-journal.mjs
 // against a seeded registry, and examples/verify-certificate.mjs and verify-with-report.mjs on a certificate exported from it. The second endpoint is a local TCP forwarder to the same node, so this checks the
-// wiring, not independence. Run: node --test tools/examples.e2e.test.mjs (needs anvil, forge, cast). Licence: MIT.
+// wiring, not independence. examples/read-hunt-pool.mjs is run against a HuntPool deployed here. Run: node --test tools/examples.e2e.test.mjs (needs anvil, forge, cast). Licence: MIT.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -13,11 +13,14 @@ import { promisify } from 'node:util';
 import { RpcClient } from '../client/js/rpc.js';
 import { RegistryReader } from '../client/js/registry.js';
 import { buildCommitBackup } from '../client/js/commit.js';
-import { utf8ToBytes } from '../client/js/bytes.js';
+import { bytesToHex, utf8ToBytes } from '../client/js/bytes.js';
+import { encode } from '../client/js/abi.js';
 import { foundryTestEnv } from './lib/test-env.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const ENV = foundryTestEnv();
+// anvil's public account 0, a throwaway test key that only ever signs on the local node
+const ANVIL_KEY = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
 const freePort = () => new Promise((res, rej) => {
   const s = createServer().on('error', rej).listen(0, '127.0.0.1', () => {
     const { port } = s.address();
@@ -97,6 +100,22 @@ test('live: the examples against a seeded node', async () => {
     assert.match(journal.out, /agreed by 2 endpoints\nphase: (NOT_FOUND|MATURING|REVEALABLE)\n/);
     assert.match(journal.out, /^next \((check|wait|reveal)\): node tools\/popper-cli\.mjs /m);
     for (const s of [backup.proofHex, backup.salt, backup.proofDigest]) assert.ok(!(journal.out + journal.err).includes(s.slice(2)));
+
+    // a real HuntPool on the seeded registry, deployed for this test with the seeded asset as bounty token
+    execFileSync('forge', ['build'], { cwd: ROOT, env: { ...ENV, FOUNDRY_PROFILE: 'extensions' }, stdio: 'ignore' });
+    const artifact = JSON.parse(readFileSync(join(ROOT, 'out-extensions', 'HuntPool.sol', 'HuntPool.json'), 'utf8'));
+    const deadline = (await rpc.latestBlock()).timestamp + 3600n;
+    const ctor = encode([{ type: 'address' }, { type: 'uint256' }, { type: 'address' }, { type: 'uint40' }], [seed.registry, 1n, seed.asset, deadline]);
+    const sent = execFileSync('cast', ['send', '--rpc-url', url, '--private-key', ANVIL_KEY, '--json', '--create', artifact.bytecode.object + bytesToHex(ctor).slice(2)], { encoding: 'utf8', env: ENV });
+    const pool = JSON.parse(sent).contractAddress;
+    const hunt = await node('examples/read-hunt-pool.mjs', '--rpc', url, '--rpc2', url2, '--registry', seed.registry, '--pool', pool, '--from', seed.hunter, '--chain', '31337');
+    assert.equal(hunt.code, 0, hunt.out + hunt.err);
+    assert.match(hunt.out, /agreed by 2 endpoints\nphase: OPEN /);
+    assert.match(hunt.out, /^  yes {2}hunt\.pledge /m);
+    assert.match(hunt.out, /^  no {3}hunt\.refund /m);
+    const notAPool = await node('examples/read-hunt-pool.mjs', '--rpc', url, '--rpc2', url2, '--registry', seed.registry, '--pool', seed.asset);
+    assert.equal(notAPool.code, 1, notAPool.out);
+    assert.equal(notAPool.out, '');
 
     const block = await rpc.latestBlock();
     const exported = await node('tools/popper-cert.mjs', 'export', '1', '--registry', seed.registry, '--rpc', url, '--block', String(block.number));

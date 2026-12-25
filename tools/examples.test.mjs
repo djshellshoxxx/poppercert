@@ -15,6 +15,11 @@ import { main as monitor } from '../examples/monitor-due-actions.mjs';
 import { main as report } from '../examples/verify-with-report.mjs';
 import { main as journal } from '../examples/hunter-journal.mjs';
 import { main as preflight } from '../examples/claimant-preflight.mjs';
+import { main as huntPool } from '../examples/read-hunt-pool.mjs';
+import { extRead } from '../sdk/index.mjs';
+import { HUNT_POOL_ABI, ERC20_ABI } from '../client/js/extensions-abi.js';
+import { REGISTRY_ABI } from '../client/js/registry-abi.js';
+import { encode } from '../client/js/abi.js';
 import { buildCommitBackup } from '../client/js/commit.js';
 import { hashCode } from '../client/js/registry.js';
 import { utf8ToBytes } from '../client/js/bytes.js';
@@ -29,7 +34,7 @@ import { KEEPER_ABI } from './popper-keeper.mjs';
 
 const EXAMPLES = {
   'read-bond': readBond, 'verify-certificate': verifyCert, 'build-unsigned-tx': buildTx, 'monitor-due-actions': monitor,
-  'verify-with-report': report, 'hunter-journal': journal, 'claimant-preflight': preflight,
+  'verify-with-report': report, 'hunter-journal': journal, 'claimant-preflight': preflight, 'read-hunt-pool': huntPool,
 };
 const file = (name) => fileURLToPath(new URL(`../examples/${name}.mjs`, import.meta.url));
 const OWNER = 'In no audit wave: needs an owner decision before real use.';
@@ -424,4 +429,163 @@ test('claimant-preflight: a bad address is refused before any RPC call, and inpu
   assert.equal(calls, 0);
   const typed = await run(preflight, args({ assets: 'lots' }), { mkClient: (u) => createNode(u) });
   assert.equal(typed.code, 2, typed.err);
+});
+
+test('read-bond and monitor-due-actions: a refused RPC URL is a usage error, before any request', async () => {
+  let calls = 0;
+  const io = { mkClient: (u) => new RpcClient(u, { fetch: async () => { calls++; throw new TypeError('no'); } }) };
+  const good = 'https://rpc-b.example.com';
+  for (const bad of ['ftp://SECRET.example.com', 'http://SECRET.example.com', 'https://SECRET:pw@rpc.example.com', 'SECRET']) {
+    for (const [name, main, rest] of [['read-bond', readBond, ['--registry', REG, '--bond', '1']], ['monitor-due-actions', monitor, ['--registry', REG]], ['read-hunt-pool', huntPool, ['--registry', REG, '--pool', VAULT]]]) {
+      for (const urls of [['--rpc', bad, '--rpc2', good], ['--rpc', good, '--rpc2', bad]]) {
+        const r = await run(main, [...urls, ...rest], io);
+        assert.equal(r.code, 2, `${name} ${bad}: ${r.err}`);
+        assert.match(r.err, /RPC URL/, name);
+        assert.doesNotMatch(r.out + r.err, /SECRET/, name);
+      }
+    }
+    const single = await run(monitor, ['--rpc', bad, '--registry', REG], io);
+    assert.equal(single.code, 2, single.err);
+  }
+  assert.equal(calls, 0);
+});
+
+/* ---- read-hunt-pool: a scripted node that answers for one HuntPool */
+
+const at = (n) => '0x' + n.toString(16).padStart(2, '0').repeat(20);
+const [POOL, BOUNTY, SKEPTIC] = [0xb1, 0xc1, 0x02].map(at);
+const ZERO = '0x' + '0'.repeat(40);
+const HUNT_NOW = 1_000_000n;
+const HUNT_FNS = [...HUNT_POOL_ABI, ...REGISTRY_ABI, ...ERC20_ABI].filter((i) => i.type === 'function');
+
+const huntBond = () => ({
+  claimant: at(3), state: 1n, createdAt: 100n, unbondReadyAt: 0n, unbondingPeriod: 1209600n, holdUntil: 0n, challengeDeadline: 0n,
+  scdCheckpoint: 100n, closedAt: 0n, lastSkimAt: 100n, trancheBps: 0n, vault: VAULT, verifier: FAKE_VERIFIER, asset: BOUNTY,
+  commitDepositWei: 10n ** 16n, verifierCodehash: keccak256Hex(hexToBytes('0x6001')), specHash: '0x' + '22'.repeat(32), shares: 5n,
+  principalAssets: 1_000_000n, baselineAssets: 1_000_000n, scdAccum: 0n, claimParams: '0x',
+});
+
+/** `over` replaces answers by function name; 'fail' is a node error, 'revert' a revert. */
+function huntNode(url, over = {}, bodies = []) {
+  const answers = {
+    bondCount: [3n], COMMIT_MATURITY: [600n], REVEAL_WINDOW: [86400n], getBond: [huntBond()], REGISTRY: [REG], BOND_ID: [3n],
+    BOUNTY_TOKEN: [BOUNTY], DEADLINE: [HUNT_NOW + 5000n], BOND_VAULT: [VAULT], winner: [ZERO], winningEscrow: [ZERO],
+    bountyClaimed: [false], holdUntil: [0n], totalPledged: [500n], poolRegistryShares: [0n], canRefund: [false], pledges: [200n],
+    balanceOf: [500n], ...over,
+  };
+  const handle = ({ id, method, params }) => {
+    const ok = (result) => ({ jsonrpc: '2.0', id, result });
+    const err = (code, message) => ({ jsonrpc: '2.0', id, error: { code, message } });
+    if (method === 'eth_chainId') return ok('0x7a69');
+    if (method === 'eth_getBlockByNumber') return ok({ number: '0x5', hash: '0x' + '05'.repeat(32), timestamp: '0x' + HUNT_NOW.toString(16) });
+    if (method === 'eth_getCode') return ok('0x6001');
+    const f = HUNT_FNS.find((x) => selector(x) === params[0].data.slice(0, 10) && x.name in answers);
+    if (!f || answers[f.name] === 'revert') return err(3, 'execution reverted');
+    if (answers[f.name] === 'fail') return err(-32000, 'upstream timeout');
+    return ok(bytesToHex(encode(f.outputs, answers[f.name])));
+  };
+  return new RpcClient(url, {
+    fetch: async (_u, init) => {
+      bodies.push(init.body);
+      const body = JSON.parse(init.body);
+      return new Response(JSON.stringify(Array.isArray(body) ? body.map(handle) : handle(body)));
+    },
+  });
+}
+const huntNodes = (a = {}, b = a, bodies = []) => ({ mkClient: (u) => huntNode(u, u.includes('rpc-b') ? b : a, bodies) });
+const HUNT_ARGS = [...NET, '--pool', POOL];
+
+test('read-hunt-pool prints the phase and next actions, with limits, and reads only', async () => {
+  const bodies = [];
+  const r = await run(huntPool, [...HUNT_ARGS, '--from', SKEPTIC, '--chain', '31337'], huntNodes({}, {}, bodies));
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /agreed by 2 endpoints/);
+  assert.match(r.out, /^phase: OPEN /m);
+  assert.match(r.out, /total pledged: 500 /);
+  assert.match(r.out, /your pledge: 200 /);
+  assert.match(r.out, /^  yes {2}hunt\.pledge /m);
+  assert.match(r.out, /^  no {3}hunt\.refund .*refunds are not open/m);
+  assert.match(r.out, /not falsified so far/);
+  for (const limit of extRead.HUNT_LIMITS) assert.ok(r.out.includes(limit), limit);
+  assert.match(r.out, /popper-ext-tx\.mjs/);
+  assert.doesNotMatch(r.out, /proven true|is safe/i);
+  const methods = new Set(bodies.flatMap((b) => [JSON.parse(b)].flat().map((q) => q.method)));
+  assert.deepEqual([...methods].sort(), ['eth_call', 'eth_chainId', 'eth_getBlockByNumber', 'eth_getCode']);
+
+  const anonymous = await run(huntPool, HUNT_ARGS, huntNodes());
+  assert.equal(anonymous.code, 0, anonymous.err);
+  assert.match(anonymous.out, /^  \? +hunt\.claimBounty \(winner\): needs an account/m);
+});
+
+test('read-hunt-pool fails closed: disagreement, an unread value, another registry, a contradiction, the wrong chain', async () => {
+  for (const [io, why] of [
+    [huntNodes({}, { totalPledged: [501n] }), /different data/],
+    [huntNodes({}, { winner: 'fail' }), /not checked/],
+    [huntNodes({ holdUntil: 'fail' }), /not checked/],
+    [huntNodes({ REGISTRY: [at(9)] }), /another registry/],
+    [huntNodes({ winningEscrow: [at(9)] }), /contradict/],
+    [huntNodes({ totalPledged: 'revert' }), /does not answer like a HuntPool/],
+  ]) {
+    const r = await run(huntPool, HUNT_ARGS, io);
+    assert.equal(r.code, 1, r.out);
+    assert.equal(r.out, '', 'nothing is shown');
+    assert.match(r.err, why);
+  }
+  const chain = await run(huntPool, [...HUNT_ARGS, '--chain', '1'], huntNodes());
+  assert.equal(chain.code, 1);
+});
+
+test('read-hunt-pool: input mistakes are usage errors before any request', async () => {
+  let calls = 0;
+  const io = { mkClient: (u) => new RpcClient(u, { fetch: async () => { calls++; throw new TypeError('no'); } }) };
+  const nonce = '0x' + '77'.repeat(32);
+  for (const argv of [
+    [...NET], [...NET, '--pool', 'SECRET'], [...NET, '--pool', ZERO], [...HUNT_ARGS, '--from', 'SECRET'], [...HUNT_ARGS, '--nonce', nonce],
+    [...HUNT_ARGS, '--from', SKEPTIC, '--nonce', 'SECRET'], [...HUNT_ARGS, '--chain', '0'],
+    ['--rpc', 'https://rpc-a.example.com', '--rpc2', 'https://rpc-a.example.com:8443', '--registry', REG, '--pool', POOL],
+  ]) {
+    const r = await run(huntPool, argv, io);
+    assert.equal(r.code, 2, `${argv.join(' ')}: ${r.err}`);
+    assert.doesNotMatch(r.out + r.err, /SECRET/);
+  }
+  assert.equal(calls, 0);
+});
+
+test('read-hunt-pool: HOLD gives its real reason, a changed verifier does not read as "a commit may still be revealed"', async () => {
+  const bond = { ...huntBond(), verifierCodehash: '0x' + '99'.repeat(32) };
+  const r = await run(huntPool, HUNT_ARGS, huntNodes({ getBond: [bond], holdUntil: [HUNT_NOW + 10n] }));
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /^phase: HOLD - .*the verifier code changed, so the bond can no longer be falsified/m);
+  assert.doesNotMatch(r.out, /may still be revealed/);
+  const late = await run(huntPool, HUNT_ARGS, huntNodes({ DEADLINE: [HUNT_NOW - 1n], holdUntil: [HUNT_NOW] }));
+  assert.equal(late.code, 0, late.err);
+  assert.match(late.out, /^phase: HOLD - .*a commit may still be revealed/m);
+});
+
+test('read-hunt-pool with --nonce: a revealable commit points at popper-pools, a maturing one does not', async () => {
+  const nonce = '0x' + '77'.repeat(32);
+  const commitHash = '0x' + '88'.repeat(32);
+  const escrow = extRead.predictHuntEscrow({ pool: POOL, registry: REG, bondId: 3n, owner: SKEPTIC, nonce });
+  const withCommit = (committedAt) => ({
+    holdUntil: [committedAt + 87000n], escrowOf: [escrow], predictCommitter: [escrow], ethCreditOf: [0n],
+    getPoolCommit: [{ owner: SKEPTIC, deposit: 10n ** 16n, committedAt, commitHash }],
+    getCommit: [{ bondId: 3n, deposit: 10n ** 16n, committedAt }],
+  });
+  const read = (committedAt) => run(huntPool, [...HUNT_ARGS, '--from', SKEPTIC, '--nonce', nonce], huntNodes(withCommit(committedAt)));
+  const due = await read(HUNT_NOW - 600n);
+  assert.equal(due.code, 0, due.err);
+  assert.match(due.out, /^  yes {2}hunt\.reveal /m);
+  assert.ok(due.out.includes(`reveal with: ${extRead.HUNT_REVEAL_COMMAND}`));
+  const early = await read(HUNT_NOW - 599n);
+  assert.equal(early.code, 0, early.err);
+  assert.match(early.out, /^  no {3}hunt\.reveal /m);
+  assert.doesNotMatch(early.out, /reveal with:/);
+});
+
+test('read-hunt-pool: an unreachable second endpoint is not checked, nothing is shown', async () => {
+  const down = (u) => new RpcClient(u, { fetch: async () => { throw new TypeError('no'); } });
+  const r = await run(huntPool, HUNT_ARGS, { mkClient: (u) => (u.includes('rpc-b') ? down(u) : huntNode(u)) });
+  assert.equal(r.code, 1, r.out);
+  assert.equal(r.out, '');
+  assert.match(r.err, /^Error: not checked: (?!parts of the pool)/);
 });
