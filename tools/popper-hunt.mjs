@@ -8,14 +8,16 @@
 // it is sanitised, printed and never fetched.
 // Chain strings are sanitised before they are printed. A bond that has not been falsified is never proof that its claim is
 // true.
-// Exit codes: 0 = ok, 1 = runtime / RPC / disagreement / wrong chain / no such bond, 2 = usage error.
+// `list` judges what a bond's creator controls (slashableAssets, vault and token data) bond by bond: one that could not be
+// checked is named as NOT CHECKED, without a value, and the rest of the list is as it would be without it.
+// Exit codes: 0 = ok (also with NOT CHECKED bonds in the list), 1 = runtime / RPC / disagreement / wrong chain / no such bond, 2 = usage error.
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { RpcClient, RpcError, validateRpcUrl, parseQuantity } from '../client/js/rpc.js';
-import { RegistryReader, describeFailure } from '../client/js/registry.js';
-import { Sources, SourceDisagreement, hostKey, describeAge } from '../client/js/sources.js';
+import { describeFailure } from '../client/js/registry.js';
+import { SourceDisagreement, hostKey, describeAge } from '../client/js/sources.js';
 import { encodeCall, decodeOutputs, topic0 } from '../client/js/abi.js';
 import { REGISTRY_ABI } from '../client/js/registry-abi.js';
 import { EFFECT_EVENTS } from '../client/js/tx-status.js';
@@ -31,6 +33,7 @@ import { deriveTimeline } from '../client/js/timeline.js';
 import { amountText } from '../client/js/display.js';
 import { PLACEHOLDER_RPC, holdbackWarning } from './lib/cli-builders.mjs';
 import { checkInvariant } from './lib/invariant-check.mjs';
+import { BondReader, connectBonds, loadBondsIsolated, newBudget, notCheckedLine, notCheckedRecord, storedLine } from './lib/isolated-bonds.mjs';
 import { isMain } from './lib/is-main.mjs';
 
 const TIERS_URL = new URL('../client/tiers.json', import.meta.url);
@@ -74,6 +77,10 @@ export const USAGE = [
   '  --verifier <0x..>           only bonds using this verifier',
   `  At most ${MAX_BONDS} ids are read per run, ${BATCH_SIZE} at a time; the output says when the cap cut the list.`,
   '',
+  '  A bond whose slashableAssets, vault or token answer failed, does not decode or differs between the endpoints is not in the',
+  '  list. It is named as NOT CHECKED with the reason and what the registry itself stores about it (notChecked in the JSON).',
+  '  Every filter is decided from what the registry stores, so such a bond is named only when it matches them all.',
+  '',
   'inspect only:',
   '  --metadata                  also read the bond\'s metadata reference from its BondMetadata log (eth_getLogs)',
   '  --from-block <n>            with --metadata: search from this block (at or before creation) instead of by timestamp',
@@ -83,7 +90,8 @@ export const USAGE = [
   'inspect asks an onChainInvariant verifier isFalsified with an empty proof (nothing secret leaves). No other kind is asked:',
   'prepare and check its proof offline with popper-claim and popper-cli.',
   'Payouts are estimates at the pinned block and are paid in vault shares, not in the underlying asset.',
-  'Exit codes: 0 = ok, 1 = runtime/RPC/disagreement/wrong chain/no such bond, 2 = usage error.',
+  'Exit codes: 0 = ok, 1 = runtime/RPC/disagreement/wrong chain/no such bond, 2 = usage error. A list with NOT CHECKED or',
+  'unreadable bonds is still 0: a script has to read notChecked and unreadable.',
   '',
   NOTICE,
   AUDIT_LINE,
@@ -200,9 +208,7 @@ function loadTiers(env, warnings) {
 }
 
 async function openRegistry(cfg, env, tiers, warnings) {
-  const readers = [cfg.rpc, cfg.rpc2].filter(Boolean).map((u) => new RegistryReader(env.mkClient(u), cfg.registry));
-  const sources = new Sources(readers);
-  const info = await sources.connect();
+  const { sources, info } = await connectBonds([cfg.rpc, cfg.rpc2].filter(Boolean).map((u) => new BondReader(env.mkClient(u), cfg.registry)));
   if (sources.agreement.level === 'red') throw new CliError(sanitizeLine(sources.agreement.text, 400));
   if (cfg.chain !== null && info.chainId !== cfg.chain) throw new CliError(`the RPC reports chain id ${info.chainId}, not the --chain value`);
   if (!info.registryCode) throw new CliError('the registry code could not be fetched from the RPC (network or RPC error); retry');
@@ -238,6 +244,8 @@ function codeMatch(view) {
   return c.size > 0 && c.hash === view.bond.verifierCodehash.toLowerCase() ? 'yes' : 'no';
 }
 
+const kindOf = (tiers, b) => claimKindForCodehash(tiers, b.verifierCodehash) || 'unknown';
+
 /** Everything `list` says about one bond. All numbers stay BigInt until output. */
 function summarize(ctx, tiers, view) {
   const b = view.bond;
@@ -272,7 +280,7 @@ function summarize(ctx, tiers, view) {
     verifier: toChecksumAddress(b.verifier),
     verifierName: entry ? sanitizeLine(entry.name, 80) : null,
     tier: entry && entry.tier ? sanitizeLine(entry.tier, 120) : null,
-    claimKind: claimKindForCodehash(tiers, b.verifierCodehash) || 'unknown',
+    claimKind: kindOf(tiers, b),
     verifierCodeMatch: match,
     asset: toChecksumAddress(b.asset),
     symbol: token.symbol,
@@ -307,22 +315,6 @@ function summaryLines(s) {
 }
 
 /* ------------------------------------------------------------------ list */
-
-/**
- * sources.loadBonds, but one bond cannot take the others with it: a token or vault picked by the bond creator may answer
- * with more than the RPC size limit. Such a batch is split until the bond is alone, which is then reported as unread.
- * Any other failure (an unreachable RPC, a disagreement) is still an error.
- */
-async function loadViews(ctx, tiers, ids) {
-  try {
-    return await ctx.sources.loadBonds(ids, claimLoadOpts(tiers));
-  } catch (e) {
-    if (!(e instanceof RpcError && e.kind === 'size')) throw e;
-    if (ids.length === 1) return [{ id: ids[0], bond: null }];
-    const half = Math.ceil(ids.length / 2);
-    return [...await loadViews(ctx, tiers, ids.slice(0, half)), ...await loadViews(ctx, tiers, ids.slice(half))];
-  }
-}
 
 /**
  * The filters, answered from getBond alone so a bond that does not match costs no token, vault or verifier read. Every
@@ -373,7 +365,9 @@ async function runList(cfg, env, tiers, ctx) {
   if (capped) to = from + cap - 1n;
 
   const bonds = [];
+  const notChecked = [];
   const unreadable = [];
+  const budget = newBudget();
   let scanned = 0;
   for (let start = from; start <= to; start += BigInt(BATCH_SIZE)) {
     const ids = [];
@@ -385,7 +379,7 @@ async function runList(cfg, env, tiers, ctx) {
       scanned += ids.length - match.length;
       wanted = match;
     }
-    const views = wanted.length ? await loadViews(ctx, tiers, wanted) : [];
+    const views = wanted.length ? await loadBondsIsolated(ctx.sources, wanted, { loadOpts: claimLoadOpts(tiers), isolateOversized: true, budget }) : [];
     for (const view of views) {
       scanned++;
       // NONE inside 1..bondCount is not a real answer: report it as unread rather than skip it.
@@ -394,21 +388,22 @@ async function runList(cfg, env, tiers, ctx) {
         continue;
       }
       if (!cfg.includeClosed && !isOpen(view.bond)) continue;
-      const s = summarize(ctx, tiers, view);
-      if (cfg.kind !== null && s.claimKind !== cfg.kind) continue;
-      bonds.push(s);
+      if (cfg.kind !== null && kindOf(tiers, view.bond) !== cfg.kind) continue;
+      if (view.notChecked) notChecked.push(notCheckedRecord(view));
+      else bonds.push(summarize(ctx, tiers, view));
     }
   }
 
   const lines = [`${bonds.length} bond(s) match, ${scanned} id(s) read of ${count} in the registry.`];
   for (const s of bonds) lines.push(...summaryLines(s));
+  for (const r of notChecked) lines.push(notCheckedLine(r), `    ${storedLine(r)}`);
   if (unreadable.length) lines.push(`NOT CHECKED: ${unreadable.length} bond(s) could not be read: ${unreadable.slice(0, 20).join(', ')}${unreadable.length > 20 ? ', ...' : ''}`);
   const nextFromId = capped ? to + 1n : null;
   const cut = capped ? `only ${MAX_BONDS} ids are read per run, so bonds may be missing from this list. Run again with --from-id ${nextFromId} for the rest.` : null;
   if (cut) lines.push(`LIST CUT: ${cut}`);
   return {
     warnings: cut ? [`list cut: ${cut}`] : [],
-    data: { bondCount: count, range: { from, to }, scanned, capped, nextFromId, unreadable, bonds: bonds.map(({ money, ...s }) => s) },
+    data: { bondCount: count, range: { from, to }, scanned, capped, nextFromId, unreadable, bonds: bonds.map(({ money, ...s }) => s), ...(notChecked.length ? { notChecked } : {}) },
     lines,
   };
 }

@@ -12,6 +12,7 @@ import { Sources } from '../client/js/sources.js';
 import { RegistryReader } from '../client/js/registry.js';
 import { parseTiers } from '../client/js/tiers.js';
 import { fakeNode, word, strWord, REG, VAULT, ASSET, VERIFIER, EMPTY } from '../client/test/helpers/fake-node.js';
+import { validate } from '../client/js/json-schema.js';
 import { encodeCall, selector } from '../client/js/abi.js';
 import { hashCode } from '../client/js/registry.js';
 import { buildUnsignedTx, safeChecksum } from '../client/js/tx-export.js';
@@ -924,6 +925,42 @@ test('mine --watch ends at once when the first look fails, and refuses an older 
   assert.equal(back.code, 1);
   assert.match(back.json.at(-1).error, /older than block 5/);
   assert.deepEqual(back.events, []);
+});
+
+test('mine --watch: a bond that is NOT CHECKED is said once until it clears, fires nothing by itself and hides nothing', async () => {
+  const fail = (on) => (c) => { c.failCalls = on ? ['slashableAssets'] : []; c.latest += 1n; };
+  const steps = [
+    fail(true), fail(true), fail(false), fail(true),
+    (c) => { c.bonds = { 2: { state: 2n, unbondReadyAt: NOW + PERIOD } }; c.latest += 1n; }, // still failing: the event is registry storage
+    fail(false), fail(false),
+  ];
+  const r = await runMine(MINE('--watch', '--json'), chainOf(), { steps });
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.err, '');
+  assert.deepEqual(r.json.map((l) => l.event ?? l.type).filter((t) => t !== 'warning'), ['status', 'notChecked', 'notChecked', 'UNBONDING']);
+  const gap = r.json.find((l) => l.type === 'notChecked');
+  assert.deepEqual([gap.bondId, gap.read, gap.reason, gap.registry.state], ['2', 'slashableAssets', 'failed', 'ACTIVE']);
+
+  const text = await runMine(MINE('--watch'), chainOf({ failCalls: ['slashableAssets'] }), { steps: [fail(true)] });
+  assert.equal(text.out.split('NOT CHECKED bond=2 slashableAssets() failed: ').length, 2);
+  assert.match(text.out, /#2 ACTIVE {2}live value: not checked/);
+});
+
+test('mine --json fits its schema once the schema knows the two new places (a follow-up for its owner)', async () => {
+  const load = (name) => JSON.parse(readFileSync(new URL(`../docs/schemas/${name}.schema.json`, import.meta.url), 'utf8'));
+  const schema = load('bond-watch');
+  const honest = await runMine(MINE('--json'), chainOf());
+  assert.deepEqual(validate(schema, honest.json[0]).errors, [], 'without a gap the output is what the schema describes');
+  assert.ok(!('notChecked' in honest.json[0]));
+  const record = load('hunt-list').$defs.bondNotChecked;
+  schema.$defs.bondNotChecked = record;
+  schema.$defs.list.properties.notChecked = { type: 'array', items: { $ref: '#/$defs/bondNotChecked' }, minItems: 1 };
+  schema.$defs.notCheckedLine = { ...record, required: ['type', ...record.required], properties: { type: { const: 'notChecked' }, ...record.properties } };
+  if (!schema.oneOf.some((s) => s.$ref === '#/$defs/notCheckedLine')) schema.oneOf.push({ $ref: '#/$defs/notCheckedLine' });
+  const chain = () => chainOf({ failCalls: ['slashableAssets'] });
+  for (const l of [...(await runMine(MINE('--json'), chain())).json, ...(await runMine(MINE('--watch', '--json'), chain())).json]) {
+    assert.deepEqual(validate(schema, l).errors, [], JSON.stringify(l).slice(0, 80));
+  }
 });
 
 test('mine --watch: a round has a deadline, and an abort ends a round that hangs', async () => {

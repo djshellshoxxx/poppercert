@@ -16,6 +16,7 @@ import { EFFECT_EVENTS } from '../client/js/tx-status.js';
 import { REGISTRY_ABI, VERIFIER_ABI } from '../client/js/registry-abi.js';
 import { toChecksumAddress } from '../client/js/address.js';
 import { bytesToHex } from '../client/js/bytes.js';
+import { OVERSIZED } from './lib/isolated-bonds.mjs';
 
 const REGISTRY = toChecksumAddress(REG);
 const RPC1 = 'https://rpc-one.example';
@@ -70,7 +71,7 @@ const BONDS = {
  * per bond id, and a log of every request.
  */
 function node({ log = [], predicate = 'false', vaultBroken = [], bonds = BONDS, bondCount = 9, logs = null, validateRaw = null, ...opts } = {}) {
-  const base = fakeNode({ bondOverridesById: bonds, consts: { bondCount }, ...opts });
+  const base = fakeNode({ decimals: word(6), symbol: strWord('mUSD'), bondOverridesById: bonds, consts: { bondCount }, ...opts });
   const inner = base.fetch;
   const answer = async (url, r) => {
     const reply = (result) => ({ jsonrpc: '2.0', id: r.id, result });
@@ -417,7 +418,7 @@ test('inspect registrySolvency: the witness command follows the claim (--eth for
   assert.match(foreign.text, /ANOTHER registry/);
 });
 
-test('a bond whose token answers with an oversized symbol is listed with an unknown token; the other bonds are still listed', async () => {
+test('a bond whose token answers with an oversized symbol is NOT CHECKED; the other bonds are still listed', async () => {
   const BAD = '0x' + 'd7'.repeat(20);
   const n = node({ bonds: { ...BONDS, 3: bondFor(2, { asset: BAD }) } });
   const inner = n.fetch;
@@ -429,12 +430,9 @@ test('a bond whose token answers with an oversized symbol is listed with an unkn
   // through a real RpcClient, so its response size limit applies
   const real = new RpcClient(RPC1, { fetch: n.fetch });
   const j = await list([], { nodes: { [RPC1]: real } });
-  // the reader keeps a token read apart from the bond (client/js/sources.js): the bond is listed, its token is unknown and flagged
   assert.deepEqual(j.unreadable, []);
-  assert.deepEqual(j.bonds.map((b) => b.id), ['1', '2', '3', '4', '5', '6', '8', '9']);
-  const hostile = j.bonds.find((b) => b.id === '3');
-  assert.deepEqual([hostile.symbol, hostile.decimals], [null, null]);
-  assert.ok(hostile.flags.some((f) => f.code === 'TOKEN_METADATA'), JSON.stringify(hostile.flags));
+  assert.deepEqual(j.notChecked.map((r) => [r.bondId, r.read, r.reason, r.message]), [['3', 'token', 'failed', OVERSIZED]]);
+  assert.deepEqual(j.bonds.map((b) => b.id), ['1', '2', '4', '5', '6', '8', '9']);
 });
 
 test('inspect onChainInvariant: a claim the verifier cannot evaluate is never reported as "predicate holds"', async () => {
@@ -706,14 +704,61 @@ test('--metadata and --from-block usage', async () => {
   }
 });
 
+/* ------------------------------------------------------------------ bonds whose vault or token cannot be judged */
+
+/** `base` whose slashableAssets fails with a node error for these bond ids. */
+function hostileFor(ids, opts) {
+  const n = node(opts);
+  const { fetch } = n;
+  const bad = new Set(ids.map((id) => SEL_SLASHABLE + word(id).slice(2)));
+  n.fetch = async (url, init) => {
+    const reqs = JSON.parse(init.body);
+    const res = await (await fetch(url, init)).json();
+    const one = (q, a) => (q.method === 'eth_call' && bad.has(q.params[0].data) ? { jsonrpc: '2.0', id: q.id, error: { code: -32000, message: 'out of gas' } } : a);
+    return new Response(JSON.stringify(Array.isArray(reqs) ? reqs.map((q, i) => one(q, res[i])) : one(reqs, res)));
+  };
+  return n;
+}
+
+test('list: a filter is decided from registry storage, so a NOT CHECKED bond is named only when it matches', async () => {
+  // 6 is an UNBONDING canary, 7 a FALSIFIED one, 9 has an unknown verifier
+  const opts = () => ({ nodes: { [RPC1]: hostileFor([6, 7, 9]) } });
+  const ids = async (...extra) => {
+    const j = await list(extra, opts());
+    return [j.bonds.map((b) => b.id), (j.notChecked ?? []).map((r) => r.bondId)];
+  };
+  assert.deepEqual(await ids(), [['1', '2', '3', '4', '5', '8'], ['6', '9']]);
+  assert.deepEqual(await ids('--kind', 'canary'), [['1'], ['6']]);
+  assert.deepEqual(await ids('--kind', 'canary', '--include-closed'), [['1'], ['6', '7']]);
+  assert.deepEqual(await ids('--kind', 'signedRelease'), [['3'], []]);
+  assert.deepEqual(await ids('--verifier', verifierOf(0)), [['1', '8'], ['6']]);
+  assert.deepEqual(await ids('--claimant', '0x' + '77'.repeat(20)), [[], []]);
+  const j = await list(['--include-closed', '--kind', 'canary'], opts());
+  assert.deepEqual(j.notChecked.map((r) => r.registry.state), ['UNBONDING', 'FALSIFIED']);
+  assert.equal(j.notChecked[0].registry.unbondReadyAt, String(NOW + 1000));
+  assert.equal(j.scanned, 9);
+  assert.ok(!('notChecked' in await list()), 'left out when there is nothing to report');
+  const text = (await run(['list', ...NET, '--kind', 'canary'], opts())).out;
+  assert.match(text, /^1 bond\(s\) match, 9 id\(s\) read/m);
+  assert.match(text, /^NOT CHECKED bond=6 slashableAssets\(\) failed: .*\n {4}from the registry's own storage only: UNBONDING, claimant 0x/m);
+  assert.doesNotMatch(text, /^#6 /m);
+});
+
+test('the help says what NOT CHECKED does to the filters and to the exit code', () => {
+  assert.match(USAGE, /named as NOT CHECKED with the reason/);
+  assert.match(USAGE, /Every filter is decided from what the registry stores/);
+  assert.match(USAGE, /Exit codes: .*NOT CHECKED or\n.*still 0/);
+});
+
 test('the imports this tool relies on still exist (sibling-owned modules)', async () => {
   const want = {
-    '../client/js/sources.js': ['Sources', 'SourceDisagreement', 'hostKey', 'describeAge'],
-    '../client/js/registry.js': ['RegistryReader', 'describeFailure'],
+    '../client/js/sources.js': ['SourceDisagreement', 'hostKey', 'describeAge'],
+    '../client/js/registry.js': ['describeFailure'],
     '../client/js/assess.js': ['assessBond', 'assessRegistry'],
     '../client/js/claims.js': ['decodeClaim', 'claimCaveat'],
     '../client/js/tx-status.js': ['EFFECT_EVENTS'],
     './lib/invariant-check.mjs': ['checkInvariant'],
+    './lib/isolated-bonds.mjs': ['BondReader', 'connectBonds', 'loadBondsIsolated', 'newBudget', 'notCheckedLine', 'notCheckedRecord', 'storedLine'],
     './lib/cli-builders.mjs': ['PLACEHOLDER_RPC', 'holdbackWarning'],
   };
   for (const [path, names] of Object.entries(want)) {

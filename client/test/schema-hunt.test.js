@@ -10,7 +10,7 @@ import { EFFECT_EVENTS } from '../js/tx-status.js';
 import { encode, selector, topic0 } from '../js/abi.js';
 import { bytesToHex } from '../js/bytes.js';
 import { hashCode } from '../js/registry.js';
-import { fakeNode, REG, word } from './helpers/fake-node.js';
+import { fakeNode, REG, strWord, word } from './helpers/fake-node.js';
 
 const load = (name) => JSON.parse(readFileSync(new URL(`../../docs/schemas/${name}.schema.json`, import.meta.url), 'utf8'));
 const LIST = load('hunt-list');
@@ -29,8 +29,8 @@ const TIERS = JSON.stringify({
 });
 
 /** The shared fake node, plus one BondMetadata log for bond 1 and isFalsified answering false. */
-function node({ logs = true } = {}) {
-  const client = fakeNode({ consts: { bondCount: 2 }, bondOverridesById: { 1: { verifierCodehash: CODE_HASH, claimParams: PARAMS }, 2: { state: 3n, closedAt: 200n } } });
+function node({ logs = true, failCalls = [] } = {}) {
+  const client = fakeNode({ failCalls, decimals: word(6), symbol: strWord('mUSD'), consts: { bondCount: 2 }, bondOverridesById: { 1: { verifierCodehash: CODE_HASH, claimParams: PARAMS }, 2: { state: 3n, closedAt: 200n } } });
   const inner = client.fetch;
   client.fetch = async (url, init) => {
     const req = JSON.parse(init.body);
@@ -74,6 +74,17 @@ test('hunt-list: a filtered list with claimant and vault in every row', async ()
     delete bond[member];
     invalid(LIST, { ...r.json, bonds: [bond] }, `a row without ${member}`);
   }
+});
+
+test('hunt-list: a bond that is not checked, in a closed record', async () => {
+  const r = await run(['list', ...NET, '--include-closed'], { failCalls: ['slashableAssets'] });
+  assert.equal(r.code, 0);
+  assert.deepEqual([r.json.bonds.length, r.json.notChecked.map((g) => [g.bondId, g.registry.state])], [0, [['1', 'ACTIVE'], ['2', 'FALSIFIED']]]);
+  valid(LIST, r.json, 'not checked');
+  const [gap] = r.json.notChecked;
+  const wrong = { 'an amount': { ...gap, slashableAssets: '5' }, 'another reason': { ...gap, reason: 'fine' }, 'an open registry part': { ...gap, registry: { ...gap.registry, shares: '5' } } };
+  for (const [label, g] of Object.entries(wrong)) invalid(LIST, { ...r.json, notChecked: [g] }, label);
+  invalid(LIST, { ...r.json, notChecked: [] }, 'left out when it is empty');
 });
 
 test('hunt-inspect: with no metadata read, found, not found, and the error line', async () => {

@@ -15,7 +15,7 @@ import { encode, selector, topic0 } from '../js/abi.js';
 import { bytesToHex, utf8ToBytes } from '../js/bytes.js';
 import { hashCode } from '../js/registry.js';
 import { EFFECT_EVENTS } from '../js/tx-status.js';
-import { fakeNode, word, REG, VAULT } from './helpers/fake-node.js';
+import { fakeNode, strWord, word, REG, VAULT } from './helpers/fake-node.js';
 import { main } from '../../tools/popper-journal.mjs';
 
 const SCHEMA = JSON.parse(readFileSync(new URL('../../docs/schemas/journal-record.schema.json', import.meta.url), 'utf8'));
@@ -36,7 +36,7 @@ const tiers = JSON.parse(readFileSync(new URL('../tiers.json', import.meta.url),
 const readTiers = () => JSON.stringify({ ...tiers, verifiers: [{ ...tiers.verifiers[0], codehash: CODEHASH, claimKind: 'onChainInvariant' }] });
 
 function client({ predicate = false, credit = 0n, logs = [], ...opts }) {
-  const c = fakeNode({ timestamp: AT + 700, latest: 9n, ...opts, bondOverrides: { verifierCodehash: CODEHASH, claimParams, ...opts.bondOverrides } });
+  const c = fakeNode({ decimals: word(6), symbol: strWord('mUSD'), timestamp: AT + 700, latest: 9n, ...opts, bondOverrides: { verifierCodehash: CODEHASH, claimParams, ...opts.bondOverrides } });
   const inner = c.fetch;
   c.fetch = async (url, init) => {
     const reqs = JSON.parse(init.body);
@@ -118,6 +118,22 @@ test('list and watch: files that were not checked', async () => {
     closed(e, e.event);
   }
   invalid({ ...events[0], ok: true }, 'a complaint is never ok');
+});
+
+test('a bond whose vault answer is not checked, in every command', async () => {
+  const log = { address: REG, topics: [topic0(EFFECT_EVENTS.ChallengeCommitted), word(1), word(BigInt(HUNTER))], data: bytesToHex(encode(EFFECT_EVENTS.ChallengeCommitted.inputs.slice(2), [backup.commitHash, BigInt(DEADLINE)])), blockNumber: '0x1', logIndex: '0x0', transactionHash: HASH('cd') };
+  const opts = { commits: records, failCalls: ['slashableAssets'], logs: [log] };
+  const gapOf = { status: (r) => r.notChecked, list: (r) => r.entries[0].notChecked, watch: (r) => r.notChecked, commits: (r) => r.notChecked };
+  for (const [command, argv] of Object.entries({ status: ['--backup', good], list: ['--dir', dir], watch: ['--dir', dir, '--once'], commits: ['--hunter', HUNTER, '--registry', REG, '--from-block', '0'] })) {
+    const { json } = await lines([command, ...argv, ...NET], opts);
+    for (const l of json) {
+      valid(l, command);
+      closed(l, command);
+    }
+    const r = json.find((l) => gapOf[command](l)?.[0]?.bondId);
+    assert.deepEqual(gapOf[command](r).map((g) => [g.bondId, g.read, g.reason]), [['1', 'slashableAssets', 'failed']], command);
+    if (command !== 'list') invalid({ ...r, notChecked: [] }, `${command}: left out when it is empty`);
+  }
 });
 
 test('commits: every outcome, the empty answer and the failed one', async () => {

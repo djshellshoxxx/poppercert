@@ -19,7 +19,7 @@ import { hashCode } from '../client/js/registry.js';
 import { encode, selector, topic0 } from '../client/js/abi.js';
 import { bytesToHex } from '../client/js/bytes.js';
 import { EFFECT_EVENTS } from '../client/js/tx-status.js';
-import { fakeNode, word, REG, VAULT } from '../client/test/helpers/fake-node.js';
+import { fakeNode, strWord, word, REG, VAULT } from '../client/test/helpers/fake-node.js';
 
 const HUNTER = '0x70997970c51812dc3a010c7d01b50e0d17dc79c8';
 const RPC = 'https://rpc-one.example';
@@ -47,7 +47,7 @@ function save(dir, name, content, mode = 0o600) {
 function node({ log, records = [], timestamp = MATURE, eth = 0n, shares = 0n, bond = {}, predicate = null, logs = [], logCap = null, rawLogs = null, ...opts }) {
   const commits = {};
   for (const [b, over] of records) commits[`${HUNTER}:${b.commitHash}`] = { bondId: 1n, deposit: 10n ** 16n, committedAt: BigInt(AT), ...over };
-  const client = fakeNode({ timestamp, commits, bondOverrides: { verifierCodehash: CODEHASH, ...bond }, ...opts });
+  const client = fakeNode({ decimals: word(6), symbol: strWord('mUSD'), timestamp, commits, bondOverrides: { verifierCodehash: CODEHASH, ...bond }, ...opts });
   const inner = client.fetch;
   client.fetch = async (url, init) => {
     log?.push(init.body);
@@ -419,16 +419,68 @@ test('no other claim kind is ever asked isFalsified, in status, list or watch', 
   }
 });
 
-test('two endpoints that disagree about the predicate are an error', async () => {
+test('two endpoints that differ about isFalsified: that bond has no predicate, the other backups are what they were', async () => {
+  const dir = tmp();
+  // the creator of bond 1 chose the target of its claim; bond 2 is another kind of claim
+  const [bad, good] = [backupFor(1, { proof: new Uint8Array() }), backupFor(2)];
+  const path = save(dir, 'bad.json', bad);
+  save(dir, 'good.json', good);
+  const opts = { records: [[bad], [good, { bondId: 2n }]], bondOverridesById: { 1: { claimParams: claim }, 2: { verifierCodehash: '0x' + '9'.repeat(64) } } };
+  const nodes = (a, b) => ({ [RPC]: (log) => node({ log, ...opts, predicate: a }), [RPC2]: (log) => node({ log, ...opts, predicate: b }) });
+  const two = ['--rpc', RPC, '--rpc2', RPC2];
+  const list = async (a, b) => {
+    const r = await run(['list', '--dir', dir, ...two, '--json'], { nodes: nodes(a, b), io: invariantIo });
+    assert.equal(r.code, 0, r.err);
+    return JSON.parse(r.out).entries;
+  };
+  const honest = await list(true, true);
+  for (const [a, b] of [[true, false], [false, true]]) {
+    const [first, second] = await list(a, b);
+    assert.deepEqual([first.phase, first.predicate, first.next.action], ['REVEALABLE', 'not_checked', 'retry']);
+    assert.match(first.warnings.join('\n'), /was not checked \(the RPC endpoints answer isFalsified differently/);
+    assert.deepEqual(second, honest[1]);
+    const r = await run(['status', '--backup', path, ...two], { nodes: nodes(a, b), io: invariantIo });
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /predicate NOT CHECKED/);
+    assert.match(r.out, /next \(retry\)/);
+  }
+});
+
+test('two endpoints that serve different code for the target of a claim are still an error', async () => {
   const b = backupFor();
-  const path = save(tmp(), 'b.json', b);
-  const opts = { records: [[b]], bond: { claimParams: claim } };
-  const r = await run(['status', '--backup', path, '--rpc', RPC, '--rpc2', RPC2], {
-    nodes: { [RPC]: (log) => node({ log, ...opts, predicate: true }), [RPC2]: (log) => node({ log, ...opts, predicate: false }) }, io: invariantIo,
-  });
+  const TARGET = '0x' + 'e4'.repeat(20);
+  const params = bytesToHex(encode(['address', 'bytes32', 'bytes', 'uint8', 'uint256'].map((type) => ({ type })), [TARGET, CODEHASH, '0x01e1d114', 3n, 5n]));
+  const at = (log, code) => {
+    const n = node({ log, records: [[b]], bond: { claimParams: params }, predicate: true });
+    const { fetch } = n;
+    n.fetch = async (url, init) => {
+      const reqs = JSON.parse(init.body);
+      if (!Array.isArray(reqs) && reqs.method === 'eth_getCode' && reqs.params[0] === TARGET) return new Response(JSON.stringify({ jsonrpc: '2.0', id: reqs.id, result: code }));
+      return fetch(url, init);
+    };
+    return n;
+  };
+  const r = await run(['status', '--backup', save(tmp(), 'b.json', b), '--rpc', RPC, '--rpc2', RPC2], { nodes: { [RPC]: (log) => at(log, '0x60016000'), [RPC2]: (log) => at(log, '0x6002') }, io: invariantIo });
   assert.equal(r.code, 1);
   assert.equal(r.out, '');
-  assert.match(r.err, /different answers to isFalsified/);
+  assert.match(r.err, /different target code/);
+});
+
+test('watch: a disputed isFalsified neither fires, clears nor re-arms PREDICATE_VIOLATED, and is asked again', async () => {
+  const dir = tmp();
+  const b = backupFor();
+  save(dir, 'b.json', b);
+  const rounds = [[true, true], [true, false], [true, true], [false, false], [false, true], [true, true]];
+  let i = 0;
+  const stop = new AbortController();
+  const at = [];
+  const of = (k) => (log) => node({ log, records: [[b]], bond: { claimParams: claim }, predicate: rounds[i][k] });
+  const r = await run(['watch', '--dir', dir, '--rpc', RPC, '--rpc2', RPC2, '--json'], {
+    nodes: { [RPC]: of(0), [RPC2]: of(1) },
+    io: { ...invariantIo, signal: stop.signal, writeOut: (l) => at.push([i, JSON.parse(l).event]), sleep: async () => { if (++i === rounds.length) stop.abort(); } },
+  });
+  assert.equal(r.code, 0, r.err);
+  assert.deepEqual(at, [[0, 'REVEALABLE'], [0, 'PREDICATE_VIOLATED'], [5, 'PREDICATE_VIOLATED']]);
 });
 
 test('two endpoints that differ about validateClaim: not checked with one line of text, never a reason to wait or to reveal', async () => {
@@ -475,6 +527,68 @@ test('watch: PREDICATE_VIOLATED once, and again only after the predicate held in
   assert.deepEqual(events.map((e) => [e.event, e.predicate, e.next.action]), [
     ['REVEALABLE', 'holds', 'wait'], ['PREDICATE_VIOLATED', 'violated', 'reveal'], ['PREDICATE_VIOLATED', 'violated', 'reveal'],
   ]);
+});
+
+/* ------------------------------------------------------------------ a bond whose vault or token cannot be judged */
+
+/** watch --json over rounds of node options; one entry per round. */
+async function watchRounds(rounds, { extra = [], json = true } = {}) {
+  const dir = tmp();
+  const b = backupFor();
+  save(dir, 'b.json', b);
+  let i = 0;
+  const stop = new AbortController();
+  const at = [];
+  const r = await run(['watch', '--dir', dir, '--rpc', RPC, '--soon-s', '100', ...(json ? ['--json'] : []), ...extra], {
+    nodes: { [RPC]: (log) => node({ log, records: [[b]], ...rounds[i] }) },
+    io: { ...invariantIo, signal: stop.signal, writeOut: (l) => at.push([i, l]), sleep: async () => { if (++i === rounds.length) stop.abort(); } },
+  });
+  return { ...r, at: at.map(([n, l]) => [n, json ? JSON.parse(l) : l]) };
+}
+const GAP = { failCalls: ['slashableAssets'] };
+
+test('watch: a missing vault answer neither fires, clears nor re-arms an event, and is asked for again on the next pass', async () => {
+  const r = await watchRounds([{}, GAP, GAP, {}, GAP, {}]);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.err.split('\n').length, 1, 'no error line');
+  assert.deepEqual(r.at.map(([n, e]) => [n, e.event]), [[0, 'REVEALABLE'], [1, 'NOT_CHECKED'], [4, 'NOT_CHECKED']], 'said once until it clears; REVEALABLE never again');
+  const [, , [, e]] = r.at;
+  assert.deepEqual(Object.keys(e), ['event', 'file', 'notChecked']);
+  assert.deepEqual(e.notChecked.map((g) => [g.bondId, g.read, g.reason]), [['1', 'slashableAssets', 'failed']]);
+  const asked = r.wire.split(selector({ name: 'slashableAssets', inputs: [{ type: 'uint256' }] }).slice(2)).length - 1;
+  assert.equal(asked, 6, 'once in every pass');
+});
+
+test('watch: a hostile vault cannot hide what the registry itself stores, nor re-arm PREDICATE_VIOLATED', async () => {
+  const bond = { claimParams: claim };
+  const first = await watchRounds([{ ...GAP, timestamp: MATURE - 1 }, { ...GAP, timestamp: MATURE }, { ...GAP, timestamp: DEADLINE - 50 }, { timestamp: DEADLINE - 49 }]);
+  assert.deepEqual(first.at.map(([n, e]) => [n, e.event]), [[0, 'NOT_CHECKED'], [1, 'REVEALABLE'], [2, 'DEADLINE_SOON']]);
+  const armed = await watchRounds([{ bond, predicate: true }, { bond, predicate: true, ...GAP }, { bond, predicate: null, ...GAP }, { bond, predicate: true }]);
+  assert.deepEqual(armed.at.map(([n, e]) => [n, e.event]), [[0, 'REVEALABLE'], [0, 'PREDICATE_VIOLATED'], [1, 'NOT_CHECKED']]);
+});
+
+test('status, list, watch --once and commits name the bond, keep the next step and exit 0', async () => {
+  const dir = tmp();
+  const b = backupFor();
+  const path = save(dir, 'b.json', b);
+  const honest = await status(path, { records: [[b]] });
+  const gap = await status(path, { records: [[b]], ...GAP });
+  const { notChecked, ...rest } = gap.body;
+  assert.equal(gap.code, 0);
+  assert.deepEqual(rest, honest.body, 'everything else is what it was');
+  assert.deepEqual(notChecked.map((g) => [g.bondId, g.reason, g.registry.state]), [['1', 'failed', 'ACTIVE']]);
+  for (const argv of [['status', '--backup', path], ['list', '--dir', dir], ['watch', '--dir', dir, '--once'], ['commits', '--hunter', HUNTER, '--registry', REG, '--from-block', '0']]) {
+    const logs = [{
+      address: REG, topics: [topic0(EFFECT_EVENTS.ChallengeCommitted), word(1), word(BigInt(HUNTER))], data: bytesToHex(encode(EFFECT_EVENTS.ChallengeCommitted.inputs.slice(2), [b.commitHash, BigInt(DEADLINE)])),
+      blockNumber: '0x1', logIndex: '0x0', transactionHash: '0x' + '0c'.repeat(32), removed: false,
+    }];
+    const r = await run([...argv, '--rpc', RPC], { nodes: one({ records: [[b]], logs, ...GAP }) });
+    assert.equal(r.code, 0, argv[0] + r.err);
+    assert.match(r.out, /^ *NOT CHECKED bond=1 slashableAssets\(\) failed: .*\n.*do not use that answer$/m, argv[0]);
+    assert.match(r.out, /REVEALABLE/, argv[0]);
+  }
+  assert.match(USAGE, /The journal has no filter/);
+  assert.match(USAGE, /A NOT CHECKED bond\nalone is still 0/);
 });
 
 /* ------------------------------------------------------------------ commits */

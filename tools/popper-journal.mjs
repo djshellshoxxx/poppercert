@@ -5,7 +5,9 @@
 // file is verified: they never reach an RPC, stdout, stderr or an error. It never signs, sends or builds a reveal: the next
 // step is text pointing at popper-cli. For an onChainInvariant bond it also asks the verifier whether the predicate is violated
 // (tools/lib/invariant-check.mjs, always with an empty proof). `commits` needs no backup: it finds the commits of an address in
-// the registry's event logs and says how each one ended. Exit codes: 0 = ok, 1 = runtime / RPC / disagreement / bad input, 2 = usage.
+// the registry's event logs and says how each one ended. A bond whose vault or token answer failed, does not decode or differs
+// between the endpoints is named as NOT CHECKED; nothing the journal says depends on that answer. Exit codes: 0 = ok (also with
+// such a bond), 1 = runtime / RPC / disagreement / bad input, 2 = usage.
 // In no audit wave: needs an owner decision before real use. Licence: MIT.
 
 import { closeSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
@@ -13,8 +15,8 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 
 import { RpcClient, RpcError, parseQuantity, validateRpcUrl } from '../client/js/rpc.js';
-import { RegistryReader, describeFailure } from '../client/js/registry.js';
-import { Sources, SourceDisagreement, hostKey } from '../client/js/sources.js';
+import { describeFailure } from '../client/js/registry.js';
+import { SourceDisagreement, hostKey } from '../client/js/sources.js';
 import { decode, encodeCall, decodeOutputs, topic0, AbiError } from '../client/js/abi.js';
 import { isHex, isHexN } from '../client/js/bytes.js';
 import { parseAddress, toChecksumAddress } from '../client/js/address.js';
@@ -30,6 +32,7 @@ import { parseCommitBackup, publicView, CommitBackupError, MAX_BACKUP_BYTES, TOO
 import { journalEntry, settlePossible } from '../client/js/hunt-journal.js';
 import { buildCommit, buildResolve, buildWithdrawEth, buildWithdrawShares, holdbackWarning } from './lib/cli-builders.mjs';
 import { checkInvariant } from './lib/invariant-check.mjs';
+import { BondReader, connectBonds, loadBondsIsolated, newBudget, notCheckedLine, notCheckedRecord } from './lib/isolated-bonds.mjs';
 import { isMain } from './lib/is-main.mjs';
 
 const MAX_BACKUPS = 200;
@@ -74,10 +77,19 @@ export const USAGE = [
   '{"ok":false,"event":"NOT_CHECKED","file","error"} line, printed once and again if the problem comes back.',
   'For an onChainInvariant bond the journal asks the verifier whether the predicate is violated now. While it holds, the next step is to wait.',
   'PREDICATE_VIOLATED is printed again if the predicate held in between. It describes one block and does not say a reveal will get through.',
+  'When the two endpoints answer isFalsified differently, the predicate of that bond is NOT CHECKED and the other backups go on.',
   '',
   'commits needs no backup: it reads the registry event logs from --from-block (at or before your first commit) and shows each commit that',
   `was mined up to --to-block (default: latest): bond, hash, deadlines, how it ended, and the resolveCommit command. At most ${MAX_COMMITS} commits.`,
   LOST_BACKUP,
+  '',
+  'Vault and token answers belong to the creator of a bond. When slashableAssets, the vault asset or the token data failed, does not decode',
+  'or differs between the endpoints, the bond is named as NOT CHECKED with the reason (notChecked in the JSON of status, list and commits;',
+  '{"event":"NOT_CHECKED","file","notChecked"} in watch, once until it clears). Phase, deadlines, events and next step do not use those answers.',
+  'So watch neither prints nor repeats an event because of them, and it asks again on the next pass. The journal has no filter.',
+  '',
+  'Exit codes: 0 = ok, 1 = runtime/RPC/disagreement/bad input or a backup that could not be checked, 2 = usage error. A NOT CHECKED bond',
+  'alone is still 0: a script has to read notChecked. A backup, or its commit or bond record, that could not be read stays 1.',
   '',
   'A bond that has not been falsified is never proof that its claim is true.',
   '',
@@ -243,9 +255,7 @@ const FN_SHARE_CREDITS = view1('shareCredits', [{ name: 'vault', type: 'address'
 
 async function openRegistry(cfg, env, registry) {
   // Fresh clients per run keep nothing between polls but the URL.
-  const readers = [cfg.rpc, cfg.rpc2].filter(Boolean).map((u) => new RegistryReader(env.mkClient(u), registry));
-  const sources = new Sources(readers);
-  const info = await sources.connect();
+  const { sources, info } = await connectBonds([cfg.rpc, cfg.rpc2].filter(Boolean).map((u) => new BondReader(env.mkClient(u), registry)));
   if (sources.agreement.level === 'red') throw new SourceDisagreement(sources.agreement.text);
   if (cfg.chain !== null && info.chainId !== cfg.chain) throw new JournalError(`the RPC reports chain id ${info.chainId} but --chain is ${cfg.chain}`, 'CHAIN_MISMATCH');
   if (!info.registryCode) throw new JournalError('the registry code could not be fetched from the RPC; retry', 'RPC_ERROR');
@@ -291,12 +301,26 @@ function loadTiers(env) {
 /** A path we can print back faithfully goes into the command; one with control or non-ASCII characters stays a placeholder. */
 const printablePath = (p) => (sanitizeLine(p, 4096) === p ? shellQuote(p) : '<backup.json>');
 
+/**
+ * checkInvariant, but a different answer to isFalsified costs only this bond: that call runs into the target, a contract the creator of
+ * the bond chose. invariant-check.mjs has no error code for it, only these fixed words (popper-journal.test.mjs fails when they change).
+ * Different code at the verifier or the target is still an error.
+ */
+async function predicateOf(env, sources, registry, bond) {
+  try {
+    return await checkInvariant(sources, registry, bond, { tiers: env.tiers });
+  } catch (e) {
+    if (!(e instanceof SourceDisagreement && e.message.startsWith('the RPC endpoints returned different answers to isFalsified'))) throw e;
+    return { state: 'not_checked', reason: 'the RPC endpoints answer isFalsified differently: the target of the claim can cause that, or one of them is wrong or lying' };
+  }
+}
+
 async function checkOne(cfg, env, ctx, item) {
   const { view, path } = item;
   const { sources, info } = ctx;
   if (info.chainId !== view.chainId) throw new JournalError(`the RPC reports chain id ${info.chainId} but the backup was made for chain ${view.chainId}`, 'CHAIN_MISMATCH');
   const commit = await sources.getCommit(view.hunter.toLowerCase(), view.commitHash);
-  const [bv] = await sources.loadBonds([view.bondId]);
+  const [bv] = await loadBondsIsolated(sources, [view.bondId]);
   if (!bv.bond) throw new JournalError(`bond #${view.bondId} could not be read`, 'RPC_ERROR');
   const bond = bv.bond.state === STATE.NONE ? null : bv.bond;
   const verifierChanged = bond ? codeChanged(bv, bond) : null;
@@ -314,7 +338,7 @@ async function checkOne(cfg, env, ctx, item) {
   let predicate = null;
   if (recorded && bond && verifierChanged !== true && now <= commit.committedAt + info.commitMaturity + info.revealWindow
     && claimKindForCodehash(env.tiers, bond.verifierCodehash) === 'onChainInvariant') {
-    predicate = await checkInvariant(sources, view.registry, bond, { tiers: env.tiers });
+    predicate = await predicateOf(env, sources, view.registry, bond);
   }
   const entry = journalEntry({ publicView: view, commit, bond, constants: info, now, verifierChanged, credits, predicate });
   const warnings = withSessionWarnings(env, sources, info, bv.unchecked?.length > 0, [...entry.warnings, ...item.fileWarnings]);
@@ -329,6 +353,7 @@ async function checkOne(cfg, env, ctx, item) {
     block: info.block.number,
     blockTimestamp: now,
     rpcSources: sources.active.length,
+    ...(bv.notChecked ? { notChecked: [notCheckedRecord(bv)] } : {}),
   };
   // Only when nothing at all points to the commit having been mined, and a new commit would still be accepted.
   if (entry.phase === 'NOT_FOUND' && commit.committedAt === 0n && credits.ethWei === 0n && verifierChanged === false && (bond.state === STATE.ACTIVE || bond.state === STATE.UNBONDING)) {
@@ -372,6 +397,12 @@ const PREDICATE_TEXT = Object.freeze({
   not_checked: 'NOT CHECKED',
 });
 
+/** Nothing the journal prints uses an answer of the vault or the token. */
+function bondNotChecked(env, r, indent = '') {
+  env.out(`${indent}${notCheckedLine(r)}`);
+  env.out(`${indent}  phase, deadlines, events and next step rest on what the registry itself stores and do not use that answer`);
+}
+
 function humanEntry(env, e) {
   env.out(`commit ${e.commitHash}  bond #${e.bondId}  chain ${e.chainId}`);
   env.out(`  registry ${e.registry}  hunter ${e.hunter}`);
@@ -382,6 +413,7 @@ function humanEntry(env, e) {
   }
   env.out(`  read at block ${e.block} on ${e.rpcSources === 2 ? '2 RPC endpoints' : '1 RPC endpoint (not cross-checked)'}`);
   for (const w of e.warnings) env.out(`  WARNING: ${sanitizeLine(w, 600)}`);
+  for (const r of e.notChecked ?? []) bondNotChecked(env, r, '  ');
   if (e.predicate !== null) env.out(`  predicate ${PREDICATE_TEXT[e.predicate]}`);
   env.out(`  next (${e.next.action}): ${e.next.command}`);
   for (const w of e.withdraw) if (w.command !== e.next.command) env.out(`  withdraw ${w.asset}: ${w.command}`);
@@ -460,6 +492,7 @@ function eventsOf(r, soonS) {
 async function runWatch(cfg, env) {
   const seen = new Set(); // "commit|EVENT", memory only
   let complaints = new Set();
+  let gaps = new Set(); // the bonds named as NOT CHECKED in the last round
   let lastCount = null;
   let failed = false; // about the last finished round only: a blip that cleared is not a failure
   while (!env.signal?.aborted) {
@@ -471,6 +504,7 @@ async function runWatch(cfg, env) {
     if (results === null || env.signal?.aborted) break;
     failed = false;
     const now = new Set();
+    const gapsNow = new Set();
     const complain = (file, error) => {
       failed = true;
       const line = `Error: ${file}: not checked: ${error}`;
@@ -487,6 +521,14 @@ async function runWatch(cfg, env) {
         continue;
       }
       const { chainId, registry, hunter, commitHash, bondId, predicate } = r.out;
+      // Not a failed round: the events below do not need the missing answer. Said once, and again if it comes back.
+      for (const record of r.out.notChecked ?? []) {
+        const key = `${file}|${record.read}|${record.reason}`;
+        gapsNow.add(key);
+        if (gaps.has(key)) continue;
+        if (cfg.json) env.out(json({ event: 'NOT_CHECKED', file, notChecked: [record] }));
+        else bondNotChecked(env, record);
+      }
       // A predicate that holds again re-arms its event: the hunter is waiting for exactly that change.
       if (predicate === 'holds') seen.delete(`${chainId}|${registry}|${hunter}|${commitHash}|PREDICATE_VIOLATED`);
       for (const event of eventsOf(r, cfg.soonS)) {
@@ -503,6 +545,7 @@ async function runWatch(cfg, env) {
       }
     }
     complaints = now;
+    gaps = gapsNow;
     if (cfg.once) return failed ? 1 : 0;
     await env.sleep(cfg.pollMs, env.signal);
   }
@@ -685,7 +728,8 @@ async function runCommits(cfg, env) {
   const rows = all.filter((r) => r.block <= toBlock);
 
   const ids = [...new Set(rows.map((r) => r.bondId))];
-  const bonds = new Map((await inChunks(ids, READ_CHUNK, (part) => sources.loadBonds(part))).map((v) => [v.id, v]));
+  const budget = newBudget();
+  const bonds = new Map((await inChunks(ids, READ_CHUNK, (part) => loadBondsIsolated(sources, part, { budget }))).map((v) => [v.id, v]));
   for (const id of ids) if (!bonds.get(id)?.bond || bonds.get(id).bond.state === STATE.NONE) throw new JournalError(`bond #${id} could not be read`, 'RPC_ERROR');
 
   // A win closes the bond: one that is not FALSIFIED was not won, whatever the logs say.
@@ -735,10 +779,11 @@ async function runCommits(cfg, env) {
 
   const lost = commits.filter((c) => c.outcome === 'unknown').length;
   const problem = lost ? `how ${lost} commit(s) ended could not be told` : null;
+  const notChecked = ids.map((id) => bonds.get(id)).filter((v) => v.notChecked).map(notCheckedRecord);
   const report = {
     ok: !problem, command: 'commits', ...(problem ? { error: problem } : {}),
     chainId: info.chainId, registry, hunter, fromBlock: cfg.fromBlock, toBlock, block: head, blockTimestamp: now, rpcSources: sources.active.length,
-    note: LOST_BACKUP, commits, credits: { ethWei, shares }, withdraw, warnings,
+    note: LOST_BACKUP, commits, credits: { ethWei, shares }, withdraw, warnings, ...(notChecked.length ? { notChecked } : {}),
   };
   if (cfg.json) env.out(json(report));
   else humanCommits(env, report);
@@ -759,6 +804,7 @@ function humanCommits(env, r) {
   env.out(`read at block ${r.block} on ${r.rpcSources === 2 ? '2 RPC endpoints' : '1 RPC endpoint (not cross-checked)'}`);
   env.out(r.note);
   for (const w of r.warnings) env.out(`WARNING: ${sanitizeLine(w, 600)}`);
+  for (const g of r.notChecked ?? []) bondNotChecked(env, g);
   for (const c of r.commits) {
     env.out('');
     env.out(`commit ${c.commitHash}  bond #${c.bondId} (${c.bondState})`);

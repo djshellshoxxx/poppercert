@@ -7,14 +7,16 @@
 // mean "no blocker among the checks that could be made": items listed as "not checked" are not passes, and `coreNotRead`
 // names the core reads (CORE_READS) without a usable answer. While there is one, --unsigned and --safe-out give no
 // transaction data and exit 1.
+// `mine` judges what a bond's creator controls (slashableAssets, vault and token data) bond by bond and names a bond that could
+// not be checked as NOT CHECKED; that does not change the exit code.
 // Exit codes: 0 = ok, 1 = runtime / RPC / disagreement / blocker / no transaction data, 2 = usage. Licence: MIT.
 // In no audit wave: needs an owner decision before real use.
 
 import { readFileSync, writeFileSync, chmodSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { RpcClient, RpcError, validateRpcUrl } from '../client/js/rpc.js';
-import { RegistryReader, describeFailure } from '../client/js/registry.js';
-import { Sources, hostKey, MAX_BLOCK_SKEW } from '../client/js/sources.js';
+import { describeFailure } from '../client/js/registry.js';
+import { hostKey, MAX_BLOCK_SKEW } from '../client/js/sources.js';
 import { AbiError, encodeCall, decodeOutputs } from '../client/js/abi.js';
 import { VAULT_ABI, VERIFIER_ABI } from '../client/js/registry-abi.js';
 import { parseAddress, ZERO_ADDRESS } from '../client/js/address.js';
@@ -36,6 +38,7 @@ import { readCredits } from '../client/js/account.js';
 import { amountText } from '../client/js/display.js';
 import { REGISTRY_ABI } from '../client/js/registry-abi.js';
 import { isMain } from './lib/is-main.mjs';
+import { BondReader, connectBonds, loadBondsIsolated, newBudget, notCheckedLine, notCheckedRecord, storedLine } from './lib/isolated-bonds.mjs';
 
 const AUDIT_NOTE = 'In no audit wave: needs an owner decision before real use.';
 const TIERS_URL = new URL('../client/tiers.json', import.meta.url);
@@ -116,6 +119,14 @@ export const USAGE = [
   '  how many commits there are, whether they are still pending or whether anyone holds a valid proof, and a commit cannot',
   '  be seen before it is mined. A further commit inside an open window is not reported again. Share credits are kept per',
   '  vault and address, not per bond, and are only read for vaults of the bonds listed. Watching does not protect the bond.',
+  '',
+  '  Vault and token answers belong to the creator of a bond. When slashableAssets, the vault asset or the token data of a bond',
+  '  failed, does not decode or differs between the endpoints, the bond is named as NOT CHECKED with the reason (notChecked in',
+  '  the JSON list, a line of type notChecked under --watch, once until it clears). Its live value is then "not checked"; state,',
+  '  deadlines and next step come from what the registry itself stores. --claimant is decided from there too.',
+  '  Such a bond does not change the exit code, which stays 0: a script has to read notChecked.',
+  '',
+  'Exit codes: 0 = ok, 1 = runtime/RPC/disagreement, a blocker or no transaction data, 2 = usage error.',
   '',
   'redeem: withdrawShares pays out vault SHARES, not the underlying asset. Redeeming at the vault turns them into assets.',
   'The vault may gate, delay or refuse it, the shares may be worth less than you expect, and ERC-4626 redeem has no minimum',
@@ -200,8 +211,7 @@ function network(flags) {
 async function openRegistry(flags, env, warnings) {
   const registry = addr(flags, 'registry', warnings);
   const { urls, chain } = network(flags);
-  const sources = new Sources(urls.map((u) => new RegistryReader(env.mkClient(u), registry)));
-  const info = await sources.connect();
+  const { sources, info } = await connectBonds(urls.map((u) => new BondReader(env.mkClient(u), registry)));
   if (sources.agreement.level === 'red') throw new Error(sources.agreement.text);
   if (chain !== null && info.chainId !== chain) throw new Error(`the RPC reports chain id ${info.chainId} but --chain is ${chain}`);
   if (!info.registryCode) throw new Error('the registry code could not be fetched from the RPC; retry');
@@ -544,6 +554,7 @@ async function terms(flags, bondArg, env) {
  * code) only for the claimant's bonds. The other ids come back as empty views. `mine` collects the ids that matched.
  */
 function claimantLoader(net, claimant, mine) {
+  const budget = newBudget();
   return {
     async loadBonds(ids) {
       const calls = ids.map((id) => ({ to: net.registry.toLowerCase(), data: encodeCall(GET_BOND, [id]) }));
@@ -557,7 +568,7 @@ function claimantLoader(net, claimant, mine) {
       if (raw === null || raw === 'revert') throw new Error(`the bonds #${ids.at(-1)} to #${ids[0]} could not be read; retry`);
       const parts = raw.split(',');
       const wanted = ids.filter((_, i) => decodeOutputs(GET_BOND, parts[i])[0].claimant.toLowerCase() === claimant);
-      const full = wanted.length ? await net.sources.loadBonds(wanted) : [];
+      const full = wanted.length ? await loadBondsIsolated(net.sources, wanted, { budget }) : [];
       const byId = new Map(full.map((v) => [v.id, v]));
       for (const id of wanted) {
         // never drop one of the claimant's bonds silently because its second read failed
@@ -594,7 +605,8 @@ async function lookMine(flags, env, claimant, known) {
     ...(credits.eth.amount === null ? ['your ETH credit'] : []),
     ...credits.shares.filter((c) => c.amount === null).map((c) => `your share credit in vault ${c.vault}`),
   ];
-  return { net, info, views, ids, scan, byVault, ethCredit: credits.eth.amount, unread, warnings };
+  const notChecked = views.filter((v) => v.notChecked).map(notCheckedRecord);
+  return { net, info, views, notChecked, ids, scan, byVault, ethCredit: credits.eth.amount, unread, warnings };
 }
 
 const unreadText = (look) => `not checked: ${look.unread.join(', ')} could not be read`;
@@ -655,6 +667,11 @@ function mineRow(look, v) {
 /** "bonds may be missing" when the scan did not reach bond #1. */
 const cutNote = (scan) => (scan.complete ? null : `only bond ids ${scan.scannedFrom} to ${scan.scannedTo} of ${scan.total} were scanned: bonds below #${scan.scannedFrom} may be missing`);
 
+function printNotChecked(env, r) {
+  env.out(`${notCheckedLine(r)}; no live value is shown for it`);
+  env.out(`  ${storedLine(r)}`);
+}
+
 function printMine(env, look, claimant, rows) {
   const { info, scan } = look;
   env.out(`Bonds of claimant ${claimant} on chain ${info.chainId} at block ${info.block.number} (${formatTimestamp(info.block.timestamp)})`);
@@ -669,6 +686,7 @@ function printMine(env, look, claimant, rows) {
     env.out(`  next: ${r.next.text}`);
     if (r.next.command) env.out(`  $ ${r.next.command}`);
   }
+  for (const r of look.notChecked) printNotChecked(env, r);
   for (const [vault, shares] of look.byVault) if (shares === null || shares > 0n) env.out(`share credit in vault ${vault}: ${shares === null ? 'not checked' : `${shares} raw vault shares`}`);
   if (look.ethCredit === null || look.ethCredit > 0n) env.out(`ETH credit: ${look.ethCredit === null ? 'not checked' : `${look.ethCredit} wei`}`);
   env.out(NOT_PROOF);
@@ -705,7 +723,7 @@ async function mine(flags, env) {
     scanned: { from: scan.scannedFrom, to: scan.scannedTo }, capped: !scan.complete, bonds: rows,
     shareCredits: [...look.byVault].map(([vault, shares]) => ({ vault, shares })), ethCredit: look.ethCredit,
     warnings: clean([...look.warnings, ...(cutNote(scan) ? [{ code: 'ScanCut', message: cutNote(scan) }] : [])]),
-    notice: NOT_PROOF,
+    notice: NOT_PROOF, ...(look.notChecked.length ? { notChecked: look.notChecked } : {}),
   }, jsonReplacer));
   return 0;
 }
@@ -768,6 +786,7 @@ async function watchMine(flags, env, claimant, flagWarnings, intervalMs) {
   const known = new Set();
   let told = new Set(); // warnings that still hold: each is said when it starts, not on every round
   let current = new Set();
+  let gaps = new Set(); // the bonds named as NOT CHECKED in the last round: said once while it lasts
   let state = newWatch();
   let lastBlock = 0n;
   let failed = false;
@@ -807,12 +826,21 @@ async function watchMine(flags, env, claimant, flagWarnings, intervalMs) {
         if (flags.json) {
           line({ type: 'status', chainId: info.chainId, block: info.block.number, claimant, watching: [...known].map(String), capped: !scan.complete, ...(cutNote(scan) ? { note: cutNote(scan) } : {}) });
         } else {
-          printMine(env, { ...look, warnings: [] }, claimant, look.views.map((v) => mineRow(look, v))); // the warnings follow below
+          printMine(env, { ...look, warnings: [], notChecked: [] }, claimant, look.views.map((v) => mineRow(look, v))); // the warnings and NOT CHECKED bonds follow below
           env.out(`Watching every ${intervalMs / 1000} s. Ctrl-C stops.`);
         }
       } else if (known.size > before && !flags.json) env.out(`now watching ${known.size} bond(s)`);
       for (const w of [...flagWarnings, ...look.warnings]) warn(w);
       if (cutNote(scan) && !first) warn({ code: 'ScanCut', message: `more than ${DEFAULT_SCAN_CAP} bonds exist: a bond of yours that was never found by the scan may be missing` });
+      const gapsNow = new Set();
+      for (const r of look.notChecked) {
+        const key = `${r.bondId} ${r.read} ${r.reason}`;
+        gapsNow.add(key);
+        if (gaps.has(key)) continue;
+        if (flags.json) line({ type: 'notChecked', ...r });
+        else printNotChecked(env, r);
+      }
+      gaps = gapsNow;
       told = current; // a warning that went away is said again if it comes back
       for (const e of step.events) {
         const command = eventCommand(look, { ...e, account: lower });
