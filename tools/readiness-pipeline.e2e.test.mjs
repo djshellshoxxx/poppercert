@@ -91,18 +91,24 @@ function startForwarder(target) {
 }
 
 /**
- * Turn a command line printed by deploy-plan into argv: quoted words stay together, $NAMES are filled in. A trailing
+ * Turn a command line printed by deploy-plan into argv: quoted words stay together, $NAMES are filled in. Leading
+ * NAME=value assignments are returned apart as `assigned`, for the child's environment, as a shell would do it. A trailing
  * `> file` is returned apart as `redirect`: the test captures stdout itself instead of running a shell.
  */
-function argvOfPrinted(command, vars) {
+function argvOfPrinted(command, vars, program = 'node') {
   const words = command.match(/"[^"]*"|\S+/g).map((w) => w.replace(/^"|"$/g, '').replace(/\$([A-Z_][A-Z0-9_]*)/g, (_, n) => {
     assert.ok(Object.hasOwn(vars, n), `the printed command uses $${n}, which the plan does not list`);
     return vars[n];
   }));
-  assert.equal(words[0], 'node');
+  const assigned = {};
+  while (/^[A-Z_][A-Z0-9_]*=/.test(words[0] ?? '')) {
+    const word = words.shift();
+    assigned[word.slice(0, word.indexOf('='))] = word.slice(word.indexOf('=') + 1);
+  }
+  assert.equal(words[0], program);
   const at = words.indexOf('>');
   if (at >= 0) assert.equal(words.length, at + 2, 'a redirection ends the command');
-  return { argv: words.slice(1, at < 0 ? undefined : at), redirect: at < 0 ? null : words[at + 1] };
+  return { assigned, argv: words.slice(1, at < 0 ? undefined : at), redirect: at < 0 ? null : words[at + 1] };
 }
 
 /**
@@ -172,15 +178,22 @@ test('live: the readiness tools accept each other\'s output on one local chain',
     for (const part of ['foundry.toml', 'remappings.txt', 'src', 'script', 'extensions', 'lib', 'node_modules/@openzeppelin', 'out', 'cache']) {
       if (existsSync(join(ROOT, part))) cpSync(join(ROOT, part), join(project, part), { recursive: true });
     }
-    const forge = async (env, broadcast) => {
-      const r = await exec('forge', ['script', 'script/Deploy.s.sol:Deploy', '--rpc-url', url, '--unlocked', '--sender', deployer,
-        ...(broadcast ? ['--broadcast', '--slow'] : [])], { cwd: project, env: childEnv(env) });
+    /**
+     * Run a forge command exactly as the plan printed it. The one swap: anvil's unlocked public account stands in for the
+     * keystore, so no key is held.
+     */
+    const forge = async (command, env) => {
+      const { assigned, argv } = argvOfPrinted(command, { RPC_URL: url, DEPLOYER_ACCOUNT: 'keystore-name' }, 'forge');
+      const at = argv.indexOf('--account');
+      assert.ok(at >= 0, 'the printed forge command names an account');
+      argv.splice(at, 2, '--unlocked', '--sender', deployer);
+      const r = await exec('forge', argv, { cwd: project, env: childEnv({ ...env, ...assigned }) });
       assert.equal(r.code, 0, `forge script failed: ${(r.stderr || r.stdout).slice(-600)}`);
       return r.stdout;
     };
     /** Deploy and read back addresses and transaction hashes, checked against the receipts. */
     const deploy = async (env) => {
-      await forge(env, true);
+      await forge(planned.broadcast.command, env);
       const path = join(project, 'broadcast', 'Deploy.s.sol', String(CHAIN), 'run-latest.json');
       const record = JSON.parse(readFileSync(path, 'utf8'));
       const made = new Map();
@@ -213,10 +226,13 @@ test('live: the readiness tools accept each other\'s output on one local chain',
       const r = await toolJson('tools/deploy-plan.mjs', ['--config', config, '--json']);
       assert.equal(r.json.ok, true);
       planned = r.json.plan;
-      assert.deepEqual(planned.unsetEnv, ['DEPLOY_SALT']);
+      assert.equal(planned.unsetEnv[0], 'DEPLOY_SALT');
+      assert.ok(planned.unsetEnv.includes('FOUNDRY_EVM_VERSION'));
       assert.equal(planned.broadcast.allowed, true);
       const env = { ...planned.env, ...planned.neutralEnv };
-      dryRunLog = await forge(env, false);
+      // the operator's shell still names another profile: the printed commands must build the default one all the same
+      env.FOUNDRY_PROFILE = 'realvault';
+      dryRunLog = await forge(planned.dryRun.command, env);
       assert.equal(Number(await rpc('eth_blockNumber')), 0, 'the dry run sent a transaction');
       core = await deploy(env);
       note('plan env', JSON.stringify(env));

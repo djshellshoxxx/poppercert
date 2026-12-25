@@ -217,25 +217,77 @@ export function gitTreeHash(dir) {
   return walk(dir).toString('hex');
 }
 
-/** The bytecode-deciding keys of [profile.default]. Every key must be written out: a missing one is an error, not a default. */
+/** Keys of [profile.default] that say where things are or what tests may do, not what the compiler emits. */
+const OTHER_DEFAULT_KEYS = ['src', 'out', 'libs', 'test', 'script', 'fs_permissions', 'ffi', 'verbosity'];
+
+/**
+ * Parts of a table header such as `[ profile . "default" ]`, or null when it is not one this parser can read for sure
+ * (escapes included: "d\u0065fault" is "default" to forge).
+ */
+function headerParts(line) {
+  const m = /^(\[\[?)([^[\]]*)(\]\]?)\s*(?:#.*)?$/.exec(line);
+  if (!m || m[1].length !== m[3].length) return null;
+  const parts = m[2].split('.').map((p) => /^(?:([A-Za-z0-9_-]+)|"([^"\\]*)"|'([^']*)')$/.exec(p.trim()));
+  return parts.every(Boolean) ? parts.map((p) => p[1] ?? p[2] ?? p[3]) : null;
+}
+
+/** True when every bracket and brace of a value closes on the same line (strings and the comment are skipped). */
+function closedOnItsLine(value) {
+  let depth = 0;
+  for (const [token] of value.matchAll(/"(?:[^"\\]|\\.)*"|'[^']*'|#.*|[[\]{}"']/g)) {
+    if (token === '[' || token === '{') depth++;
+    else if (token === ']' || token === '}') depth--;
+    else if (token === '"' || token === "'") return false;
+  }
+  return depth === 0;
+}
+
+/**
+ * The bytecode-deciding keys of [profile.default]. Every key must be written out: a missing one is an error, not a default.
+ * Anything else that could change the default build is refused, because this check would not see it: an unknown key, a
+ * sub-table such as [profile.default.optimizer_details], an inline or dotted form, [global], or the other spellings of the
+ * profile.
+ * The reader is deliberately narrow and refuses what it is not sure about. FOUNDRY_* variables, .env and the user's global
+ * foundry.toml are outside this check.
+ */
 export function parseFoundryToml(text) {
   const wanted = { solc_version: 'string', evm_version: 'string', optimizer: 'boolean', optimizer_runs: 'number', bytecode_hash: 'string', cbor_metadata: 'boolean', via_ir: 'boolean' };
   const got = {};
-  let section = '';
+  let section = null;
   let sections = 0;
+  if (/"{3}|'{3}/.test(text)) throw new ManifestError('foundry.toml: multi-line strings are not supported here');
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim();
-    const head = /^\[([^\]]+)\]\s*(?:#.*)?$/.exec(line);
-    if (head) {
-      section = head[1].trim();
-      if (section === 'profile.default') sections++;
+    if (line === '' || line.startsWith('#')) continue;
+    // a row of a multi-line array that starts with "[" is refused too unless it reads as a header: fail closed
+    if (line.startsWith('[')) {
+      const parts = headerParts(line);
+      if (!parts) throw new ManifestError('foundry.toml: cannot read a table header');
+      section = parts.join('.');
+      // forge matches these names without case, and its [global] table wins over every profile
+      const [first, second] = parts.map((p) => p.toLowerCase());
+      const plain = section === 'profile.default' && !line.startsWith('[[');
+      if (!plain && (first === 'default' || first === 'global' || (first === 'profile' && (second === undefined || second === 'default')))) {
+        throw new ManifestError('foundry.toml: the default profile may only be set in one plain [profile.default] table');
+      }
+      if (plain) sections++;
       continue;
     }
-    const kv = section === 'profile.default' ? /^([A-Za-z0-9_-]+)\s*=\s*(.*)$/.exec(line) : null;
-    if (!kv || !Object.hasOwn(wanted, kv[1])) continue;
-    const val = /^(?:"([^"\\]*)"|(true|false)|([0-9]{1,9}))\s*(?:#.*)?$/.exec(kv[2]);
-    if (!val || Object.hasOwn(got, kv[1])) throw new ManifestError(`foundry.toml: cannot read ${kv[1]} in [profile.default]`);
-    got[kv[1]] = val[1] !== undefined ? val[1] : val[2] !== undefined ? val[2] === 'true' : Number(val[3]);
+    if (section === null) throw new ManifestError('foundry.toml: keys before the first table are not supported here');
+    if (section !== 'profile.default') continue;
+    const kv = /^([A-Za-z0-9_-]+)\s*=\s*(.*)$/.exec(line);
+    if (!kv) throw new ManifestError('foundry.toml: [profile.default] has a line this check cannot read');
+    const [, key, value] = kv;
+    if (OTHER_DEFAULT_KEYS.includes(key)) {
+      if (!closedOnItsLine(value)) throw new ManifestError(`foundry.toml: ${key} in [profile.default] must fit on one line`);
+      continue;
+    }
+    if (!Object.hasOwn(wanted, key)) {
+      throw new ManifestError(`foundry.toml: [profile.default] sets ${key.slice(0, 40)}, which this check does not compare`);
+    }
+    const val = /^(?:"([^"\\]*)"|(true|false)|([0-9]{1,9}))\s*(?:#.*)?$/.exec(value);
+    if (!val || Object.hasOwn(got, key)) throw new ManifestError(`foundry.toml: cannot read ${key} in [profile.default]`);
+    got[key] = val[1] !== undefined ? val[1] : val[2] !== undefined ? val[2] === 'true' : Number(val[3]);
   }
   for (const [key, type] of Object.entries(wanted)) {
     if (sections !== 1 || typeof got[key] !== type) throw new ManifestError(`foundry.toml: [profile.default] must set ${key} exactly once`);

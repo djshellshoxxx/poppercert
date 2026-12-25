@@ -5,6 +5,10 @@
 // (only for testnet chains on the allowlist), and the follow-up verification steps. It performs no network access,
 // reads no private keys and signs nothing. The operator runs the printed commands by hand.
 //
+// What the printed forge commands build must be the checkout's default profile, because the registry is immutable. The
+// profile is set on each command and the FOUNDRY_* and DAPP_* build overrides are listed to be unset. A .env file in the
+// project root and ~/.foundry/foundry.toml are read by forge itself and are not cleared by that. This tool reads neither.
+//
 // Usage:
 //   node tools/deploy-plan.mjs --config deploy/base-sepolia.example.json [--json]
 //   node tools/deploy-plan.mjs --help
@@ -26,6 +30,24 @@ export const BASE_CHAIN_IDS = Object.freeze([8453n, 84532n]);
 /** Only these chains may receive a printed --broadcast command. Pre-mainnet gates block everything else. */
 export const BROADCAST_TESTNET_CHAIN_IDS = Object.freeze([84532n]);
 export const BLOCKED_MESSAGE = 'BLOCKED: pre-mainnet gates (docs/audit-prep.md section 7)';
+/**
+ * Variables that change what forge builds, or where it writes it, on top of any profile. Each one was checked against
+ * forge 1.5.1 with `forge config --json`, and deploy-plan.test.mjs fails if one stops having an effect. Left out because
+ * they changed none of the five deployed contracts: *_SRC, *_LIBS, *_USE_LITERAL_CONTENT. The last two names below act
+ * together (a restriction picks an extra profile).
+ * FOUNDRY_PROFILE is not here: each printed command sets it.
+ */
+const OVERRIDE_NAMES = ['EVM_VERSION', 'OPTIMIZER', 'OPTIMIZER_RUNS', 'OPTIMIZER_DETAILS', 'VIA_IR', 'SOLC', 'SOLC_VERSION',
+  'BYTECODE_HASH', 'CBOR_METADATA', 'OUT', 'REMAPPINGS', 'REVERT_STRINGS', 'ADDITIONAL_COMPILER_PROFILES', 'COMPILATION_RESTRICTIONS'];
+export const BUILD_OVERRIDE_ENV = Object.freeze([
+  'FOUNDRY_CONFIG', // replaces foundry.toml altogether
+  ...['FOUNDRY', 'DAPP'].flatMap((prefix) => OVERRIDE_NAMES.map((n) => `${prefix}_${n}`)),
+]);
+const BUILD_NOTE = 'forge also reads a .env file in the project root and ~/.foundry/foundry.toml, which the unset line does ' +
+  'not clear, and accepts the variable names in lower case too: make sure none of these sets a build setting';
+/** Nobody is known to hold the keys of these, so fees sent there stay there. */
+const BURN_ADDRESS = 0xdeadn;
+const isPrecompile = (n) => (n >= 1n && n <= 10n) || n === 0x100n;
 /** Where the printed verify command writes its JSON and the printed pin command reads it back. */
 const REPORT_FILE = 'deployment-report.json';
 const PIN_NOTE = `The pin command reads ${REPORT_FILE}: with --report the pin tool refuses to print an entry without a clean report for this deployment.`;
@@ -100,6 +122,13 @@ export function buildPlan(config) {
   } else {
     feeSink = sink.checksum;
     if (sink.unchecksummed) warnings.push('feeSink: all-lowercase address carries no EIP-55 checksum; verify it against the source');
+    // warned, not refused: the constructor accepts them and the sink is the owner's choice
+    const n = BigInt(sink.address);
+    if (n === BURN_ADDRESS) {
+      warnings.push('feeSink: WARNING: this is the usual burn address. Every fee sent there is lost for good and the registry cannot change its sink.');
+    } else if (isPrecompile(n)) {
+      warnings.push('feeSink: WARNING: this is a precompile address, not an account. Fees sent to it can likely never be spent and the registry cannot change its sink.');
+    }
   }
 
   // deposit bounds
@@ -145,11 +174,12 @@ export function buildPlan(config) {
   if (salt !== null) env.DEPLOY_SALT = salt.toLowerCase();
 
   // A value left in the operator's shell must not override the config. Any DEPLOY_SALT, even an empty one, selects CREATE2.
-  const unsetEnv = salt === null ? ['DEPLOY_SALT'] : [];
+  const unsetEnv = [...(salt === null ? ['DEPLOY_SALT'] : []), ...BUILD_OVERRIDE_ENV];
   const neutralEnv = config.allowContractSink ? {} : { ALLOW_CONTRACT_SINK: '0' };
 
   const rpc = `"$${config.rpcEnvVar}"`;
-  const base = `forge script script/Deploy.s.sol:Deploy --rpc-url ${rpc} --account "$DEPLOYER_ACCOUNT" -vvv`;
+  // the profile is set on the command itself, so a FOUNDRY_PROFILE left in the shell cannot change the build
+  const base = `FOUNDRY_PROFILE=default forge script script/Deploy.s.sol:Deploy --rpc-url ${rpc} --account "$DEPLOYER_ACCOUNT" -vvv`;
   const dryRun = base;
 
   const broadcastAllowed = BROADCAST_TESTNET_CHAIN_IDS.includes(chainId);
@@ -184,6 +214,7 @@ export function buildPlan(config) {
     env,
     unsetEnv,
     neutralEnv,
+    buildNote: BUILD_NOTE,
     requiredManual: ['DEPLOYER_ACCOUNT (keystore name, or use --ledger)', `${config.rpcEnvVar} (RPC URL, not committed)`],
     dryRun: { command: dryRun, note: 'simulation only: no --broadcast' },
     broadcast,
@@ -204,9 +235,10 @@ export function formatPlan(plan) {
   const out = [];
   out.push(`Deployment plan: ${plan.name} (chainId ${plan.chainId}, ${plan.deployMode})`);
   out.push('');
-  out.push('Required environment (export before running; values below are validated):');
+  out.push('Required environment (run the unset line first, then export; values below are validated):');
+  out.push(`  unset ${plan.unsetEnv.join(' ')}`);
   for (const [k, v] of Object.entries({ ...plan.env, ...plan.neutralEnv })) out.push(`  export ${k}=${v}`);
-  for (const k of plan.unsetEnv) out.push(`  unset ${k}`);
+  out.push(`  # ${plan.buildNote}`);
   for (const m of plan.requiredManual) out.push(`  # set manually: ${m}`);
   out.push('');
   out.push('Dry run (simulation, no broadcast):');
@@ -302,8 +334,9 @@ export function main(argv, io = { out: (s) => process.stdout.write(s), err: (s) 
     io.err(`config invalid:\n${res.errors.map((e) => `  - ${e}`).join('\n')}\n`);
     if (res.warnings.length) io.err(`warnings:\n${res.warnings.map((w) => `  - ${w}`).join('\n')}\n`);
   } else {
+    // above the plan: a warning about an immutable value must be read before any command is copied
+    if (res.warnings.length) io.out(`Warnings:\n${res.warnings.map((w) => `  - ${w}`).join('\n')}\n\n`);
     io.out(formatPlan(res.plan));
-    if (res.warnings.length) io.out(`Warnings:\n${res.warnings.map((w) => `  - ${w}`).join('\n')}\n`);
   }
   return res.ok ? 0 : 1;
 }

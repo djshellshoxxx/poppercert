@@ -9,7 +9,8 @@ import { tmpdir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { buildPlan, formatPlan, parseArgs, main, BLOCKED_MESSAGE } from './deploy-plan.mjs';
+import { buildPlan, formatPlan, parseArgs, main, BLOCKED_MESSAGE, BUILD_OVERRIDE_ENV } from './deploy-plan.mjs';
+import { foundryTestEnv } from './lib/test-env.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const EXAMPLE = resolve(here, '../deploy/base-sepolia.example.json');
@@ -41,7 +42,7 @@ test('valid Base Sepolia config yields env, dry run without --broadcast, and a b
   assert.equal(p.deployMode, 'CREATE');
   assert.ok(!('DEPLOY_SALT' in p.env));
   assert.ok(!('ALLOW_CONTRACT_SINK' in p.env));
-  assert.match(p.dryRun.command, /^forge script script\/Deploy\.s\.sol:Deploy --rpc-url "\$RPC_URL" --account "\$DEPLOYER_ACCOUNT"/);
+  assert.match(p.dryRun.command, /^FOUNDRY_PROFILE=default forge script script\/Deploy\.s\.sol:Deploy --rpc-url "\$RPC_URL" --account "\$DEPLOYER_ACCOUNT"/);
   assert.ok(!p.dryRun.command.includes('--broadcast'));
   assert.equal(p.broadcast.allowed, true);
   // --slow keeps forge's run record right: the hash filed for the registry is the one DEPLOY_TX must name
@@ -107,10 +108,10 @@ test('allowContractSink true prints ALLOW_CONTRACT_SINK=1', () => {
 
 test('absent DEPLOY_SALT / ALLOW_CONTRACT_SINK are cleared, so stale shell values cannot override the config', () => {
   const clean = buildPlan(base()).plan;
-  assert.deepEqual(clean.unsetEnv, ['DEPLOY_SALT']);
+  assert.deepEqual(clean.unsetEnv, ['DEPLOY_SALT', ...BUILD_OVERRIDE_ENV]);
   assert.deepEqual(clean.neutralEnv, { ALLOW_CONTRACT_SINK: '0' });
   const full = buildPlan(base({ deploySalt: SALT, allowContractSink: true })).plan;
-  assert.deepEqual(full.unsetEnv, []);
+  assert.deepEqual(full.unsetEnv, [...BUILD_OVERRIDE_ENV]);
   assert.deepEqual(full.neutralEnv, {});
 
   // Run the printed environment lines in a shell that still carries an earlier run's values.
@@ -298,4 +299,94 @@ test('a repeated --json or --help is refused like any other duplicate option', (
     assert.equal(main(argv, { out: (s) => out.push(s), err: () => {} }), 2, argv.join(' '));
     if (argv.includes('--json')) assert.equal(JSON.parse(out.join('')).ok, false);
   }
+});
+
+/* ------------------------------------------------- the build cannot be changed from the operator's shell */
+
+const ROOT = resolve(here, '..');
+const ENV = foundryTestEnv();
+const haveForge = spawnSync('forge', ['--version'], { env: ENV }).status === 0;
+const needsForge = { skip: !haveForge && !process.env.CI_REQUIRE_BUILD && 'needs forge' };
+
+/** Leftover values that each change what forge builds. `forge config --json` is how the effect is seen. */
+const LEFTOVERS = {
+  CONFIG: '/dev/null', EVM_VERSION: 'cancun', OPTIMIZER: 'false', OPTIMIZER_RUNS: '200', OPTIMIZER_DETAILS: '{yul=false}',
+  VIA_IR: 'true', SOLC: '0.8.29', SOLC_VERSION: '0.8.29', BYTECODE_HASH: 'ipfs', CBOR_METADATA: 'true', OUT: 'elsewhere',
+  REMAPPINGS: '@openzeppelin/contracts/=elsewhere/', REVERT_STRINGS: 'debug',
+  // these two act together: a restriction picks the extra profile for the named files
+  ADDITIONAL_COMPILER_PROFILES: '[{name="a",optimizer_runs=5}]', COMPILATION_RESTRICTIONS: '[{paths="src/**",optimizer_runs=5}]',
+};
+
+/** The effective settings forge would build with, for a shell that runs `lines` and then the given command prefix. */
+function forgeSettings(lines, prefix, extra) {
+  const r = spawnSync('bash', ['-c', [...lines, `${prefix}forge config --json`].join('\n')], { cwd: ROOT, env: { ...ENV, ...extra }, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const j = JSON.parse(r.stdout);
+  return Object.fromEntries(['evm_version', 'optimizer', 'optimizer_runs', 'optimizer_details', 'via_ir', 'solc', 'bytecode_hash',
+    'cbor_metadata', 'out', 'remappings', 'revert_strings', 'additional_compiler_profiles', 'compilation_restrictions'].map((k) => [k, j[k]]));
+}
+
+test('both printed forge commands pin the default profile', () => {
+  const { plan } = buildPlan(base());
+  for (const c of [plan.dryRun.command, plan.broadcast.command]) assert.match(c, /^FOUNDRY_PROFILE=default forge script /);
+  // one line, printed before anything else the operator runs
+  const lines = formatPlan(plan).split('\n').filter((l) => /^ {2}(export|unset) /.test(l));
+  assert.equal(lines[0], `  unset ${plan.unsetEnv.join(' ')}`);
+  assert.match(formatPlan(plan), /\.env file/);
+});
+
+test('every listed override really changes the build settings, so none is listed for show', needsForge, () => {
+  const clean = forgeSettings([], 'FOUNDRY_PROFILE=default ', {});
+  assert.deepEqual([...BUILD_OVERRIDE_ENV].sort(), ['FOUNDRY', 'DAPP'].flatMap((p) => Object.keys(LEFTOVERS)
+    .filter((k) => !(p === 'DAPP' && k === 'CONFIG')).map((k) => `${p}_${k}`)).sort());
+  for (const name of BUILD_OVERRIDE_ENV) {
+    const value = LEFTOVERS[name.replace(/^(FOUNDRY|DAPP)_/, '')];
+    assert.notDeepEqual(forgeSettings([], 'FOUNDRY_PROFILE=default ', { [name]: value }), clean, `${name} no longer changes anything`);
+  }
+});
+
+test('a leftover profile or override in the shell cannot change what the printed commands build', needsForge, () => {
+  const { plan } = buildPlan(base());
+  const prefix = plan.dryRun.command.slice(0, plan.dryRun.command.indexOf('forge '));
+  const lines = formatPlan(plan).split('\n').filter((l) => /^ {2}(export|unset) /.test(l));
+  const clean = forgeSettings([], 'FOUNDRY_PROFILE=default ', {});
+  assert.equal(clean.evm_version, 'shanghai');
+  for (const profile of ['realvault', 'fork', 'extensions', 'ci']) {
+    assert.deepEqual(forgeSettings(lines, prefix, { FOUNDRY_PROFILE: profile }), clean, profile);
+  }
+  const leftover = Object.fromEntries(BUILD_OVERRIDE_ENV.map((n) => [n, LEFTOVERS[n.replace(/^(FOUNDRY|DAPP)_/, '')]]));
+  assert.deepEqual(forgeSettings(lines, prefix, { ...leftover, FOUNDRY_PROFILE: 'realvault' }), clean);
+});
+
+/* ------------------------------------------------- fee sink sanity */
+
+test('the zero sink is refused as the constructor refuses it; burn and precompile addresses warn but are not refused', () => {
+  const sol = readFileSync(join(ROOT, 'src', 'PopperRegistry.sol'), 'utf8');
+  assert.match(sol, /if \(feeSink == address\(0\)\) revert ZeroAddress\(\);/);
+  const zero = buildPlan(base({ feeSink: '0x' + '0'.repeat(40) }));
+  assert.equal(zero.ok, false);
+  assert.deepEqual(zero.errors, ['feeSink: zero address is refused']);
+
+  const at = (n) => '0x' + n.toString(16).padStart(40, '0');
+  const loud = [['0x000000000000000000000000000000000000dEaD', /burn address/], ...[1, 2, 9, 10, 0x100].map((n) => [at(n), /precompile/])];
+  for (const [sink, why] of loud) {
+    for (const spelling of [sink, sink.toLowerCase()]) {
+      const res = buildPlan(base({ feeSink: spelling }));
+      assert.equal(res.ok, true, `${spelling}: ${res.errors.join('; ')}`);
+      assert.equal(res.plan.broadcast.allowed, true);
+      assert.equal(res.warnings.filter((w) => w.startsWith('feeSink: WARNING') && why.test(w)).length, 1, spelling);
+    }
+  }
+  for (const n of [11, 0xff, 0x101]) assert.ok(!buildPlan(base({ feeSink: at(n) })).warnings.some((w) => w.includes('WARNING')), String(n));
+  assert.ok(!buildPlan(base()).warnings.length);
+});
+
+test('warnings are printed above the plan, where they are read before any command is copied', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'deploy-plan-warn-'));
+  const file = join(dir, 'c.json');
+  writeFileSync(file, JSON.stringify(base({ feeSink: '0x000000000000000000000000000000000000dEaD' })));
+  let out = '';
+  assert.equal(main(['--config', file], { out: (s) => { out += s; }, err: () => {} }), 0);
+  assert.ok(out.startsWith('Warnings:\n  - feeSink: WARNING'));
+  assert.ok(out.indexOf('burn address') < out.indexOf('forge script'));
 });

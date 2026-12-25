@@ -350,6 +350,32 @@ test('a repeated option is refused even when the config itself is valid', () => 
   });
 });
 
+test('--json: every failure is one line with an error string, shaped like deploy-plan', () => {
+  const lines = (r) => r.out.trimEnd().split('\n');
+  const shape = (r, code, errors) => {
+    assert.equal(r.code, code, r.err);
+    assert.equal(lines(r).length, 1, r.out);
+    const j = JSON.parse(r.out);
+    assert.deepEqual(Object.keys(j), ['ok', 'error', 'errors', 'warnings', 'plan']);
+    assert.equal(j.ok, false);
+    assert.equal(typeof j.error, 'string');
+    assert.ok(j.error.length > 0);
+    assert.equal(j.plan, null);
+    if (errors) assert.deepEqual(j.errors, errors);
+    else assert.deepEqual(j.errors, [j.error]);
+    return j;
+  };
+  shape(run(['--json']), 2);
+  shape(run(['--json', '--nope']), 2);
+  shape(run(['--config', '/nonexistent/x', '--json']), 2);
+  withFile('{', (f) => shape(run(['--config', f, '--json']), 1));
+  withFile(JSON.stringify(base({ chainId: 1 })), (f) => {
+    const r = run(['--config', f, '--json']);
+    const j = shape(r, 1, ['chainId: only 84532 (Base Sepolia) and 31337 (local) are accepted']);
+    assert.equal(j.error, 'config invalid');
+  });
+});
+
 test('runs as a script', () => {
   const r = spawnSync(process.execPath, [join(here, 'deploy-plan-extensions.mjs'), '--help'], { encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);

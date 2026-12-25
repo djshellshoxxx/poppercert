@@ -174,6 +174,36 @@ test('foundry.toml settings must all be written out in [profile.default]', () =>
   assert.throws(() => parseFoundryToml(text.replace('via_ir = false', 'via_ir = false\nvia_ir = true')), /cannot read via_ir/);
   assert.throws(() => parseFoundryToml(text.replace('optimizer = true', 'optimizer = "yes"')), /must set optimizer/);
   assert.throws(() => parseFoundryToml(text.replace('[profile.default]', '[profile.other]')), /must set/);
+  // settings this check does not read can change the bytes, so it refuses them instead of calling the settings a match
+  const inDefault = (line) => text.replace('via_ir = false', `via_ir = false\n${line}`);
+  const unread = {
+    'sub-table': `${text}\n[profile.default.optimizer_details]\nyul = false\n`,
+    'quoted sub-table header': `${text}\n[profile."default".optimizer_details]\nyul = false\n`,
+    'spaced sub-table header': `${text}\n[ profile . 'default' . optimizer_details ]\nyul = false\n`,
+    'array of tables': `${text}\n[[profile.default.compilation_restrictions]]\npaths = "src/**"\n`,
+    'escaped header': `${text}\n[profile."d\\u0065fault".optimizer_details]\nyul = false\n`,
+    'inline table': inDefault('optimizer_details = { yul = false }'),
+    'dotted key': inDefault('optimizer_details.yul = false'),
+    'quoted key': inDefault('"optimizer_details" = { yul = false }'),
+    'unknown key': inDefault('revert_strings = "strip"'),
+    'viaIR alias': inDefault('via-ir = true'),
+    'bare profile table': `${text}\n[profile]\ndefault.optimizer_details = { yul = false }\n`,
+    'legacy default table': `${text}\n[default]\nrevert_strings = "strip"\n`,
+    // forge matches profile names without case and lets [global] win over every profile
+    'default in another case': `${text}\n[profile.Default]\nevm_version = "cancun"\n`,
+    'sub-table in another case': `${text}\n[profile.DEFAULT.optimizer_details]\nyul = false\n`,
+    'profile in another case': `${text}\n[Profile.default]\nevm_version = "cancun"\n`,
+    'global table': `${text}\n[global]\nevm_version = "cancun"\n`,
+    'global table in another case': `${text}\n[Global.optimizer_details]\nyul = false\n`,
+    'root dotted key': `profile.default.revert_strings = "strip"\n${text}`,
+    'multi-line string': inDefault('script = """\n[fmt]\n"""\nrevert_strings = "strip"'),
+    'multi-line array': inDefault('libs = [\n["x"]\n]'),
+  };
+  for (const [name, t] of Object.entries(unread)) assert.throws(() => parseFoundryToml(t), /foundry\.toml:/, name);
+  // other profiles and tool sections are not the build that ships
+  const other = `${text}\n[profile.ci.optimizer_details]\nyul = false\n[profile.x]\nrevert_strings = "strip"\n[lint]\non_build = false\n`;
+  assert.equal(parseFoundryToml(other).via_ir, false);
+  assert.throws(() => parseFoundryToml(inDefault('hunter2_setting = "secretvalue"')), (e) => !e.message.includes('secretvalue'));
 });
 
 test('usage errors exit 2, never echo the argument, and --help carries the audit note', async () => {

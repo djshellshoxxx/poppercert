@@ -281,9 +281,10 @@ export function main(argv, io = {}) {
   const err = io.err || ((s) => process.stderr.write(s));
   const now = io.now || (() => BigInt(Math.floor(Date.now() / 1000)));
   let json = argv.includes('--json');
-  const report = (res) => out(JSON.stringify(res, null, 2) + '\n');
+  /** Under --json every failure is exactly one line on stdout, shaped as deploy-plan's: `error` plus the list. */
+  const jsonFail = (error, errors = [error], warnings = []) => out(JSON.stringify({ ok: false, error, errors, warnings, plan: null }) + '\n');
   const refuse = (message, code) => {
-    if (json) report({ ok: false, errors: [message], warnings: [], plan: null });
+    if (json) jsonFail(message);
     err(`${message}\n`);
     return code;
   };
@@ -309,8 +310,10 @@ export function main(argv, io = {}) {
     return refuse(e.message.startsWith('config') || e.message.startsWith('cannot') ? e.message : 'cannot load config', e.usage ? 2 : 1);
   }
   const res = buildPlan(config, { now: now(), target: opts.target });
-  if (json) report(res);
-  else if (!res.ok) err(`config invalid:\n${res.errors.map((e) => `  - ${e}`).join('\n')}\n`);
+  if (json) {
+    if (res.ok) out(JSON.stringify(res, null, 2) + '\n');
+    else jsonFail('config invalid', res.errors, res.warnings);
+  } else if (!res.ok) err(`config invalid:\n${res.errors.map((e) => `  - ${e}`).join('\n')}\n`);
   // Warnings go first, so the printed plan still ends with the notice.
   if (!json && res.warnings.length) (res.ok ? out : err)(`Warnings:\n${res.warnings.map((w) => `  - ${w}`).join('\n')}\n\n`);
   if (!json && res.ok) out(formatPlan(res.plan));
