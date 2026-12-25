@@ -138,6 +138,7 @@ const BUILDERS = {
     const to = address(q.to, 'Recipient', warnings);
     const amount = uint(q.amount, 'Amount', { positive: true });
     warnings.push('The signer must be the account that holds the share credit.');
+    if (to === vault) warnings.push('The recipient is the vault contract itself: shares sent there are normally lost.');
     return { args: [vault, to, amount], description: `withdrawShares: send ${amount} credited shares of vault ${vault} to ${to}` };
   },
   withdrawEth(q, { warnings }) {
@@ -155,7 +156,8 @@ const BUILDERS = {
     const hash = hex32(q.commitHash, 'Commit hash');
     const value = uint(q.depositWei, 'Commit deposit (wei)', { max: MAX_UINT96, positive: true });
     warnings.push('The commit hash is bound to the signing address (for a Safe: the Safe). The deposit must equal the bond commitDepositWei exactly. A successful commit is not a falsification.',
-      'Only the signer of this commit can reveal it. No Safe batch is made for a reveal, because a Safe proposal shows proof and salt to others before execution: do not commit from a Safe unless you know how it will reveal.');
+      'Only the signer of this commit can reveal it. No Safe batch is made for a reveal, because a Safe proposal shows proof and salt to others before execution: do not commit from a Safe unless you know how it will reveal.',
+      'If the bond is UNBONDING, a commit mined at or after its unbondReadyAt does not hold settlement open: settle() can close the bond before you can reveal. Check the bond again right before you sign.');
     return { args: [b, hash], value, description: `commitChallenge: post a blinded commitment on bond #${b} with a deposit of ${value} wei` };
   },
   resolveCommit(q, { warnings }) {

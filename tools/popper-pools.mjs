@@ -615,9 +615,21 @@ const overRoom = (total, room) => `${total} base units of pooled collateral exce
 /** POOL-3: ask a verifier that ignores the proof whether the claim is false already. Only that kind: no proof is involved. */
 async function alreadyFalse(ctx, env, res, verifier, claimParams) {
   const code = await ctx.code(verifier);
-  if (!env.stateOnly.includes(code.hash)) return false;
+  // Every outcome says something: silence would read as "checked, and the claim holds".
+  if (!env.stateOnly.includes(code.hash)) {
+    limit(res, 'whether the claim is false already was not checked: this verifier is not known to answer without a proof');
+    return false;
+  }
   const out = await tryCall(ctx, verifier, VERIFIER_ABI, 'isFalsified', [claimParams, '0x']);
-  if (!out || !out[0]) return false;
+  if (!out) {
+    res.warnings.push('NOT CHECKED whether the claim is false already: the verifier call failed or was malformed on at least one endpoint. The claim may be malformed'
+      + ' (then nothing can ever falsify it), or the endpoint gives eth_call too little gas. Ask another endpoint before you risk collateral on this claim');
+    return false;
+  }
+  if (!out[0]) {
+    limit(res, `the claim is not false at block ${ctx.block} (the pinned verifier returns false with an empty proof); it can become false at any later block`);
+    return false;
+  }
   res.warnings.push(`the claim is ALREADY FALSE at block ${ctx.block} (the pinned verifier returns true with an empty proof): once launched, whoever holds a mature commit takes the collateral,`
     + ' and underwriters can leave (`underwrite withdraw`) only until the launch is mined. Do not underwrite or launch it');
   return true;
