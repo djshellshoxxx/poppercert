@@ -122,11 +122,14 @@ function followUps(planned, vars) {
   assert.equal(pin.argv[0], 'client/tools/pin-registry.mjs');
   assert.ok(verify.redirect, 'the printed verify command writes its report to a file');
   assert.equal(pin.argv[pin.argv.indexOf('--report') + 1], verify.redirect, 'both printed commands name the same report file');
+  // the evidence bundle counts only the pin tool's JSON answer, so the plan has to print that form and send it to a file
+  assert.ok(pin.argv.includes('--json') && pin.redirect, 'the printed pin command writes its JSON answer to a file');
   const swap = (argv, over) => argv.slice(1).map((w, i, all) => (Object.hasOwn(over, all[i - 1]) ? over[all[i - 1]] : w));
   return {
     reportName: verify.redirect,
     /** argv of the printed verify command; `over` replaces the value of the named options */
     verifyArgs: (over = {}) => swap(verify.argv, over),
+    /** argv of the printed pin command (it ends in --json); the test captures stdout where the plan names a file */
     pinArgs: (report) => swap(pin.argv, { '--report': report }),
   };
 }
@@ -310,9 +313,17 @@ test('live: the readiness tools accept each other\'s output on one local chain',
     });
 
     await t.test('d. pin-registry accepts that report and refuses a failed one; the client parses the entry', async () => {
-      const r = await node('client/tools/pin-registry.mjs', follow.pinArgs(reportFile));
+      // the command as the plan prints it: the JSON answer, with the entry inside
+      const wrapped = await node('client/tools/pin-registry.mjs', follow.pinArgs(reportFile));
+      assert.equal(wrapped.code, 0, wrapped.stderr);
+      const answer = JSON.parse(wrapped.stdout);
+      assert.equal(answer.ok, true);
+      assert.equal(answer.reportChecked, true);
+      // without --json the tool prints the bare entry, which is the same entry
+      const r = await node('client/tools/pin-registry.mjs', follow.pinArgs(reportFile).filter((w) => w !== '--json'));
       assert.equal(r.code, 0, r.stderr);
       pinEntry = JSON.parse(r.stdout);
+      assert.deepEqual(answer.entry, pinEntry);
       assert.equal(pinEntry.address, core.registry.address);
       assert.equal(pinEntry.chainId, CHAIN);
       assert.equal(pinEntry.codehash, goodReport.summary.registryCodehash);
@@ -339,8 +350,6 @@ test('live: the readiness tools accept each other\'s output on one local chain',
       const bare = await pinning();
       assert.ok(bare.missing.includes('pin-check'));
       assert.match(bare.notCounted[0].reason, /bare entry does not show/);
-      const wrapped = await node('client/tools/pin-registry.mjs', [...follow.pinArgs(reportFile), '--json']);
-      assert.equal(wrapped.code, 0, wrapped.stderr);
       await addPin('pin-check.json', wrapped.stdout);
       const counted = await pinning();
       // the build check filed in step c is the real tool's output, so only the bare entry is left uncounted
@@ -352,8 +361,14 @@ test('live: the readiness tools accept each other\'s output on one local chain',
       doctored.checks[doctored.checks.length - 1].ok = false;
       const bad = await node('client/tools/pin-registry.mjs', follow.pinArgs(file('one-failed.json', JSON.stringify(doctored))));
       assert.equal(bad.code, 1);
-      assert.equal(bad.stdout, '');
+      assert.deepEqual(Object.keys(JSON.parse(bad.stdout)), ['ok', 'error'], 'a refusal carries no entry');
+      assert.equal(JSON.parse(bad.stdout).ok, false);
       assert.match(bad.stderr, /it has a failed check/);
+      // and filed as pin-check, the refusal is kept and not counted
+      await addPin('pin-refused.json', bad.stdout);
+      const after = await pinning();
+      assert.ok(!after.missing.includes('pin-check'));
+      assert.equal(after.notCounted.filter((n) => n.role === 'pin-check').length, 2);
     });
 
     await t.test('e. the node\'s runtime code passes verifyRegistryCode with the constructor values', async () => {
@@ -396,7 +411,7 @@ test('live: the readiness tools accept each other\'s output on one local chain',
         note(`wrong tx (${label})`, r.json.checks.find((c) => c.id === 'deploy_tx').detail);
         const pinned = await node('client/tools/pin-registry.mjs', follow.pinArgs(file('wrong-tx.json', r.stdout)));
         assert.equal(pinned.code, 1);
-        assert.equal(pinned.stdout, '');
+        assert.deepEqual(Object.keys(JSON.parse(pinned.stdout)), ['ok', 'error'], 'a refusal carries no entry');
         assert.match(pinned.stderr, /strictOk is not true/);
       }
     });
@@ -417,7 +432,7 @@ test('live: the readiness tools accept each other\'s output on one local chain',
       // the first report does not pin the second address
       const pinned = await node('client/tools/pin-registry.mjs', followSecond.pinArgs(reportFile));
       assert.equal(pinned.code, 1);
-      assert.equal(pinned.stdout, '');
+      assert.deepEqual(Object.keys(JSON.parse(pinned.stdout)), ['ok', 'error'], 'a refusal carries no entry');
       assert.match(pinned.stderr, /different deployment \(registry address, registry code hash mismatch\)/);
       note('second registry pin', pinned.stderr);
 

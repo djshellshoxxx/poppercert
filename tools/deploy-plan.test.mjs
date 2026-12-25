@@ -155,6 +155,10 @@ test('follow-up commands reference verify-deployment and pin-registry', () => {
   assert.match(p.followUp.verify, /^node tools\/verify-deployment\.mjs /);
   assert.match(p.followUp.verify, /--strict/);
   assert.match(p.followUp.pin, /^node client\/tools\/pin-registry\.mjs /);
+  // the evidence bundle counts only the pin tool's JSON answer made with a report, so the plan prints exactly that form
+  assert.match(p.followUp.pin, / --report deployment-report\.json --json > pin-check\.json$/);
+  assert.match(p.followUp.pinNote, /pin-check\.json/);
+  assert.match(p.followUp.pinNote, /"entry" member/);
 });
 
 test('parseArgs handles flags and rejects unknown or incomplete ones', () => {
@@ -211,10 +215,13 @@ test('plan drift: printed env names and contract exist in Deploy.s.sol, and the 
     DEPLOY_TX: '0x' + 'ab'.repeat(32),
     FEE_SINK_KIND: 'contract',
   };
-  // the report goes to a temp file here, not into the checkout
-  const reportFile = join(mkdtempSync(join(tmpdir(), 'deploy-plan-report-')), 'deployment-report.json');
+  // the report and the pin answer go to temp files here, not into the checkout
+  const outDir = mkdtempSync(join(tmpdir(), 'deploy-plan-report-'));
+  const reportFile = join(outDir, 'deployment-report.json');
+  const pinFile = join(outDir, 'pin-check.json');
   for (const which of ['verify', 'pin']) {
-    const command = plan.followUp[which].replace('deployment-report.json', reportFile);
+    const command = plan.followUp[which].replace('deployment-report.json', reportFile).replace('pin-check.json', pinFile);
+    assert.ok(!/(^|[\s>])(deployment-report|pin-check)\.json/.test(command), `${which}: the printed command still names a file in the checkout`);
     const r = spawnSync('bash', ['-c', command], { cwd: resolve(here, '..'), env, encoding: 'utf8' });
     assert.equal(r.status, 1, `${which}: expected a runtime failure (exit 1) from the dead RPC, got ${r.status}: ${r.stderr || r.stdout}`);
   }
@@ -417,8 +424,8 @@ Broadcast (run only after explicit operator approval of these inputs):
 
 After deployment, verify before pinning (read-only):
   node tools/verify-deployment.mjs --rpc "$RPC_URL" --rpc2 "$RPC_URL_2" --registry "$REGISTRY" --chain 84532 --fee-sink 0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed --min-deposit 5000000000000000 --max-deposit 1000000000000000000 --verifiers "CanaryPreimageFalsifier=$CANARY_VERIFIER,KeyCompromiseFalsifier=$KEY_VERIFIER,SignedReleaseFalsifier=$RELEASE_VERIFIER,OnChainInvariantFalsifier=$INVARIANT_VERIFIER" --deploy-tx "$DEPLOY_TX" --fee-sink-kind eoa --strict --json > deployment-report.json
-  # The pin command reads deployment-report.json: with --report the pin tool refuses to print an entry without a clean report for this deployment.
-  node client/tools/pin-registry.mjs --rpc "$RPC_URL" --rpc2 "$RPC_URL_2" --registry "$REGISTRY" --chain 84532 --name "Base Sepolia rehearsal" --report deployment-report.json
+  # The pin command reads deployment-report.json: with --report the pin tool refuses to print an entry without a clean report for this deployment. It writes pin-check.json: the "entry" member is the registries entry for client/tiers.json, and the whole file is what tools/deploy-evidence.mjs counts for the role pin-check.
+  node client/tools/pin-registry.mjs --rpc "$RPC_URL" --rpc2 "$RPC_URL_2" --registry "$REGISTRY" --chain 84532 --name "Base Sepolia rehearsal" --report deployment-report.json --json > pin-check.json
   Registry env: REGISTRY, CANARY_VERIFIER, KEY_VERIFIER, RELEASE_VERIFIER, INVARIANT_VERIFIER, RPC_URL_2, DEPLOY_TX (hash of the transaction whose receipt created the registry)
 `;
 const PINNED_JSON = String.raw`{
@@ -486,8 +493,8 @@ const PINNED_JSON = String.raw`{
     },
     "followUp": {
       "verify": "node tools/verify-deployment.mjs --rpc \"$RPC_URL\" --rpc2 \"$RPC_URL_2\" --registry \"$REGISTRY\" --chain 84532 --fee-sink 0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed --min-deposit 5000000000000000 --max-deposit 1000000000000000000 --verifiers \"CanaryPreimageFalsifier=$CANARY_VERIFIER,KeyCompromiseFalsifier=$KEY_VERIFIER,SignedReleaseFalsifier=$RELEASE_VERIFIER,OnChainInvariantFalsifier=$INVARIANT_VERIFIER\" --deploy-tx \"$DEPLOY_TX\" --fee-sink-kind eoa --strict --json > deployment-report.json",
-      "pin": "node client/tools/pin-registry.mjs --rpc \"$RPC_URL\" --rpc2 \"$RPC_URL_2\" --registry \"$REGISTRY\" --chain 84532 --name \"Base Sepolia rehearsal\" --report deployment-report.json",
-      "pinNote": "The pin command reads deployment-report.json: with --report the pin tool refuses to print an entry without a clean report for this deployment.",
+      "pin": "node client/tools/pin-registry.mjs --rpc \"$RPC_URL\" --rpc2 \"$RPC_URL_2\" --registry \"$REGISTRY\" --chain 84532 --name \"Base Sepolia rehearsal\" --report deployment-report.json --json > pin-check.json",
+      "pinNote": "The pin command reads deployment-report.json: with --report the pin tool refuses to print an entry without a clean report for this deployment. It writes pin-check.json: the \"entry\" member is the registries entry for client/tiers.json, and the whole file is what tools/deploy-evidence.mjs counts for the role pin-check.",
       "registryEnv": "REGISTRY, CANARY_VERIFIER, KEY_VERIFIER, RELEASE_VERIFIER, INVARIANT_VERIFIER, RPC_URL_2, DEPLOY_TX (hash of the transaction whose receipt created the registry)"
     }
   }
@@ -542,26 +549,26 @@ test('rpcEnvVar cannot be a name the unset or export lines clear or overwrite', 
 // before the reserved names were added: apart from that refusal nothing it prints has changed.
 const BEFORE = [
   [{},
-    '015be4992ead7e489d7953aea1e9709d592ad52ca83d8246fd1753f826bfe3dc',
-    '474b6f28af6fbdf785af65619bf5cbcdf1c9b852c308143f7e513c13f158b9f3'],
+    '958f8d9cd4998a2a7842a20f2e4bf3a68187da511c77358270e4ccd2121389e1',
+    '42234cd8b32a3da3105eb2309187932bfc43c736d7246d2e5dee0d1c24d9671f'],
   [{ deploySalt: SALT },
-    '8e653cb02c5c32b92a4429e0f2e8d096f786bbbc3181a5876229f9e6ebda2831',
-    '4d9e8755f4dcc1ad2394c051ab18c2c41732f78186eb68781f7e67f4c7465ae5'],
+    '42c3db3c2823cef071554067138983b168458a104773147f84ae3887a70783da',
+    'a20e3ad78335c5d3aebf818da797c971387f3652715e461a8b9fda10150d0c07'],
   [{ allowContractSink: true },
-    '735d731f5441259656b37efb736d2c0a4baa2c08328e8a8b38461140fb994b78',
-    '9738e781ecb366b03e40b253b11b32fd2c759af5ee5a01862c24c92774f0fc1b'],
+    '798d16e08345d75f5f3e031b14cfda8865286762dc328f37a51966da429a7935',
+    'e1821245720f861dcd6d2958792986dea02b6fc250cdfe284587f2c543c71761'],
   [{ chainId: 31337 },
-    '138bfd1baf3cb81cb1534968b6ca040cad47790c10283a8724e4da0a3dfbc860',
-    '1e32476b19f13dceee9c74716948a32116d2fbec6d637d38b2d6a43e89100466'],
+    '85e794afe4a07aba5adf10fd2b53ab0fc76db3ae87fa923a92c10a8bc9e45b29',
+    '3d7bece5253b03382832b995ca9aad2c80fe1a7847379f8dd7e2f75029baab16'],
   [{ chainId: 8453 },
-    'c3717d75310b1c9aa43a27982f0b0c04c1d5885e0ccc0866b27aac95e00ba612',
-    'b9f5f50da21a8261147799af4b6d37526ae819089b0a1adc08f923f8e30b4266'],
+    'f43f3c1ace43186a0fff5f5f611d1d91314cb4270011bd2010ba4d348511130a',
+    'bddc028bb46a4ce4719221086b7a216b42c09005740a61363c4163ad2785d9da'],
   [{ feeSink: SINK.toLowerCase() },
-    'f87f048b47490704f0288f44a6cb022c765786b302cc7ddb0e2b583d044b91ef',
-    '82ad6fc6f6d31c6286d3dcac2c0d4ce03694d9113eebd1a32020d705050d33b0'],
+    'accd150795447c3d32156a32973373180788dac7f3a6b850bd58285ca3854fbb',
+    'e2b3c358b3fc43bf7be5c175ab72a6f92cb42f1e6e83c429d39b3d626aa06a0f'],
   [{ feeSink: '0x000000000000000000000000000000000000dEaD' },
-    '887d5854900fadff56309f82f9c86fd594d92ba62e286623554987a3cd87270e',
-    'dab288f3555fabe12d2426e682eb83fa3e9abdae7c6292c30f7e296505a17490'],
+    '5568a05a7b0bfa749627aed45d09101fb2ad74478881fe4e56a6603e68992eb6',
+    'f976778bb2927c9aa4f093473e9585184219b79faed4246fa2d3bdf965508d9e'],
   [{ feeSink: '0x1234' },
     '45a1c58fd1718db190cb71477a2ab6f2c584df82ecf918c0b25164426d605eb3',
     'bd116e0fd1b0a63d6620763624a30f2511a53d1bd9ba7de6f51db5f1093eb1ad'],
@@ -572,8 +579,8 @@ const BEFORE = [
     'd7786684af7ebc6c9731b106c63d31d2599fb876d1dc70334a353bd4ebce64e0',
     '7fa950a57086323911fc3e02f61508759307a0928aab98f404bfcb5b194bae6e'],
   [{ rpcEnvVar: 'MY_RPC' },
-    '22b9929e95f6bcd3a73af2fd4be2a0432bc3ce441dd3cd2afe19680377414a85',
-    '60fe9369f9b9bce2cf1f0d1b8b03dd1dfe184e531a19c743a8eff89d142b25a3'],
+    'c41514437bf3ee50fa5303208503bba9fb446e8a39746e5ed6cc84261a287514',
+    '158777a1073aa0f44f8a2b4b1201d2de529c4f6bcb7c2a904768d747d4075e18'],
   [{ surprise: 1, name: '' },
     '8d4c85eb89dfed12adc85c74e53a6d8a7490b16c1b1fbcc4fe81a3e8767fb75c',
     '266c6ec082de24b417be856421e9bcb5e705a9b2b6bfa595ccbf78b0174f7f24'],

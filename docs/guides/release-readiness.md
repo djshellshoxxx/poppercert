@@ -161,8 +161,10 @@ Decisions already taken are numbered 1 to 19 in
 - [ ] Every tool, module and page added by this work stream is "in no audit wave": which of them, if any, join a wave. Wave 2
       tools gained features since the wave was drawn up (for example popper-keeper --unsigned): re-confirm the scope.
 - [ ] Publishing the seven newer pages (#/account, #/deadlines, #/discover, #/prepare, #/create, #/extensions, #/verify) on Pages. They
-      are linked from the section menu in this tree, so a merge to main publishes them. To hold them back, revert the one
-      commit that makes `client/js/app.js` use `client/js/routes.js`; the modules and their tests stay.
+      are linked from the section menu in this tree, so a merge to main publishes them. To hold them back, set
+      `PUBLISH_EXTRA_PAGES` to `false` in [routes.js](../../client/js/routes.js). They then get no menu link and their
+      addresses show "No such page"; the modules and their tests stay, and their files are still part of the published
+      client. The CI step that runs `client/e2e/routes-e2e.mjs` opens these pages and fails while they are held back.
 
 ### Claimant and hunter
 
@@ -171,7 +173,10 @@ Decisions already taken are numbered 1 to 19 in
 - [ ] Whether a vault redeem helper belongs in scope.
 - [ ] Whether the browser may read commit backup files.
 - [ ] Local-fork simulation of a reveal with the real proof.
-- [ ] Whether the browser may ever show ready-to-sign reveal calldata; whether popper-cli prints a reveal at all without a node.
+- [ ] Reveal calldata in the browser. The commit lookup already offers the unsigned reveal transaction, inside a fold, for
+      a commitment the hunt form on the same page computed (the proof and salt are in the page's memory then). The seven
+      newer pages never show one. Keep that, extend it or remove it; and whether popper-cli prints a reveal at all without
+      a node.
 - [ ] Whether the browser may offer unsigned extension calldata (today only the command line does).
 - [ ] Discovery cap (200 bonds per pass).
 - [ ] Deadlines download: `covered`, `notChecked` and `noRows` were added to `popper-deadlines/v1` as optional members. A

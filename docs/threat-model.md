@@ -1,7 +1,7 @@
 # Threat model
 
-Scope: `PopperRegistry`, the four phase-1 verifiers, and the static client. Written 2026-12-16 against the code in this
-repository. Decision ids (D, V, G) refer to
+Scope: `PopperRegistry`, the four phase-1 verifiers, and the static client. Section 3a, added later, covers the operator
+tools in `tools/`. Written 2026-12-16 against the code in this repository. Decision ids (D, V, G) refer to
 [the design](superpowers/specs/2026-12-16-popper-core-design.md); `A<n>` refers to
 [the research implications](research/implications.md). **AI-assisted analysis, not an independent audit.** Items marked
 *untested* are reasoning from the code and are listed so a test or a human reviewer can confirm or refute them. A

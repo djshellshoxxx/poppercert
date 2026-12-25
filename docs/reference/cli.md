@@ -110,6 +110,8 @@ Usage: node tools/deploy-plan-extensions.mjs --config <file.json> [--target <nam
   --help            show this help
 Prints text only: no forge, no keys, no network. Chains other than 84532 and 31337 are refused.
 CoUnderwritingPool is not covered.
+After the broadcast command a plan prints the tools/verify-extension.mjs command for each instance (none for the test vault),
+with shell variables for what it cannot know.
 Each plan starts with an unset line for the names the script reads and the build settings forge takes from the environment.
 Note: forge also reads a .env file in the project root and ~/.foundry/foundry.toml, which the unset line does not clear, and accepts the variable names in lower case too: make sure none of these sets a build setting.
 Exit: 0 config valid, 1 config invalid, 2 usage error or unreadable file.

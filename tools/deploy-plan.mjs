@@ -38,7 +38,9 @@ const BURN_ADDRESS = 0xdeadn;
 const isPrecompile = (n) => (n >= 1n && n <= 10n) || n === 0x100n;
 /** Where the printed verify command writes its JSON and the printed pin command reads it back. */
 const REPORT_FILE = 'deployment-report.json';
-const PIN_NOTE = `The pin command reads ${REPORT_FILE}: with --report the pin tool refuses to print an entry without a clean report for this deployment.`;
+const PIN_FILE = 'pin-check.json';
+const PIN_NOTE = `The pin command reads ${REPORT_FILE}: with --report the pin tool refuses to print an entry without a clean report for this deployment. `
+  + `It writes ${PIN_FILE}: the "entry" member is the registries entry for client/tiers.json, and the whole file is what tools/deploy-evidence.mjs counts for the role pin-check.`;
 
 const KNOWN_KEYS = Object.freeze([
   'name', 'chainId', 'feeSink', 'minCommitDeposit', 'maxCommitDeposit', 'allowContractSink', 'deploySalt', 'rpcEnvVar',
@@ -207,6 +209,8 @@ export function buildPlan(config) {
     'node client/tools/pin-registry.mjs',
     `--rpc ${rpc}`, '--rpc2 "$RPC_URL_2"', '--registry "$REGISTRY"', `--chain ${chainId}`,
     `--name "${config.name}"`, `--report ${REPORT_FILE}`,
+    // deploy-evidence keeps a bare entry without counting it: only the JSON answer says whether a report was checked
+    `--json > ${PIN_FILE}`,
   ].join(' ');
 
   const plan = {

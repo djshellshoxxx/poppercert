@@ -19,6 +19,11 @@ build setting there survives the `unset`, so check the "deploy mode" line of the
 pins the profile on each command (`extensions`, or `default` for the test vault). The same limits apply: a project `.env`
 file, `~/.foundry/foundry.toml` and the lower-case spellings of the names are not cleared.
 
+For the `extensions` and `hunt-pool` targets the plan also prints a `node tools/verify-extension.mjs --strict` command
+with `--deploy-tx` for each instance, and says where each shell variable in it comes from. The test vault has no verify
+kind. Each planner refuses an `rpcEnvVar` name that its script, forge or its printed commands already use, such as
+`FOUNDRY_OUT` or `REGISTRY` (and `FEE_SINK` for the registry plan).
+
 In CREATE2 mode a verifier already at its address is reused: the log says `reusing existing <Name> <address>` and the
 contract is not in `run-latest.json`. A registry already at its address stops the run.
 

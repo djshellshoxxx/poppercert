@@ -45,6 +45,8 @@ Shapes for the files PopperCert tools write and read, so you can check a file wi
 | `tiers.schema.json` | `client/tiers.json`, the client trust lists, non-authoritative | you, `verifier-codehashes --write` | the client (`client/js/tiers.js`), `popper-config-check tiers` |
 | `trust-policy.schema.json` | `popper-trust-policy/v1`, a `PopperTrustGate` policy and the registry it was made for | `popper-policy pin`, or you by hand | `popper-policy validate` / `check`, `popper-config-check trust-policy` |
 | `deploy-extensions.schema.json` | extension deployment config | you (see `deploy/extensions.example.json`) | `deploy-plan-extensions --config`, `popper-config-check deploy-extensions` |
+| `deploy-plan.schema.json` | the registry deployment plan, or why the config was refused | `deploy-plan --json` | you, your scripts |
+| `deploy-plan-extensions.schema.json` | the extension deployment plans with their `verify-extension` commands, or why the config was refused | `deploy-plan-extensions --json` | you, your scripts |
 | `verify-current-report.schema.json` | certificate against the bond as it is now | `popper-verify-current --json` | you, your scripts, `popper-verify report --current` |
 | `verification-report.schema.json` | `popper-verification-report/v1` | `popper-verify report --json`, `popper-verify inspect --json` | you, your scripts |
 
