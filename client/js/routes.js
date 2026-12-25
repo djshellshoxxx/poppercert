@@ -27,6 +27,7 @@ import { route as prepareRoute } from './views-prepare.js';
 import { route as createRoute } from './views-create.js';
 import { route as extensionsRoute } from './views-extensions.js';
 import { route as verifyRoute } from './views-verify.js';
+import { route as exportRoute } from './views-export.js';
 
 /** Whether the client offers the pages registered here: the publisher's switch, read from nowhere at run time. */
 export const PUBLISH_EXTRA_PAGES = true;
@@ -158,3 +159,4 @@ registerRoute(prepareRoute);
 registerRoute(createRoute);
 registerRoute(extensionsRoute);
 registerRoute(verifyRoute);
+registerRoute(exportRoute);

@@ -11,6 +11,7 @@ import { route as prepareRoute } from '../js/views-prepare.js';
 import { route as createRoute } from '../js/views-create.js';
 import { route as extensionsRoute } from '../js/views-extensions.js';
 import { route as verifyRoute } from '../js/views-verify.js';
+import { route as exportRoute } from '../js/views-export.js';
 import { stopAccountViews } from '../js/views-account.js';
 import { stopDeadlinesViews } from '../js/views-deadlines.js';
 import { el } from '../js/dom.js';
@@ -84,10 +85,16 @@ const ERROR_STATES = {
     assert.match(textOf(page), /Choose a certificate file or paste its contents first/);
     assert.doesNotMatch(textOf(page), /PROVEN/);
   },
+  export: async (page) => {
+    byId(page, 'export-bond').value = '3';
+    await fire(findAll(page, (n) => n.tag === 'form')[0], 'submit');
+    assert.match(textOf(byId(page, 'export-error')), /Nothing was made\. .*node tools\/popper-cert\.mjs export/);
+    assert.equal(findAll(page, (n) => n.text === 'Download certificate').length, 0);
+  },
 };
 
 test('the shipped pages: unique paths and names, a title and a render function each', () => {
-  assert.deepEqual(REAL.map((r) => r.path), ['/account', '/deadlines', '/discover', '/prepare', '/create', '/extensions', '/verify']);
+  assert.deepEqual(REAL.map((r) => r.path), ['/account', '/deadlines', '/discover', '/prepare', '/create', '/extensions', '/verify', '/export']);
   for (const key of ['path', 'name']) assert.equal(new Set(REAL.map((r) => r[key])).size, REAL.length, key);
   for (const r of REAL) {
     assert.ok(typeof r.title === 'string' && r.title, r.path);
@@ -100,7 +107,7 @@ test('the shipped pages: unique paths and names, a title and a render function e
   assert.equal(matchExtraRoute('/account').route.stop, stopAccountViews);
   assert.equal(matchExtraRoute('/deadlines').route.stop, stopDeadlinesViews);
   // the registry uses the views' own route objects, it does not restate them
-  for (const own of [discoverRoute, prepareRoute, createRoute, extensionsRoute, verifyRoute]) {
+  for (const own of [discoverRoute, prepareRoute, createRoute, extensionsRoute, verifyRoute, exportRoute]) {
     const got = matchExtraRoute(own.path).route;
     for (const k of ['name', 'title', 'navLabel', 'render', 'stop']) assert.equal(got[k], own[k], own.path + ' ' + k);
   }
@@ -187,9 +194,9 @@ test('a registered page renders with its params and query; a failing or async on
 test('nav links: registered pages only without parameters, the current one has aria-current', async () => {
   await withFakeDom(() => {
     const links = extraNavLinks('/demo');
-    assert.deepEqual(links.map((a) => a.attrs.href), ['#/account', '#/deadlines', '#/discover', '#/prepare', '#/create', '#/extensions', '#/verify', '#/demo', '#/broken', '#/slow']);
+    assert.deepEqual(links.map((a) => a.attrs.href), ['#/account', '#/deadlines', '#/discover', '#/prepare', '#/create', '#/extensions', '#/verify', '#/export', '#/demo', '#/broken', '#/slow']);
     // a page's own short label wins in the nav; without one the title is used
-    assert.deepEqual(links.slice(0, 8).map((a) => textOf(a)), ['Account ledger', 'Deadlines', 'Discover', 'Prepare', 'Create', 'Extensions', 'Verify', 'Demo page']);
+    assert.deepEqual(links.slice(0, 9).map((a) => textOf(a)), ['Account ledger', 'Deadlines', 'Discover', 'Prepare', 'Create', 'Extensions', 'Verify', 'Export', 'Demo page']);
     assert.deepEqual(links.filter((a) => a.attrs['aria-current']).map((a) => a.attrs.href), ['#/demo']);
     for (const [hash, want] of [['#/hunt', '#/hunt'], ['', '#/'], ['#/account?account=1', '#/account']]) {
       const home = el('a', { text: 'Bonds' });
