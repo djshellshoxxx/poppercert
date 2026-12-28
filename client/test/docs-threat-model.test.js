@@ -138,15 +138,22 @@ test('OT3: with a dead second endpoint popper-cli goes on with one source, and t
   assert.match(entry('OT3'), /If the second endpoint is down, .*`popper-cli\.mjs`.* go on with one source/);
 });
 
-test('OT4: popper-claim takes a canary backup with a repeated key, popper-backup does not, and the section says so', (t) => {
+test('OT4: popper-claim, popper-backup and popper-pools reject a repeated JSON key, and the section says so', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'popper-ot-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   assert.equal(run(dir, 'popper-claim.mjs', 'claim', 'canary', '--generate-secret', 's.json').status, 0);
+  const claimOk = run(dir, 'popper-claim.mjs', 'claim', 'canary', '--secret-file', 's.json', '--secret-format', 'json', '--json');
+  assert.equal(claimOk.status, 0, claimOk.stderr);
   writeFileSync(join(dir, 'd.json'), readFileSync(join(dir, 's.json'), 'utf8').replace('{', '{"secretHex":"0x00",'));
-  const claim = run(dir, 'popper-claim.mjs', 'claim', 'canary', '--secret-file', 'd.json', '--secret-format', 'json', '--json');
-  assert.equal(claim.status, 0, claim.stderr);
-  const strict = run(dir, 'popper-backup.mjs', 'verify', '--backup', 'd.json', '--claim-params', JSON.parse(claim.stdout).claimParams);
+  const claimDup = run(dir, 'popper-claim.mjs', 'claim', 'canary', '--secret-file', 'd.json', '--secret-format', 'json', '--json');
+  assert.equal(claimDup.status, 1);
+  assert.match(claimDup.stdout + claimDup.stderr, /duplicate/);
+  const strict = run(dir, 'popper-backup.mjs', 'verify', '--backup', 'd.json', '--claim-params', JSON.parse(claimOk.stdout).claimParams);
   assert.equal(strict.status, 1);
   assert.match(strict.stderr, /duplicate/);
-  assert.match(entry('OT4'), /What remains:\*\*.*`popper-claim\.mjs`[^.]*(\.mjs[^.]*)* accept a repeated key in a backup/);
+  writeFileSync(join(dir, 'policy.json'), '{"requireActive":true,"requireActive":false}');
+  const policyDup = run(dir, 'popper-pools.mjs', 'gate', 'check', '--gate', REGISTRY, '--registry', REGISTRY, '--bond', '1', '--policy', 'policy.json', '--rpc', 'http://127.0.0.1:1');
+  assert.equal(policyDup.status, 1);
+  assert.match(policyDup.stderr, /duplicate/);
+  assert.match(entry('OT4'), /Today:\*\*.*`popper-claim\.mjs`, `popper-cli\.mjs`, `popper-tx\.mjs` and `popper-pools\.mjs`.*reject repeated JSON keys/);
 });

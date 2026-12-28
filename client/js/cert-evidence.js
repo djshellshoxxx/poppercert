@@ -20,6 +20,7 @@ import { parseAddress } from './address.js';
 import { hexToBytes, isHex, isHexN } from './bytes.js';
 import { keccak256Hex } from './keccak.js';
 import { sanitizeLine } from './format.js';
+import { hasDuplicateJsonKey } from './strict-json.js';
 
 /** Most bytes to read of each input. Whoever reads a file stops there and passes unreadable('SIZE') instead of the contents. */
 export const INPUT_LIMITS = Object.freeze({
@@ -48,22 +49,7 @@ function textOf(input, max, onError) {
 }
 
 /** True if an object in this (already valid) JSON text names a key twice: JSON.parse would silently keep the last one. */
-function hasDuplicateKeys(text) {
-  const tokens = text.match(/"[^"\\]*(?:\\.[^"\\]*)*"|[{}[\]:,]/g) ?? [];
-  const open = [];
-  return tokens.some((t, i) => {
-    if (t === '{') open.push(new Set());
-    else if (t === '[') open.push(null);
-    else if (t === '}' || t === ']') open.pop();
-    else if (t.startsWith('"') && tokens[i + 1] === ':') {
-      const key = JSON.parse(t);
-      const seen = open[open.length - 1];
-      if (seen.has(key)) return true;
-      seen.add(key);
-    }
-    return false;
-  });
-}
+const hasDuplicateKeys = (text) => hasDuplicateJsonKey(text);
 
 function readTiers(input) {
   const text = textOf(input, INPUT_LIMITS.tiers, () => {

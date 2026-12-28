@@ -1155,3 +1155,21 @@ test('an endless --proof-file and a huge --backup are refused after a few MiB, n
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('hunter reveal refuses a commit backup with a duplicate JSON key', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'popper-cli-dup-'));
+  try {
+    const out = join(dir, 'backup.json');
+    const proof = join(dir, 'proof.bin');
+    writeFileSync(proof, Buffer.from([1, 2, 3, 4]));
+    const c = await run(withReg('hunter', 'commit', '--bond', '1', '--hunter', HUNTER, '--chain', '31337', '--deposit-wei', '1000', '--proof-file', proof, '--out', out));
+    assert.equal(c.code, 0, c.err);
+    const dup = join(dir, 'dup.json');
+    writeFileSync(dup, readFileSync(out, 'utf8').replace('{', '{"bondId":"999",'));
+    const r = await run(['hunter', 'reveal', '--offline', '--backup', dup]);
+    assert.equal(r.code, 1);
+    assert.match(r.err, /duplicate JSON key/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

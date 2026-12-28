@@ -19,6 +19,7 @@
 import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseAddress, ZERO_ADDRESS } from '../client/js/address.js';
+import { hasDuplicateJsonKey } from '../client/js/strict-json.js';
 import { isMain } from './lib/is-main.mjs';
 import { BUILD_NOTE, BUILD_OVERRIDE_ENV } from './lib/build-env.mjs';
 
@@ -67,17 +68,7 @@ const MAX_CONFIG_BYTES = 64 * 1024;
  * True when valid JSON text names a key twice (JSON.parse silently keeps the last one). A config is flat, so one set of
  * keys is enough: a nested object is refused by buildPlan anyway.
  */
-function hasRepeatedKey(text) {
-  const seen = new Set();
-  // every string in turn, so a quote or colon inside one is never taken for a key
-  for (const [, str, colon] of text.matchAll(/("[^"\\]*(?:\\.[^"\\]*)*")(\s*:)?/g)) {
-    if (colon === undefined) continue;
-    const key = JSON.parse(str);
-    if (seen.has(key)) return true;
-    seen.add(key);
-  }
-  return false;
-}
+const hasRepeatedKey = (text) => hasDuplicateJsonKey(text);
 
 /** Parse a deposit given as a decimal string (preferred, exact) or a safe-integer JSON number. */
 function parseDeposit(v) {

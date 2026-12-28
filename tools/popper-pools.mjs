@@ -32,6 +32,7 @@ import { keccak256 } from '../client/js/keccak.js';
 import { parseAddress, toChecksumAddress, ZERO_ADDRESS } from '../client/js/address.js';
 import { isHex, isHexN, hexToBytes, bytesToHex, concatBytes, utf8ToBytes } from '../client/js/bytes.js';
 import { parseChainId } from '../client/js/config.js';
+import { parseStrictJson, StrictJsonError } from '../client/js/strict-json.js';
 import { parseBondId, sanitizeLine, formatTimestamp, formatDuration } from '../client/js/format.js';
 import { proofDigestOf, commitHashLocal, buildCommitBackup, crossCheckVector, COMMIT_BACKUP_WARNING, REVEAL_RISK } from '../client/js/commit.js';
 import { BURN_ADDRESS } from '../client/js/actions.js';
@@ -376,9 +377,10 @@ function readCapped(env, path, max, label) {
 
 function readJson(env, path, max, label) {
   try {
-    return JSON.parse(Buffer.from(readCapped(env, path, max, label)).toString('utf8'));
+    return parseStrictJson(Buffer.from(readCapped(env, path, max, label)).toString('utf8'));
   } catch (e) {
     if (e instanceof CliError) throw e;
+    if (e instanceof StrictJsonError && e.code === 'DUPLICATE') throw new CliError(`${label} has a duplicate JSON key`, 'FILE');
     throw new CliError(`${label} is not valid JSON`, 'FILE');
   }
 }

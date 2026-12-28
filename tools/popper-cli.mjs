@@ -25,6 +25,7 @@ import { encodeCall, decodeOutputs } from '../client/js/abi.js';
 import { parseAddress, toChecksumAddress, ZERO_ADDRESS } from '../client/js/address.js';
 import { isHex, isHexN, hexToBytes, bytesToHex } from '../client/js/bytes.js';
 import { parseChainId } from '../client/js/config.js';
+import { parseStrictJson, StrictJsonError } from '../client/js/strict-json.js';
 import { parseBondId, sanitizeLine, sanitizeText, formatTimestamp, formatDuration, formatDays, formatNative, formatRatio, shortHex } from '../client/js/format.js';
 import {
   commitHashLocal,
@@ -896,9 +897,10 @@ async function runCommit(cfg, env) {
 function loadBackup(env, path) {
   let o;
   try {
-    o = JSON.parse(String(readUserFile(env, path, 'utf8', '--backup', MAX_HEX_FILE_BYTES)));
+    o = parseStrictJson(String(readUserFile(env, path, 'utf8', '--backup', MAX_HEX_FILE_BYTES)));
   } catch (e) {
     if (e instanceof CliError) throw e;
+    if (e instanceof StrictJsonError && e.code === 'DUPLICATE') throw new CliError('--backup has a duplicate JSON key', 'BACKUP');
     throw new CliError('--backup is not valid JSON', 'BACKUP');
   }
   const bad = (why) => new CliError(`--backup is not a valid ${BACKUP_SCHEMA} file (${why})`, 'BACKUP');

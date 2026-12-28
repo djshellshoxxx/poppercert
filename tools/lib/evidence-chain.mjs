@@ -28,6 +28,7 @@ import { NO_REPORT } from '../../client/tools/pin-registry.mjs';
 import { itemsConfirmed } from '../target-probe.mjs';
 import { CANARY_BACKUP_SCHEMA } from '../../client/js/claim-build.js';
 import { buildCommitBackup } from '../../client/js/commit.js';
+import { parseStrictJson as parseStrictJsonCore, StrictJsonError } from '../../client/js/strict-json.js';
 
 export const FORMAT = 'popper-deploy-evidence/v1';
 export const MAX_FILE_BYTES = 16 * 1024 * 1024;
@@ -129,29 +130,12 @@ export const sha256Hex = (data) => createHash('sha256').update(data).digest('hex
 
 /** JSON.parse that also rejects duplicate object keys and deep nesting. */
 export function parseStrictJson(text) {
-  let value;
-  try { value = JSON.parse(text); } catch (_) { throw new EvidenceError('not valid JSON'); }
-  // The text is valid JSON now, so only strings and structural characters need looking at.
-  const stack = [];
-  const token = /"(?:[^"\\]|\\.)*"|[{}[\]]/g;
-  const colon = /\s*:/y;
-  for (let m = token.exec(text); m; m = token.exec(text)) {
-    const t = m[0];
-    if (t === '{' || t === '[') {
-      stack.push(t === '{' ? new Set() : null);
-      if (stack.length > 64) throw new EvidenceError('JSON is nested too deeply');
-    } else if (t === '}' || t === ']') {
-      stack.pop();
-    } else {
-      colon.lastIndex = token.lastIndex;
-      if (!colon.test(text)) continue;
-      const key = JSON.parse(t);
-      const keys = stack[stack.length - 1];
-      if (keys.has(key)) throw new EvidenceError('duplicate JSON key');
-      keys.add(key);
-    }
+  try {
+    return parseStrictJsonCore(text);
+  } catch (e) {
+    if (e instanceof StrictJsonError) throw new EvidenceError(e.message);
+    throw new EvidenceError('not valid JSON');
   }
-  return value;
 }
 
 /* ------------------------------------------------------------------ refusing secrets */

@@ -158,3 +158,16 @@ test('a backup that is not a regular file is refused before it is read', { skip:
   for (const pipe of ['/dev/stdin', '<(echo x)']) assert.match(line(pipe).stderr, /--backup is not a readable regular file.*pipe/, pipe);
   assert.match(line('/nonexistent/backup.json').stderr, /self-consistent popper-commit-backup/);
 });
+
+test('export revealAndFalsify refuses a commit backup with a duplicate JSON key', async () => {
+  const backup = JSON.stringify({
+    schema: 'popper-commit-backup/v1', chainId: '31337', registry: REG, bondId: '1', hunter: ME,
+    proofHex: '0x01', salt: '0x' + '11'.repeat(32), proofDigest: '0x' + '22'.repeat(32), commitHash: '0x' + '33'.repeat(32),
+  }).replace('{', '{"bondId":"999",');
+  const r = await run(['export', 'revealAndFalsify', ...NET, '--offline', '--backup', 'b.json', '--out', 'tx.json'], {
+    read: () => backup,
+    write: () => assert.fail('must not write'),
+  });
+  assert.equal(r.code, 1);
+  assert.match(r.err, /self-consistent popper-commit-backup/);
+});
