@@ -123,12 +123,14 @@ The per-task advice is in the [hunter quickstart](guides/hunter-quickstart.md), 
   key), or to get its content echoed into your terminal or log.
 - **Today:** certificates, certificate manifests, block anchors, release manifests, claim documents, trust policies, deploy
   configs and evidence bundles are size capped and reject repeated keys (check one with `popper-config-check.mjs`, which
-  covers the file kinds its `--help` lists). `popper-backup.mjs` and `popper-journal.mjs` do the same for backups. The
-  commit hash in a commit backup is recomputed, so an edited value that does not match is refused.
-- **What remains:** not every reader is that strict. `popper-claim.mjs`, `popper-cli.mjs`, `popper-tx.mjs` and `popper-pools.mjs` accept a
-  repeated key in a backup (the last one wins), and so does `popper-pools.mjs gate check` with `--policy`, where a second
-  `requireActive` silently replaces the first. `popper-cli.mjs` reads `--proof-file` and `--backup` whole before it looks at
-  the size. A well formed file can still say something untrue: whoever wrote a tiers or policy file controls what it says.
+  covers the file kinds its `--help` lists). `popper-backup.mjs`, `popper-journal.mjs`, `popper-claim.mjs`, `popper-cli.mjs`,
+  `popper-tx.mjs` and `popper-pools.mjs` (including `--policy` in `gate check`) reject repeated JSON keys through the shared
+  strict JSON parser (`client/js/strict-json.js`), and `popper-cli.mjs` enforces the size cap before reading `--proof-file`
+  and `--backup` into memory. The commit hash in a commit backup is recomputed, so an edited value that does not match is refused.
+- **What remains:** a well formed file can still say something untrue: whoever wrote a tiers or policy file controls what it
+  says. Extra unknown keys in backups are refused by `popper-backup.mjs` and `popper-journal.mjs` (closed schema), while older
+  readers (`popper-cli.mjs`, `popper-tx.mjs`, `popper-pools.mjs`, `popper-claim.mjs`) ignore unknown keys when all required
+  fields and hashes match.
 
 ### OT5. Hostile contract answers, and a look-alike extension contract
 

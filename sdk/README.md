@@ -68,6 +68,7 @@ surface is repository-local and unversioned until the owner decides otherwise.
 | `rlp` | RLP decoding and encoding | reads |
 | `rpc` | `RpcClient`, a size-capped JSON-RPC client; its helpers only read, `request()` sends whatever method you name | reads |
 | `sources` | cross-check two RPC endpoints | reads |
+| `strictJson` | strict JSON parsing that rejects duplicate keys and deep nesting | reads |
 | `tiers` | local risk labels for verifiers and vaults | reads |
 | `timeline` | what happened to a bond | reads |
 | `topupTx` | the reads before a top-up: balance, allowance, the vault's preview and limit, and what blocks it | reads |

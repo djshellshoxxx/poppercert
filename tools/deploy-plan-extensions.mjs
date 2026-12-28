@@ -25,6 +25,7 @@ import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs
 import { resolve } from 'node:path';
 import { parseAddress, ZERO_ADDRESS } from '../client/js/address.js';
 import { parseBondId } from '../client/js/format.js';
+import { parseStrictJson, StrictJsonError } from '../client/js/strict-json.js';
 import { isMain } from './lib/is-main.mjs';
 import { BUILD_NOTE, BUILD_OVERRIDE_ENV } from './lib/build-env.mjs';
 
@@ -78,25 +79,13 @@ const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
 
 /** JSON.parse that refuses duplicate keys. Messages are fixed text: the parser's own message can quote the file. */
 export function parseConfigText(text) {
-  let value;
   try {
-    value = JSON.parse(text);
-  } catch {
+    return parseStrictJson(text);
+  } catch (e) {
+    if (e instanceof StrictJsonError && e.code === 'DUPLICATE') throw new Error('config has a duplicate JSON key');
+    if (e instanceof StrictJsonError && e.code === 'DEPTH') throw new Error('config is nested too deeply');
     throw new Error('config is not valid JSON');
   }
-  // The text is valid JSON from here on, so a string followed by ':' is a key of the innermost open object.
-  const open = [];
-  for (const m of text.matchAll(/("(?:[^"\\]|\\.)*")(\s*:)?|[{}]/g)) {
-    if (m[0] === '{') open.push(new Set());
-    else if (m[0] === '}') open.pop();
-    else if (m[2] !== undefined) {
-      const key = JSON.parse(m[1]);
-      const seen = open[open.length - 1];
-      if (seen.has(key)) throw new Error('config has a duplicate JSON key');
-      seen.add(key);
-    }
-  }
-  return value;
 }
 
 /** Validate one present section. Returns the script env (without EXPECTED_CHAIN_ID), or pushes errors. */

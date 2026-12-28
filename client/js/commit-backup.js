@@ -7,6 +7,7 @@ import { buildCommitBackup } from './commit.js';
 import { parseAddress } from './address.js';
 import { isHex, isHexN, hexToBytes, utf8ToBytes } from './bytes.js';
 import { parseBondId } from './format.js';
+import { parseStrictJson, StrictJsonError } from './strict-json.js';
 
 /** Largest proof popper-cli accepts. Mirrored from tools/popper-cli.mjs; commit-backup.test.js fails if that one changes. */
 export const MAX_PROOF_BYTES = 1 << 20;
@@ -17,8 +18,6 @@ export const TOO_LARGE = `larger than ${MAX_BACKUP_BYTES / 1024} KiB, more than 
 const SCHEMA = 'popper-commit-backup/v1';
 /** The fields a backup cannot do without. Anything else must be a field buildCommitBackup itself writes. */
 const REQUIRED = ['schema', 'chainId', 'registry', 'bondId', 'hunter', 'proofHex', 'salt', 'proofDigest', 'commitHash'];
-// Every JSON string token, and whether a colon follows it (then it is a key). Unrolled so a long value cannot blow the stack.
-const STRING_TOKEN = /"[^"\\]*(?:\\.[^"\\]*)*"(\s*:)?/g;
 
 export class CommitBackupError extends Error {
   constructor(message) {
@@ -40,15 +39,13 @@ export function parseCommitBackup(text) {
   if (text.length > MAX_BACKUP_BYTES || utf8ToBytes(text).length > MAX_BACKUP_BYTES) throw bad(TOO_LARGE);
   let o;
   try {
-    o = JSON.parse(text);
-  } catch (_) {
+    o = parseStrictJson(text);
+  } catch (e) {
+    if (e instanceof StrictJsonError && e.code === 'DUPLICATE') throw bad('duplicate JSON key');
     throw bad('not JSON'); // the parser's own message quotes the input: never pass it on
   }
   if (!o || typeof o !== 'object' || Array.isArray(o)) throw bad('not an object');
   if (Object.values(o).some((v) => typeof v !== 'string')) throw bad('every field must be a string');
-  // The object is flat now, so a key written twice (which JSON.parse silently resolves) shows as one key token too many.
-  const keyTokens = [...text.matchAll(STRING_TOKEN)].filter((m) => m[1] !== undefined).length;
-  if (keyTokens !== Object.keys(o).length) throw bad('duplicate JSON key');
   if (REQUIRED.some((k) => !Object.hasOwn(o, k))) throw bad('a field is missing');
   if (o.schema !== SCHEMA) throw bad('schema');
 

@@ -15,6 +15,7 @@ import { bigintToBytes, bytesToBigint, bytesToHex, concatBytes, hexToBytes, isHe
 import { claimCaveat, decodeClaim, MAX_INVARIANT_CALLDATA, OP_SYMBOLS } from './claims.js';
 import { keccak256, keccak256Hex } from './keccak.js';
 import { inclusionPath, nameHashOf, versionHashOf, ManifestError } from './release-manifest.js';
+import { parseStrictJson, StrictJsonError } from './strict-json.js';
 import { CLAIM_KINDS } from './tiers.js';
 
 /** CanaryPreimageFalsifier.MAX_PREIMAGE. */
@@ -418,8 +419,11 @@ export function buildCanaryBackup(secret) {
 export function parseCanaryBackup(json) {
   let o = null;
   try {
-    o = JSON.parse(json);
-  } catch (_) {
+    o = parseStrictJson(json);
+  } catch (e) {
+    if (e instanceof StrictJsonError && e.code === 'DUPLICATE') {
+      throw new ClaimBuildError('secret', `not a valid ${CANARY_BACKUP_SCHEMA} backup file (duplicate JSON key)`);
+    }
     /* reported below */
   }
   if (!o || typeof o !== 'object' || o.schema !== CANARY_BACKUP_SCHEMA || !isHex(o.secretHex) || o.secretHex.length > 2 + 2 * MAX_CANARY_SECRET) {

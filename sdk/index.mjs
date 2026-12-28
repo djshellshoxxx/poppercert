@@ -45,6 +45,7 @@ export * as releaseManifest from '../client/js/release-manifest.js';
 export * as rlp from '../client/js/rlp.js';
 export * as rpc from '../client/js/rpc.js';
 export * as sources from '../client/js/sources.js';
+export * as strictJson from '../client/js/strict-json.js';
 export * as tiers from '../client/js/tiers.js';
 export * as timeline from '../client/js/timeline.js';
 export * as topupTx from '../client/js/topup-tx.js';

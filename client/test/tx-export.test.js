@@ -127,3 +127,17 @@ test('a large reveal gets a gas limit that carries its calldata', () => {
   }
   assert.ok(last < 16_000_000);
 });
+
+test('commitChallenge says that a Safe which commits is also the one that has to reveal', () => {
+  const tx = make('commitChallenge', { bondId: '1', commitHash: H, depositWei: '10000' });
+  assert.match(tx.warnings.join(' '), /Only the signer of this commit can reveal it\. No Safe batch is made for a reveal/);
+});
+
+test('a commit export names the settlement race, and shares sent to the vault itself are called out', () => {
+  const commit = make('commitChallenge', { bondId: '1', commitHash: H, depositWei: '10000' });
+  assert.ok(commit.warnings.some((w) => /UNBONDING.*at or after its unbondReadyAt does not hold settlement open/.test(w)), commit.warnings.join('\n'));
+  const lost = /recipient is the vault contract itself/;
+  assert.ok(make('withdrawShares', { vault: A, to: A, amount: '3' }).warnings.some((w) => lost.test(w)));
+  assert.ok(make('withdrawShares', { vault: A, to: A.toLowerCase(), amount: '3' }).warnings.some((w) => lost.test(w)), 'also without a checksum');
+  assert.ok(!make('withdrawShares', { vault: A, to: B, amount: '3' }).warnings.some((w) => lost.test(w)));
+});

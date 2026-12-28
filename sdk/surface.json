@@ -453,6 +453,12 @@
     "infoDigest",
     "viewDigest"
   ],
+  "strictJson": [
+    "MAX_JSON_DEPTH",
+    "StrictJsonError",
+    "hasDuplicateJsonKey",
+    "parseStrictJson"
+  ],
   "tiers": [
     "CLAIM_CLASSES",
     "CLAIM_CLASS_LABELS",

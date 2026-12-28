@@ -17,7 +17,8 @@ Capital-Seconds*. There is no owner, proxy, pause switch, allowlist, oracle, gov
 
 - [Documents by role](docs/README.md): pick the line that sounds like you.
 - [Claimant quickstart](docs/guides/claimant-quickstart.md) and [hunter quickstart](docs/guides/hunter-quickstart.md).
-- [Integration guide](docs/guides/integration.md), the [SDK](sdk/README.md) and the [examples](examples/README.md).
+- [Integration guide](docs/guides/integration.md), the [SDK](sdk/README.md), the [examples](examples/README.md) and the [JSON Schemas](docs/schemas/README.md).
+- [Tool map](tools/README.md), [testnet readiness](docs/guides/testnet-readiness.md) and [release readiness](docs/guides/release-readiness.md).
 
 ## Layout
 
