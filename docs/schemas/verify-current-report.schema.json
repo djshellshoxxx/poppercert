@@ -1,0 +1,225 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:verify-current-report",
+  "title": "Popper verify-current report",
+  "description": "The one JSON object of popper-verify-current --json (summarize, tools/popper-verify-current.mjs), or its error line. Passing this schema means the file is well formed, it is NOT verification: no certificate or proof is checked, the current block hash is only as good as the endpoints used, and SAME_STATE never means that the claim is true.",
+  "$defs": {
+    "currentState": {
+      "type": "object",
+      "required": [
+        "status",
+        "blockNumber",
+        "blockHash",
+        "ageSeconds",
+        "changed"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "SAME_STATE",
+            "CHANGED",
+            "CLOSED",
+            "IMPOSSIBLE",
+            "UNKNOWN"
+          ]
+        },
+        "blockNumber": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+              "maxLength": 78
+            }
+          ]
+        },
+        "blockHash": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^0x[0-9a-f]{64}$"
+            }
+          ]
+        },
+        "ageSeconds": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "changed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "current": {
+      "type": "object",
+      "required": [
+        "status",
+        "changed",
+        "blockNumber",
+        "blockHash"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "SAME_STATE",
+            "CHANGED",
+            "CLOSED",
+            "IMPOSSIBLE",
+            "UNKNOWN"
+          ]
+        },
+        "changed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "blockNumber": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+              "maxLength": 78
+            }
+          ]
+        },
+        "blockHash": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^0x[0-9a-f]{64}$"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "report": {
+      "type": "object",
+      "required": [
+        "ok",
+        "currentState",
+        "current",
+        "reason",
+        "certificate",
+        "endpoints",
+        "warnings",
+        "trust",
+        "statement"
+      ],
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "currentState": {
+          "$ref": "#/$defs/currentState"
+        },
+        "current": {
+          "$ref": "#/$defs/current"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "certificate": {
+          "type": "object",
+          "required": [
+            "bondId",
+            "blockNumber",
+            "blockHash",
+            "certificateId"
+          ],
+          "properties": {
+            "bondId": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]{0,77}$",
+              "maxLength": 78
+            },
+            "blockNumber": {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+              "maxLength": 78
+            },
+            "blockHash": {
+              "type": "string",
+              "pattern": "^0x[0-9a-f]{64}$"
+            },
+            "certificateId": {
+              "type": "string",
+              "pattern": "^0x[0-9a-f]{64}$"
+            }
+          },
+          "additionalProperties": false
+        },
+        "endpoints": {
+          "type": "integer"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "trust": {
+          "type": "string"
+        },
+        "statement": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "error": {
+      "type": "object",
+      "required": [
+        "ok",
+        "error",
+        "currentState",
+        "current"
+      ],
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "error": {
+          "type": "string"
+        },
+        "currentState": {
+          "$ref": "#/$defs/currentState"
+        },
+        "current": {
+          "$ref": "#/$defs/current"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/report"
+    },
+    {
+      "$ref": "#/$defs/error"
+    }
+  ]
+}

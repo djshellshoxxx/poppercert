@@ -1,0 +1,152 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:trust-policy",
+  "title": "Popper trust policy",
+  "description": "popper-trust-policy/v1: one policy for PopperTrustGate and the registry it was made for, as written by serializePolicyFile (client/js/trust-policy.js) for tools/popper-policy.mjs pin, or by hand. Passing this schema means the file is well formed, it is NOT verification: address checksums, the exact upper bound of each integer and duplicate JSON keys are only checked by parsePolicyFile (client/js/trust-policy.js), and no bond is looked at. Pinned values only equal the bond they came from; that does not say that they are good, and a bond that meets a policy is never proof that its claim is true.",
+  "type": "object",
+  "required": [
+    "format",
+    "chainId",
+    "registry",
+    "pinnedFrom",
+    "note",
+    "policy"
+  ],
+  "properties": {
+    "format": {
+      "const": "popper-trust-policy/v1"
+    },
+    "chainId": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]{0,19}$"
+    },
+    "registry": {
+      "type": "string",
+      "pattern": "^0x[0-9a-fA-F]{40}$",
+      "description": "The registry the policy was made for. Not the zero address."
+    },
+    "pinnedFrom": {
+      "description": "The bond the pinned values were read from, or null. The file's own words: nothing checks it.",
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "required": [
+            "bondId",
+            "blockNumber"
+          ],
+          "properties": {
+            "bondId": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]{0,77}$"
+            },
+            "blockNumber": {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,19})$"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u2069\\ufeff]*$",
+      "description": "Free text for people, one line."
+    },
+    "policy": {
+      "type": "object",
+      "description": "The fourteen members of PopperTrustGateLib.Policy, all required. Integers are decimal strings.",
+      "required": [
+        "requiredVault",
+        "expectedVerifierCodehash",
+        "minPrincipalAssets",
+        "minLiveSlashableAssets",
+        "minSurvivalCapitalSeconds",
+        "minUnbondingPeriod",
+        "maxTrancheBps",
+        "requireActive",
+        "requireUnchallenged",
+        "requireVerifierIntact",
+        "expectedClaimHash",
+        "expectedSpecHash",
+        "requiredClaimant",
+        "maxCommitDepositWei"
+      ],
+      "properties": {
+        "requiredVault": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$",
+          "description": "The vault the bond must use. The zero address means any."
+        },
+        "expectedVerifierCodehash": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{64}$",
+          "description": "Code hash the bond recorded for its verifier. Zero means any."
+        },
+        "minPrincipalAssets": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "description": "uint256, raw units of the vault asset."
+        },
+        "minLiveSlashableAssets": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "description": "uint256, raw units of the vault asset. 0 skips the vault call; otherwise the result depends on what the bond's vault answers."
+        },
+        "minSurvivalCapitalSeconds": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "description": "uint256, asset units times seconds."
+        },
+        "minUnbondingPeriod": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,12})$",
+          "description": "uint40, seconds."
+        },
+        "maxTrancheBps": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,4})$",
+          "description": "uint16. 10000 means no limit."
+        },
+        "requireActive": {
+          "type": "boolean",
+          "description": "When false an unbonding bond passes too."
+        },
+        "requireUnchallenged": {
+          "type": "boolean",
+          "description": "When true anyone can hold the check failed with a random commit, for one commit deposit per reveal window."
+        },
+        "requireVerifierIntact": {
+          "type": "boolean",
+          "description": "The verifier must still have the code the bond recorded."
+        },
+        "expectedClaimHash": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{64}$",
+          "description": "keccak256 of the claim params. Zero means any claim, including one nobody can falsify."
+        },
+        "expectedSpecHash": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{64}$",
+          "description": "Zero means any."
+        },
+        "requiredClaimant": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$",
+          "description": "The zero address means any."
+        },
+        "maxCommitDepositWei": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,28})$",
+          "description": "uint96, wei. 0 means any."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

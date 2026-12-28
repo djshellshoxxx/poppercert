@@ -18,13 +18,7 @@ const ROOT = fileURLToPath(new URL('..', import.meta.url));
  * Tools whose entry guard still compares path strings: started through a symlink they print nothing and exit 0. Each has another owner
  * and is fixed there. A test below fails as soon as one of them is fixed (or gone) and still listed, so the list can only shrink.
  */
-const SYMLINK_IGNORED = [
-  'tools/popper-keeper.mjs',
-  'tools/deploy-plan.mjs',
-  'tools/target-probe.mjs',
-  'tools/verify-deployment.mjs',
-  'client/tools/pin-registry.mjs', // the same guard, the same owner as the four above
-];
+const SYMLINK_IGNORED = []; // empty since the last five tools took the shared guard
 /** Scripts without any entry guard: they start through every path, but importing one runs it. Same rule: fixed means off the list. */
 const RUNS_ON_IMPORT = [
   'client/tools/gen-abi.mjs',

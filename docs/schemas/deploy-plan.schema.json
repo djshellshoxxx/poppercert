@@ -1,0 +1,233 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:deploy-plan",
+  "title": "deploy-plan --json output",
+  "description": "What tools/deploy-plan.mjs --json prints (buildPlan and main): the plan for script/Deploy.s.sol, or why the config was refused. Every refusal (usage error, unreadable file, invalid config) is one object with ok false, error, errors and plan null. --help prints text, not JSON. The commands in it are text to read before anyone runs them. Passing this schema means the file is well formed, it is NOT verification. There is no version member and no compatibility promise: the shape describes the current code (open owner decisions).",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/planned"
+    },
+    {
+      "$ref": "#/$defs/refused"
+    }
+  ],
+  "$defs": {
+    "planned": {
+      "type": "object",
+      "required": [
+        "ok",
+        "errors",
+        "warnings",
+        "plan"
+      ],
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "errors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 0
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "plan": {
+          "type": "object",
+          "required": [
+            "name",
+            "chainId",
+            "deployMode",
+            "env",
+            "unsetEnv",
+            "neutralEnv",
+            "buildNote",
+            "requiredManual",
+            "dryRun",
+            "broadcast",
+            "followUp"
+          ],
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "chainId": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*$"
+            },
+            "deployMode": {
+              "enum": [
+                "CREATE",
+                "CREATE2"
+              ]
+            },
+            "env": {
+              "type": "object",
+              "required": [
+                "FEE_SINK",
+                "MIN_COMMIT_DEPOSIT",
+                "MAX_COMMIT_DEPOSIT",
+                "EXPECTED_CHAIN_ID"
+              ],
+              "properties": {
+                "FEE_SINK": {
+                  "type": "string"
+                },
+                "MIN_COMMIT_DEPOSIT": {
+                  "type": "string"
+                },
+                "MAX_COMMIT_DEPOSIT": {
+                  "type": "string"
+                },
+                "EXPECTED_CHAIN_ID": {
+                  "type": "string"
+                },
+                "ALLOW_CONTRACT_SINK": {
+                  "type": "string"
+                },
+                "DEPLOY_SALT": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            },
+            "unsetEnv": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "neutralEnv": {
+              "type": "object",
+              "required": [],
+              "properties": {
+                "ALLOW_CONTRACT_SINK": {
+                  "const": "0"
+                }
+              },
+              "additionalProperties": false
+            },
+            "buildNote": {
+              "type": "string"
+            },
+            "requiredManual": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "dryRun": {
+              "type": "object",
+              "required": [
+                "command",
+                "note"
+              ],
+              "properties": {
+                "command": {
+                  "type": "string"
+                },
+                "note": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            },
+            "broadcast": {
+              "type": "object",
+              "required": [
+                "allowed",
+                "command",
+                "reason"
+              ],
+              "properties": {
+                "allowed": {
+                  "type": "boolean"
+                },
+                "command": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            },
+            "followUp": {
+              "type": "object",
+              "required": [
+                "verify",
+                "pin",
+                "pinNote",
+                "registryEnv"
+              ],
+              "properties": {
+                "verify": {
+                  "type": "string"
+                },
+                "pin": {
+                  "type": "string"
+                },
+                "pinNote": {
+                  "type": "string"
+                },
+                "registryEnv": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "refused": {
+      "type": "object",
+      "required": [
+        "ok",
+        "error",
+        "errors",
+        "warnings",
+        "plan"
+      ],
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "error": {
+          "type": "string"
+        },
+        "errors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "plan": {
+          "type": "null"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

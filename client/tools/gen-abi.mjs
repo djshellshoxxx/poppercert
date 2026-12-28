@@ -4,6 +4,8 @@
 // Usage (repo root, after `forge build`):
 //   node client/tools/gen-abi.mjs            write client/js/registry-abi.js
 //   node client/tools/gen-abi.mjs --check    exit 1 if the committed file is stale
+//   node client/tools/gen-abi.mjs --help     print usage (also -h)
+// Anything else is a usage error (exit 2) and nothing is written, so a typo can never regenerate the file.
 //
 // Only the functions, events and errors the client actually uses are emitted, so the committed file stays small
 // and reviewable. Licence: MIT.
@@ -16,6 +18,24 @@ import { PHASE1_VERIFIERS } from './phase1.mjs';
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..', '..');
 const OUT = resolve(here, '..', 'js', 'registry-abi.js');
+
+// Parsed before any artifact is read, so --help and a usage error work without a forge build.
+const USAGE = [
+  'usage: node client/tools/gen-abi.mjs [--check | --help]',
+  '  (no argument)  write client/js/registry-abi.js from out/ (run forge build first)',
+  '  --check        write nothing; exit 1 if the committed file is stale',
+  '  --help, -h     print this and exit',
+].join('\n');
+const argv = process.argv.slice(2);
+if (argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h')) {
+  console.log(USAGE);
+  process.exit(0);
+}
+if (argv.length > 1 || (argv.length === 1 && argv[0] !== '--check')) {
+  console.error('error: unknown or repeated argument; nothing was written\n' + USAGE);
+  process.exit(2);
+}
+const check = argv.length === 1;
 
 // What the client calls. Everything else in the artifact is dropped.
 const REGISTRY_FUNCTIONS = [
@@ -105,7 +125,7 @@ const text =
   '\n// validateClaim(bytes) is identical in all four Phase-1 verifiers (checked by the generator).\n' +
   render('VERIFIER_ABI', verifierItems[0].items);
 
-if (process.argv.includes('--check')) {
+if (check) {
   const cur = readFileSync(OUT, 'utf8');
   if (cur !== text) {
     console.error('client/js/registry-abi.js is stale; run: node client/tools/gen-abi.mjs');

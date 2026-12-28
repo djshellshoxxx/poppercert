@@ -13,6 +13,12 @@ Capital-Seconds*. There is no owner, proxy, pause switch, allowlist, oracle, gov
 > release gates in [the design](docs/superpowers/specs/2026-12-16-popper-core-design.md) (section 11b) are met. A second
 > adversarial review (also AI-assisted) is summarised in [docs/review-2.md](docs/review-2.md).
 
+## Start here
+
+- [Documents by role](docs/README.md): pick the line that sounds like you.
+- [Claimant quickstart](docs/guides/claimant-quickstart.md) and [hunter quickstart](docs/guides/hunter-quickstart.md).
+- [Integration guide](docs/guides/integration.md), the [SDK](sdk/README.md) and the [examples](examples/README.md).
+
 ## Layout
 
 | Path | What |

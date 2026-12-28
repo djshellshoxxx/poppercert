@@ -1,0 +1,390 @@
+[
+  {
+    "type": "function",
+    "name": "FAIL_CHALLENGED",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "FAIL_CLAIMANT_MISMATCH",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "FAIL_CLAIM_HASH",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "FAIL_COMMIT_DEPOSIT_HIGH",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "FAIL_LIVE_LOW",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "FAIL_LIVE_UNAVAILABLE",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "FAIL_NOT_ACTIVE",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "FAIL_NOT_OPEN",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "FAIL_PRINCIPAL_LOW",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "FAIL_SCD_LOW",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "FAIL_SPEC_HASH",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "FAIL_TRANCHE_HIGH",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "FAIL_UNBONDING_LOW",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "FAIL_VAULT_MISMATCH",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "FAIL_VAULT_UNPINNED",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "FAIL_VERIFIER_CHANGED",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "FAIL_VERIFIER_CODEHASH",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "enforce",
+    "inputs": [
+      {
+        "name": "registry",
+        "type": "address"
+      },
+      {
+        "name": "bondId",
+        "type": "uint256"
+      },
+      {
+        "name": "policy",
+        "type": "tuple",
+        "components": [
+          {
+            "name": "requiredVault",
+            "type": "address"
+          },
+          {
+            "name": "expectedVerifierCodehash",
+            "type": "bytes32"
+          },
+          {
+            "name": "minPrincipalAssets",
+            "type": "uint256"
+          },
+          {
+            "name": "minLiveSlashableAssets",
+            "type": "uint256"
+          },
+          {
+            "name": "minSurvivalCapitalSeconds",
+            "type": "uint256"
+          },
+          {
+            "name": "minUnbondingPeriod",
+            "type": "uint40"
+          },
+          {
+            "name": "maxTrancheBps",
+            "type": "uint16"
+          },
+          {
+            "name": "requireActive",
+            "type": "bool"
+          },
+          {
+            "name": "requireUnchallenged",
+            "type": "bool"
+          },
+          {
+            "name": "requireVerifierIntact",
+            "type": "bool"
+          },
+          {
+            "name": "expectedClaimHash",
+            "type": "bytes32"
+          },
+          {
+            "name": "expectedSpecHash",
+            "type": "bytes32"
+          },
+          {
+            "name": "requiredClaimant",
+            "type": "address"
+          },
+          {
+            "name": "maxCommitDepositWei",
+            "type": "uint96"
+          }
+        ]
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "evaluate",
+    "inputs": [
+      {
+        "name": "registry",
+        "type": "address"
+      },
+      {
+        "name": "bondId",
+        "type": "uint256"
+      },
+      {
+        "name": "policy",
+        "type": "tuple",
+        "components": [
+          {
+            "name": "requiredVault",
+            "type": "address"
+          },
+          {
+            "name": "expectedVerifierCodehash",
+            "type": "bytes32"
+          },
+          {
+            "name": "minPrincipalAssets",
+            "type": "uint256"
+          },
+          {
+            "name": "minLiveSlashableAssets",
+            "type": "uint256"
+          },
+          {
+            "name": "minSurvivalCapitalSeconds",
+            "type": "uint256"
+          },
+          {
+            "name": "minUnbondingPeriod",
+            "type": "uint40"
+          },
+          {
+            "name": "maxTrancheBps",
+            "type": "uint16"
+          },
+          {
+            "name": "requireActive",
+            "type": "bool"
+          },
+          {
+            "name": "requireUnchallenged",
+            "type": "bool"
+          },
+          {
+            "name": "requireVerifierIntact",
+            "type": "bool"
+          },
+          {
+            "name": "expectedClaimHash",
+            "type": "bytes32"
+          },
+          {
+            "name": "expectedSpecHash",
+            "type": "bytes32"
+          },
+          {
+            "name": "requiredClaimant",
+            "type": "address"
+          },
+          {
+            "name": "maxCommitDepositWei",
+            "type": "uint96"
+          }
+        ]
+      }
+    ],
+    "outputs": [
+      {
+        "name": "ok",
+        "type": "bool"
+      },
+      {
+        "name": "failMask",
+        "type": "uint256"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "error",
+    "name": "TrustGateFailed",
+    "inputs": [
+      {
+        "name": "bondId",
+        "type": "uint256"
+      },
+      {
+        "name": "failMask",
+        "type": "uint256"
+      }
+    ]
+  },
+  {
+    "type": "error",
+    "name": "ZeroAddress",
+    "inputs": []
+  }
+]

@@ -1,0 +1,376 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:verification-report",
+  "title": "popper-verification-report/v1",
+  "description": "The report built by buildReport (client/js/cert-report.js) and printed by popper-verify report --json (tools/popper-verify.mjs). Every integer is a decimal string. The error object popper-verify prints for a usage error ({ok:false,error}) is not a report and does not match. Passing this schema means the file is well formed, it is NOT verification: a report file is only as honest as whoever wrote it, so rerun popper-verify on the certificate instead of trusting it. ok is true only with status PROVEN and no failure, and even then nothing is said about whether the claim is true (claim.status is always NOT_PROVEN). Rules that span several members, such as which section may be filled for which status, are checked only by the code.",
+  "$defs": {
+    "dec": { "type": "string", "pattern": "^(?:0|[1-9][0-9]{0,77})$" },
+    "address": { "type": "string", "pattern": "^0x[0-9a-f]{40}$" },
+    "checksumAddress": { "type": "string", "pattern": "^0x[0-9a-fA-F]{40}$" },
+    "hash": { "type": "string", "pattern": "^0x[0-9a-f]{64}$" },
+    "code": { "type": "string", "pattern": "^[A-Z0-9_]{1,40}$" },
+    "supplied": { "enum": ["supplied", "not-supplied"] },
+    "notChecked": {
+      "type": "object",
+      "required": ["status"],
+      "properties": { "status": { "const": "NOT_CHECKED" } },
+      "additionalProperties": false
+    },
+    "decodedClaim": {
+      "anyOf": [
+        { "type": "null" },
+        {
+          "$comment": "target, targetCodehash and selector come with kind onChainInvariant; registry, vault and ethOnly with registrySolvency (client/js/claims.js).",
+          "type": "object",
+          "required": ["ok", "kind", "rows"],
+          "properties": {
+            "ok": { "const": true },
+            "kind": { "type": "string" },
+            "rows": { "type": "array", "items": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2 } },
+            "target": { "$ref": "#/$defs/checksumAddress" },
+            "targetCodehash": { "$ref": "#/$defs/hash" },
+            "selector": { "type": "string", "pattern": "^0x[0-9a-f]{8}$" },
+            "registry": { "$ref": "#/$defs/checksumAddress" },
+            "vault": { "$ref": "#/$defs/checksumAddress" },
+            "ethOnly": { "type": "boolean" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["ok", "kind", "error"],
+          "properties": { "ok": { "const": false }, "kind": { "type": "string" }, "error": { "type": "string" } },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "valueAtStake": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["status", "assets", "asset", "note"],
+          "properties": {
+            "status": { "const": "AT_STAKE" },
+            "assets": { "$ref": "#/$defs/dec" },
+            "asset": { "$ref": "#/$defs/address" },
+            "note": { "type": "string" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["status", "assets", "asset", "principalAtClose", "note"],
+          "properties": {
+            "status": { "const": "NOTHING_AT_STAKE" },
+            "assets": { "const": "0" },
+            "asset": { "$ref": "#/$defs/address" },
+            "principalAtClose": { "$ref": "#/$defs/dec" },
+            "note": { "type": "string" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "historicalState": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["status"],
+          "properties": { "status": { "const": "NOT_AVAILABLE" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "status", "basis", "blockNumber", "blockTimestamp", "bondId", "bondCount", "bondState", "challengePending", "challengeDeadline",
+            "settlementHeld", "holdUntil", "unbondReadyAt", "settleable", "vault", "valueAtStake", "claimant", "specHash",
+            "survivalCapitalSeconds", "claimParams", "decodedClaim"
+          ],
+          "properties": {
+            "status": { "const": "AVAILABLE" },
+            "basis": { "enum": ["proven", "claimed"] },
+            "blockNumber": { "$ref": "#/$defs/dec" },
+            "blockTimestamp": { "$ref": "#/$defs/dec" },
+            "bondId": { "$ref": "#/$defs/dec" },
+            "bondCount": { "$ref": "#/$defs/dec" },
+            "bondState": { "enum": ["ACTIVE", "UNBONDING", "FALSIFIED", "WITHDRAWN"] },
+            "challengePending": { "type": "boolean" },
+            "challengeDeadline": { "$ref": "#/$defs/dec" },
+            "settlementHeld": { "type": "boolean" },
+            "holdUntil": { "$ref": "#/$defs/dec" },
+            "unbondReadyAt": { "$ref": "#/$defs/dec" },
+            "settleable": { "type": "boolean" },
+            "vault": {
+              "type": "object",
+              "required": ["address", "codeHash"],
+              "properties": {
+                "address": { "$ref": "#/$defs/address" },
+                "codeHash": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/hash" }] }
+              },
+              "additionalProperties": false
+            },
+            "valueAtStake": { "$ref": "#/$defs/valueAtStake" },
+            "claimant": { "$ref": "#/$defs/address" },
+            "specHash": { "$ref": "#/$defs/hash" },
+            "survivalCapitalSeconds": { "$ref": "#/$defs/dec" },
+            "claimParams": { "type": "string", "pattern": "^0x(?:[0-9a-f]{2})*$" },
+            "decodedClaim": { "$ref": "#/$defs/decodedClaim" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "currentState": {
+      "oneOf": [
+        { "$ref": "#/$defs/notChecked" },
+        {
+          "$comment": "ageSeconds, endpoints and notes are always written now. They are not required, because reports made before they were added do not have them.",
+          "type": "object",
+          "required": ["status", "changed", "blockNumber", "blockHash"],
+          "properties": {
+            "status": { "enum": ["SAME_STATE", "CHANGED", "CLOSED", "IMPOSSIBLE", "UNKNOWN"] },
+            "changed": { "type": "array", "maxItems": 32, "items": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9]{0,39}$" } },
+            "blockNumber": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/dec" }] },
+            "blockHash": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/hash" }] },
+            "ageSeconds": { "$comment": "Age of that block when it was checked, not now. null: not known.", "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/dec" }] },
+            "endpoints": { "$comment": "How many RPC endpoints were asked. null: not known.", "enum": ["1", "2", null] },
+            "notes": {
+              "type": "array",
+              "maxItems": 5,
+              "items": { "enum": ["FUTURE_TIMESTAMP", "VERIFIER_CODE_CHANGED", "COMMIT_PENDING", "SETTLEABLE", "OTHER"] }
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "verifierIdentity": {
+      "oneOf": [
+        { "$ref": "#/$defs/notChecked" },
+        {
+          "type": "object",
+          "required": ["status", "name", "address", "creationCodeHash", "liveCodeHash", "liveCodeUnchanged"],
+          "properties": {
+            "status": { "enum": ["PINNED", "LISTED_BY_HOST", "UNKNOWN"] },
+            "name": { "type": ["string", "null"] },
+            "address": { "$ref": "#/$defs/address" },
+            "creationCodeHash": { "$ref": "#/$defs/hash" },
+            "liveCodeHash": { "$ref": "#/$defs/hash" },
+            "liveCodeUnchanged": { "type": "boolean" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "chainBinding": {
+      "oneOf": [
+        { "$ref": "#/$defs/notChecked" },
+        {
+          "type": "object",
+          "required": ["status", "chainId", "note"],
+          "properties": {
+            "status": { "enum": ["DECLARED", "MATCHED"] },
+            "chainId": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/dec" }] },
+            "note": { "type": "string" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "registryCode": {
+      "oneOf": [
+        { "$ref": "#/$defs/notChecked" },
+        {
+          "type": "object",
+          "required": ["status", "code", "immutables"],
+          "properties": {
+            "status": { "enum": ["MATCH", "MISMATCH"] },
+            "code": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/code" }] },
+            "immutables": {
+              "anyOf": [
+                { "type": "null" },
+                {
+                  "type": "object",
+                  "required": ["feeSink", "minCommitDeposit", "maxCommitDeposit"],
+                  "properties": {
+                    "feeSink": { "$ref": "#/$defs/address" },
+                    "minCommitDeposit": { "$ref": "#/$defs/dec" },
+                    "maxCommitDeposit": { "$ref": "#/$defs/dec" }
+                  },
+                  "additionalProperties": false
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "anchor": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["kind"],
+          "properties": { "kind": { "const": "NONE" } },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["kind", "fromNumber", "fromHash", "depth"],
+          "properties": {
+            "kind": { "enum": ["PARENT_CHAIN", "HISTORY_CONTRACT"] },
+            "fromNumber": { "$ref": "#/$defs/dec" },
+            "fromHash": { "$ref": "#/$defs/hash" },
+            "depth": { "$ref": "#/$defs/dec" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "$comment": "buildReport also takes these two kinds with any of the three details; popper-verify does not produce RPC.",
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": { "enum": ["RPC", "READER_SUPPLIED"] },
+            "fromNumber": { "$ref": "#/$defs/dec" },
+            "fromHash": { "$ref": "#/$defs/hash" },
+            "depth": { "$ref": "#/$defs/dec" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "manifest": {
+      "oneOf": [
+        { "$ref": "#/$defs/notChecked" },
+        {
+          "type": "object",
+          "required": ["status", "manifestId", "code"],
+          "properties": {
+            "status": { "const": "LISTED" },
+            "manifestId": { "$ref": "#/$defs/hash" },
+            "code": { "type": "null" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["status", "manifestId", "code"],
+          "properties": {
+            "status": { "enum": ["NOT_LISTED", "NOT_AUTHENTIC"] },
+            "manifestId": { "$ref": "#/$defs/hash" },
+            "code": { "$ref": "#/$defs/code" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "evidenceProblem": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["input", "status", "code", "message"],
+          "properties": {
+            "input": { "$ref": "#/$defs/evidenceInput" },
+            "status": { "const": "UNUSABLE" },
+            "code": { "enum": ["EVIDENCE_FILE", "EVIDENCE_FORMAT", "EVIDENCE_ANCHOR", "EVIDENCE_OTHER_CERTIFICATE"] },
+            "message": { "type": "string" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["input", "status", "code", "message"],
+          "properties": {
+            "input": { "$ref": "#/$defs/evidenceInput" },
+            "status": { "const": "NOT_EVALUATED" },
+            "code": { "type": "null" },
+            "message": { "type": "string" }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "evidenceInput": { "enum": ["registry-code", "anchor", "current", "manifest"] },
+    "failure": {
+      "type": "object",
+      "required": ["class", "code", "message"],
+      "properties": {
+        "class": {
+          "enum": [
+            "MALFORMED", "UNSUPPORTED_VERSION", "PROOF_INVALID", "ANCHOR_MISMATCH", "IDENTITY_MISMATCH", "STATE_IMPOSSIBLE",
+            "EVIDENCE_INVALID", "EVIDENCE_CONTRADICTS", "TOOL_ERROR"
+          ]
+        },
+        "code": { "type": "string" },
+        "message": { "type": "string" }
+      },
+      "additionalProperties": false
+    }
+  },
+  "type": "object",
+  "required": [
+    "format", "ok", "status", "certificateId", "authenticity", "historicalState", "currentState", "claim", "verifierIdentity",
+    "chainBinding", "registryCode", "anchor", "manifest", "evidenceProblems", "warnings", "failure"
+  ],
+  "properties": {
+    "format": { "const": "popper-verification-report/v1" },
+    "ok": { "type": "boolean" },
+    "status": { "enum": ["PROVEN", "UNKNOWN_REGISTRY", "UNANCHORED", "INVALID"] },
+    "certificateId": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/hash" }] },
+    "authenticity": {
+      "type": "object",
+      "required": ["status", "trustedBlockHash", "provenAgainstTrustedHash", "registryAddress", "block", "registry"],
+      "properties": {
+        "status": { "enum": ["PROVEN", "UNKNOWN_REGISTRY", "UNANCHORED", "INVALID"] },
+        "trustedBlockHash": { "$ref": "#/$defs/supplied" },
+        "provenAgainstTrustedHash": { "type": "boolean" },
+        "registryAddress": { "$ref": "#/$defs/supplied" },
+        "block": {
+          "anyOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "required": ["number", "hash"],
+              "properties": { "number": { "$ref": "#/$defs/dec" }, "hash": { "$ref": "#/$defs/hash" } },
+              "additionalProperties": false
+            }
+          ]
+        },
+        "registry": {
+          "anyOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "required": ["address", "codeHash"],
+              "properties": { "address": { "$ref": "#/$defs/address" }, "codeHash": { "$ref": "#/$defs/hash" } },
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "historicalState": { "$ref": "#/$defs/historicalState" },
+    "currentState": { "$ref": "#/$defs/currentState" },
+    "claim": {
+      "type": "object",
+      "required": ["status", "statement"],
+      "properties": { "status": { "const": "NOT_PROVEN" }, "statement": { "type": "string", "minLength": 1 } },
+      "additionalProperties": false
+    },
+    "verifierIdentity": { "$ref": "#/$defs/verifierIdentity" },
+    "chainBinding": { "$ref": "#/$defs/chainBinding" },
+    "registryCode": { "$ref": "#/$defs/registryCode" },
+    "anchor": { "$ref": "#/$defs/anchor" },
+    "manifest": { "$ref": "#/$defs/manifest" },
+    "evidenceProblems": { "type": "array", "maxItems": 4, "items": { "$ref": "#/$defs/evidenceProblem" } },
+    "warnings": { "type": "array", "items": { "type": "string" } },
+    "failure": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/failure" }] }
+  },
+  "additionalProperties": false,
+  "oneOf": [
+    { "properties": { "ok": { "const": true }, "status": { "const": "PROVEN" }, "failure": { "type": "null" } } },
+    { "properties": { "ok": { "const": false }, "status": { "enum": ["UNKNOWN_REGISTRY", "UNANCHORED"] }, "failure": { "type": "null" } } },
+    { "properties": { "ok": { "const": false }, "status": { "const": "INVALID" }, "failure": { "type": "object" } } }
+  ]
+}

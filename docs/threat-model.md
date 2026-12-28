@@ -1,7 +1,7 @@
 # Threat model
 
-Scope: `PopperRegistry`, the four phase-1 verifiers, and the static client. Written 2026-12-16 against the code in this
-repository. Decision ids (D, V, G) refer to
+Scope: `PopperRegistry`, the four phase-1 verifiers, and the static client. Section 3a, added later, covers the operator
+tools in `tools/`. Written 2026-12-16 against the code in this repository. Decision ids (D, V, G) refer to
 [the design](superpowers/specs/2026-12-16-popper-core-design.md); `A<n>` refers to
 [the research implications](research/implications.md). **AI-assisted analysis, not an independent audit.** Items marked
 *untested* are reasoning from the code and are listed so a test or a human reviewer can confirm or refute them. A
@@ -61,6 +61,117 @@ Severity is the residual after the stated mitigation. "Core" means in `PopperReg
 | T17 | **Client spoofing** (hostile RPC, link-supplied RPCs, symbol or revert-text spoofing, stale render, unvetted vault shown as safe) | Two-endpoint cross-check at a pinned block; amber for link-supplied or single-source RPCs; symbols allow-listed; all chain text sanitised; no `innerHTML`; CSP meta; badge never prints an amount or symbol for an unvetted vault | **Medium.** The client is the highest-value target. A static host serving modified files defeats it; users should verify the hash of what they load |
 | T18 | **Regulatory and custody exposure of `FEE_SINK`** | Pull-only credits; sink is an immutable address; ambiguity left to counsel (design section 12) | Not an engineering risk; owner and counsel decision (Q3) |
 
+## 3a. Threats to the operator tools
+
+The command line tools in `tools/` hold no keys and do not sign or send (`rehearse-local.mjs` is the one exception, and only
+against a throwaway chain it starts itself). They do write and read secret files, take files somebody else wrote and print
+transactions for you to sign. These entries describe what the tools in this repository do today. None of them has had a
+human audit: `verify-deployment.mjs` is listed for audit wave 1, some others for wave 2, and the rest are in no audit wave
+([tools/README.md](../tools/README.md)).
+The per-task advice is in the [hunter quickstart](guides/hunter-quickstart.md), the
+[claimant quickstart](guides/claimant-quickstart.md), the [extensions guide](guides/extensions-guide.md) and
+[the trust model](guides/trust-model.md).
+
+### OT1. Secret backup files (canary secret, commit backup with proof and salt)
+
+- **What can go wrong:** someone reads the file and takes the bond or the hunt. A shared disk, a synced cloud folder or a
+  backup service keeps copies you don't control. Or you lose it: a commit backup is the only copy of the salt.
+- **Today:** `popper-claim.mjs` (`--generate-secret`, `proof`), `popper-cli.mjs hunter commit`, `popper-pools.mjs hunt commit`,
+  `solvency-witness.mjs` and `popper-tx.mjs export revealAndFalsify` write these files with mode 0600 and refuse to
+  overwrite one. `popper-backup.mjs verify`, `popper-journal.mjs` and `popper-config-check.mjs` warn when a backup is open
+  to group or others. For a lost commit backup, `popper-journal.mjs commits` and `popper-pool-keeper.mjs commits` can find
+  the commit in the logs so it can be resolved.
+- **What remains:** nothing encrypts the files, and nothing sets the mode of the folder they are in. The other tools that
+  read a backup, the reveal commands included, do not look at its permissions. A mode means little on some filesystems, and
+  a sync or backup agent running as you reads it anyway. `solvency-witness.mjs` writes into the current folder unless you
+  give `--out`. A lost canary secret or commit backup cannot be rebuilt from the chain, and the commit can never be revealed.
+
+### OT2. Proof or salt leaving your machine before the reveal
+
+- **What can go wrong:** the proof or salt reaches an RPC endpoint, a process list, shell history, a log, a chat or a ticket,
+  and someone else uses it first.
+- **Today:** `popper-cli.mjs hunter commit` with `--rpc` checks the proof locally (for the known verifier kinds) and never puts
+  it in a request. It prints only the salted commit hash. `solvency-witness.mjs` sends the proof to one place only, `--local-rpc`, which must be a loopback anvil or
+  hardhat node. `popper-claim.mjs` takes secrets from a file or stdin. `popper-cli.mjs hunter reveal` needs `--rpc` or an
+  explicit `--offline`, and with `--backup` the printed command reads the proof and salt from the file instead of holding
+  them as text. `popper-ext-tx.mjs` exports no reveal and refuses `--safe` for `hunt.commit`. `deploy-evidence.mjs add`
+  refuses files that look like they hold secrets (a plain text check that can miss things).
+- **What remains:** when you run the printed reveal, the proof and salt are on the command line of `cast`, visible in a
+  process list, and the endpoint you send it through sees them before it is mined (T12). `--salt` on `popper-cli.mjs` lands
+  in shell history, so leave it out. A stray word typed as an argument can be echoed back, so never put a secret on a command
+  line. Without `--rpc`, `popper-cli.mjs hunter commit` does not check the proof and only warns about that. `popper-pools.mjs hunt reveal` without `--rpc` prints the command after checking nothing
+  ([extensions guide](guides/extensions-guide.md)). `--force` prints past a failed check, and a reveal that reverts still
+  publishes the proof.
+
+### OT3. An RPC endpoint that lies, or two run by the same party
+
+- **What can go wrong:** an invented bond state, balance or receipt, so you pay a deposit, stop watching or trust a bond that
+  is gone.
+- **Today:** tools with `--rpc2` compare the answers, and a disagreement is an error or a "not confirmed" state, never a pass.
+  Two URLs on one host are refused. The exceptions: `verify-deployment.mjs` and `verify-extension.mjs` warn (and fail with
+  `--strict`), and `target-probe.mjs` records the result as single source. `popper-cert.mjs verify` can take `--block-hash`
+  from a source you chose instead of asking a node.
+- **What remains:** with one endpoint you trust it, and `popper-claim.mjs` takes only one. If the second endpoint is down,
+  `popper-cli.mjs`, `popper-hunt.mjs`, `popper-bond.mjs` and `popper-journal.mjs` go on with one source: they say so in a
+  warning or status line, but it is not an error. Two hosts of one provider, or two
+  providers in front of the same node software or backend, pass the host check and can be wrong together. Use your own node
+  where it matters.
+
+### OT4. Hostile input files (certificates, manifests, policy files, deploy configs, evidence bundles)
+
+- **What can go wrong:** a file built to exhaust memory, to show a person one value and the program another (a repeated JSON
+  key), or to get its content echoed into your terminal or log.
+- **Today:** certificates, certificate manifests, block anchors, release manifests, claim documents, trust policies, deploy
+  configs and evidence bundles are size capped and reject repeated keys (check one with `popper-config-check.mjs`, which
+  covers the file kinds its `--help` lists). `popper-backup.mjs` and `popper-journal.mjs` do the same for backups. The
+  commit hash in a commit backup is recomputed, so an edited value that does not match is refused.
+- **What remains:** not every reader is that strict. `popper-claim.mjs`, `popper-cli.mjs`, `popper-tx.mjs` and `popper-pools.mjs` accept a
+  repeated key in a backup (the last one wins), and so does `popper-pools.mjs gate check` with `--policy`, where a second
+  `requireActive` silently replaces the first. `popper-cli.mjs` reads `--proof-file` and `--backup` whole before it looks at
+  the size. A well formed file can still say something untrue: whoever wrote a tiers or policy file controls what it says.
+
+### OT5. Hostile contract answers, and a look-alike extension contract
+
+- **What can go wrong:** the bond creator wrote the vault, token or verifier. It can answer with huge data, answer differently
+  per endpoint, revert, or print text made to look like tool output. A look-alike extension can answer every getter like the
+  real one and take what you approve or pledge to it.
+- **Today:** RPC answers have a size cap (2 MiB by default, more where a tool needs it) and a timeout, are decoded strictly,
+  and text from the chain is sanitised before it is printed. Two endpoints that answer differently are an error.
+  `popper-bond.mjs preflight` treats a reverting or wrong-sized vault answer as not answered. When that is `asset()` it is a
+  blocker and no transaction data is printed (unless you `--force` it). For the previews it is only a "not checked" warning.
+  `verify-extension.mjs` compares an instance with your own build (add `--deploy-tx` for the
+  constructor), and `popper-policy.mjs check` with `--gate` asks a gate only if its code matches.
+- **What remains:** the command line tools' vault reads do not set the 500,000 gas cap the registry uses, so a read that works
+  here can fail on chain, and a vault can change its answer between your check and your transaction. `popper-keeper.mjs` prints
+  `sweepFees` for vaults it has not vetted (T2). `popper-pools.mjs` and `popper-ext-tx.mjs` do not check a pool's code, and
+  `popper-pools.mjs gate check` does not check the gate's. Run `verify-extension.mjs` first
+  ([extensions guide](guides/extensions-guide.md)). A code match means "matches the local unaudited build", nothing more.
+
+### OT6. Signing an export without checking it, or a file changed after export
+
+- **What can go wrong:** you sign a wrong address or amount, or somebody edits the export file or Safe batch between export
+  and signing.
+- **Today:** `popper-tx.mjs export` and `popper-ext-tx.mjs export` write unsigned data, to a new mode 0600 file with `--out`,
+  and never overwrite one. `popper-bond.mjs preflight` checks a create or top up first. `popper-track.mjs wait` says
+  afterwards whether the transaction did what the call should do.
+- **What remains:** apart from a reveal exported with `--rpc`, these two exports check your inputs only, so the contract may still revert, and a wrong but
+  well formed address is exported happily. No tool here reads an export file back to check it. The checksum inside a Safe
+  batch is not a signature: whoever can edit the file can recompute it. Decode and compare `to`, `value` and `data` on the
+  device or Safe that signs. Keeping the file from being changed is up to you.
+
+### OT7. A stale checkout or stale build output
+
+- **What can go wrong:** a tool compares a deployment with old or different code, and the "match" is about something else than
+  you think.
+- **Today:** `build-manifest.mjs` refuses `out/` that was not built from the sources on disk. `verify-extension.mjs` and
+  `popper-policy.mjs check` with `--gate` compare source hashes too. `verify-deployment.mjs` requires `out/` to equal the
+  committed pins in `deploy/build-manifest.json` (`--allow-unpinned-artifacts` turns that off, and such a run is never
+  strictOk). `popper-doctor.mjs` checks the toolchain and generated files, and with `--base` that the frozen sources are
+  unchanged.
+- **What remains:** `verify-deployment.mjs` compares the build output with the pins, not with your `.sol` files, so edited
+  sources that were not rebuilt go unnoticed there. Run `build-manifest.mjs` as well. No tool knows whether your checkout is
+  the revision you meant to use, or an up to date one. A tampered checkout can tamper with its own checks.
+
 ## 4. The three mechanism-design risks named by the owner
 
 These are economic, not code, risks. The core cannot remove them. Each entry says what the literature supports; see
@@ -107,7 +218,7 @@ forge relative to the bounty, and not creatable by the hunter or vendor through 
 
 ## 6. Out of scope here
 
-The sections above cover the core: `src/` and `client/`. The audit scope is wider and has two waves (design section 12
+The sections above cover the core (`src/` and `client/`) and, in section 3a, the operator tools in `tools/`. The audit scope is wider and has two waves (design section 12
 items 12 and 19). Isolated second-order reference primitives (`PopperTrustGate`, `HuntPool`, `HuntCommitEscrow`,
 `CoUnderwritingPool`, `RegistrySolvencyFalsifier`) live under `extensions/` (`FOUNDRY_PROFILE=extensions`)
 with their own threat notes in `extensions/README.md`. The gate refuses an economic minimum without a pinned vault, and

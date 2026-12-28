@@ -1,0 +1,199 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:tiers",
+  "title": "Popper client trust lists (tiers.json)",
+  "description": "client/tiers.json, written by people and by client/tools/verifier-codehashes.mjs --write (client/tools/pin-registry.mjs only prints an entry to paste) and judged by parseTiers in client/js/tiers.js; popper-config-check tiers runs that loader. The file is NOT authoritative: whoever hosts the page controls it, and a listing is not an audit. The objects are open on purpose, because the loader ignores members it does not know, so a misspelled optional member passes both. A registry entry without chainId or address is accepted and then ignored with a warning. Only the loader checks: the EIP-55 checksum of a mixed-case address, that chainId and forcedInclusionSeconds are positive safe integers, and that an origin is a URL that really parses (\"https://<\" passes here). The other way round, the origin pattern is stricter than the loader for unusual spellings that URL parsing normalises, such as backslashes or missing slashes, a dot path, an empty user before @, 127.1 for 127.0.0.1, or an empty or zero-padded port after localhost: write the origin plainly. The loader counts string lengths in UTF-16 units and this schema in code points. Neither parseTiers nor this schema sees duplicate JSON keys; popper-config-check refuses them. Passing this schema means the file is well formed, it is NOT verification. The shape describes the current code and is no compatibility promise (an open owner decision).",
+  "type": "object",
+  "required": [
+    "version",
+    "registries",
+    "verifiers",
+    "vaults"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "registries": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+        "$ref": "#/$defs/registry"
+      }
+    },
+    "verifiers": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+        "$ref": "#/$defs/verifier"
+      }
+    },
+    "vaults": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+        "$ref": "#/$defs/vault"
+      }
+    },
+    "rpcs": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+        "$ref": "#/$defs/rpc"
+      }
+    }
+  },
+  "$defs": {
+    "registry": {
+      "type": "object",
+      "required": [
+        "name",
+        "source",
+        "audited",
+        "codehash"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "audited": {
+          "type": "boolean"
+        },
+        "codehash": {
+          "type": "string",
+          "pattern": "^0[xX][0-9a-fA-F]{64}$"
+        },
+        "chainId": {
+          "type": "integer"
+        },
+        "address": {
+          "type": "string",
+          "pattern": "^\\s*0x[0-9a-fA-F]{40}\\s*$"
+        },
+        "forcedInclusionSeconds": {
+          "type": "integer"
+        }
+      }
+    },
+    "verifier": {
+      "type": "object",
+      "required": [
+        "name",
+        "source",
+        "audited",
+        "codehash"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "audited": {
+          "type": "boolean"
+        },
+        "codehash": {
+          "type": "string",
+          "pattern": "^0[xX][0-9a-fA-F]{64}$"
+        },
+        "tier": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "insiderProvable": {
+          "type": "boolean"
+        },
+        "flipContestable": {
+          "type": "boolean"
+        },
+        "claimKind": {
+          "enum": [
+            "canary",
+            "keyCompromise",
+            "signedRelease",
+            "onChainInvariant",
+            "registrySolvency"
+          ]
+        },
+        "claimClass": {
+          "enum": [
+            "A",
+            "B",
+            "C",
+            "D"
+          ]
+        },
+        "needsPublicData": {
+          "type": "boolean"
+        }
+      }
+    },
+    "vault": {
+      "type": "object",
+      "required": [
+        "name",
+        "source",
+        "audited",
+        "chainId",
+        "address"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "audited": {
+          "type": "boolean"
+        },
+        "chainId": {
+          "type": "integer"
+        },
+        "address": {
+          "type": "string",
+          "pattern": "^\\s*0x[0-9a-fA-F]{40}\\s*$"
+        }
+      }
+    },
+    "rpc": {
+      "type": "object",
+      "required": [
+        "name",
+        "origin"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "origin": {
+          "type": "string",
+          "maxLength": 200,
+          "pattern": "^[\\u0000-\\u0020]*([hH][tT][tT][pP][sS]://[^/?#@\\\\\\s]+|[hH][tT][tT][pP]://([lL][oO][cC][aA][lL][hH][oO][sS][tT]|127\\.0\\.0\\.1)(:[0-9]{1,5})?)/?\\??#?[\\u0000-\\u0020]*$"
+        },
+        "chainId": {
+          "type": "integer"
+        }
+      }
+    }
+  }
+}

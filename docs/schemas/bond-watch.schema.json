@@ -1,0 +1,1083 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:bond-watch",
+  "title": "Popper bond watch",
+  "description": "One JSON line of popper-bond mine --json (tools/popper-bond.mjs; the events come from client/js/bond-watch.js): the bond list, or under --watch a status, event, warning, not-checked or error line. A bond whose vault or token answer failed, does not decode or differs between the endpoints is named in notChecked (in the list) or by a notChecked line (under --watch), and its live value is given as not checked. Validate one line at a time. Passing this schema means the file is well formed, it is NOT verification: nothing is read from the chain again, a missing event does not mean nothing happened on the chain, and a bond that has not been falsified is never proof that its claim is true.",
+  "$defs": {
+    "warning": {
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "next": {
+      "type": "object",
+      "required": [
+        "text",
+        "command"
+      ],
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "command": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "bond": {
+      "type": "object",
+      "required": [
+        "bondId",
+        "state",
+        "vault",
+        "liveValue",
+        "challengeOpen",
+        "challengeDeadline",
+        "unbondReadyAt",
+        "settleFrom",
+        "stake",
+        "next"
+      ],
+      "properties": {
+        "bondId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,77}$",
+          "maxLength": 78
+        },
+        "state": {
+          "enum": [
+            "ACTIVE",
+            "UNBONDING",
+            "FALSIFIED",
+            "WITHDRAWN"
+          ]
+        },
+        "vault": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "liveValue": {
+          "type": "object",
+          "required": [
+            "assets",
+            "asset",
+            "symbol",
+            "decimals",
+            "text"
+          ],
+          "properties": {
+            "assets": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+                  "maxLength": 78
+                }
+              ]
+            },
+            "asset": {
+              "type": "string",
+              "pattern": "^0x[0-9a-fA-F]{40}$"
+            },
+            "symbol": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            },
+            "decimals": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "challengeOpen": {
+          "type": "boolean"
+        },
+        "challengeDeadline": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+              "maxLength": 78
+            }
+          ]
+        },
+        "unbondReadyAt": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+              "maxLength": 78
+            }
+          ]
+        },
+        "settleFrom": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+              "maxLength": 78
+            }
+          ]
+        },
+        "stake": {
+          "type": "string"
+        },
+        "next": {
+          "$ref": "#/$defs/next"
+        }
+      },
+      "additionalProperties": false
+    },
+    "list": {
+      "type": "object",
+      "required": [
+        "ok",
+        "command",
+        "chainId",
+        "registry",
+        "claimant",
+        "block",
+        "blockTimestamp",
+        "check",
+        "bondCount",
+        "scanned",
+        "capped",
+        "bonds",
+        "shareCredits",
+        "ethCredit",
+        "warnings",
+        "notice"
+      ],
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "command": {
+          "const": "mine"
+        },
+        "chainId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,77}$",
+          "maxLength": 78
+        },
+        "registry": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "claimant": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "block": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        },
+        "blockTimestamp": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        },
+        "check": {
+          "type": "object",
+          "required": [
+            "sources",
+            "level",
+            "block"
+          ],
+          "properties": {
+            "sources": {
+              "type": "integer"
+            },
+            "level": {
+              "type": "string"
+            },
+            "block": {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+              "maxLength": 78
+            }
+          },
+          "additionalProperties": false
+        },
+        "bondCount": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        },
+        "scanned": {
+          "type": "object",
+          "required": [
+            "from",
+            "to"
+          ],
+          "properties": {
+            "from": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^[1-9][0-9]{0,77}$",
+                  "maxLength": 78
+                }
+              ]
+            },
+            "to": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^[1-9][0-9]{0,77}$",
+                  "maxLength": 78
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "capped": {
+          "type": "boolean"
+        },
+        "bonds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/bond"
+          }
+        },
+        "shareCredits": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "vault",
+              "shares"
+            ],
+            "properties": {
+              "vault": {
+                "type": "string",
+                "pattern": "^0x[0-9a-fA-F]{40}$"
+              },
+              "shares": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "type": "string",
+                    "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+                    "maxLength": 78
+                  }
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "ethCredit": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+              "maxLength": 78
+            }
+          ]
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/warning"
+          }
+        },
+        "notice": {
+          "type": "string"
+        },
+        "notChecked": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/bondNotChecked"
+          },
+          "minItems": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "status": {
+      "type": "object",
+      "required": [
+        "type",
+        "chainId",
+        "block",
+        "claimant",
+        "watching",
+        "capped"
+      ],
+      "properties": {
+        "type": {
+          "const": "status"
+        },
+        "chainId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,77}$",
+          "maxLength": 78
+        },
+        "block": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        },
+        "claimant": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "watching": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]{0,77}$",
+            "maxLength": 78
+          }
+        },
+        "capped": {
+          "type": "boolean"
+        },
+        "note": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "warningLine": {
+      "type": "object",
+      "required": [
+        "type",
+        "code",
+        "message"
+      ],
+      "properties": {
+        "type": {
+          "const": "warning"
+        },
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "errorLine": {
+      "type": "object",
+      "required": [
+        "ok",
+        "error"
+      ],
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "type": {
+          "const": "error"
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "challenged": {
+      "type": "object",
+      "required": [
+        "type",
+        "event",
+        "chainId",
+        "block",
+        "blockTimestamp",
+        "bondId",
+        "atStart",
+        "command",
+        "message",
+        "challengeDeadline",
+        "challengeOpen"
+      ],
+      "properties": {
+        "type": {
+          "const": "event"
+        },
+        "event": {
+          "const": "CHALLENGED"
+        },
+        "chainId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,77}$",
+          "maxLength": 78
+        },
+        "block": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        },
+        "blockTimestamp": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        },
+        "bondId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,77}$",
+          "maxLength": 78
+        },
+        "atStart": {
+          "type": "boolean"
+        },
+        "command": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "challengeDeadline": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        },
+        "challengeOpen": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "unbonding": {
+      "type": "object",
+      "required": [
+        "type",
+        "event",
+        "chainId",
+        "block",
+        "blockTimestamp",
+        "bondId",
+        "atStart",
+        "command",
+        "message",
+        "unbondReadyAt"
+      ],
+      "properties": {
+        "type": {
+          "const": "event"
+        },
+        "event": {
+          "const": "UNBONDING"
+        },
+        "chainId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,77}$",
+          "maxLength": 78
+        },
+        "block": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        },
+        "blockTimestamp": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        },
+        "bondId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,77}$",
+          "maxLength": 78
+        },
+        "atStart": {
+          "type": "boolean"
+        },
+        "command": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "unbondReadyAt": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        }
+      },
+      "additionalProperties": false
+    },
+    "falsified": {
+      "type": "object",
+      "required": [
+        "type",
+        "event",
+        "chainId",
+        "block",
+        "blockTimestamp",
+        "bondId",
+        "atStart",
+        "command",
+        "message"
+      ],
+      "properties": {
+        "type": {
+          "const": "event"
+        },
+        "event": {
+          "const": "FALSIFIED"
+        },
+        "chainId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,77}$",
+          "maxLength": 78
+        },
+        "block": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        },
+        "blockTimestamp": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        },
+        "bondId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,77}$",
+          "maxLength": 78
+        },
+        "atStart": {
+          "type": "boolean"
+        },
+        "command": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "settleReady": {
+      "type": "object",
+      "required": [
+        "type",
+        "event",
+        "chainId",
+        "block",
+        "blockTimestamp",
+        "bondId",
+        "atStart",
+        "command",
+        "message",
+        "settleFrom"
+      ],
+      "properties": {
+        "type": {
+          "const": "event"
+        },
+        "event": {
+          "const": "SETTLE_READY"
+        },
+        "chainId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,77}$",
+          "maxLength": 78
+        },
+        "block": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        },
+        "blockTimestamp": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        },
+        "bondId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,77}$",
+          "maxLength": 78
+        },
+        "atStart": {
+          "type": "boolean"
+        },
+        "command": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "settleFrom": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        }
+      },
+      "additionalProperties": false
+    },
+    "shareCredit": {
+      "type": "object",
+      "required": [
+        "type",
+        "event",
+        "chainId",
+        "block",
+        "blockTimestamp",
+        "bondId",
+        "atStart",
+        "command",
+        "message",
+        "bondIds",
+        "vault",
+        "shares"
+      ],
+      "properties": {
+        "type": {
+          "const": "event"
+        },
+        "event": {
+          "const": "CREDIT_WAITING"
+        },
+        "chainId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,77}$",
+          "maxLength": 78
+        },
+        "block": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        },
+        "blockTimestamp": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        },
+        "bondId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,77}$",
+          "maxLength": 78
+        },
+        "atStart": {
+          "type": "boolean"
+        },
+        "command": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "bondIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]{0,77}$",
+            "maxLength": 78
+          },
+          "minItems": 1
+        },
+        "vault": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "shares": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        }
+      },
+      "additionalProperties": false
+    },
+    "ethCredit": {
+      "type": "object",
+      "required": [
+        "type",
+        "event",
+        "chainId",
+        "block",
+        "blockTimestamp",
+        "bondId",
+        "atStart",
+        "command",
+        "message",
+        "wei"
+      ],
+      "properties": {
+        "type": {
+          "const": "event"
+        },
+        "event": {
+          "const": "CREDIT_WAITING"
+        },
+        "chainId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,77}$",
+          "maxLength": 78
+        },
+        "block": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        },
+        "blockTimestamp": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        },
+        "bondId": {
+          "type": "null"
+        },
+        "atStart": {
+          "type": "boolean"
+        },
+        "command": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "wei": {
+          "type": "string",
+          "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+          "maxLength": 78
+        }
+      },
+      "additionalProperties": false
+    },
+    "bondNotChecked": {
+      "type": "object",
+      "description": "A bond whose slashableAssets, vault asset or token data failed, does not decode or differs between the endpoints. Nothing that depends on that answer is given.",
+      "required": [
+        "bondId",
+        "read",
+        "reason",
+        "message",
+        "registry"
+      ],
+      "properties": {
+        "bondId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,77}$",
+          "maxLength": 78
+        },
+        "read": {
+          "enum": [
+            "slashableAssets",
+            "token"
+          ]
+        },
+        "reason": {
+          "enum": [
+            "failed",
+            "undecodable",
+            "disputed"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "registry": {
+          "type": "object",
+          "description": "What the registry itself stores about the bond, not an answer of its vault or token.",
+          "required": [
+            "state",
+            "claimant",
+            "vault",
+            "verifier",
+            "createdAt",
+            "challengeDeadline",
+            "unbondReadyAt"
+          ],
+          "properties": {
+            "state": {
+              "enum": [
+                "ACTIVE",
+                "UNBONDING",
+                "FALSIFIED",
+                "WITHDRAWN"
+              ]
+            },
+            "claimant": {
+              "type": "string",
+              "pattern": "^0x[0-9a-fA-F]{40}$"
+            },
+            "vault": {
+              "type": "string",
+              "pattern": "^0x[0-9a-fA-F]{40}$"
+            },
+            "verifier": {
+              "type": "string",
+              "pattern": "^0x[0-9a-fA-F]{40}$"
+            },
+            "createdAt": {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+              "maxLength": 78
+            },
+            "challengeDeadline": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+                  "maxLength": 78
+                }
+              ]
+            },
+            "unbondReadyAt": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+                  "maxLength": 78
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "notCheckedLine": {
+      "type": "object",
+      "description": "Under --watch: one bond whose live value was not checked this round. Printed once until it clears. Same members as bondNotChecked, plus type.",
+      "required": [
+        "type",
+        "bondId",
+        "read",
+        "reason",
+        "message",
+        "registry"
+      ],
+      "properties": {
+        "type": {
+          "const": "notChecked"
+        },
+        "bondId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,77}$",
+          "maxLength": 78
+        },
+        "read": {
+          "enum": [
+            "slashableAssets",
+            "token"
+          ]
+        },
+        "reason": {
+          "enum": [
+            "failed",
+            "undecodable",
+            "disputed"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "registry": {
+          "type": "object",
+          "description": "What the registry itself stores about the bond, not an answer of its vault or token.",
+          "required": [
+            "state",
+            "claimant",
+            "vault",
+            "verifier",
+            "createdAt",
+            "challengeDeadline",
+            "unbondReadyAt"
+          ],
+          "properties": {
+            "state": {
+              "enum": [
+                "ACTIVE",
+                "UNBONDING",
+                "FALSIFIED",
+                "WITHDRAWN"
+              ]
+            },
+            "claimant": {
+              "type": "string",
+              "pattern": "^0x[0-9a-fA-F]{40}$"
+            },
+            "vault": {
+              "type": "string",
+              "pattern": "^0x[0-9a-fA-F]{40}$"
+            },
+            "verifier": {
+              "type": "string",
+              "pattern": "^0x[0-9a-fA-F]{40}$"
+            },
+            "createdAt": {
+              "type": "string",
+              "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+              "maxLength": 78
+            },
+            "challengeDeadline": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+                  "maxLength": 78
+                }
+              ]
+            },
+            "unbondReadyAt": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^(?:0|[1-9][0-9]{0,77})$",
+                  "maxLength": 78
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/list"
+    },
+    {
+      "$ref": "#/$defs/status"
+    },
+    {
+      "$ref": "#/$defs/warningLine"
+    },
+    {
+      "$ref": "#/$defs/errorLine"
+    },
+    {
+      "$ref": "#/$defs/challenged"
+    },
+    {
+      "$ref": "#/$defs/unbonding"
+    },
+    {
+      "$ref": "#/$defs/falsified"
+    },
+    {
+      "$ref": "#/$defs/settleReady"
+    },
+    {
+      "$ref": "#/$defs/shareCredit"
+    },
+    {
+      "$ref": "#/$defs/ethCredit"
+    },
+    {
+      "$ref": "#/$defs/notCheckedLine"
+    }
+  ]
+}

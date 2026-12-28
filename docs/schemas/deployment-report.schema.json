@@ -1,0 +1,244 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:deployment-report",
+  "title": "verify-deployment --json report",
+  "description": "The report printed by verify-deployment --json (tools/verify-deployment.mjs, function verifyDeployment). Big integers are decimal strings. Extra members are allowed at the top level, in summary and in each check, because checks already attach their own evidence members and the report is still growing; a consumer must not read an unknown member as a pass. A check that was not made has ok null and state not_checked, which is not a pass: without --deploy-tx that is deploy_tx, and summary.creationChecked is then false. ok, strictOk and exitCode do not reflect it. Reports written by older versions have no state, notChecked or creationChecked. summary.immutables is closed because it mirrors the three constructor immutables of the frozen registry. A usage error prints no report at all. Passing this schema means the file is well formed, it is NOT verification; the checks themselves are what verify-deployment did against your RPC endpoints and local build artifacts, so rerun it instead of trusting a report file. A passing report is not an audit.",
+  "$defs": {
+    "address": {
+      "type": "string",
+      "pattern": "^0x[0-9a-f]{40}$"
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^0x[0-9a-f]{64}$"
+    },
+    "dec": {
+      "type": "string",
+      "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+    },
+    "addressAnyCase": {
+      "type": "string",
+      "pattern": "^0x[0-9a-fA-F]{40}$"
+    }
+  },
+  "type": "object",
+  "required": [
+    "ok",
+    "strictOk",
+    "exitCode",
+    "passed",
+    "failed",
+    "warnings",
+    "summary",
+    "checks"
+  ],
+  "properties": {
+    "ok": {
+      "type": "boolean"
+    },
+    "strictOk": {
+      "type": "boolean"
+    },
+    "exitCode": {
+      "enum": [
+        0,
+        1
+      ]
+    },
+    "passed": {
+      "type": "integer"
+    },
+    "failed": {
+      "type": "integer"
+    },
+    "notChecked": {
+      "type": "integer"
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "registry",
+        "sources",
+        "rpcHosts",
+        "chainId",
+        "block",
+        "blockHash",
+        "blockTimestamp",
+        "registryCodehash",
+        "immutables",
+        "bondCount"
+      ],
+      "properties": {
+        "registry": {
+          "$ref": "#/$defs/addressAnyCase"
+        },
+        "sources": {
+          "type": "integer"
+        },
+        "rpcHosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "chainId": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/dec"
+            }
+          ]
+        },
+        "block": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/dec"
+            }
+          ]
+        },
+        "blockHash": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/hash"
+            }
+          ]
+        },
+        "blockTimestamp": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/dec"
+            }
+          ]
+        },
+        "registryCodehash": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/hash"
+            }
+          ]
+        },
+        "immutables": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "required": [
+                "FEE_SINK",
+                "MIN_COMMIT_DEPOSIT",
+                "MAX_COMMIT_DEPOSIT"
+              ],
+              "properties": {
+                "FEE_SINK": {
+                  "$ref": "#/$defs/addressAnyCase"
+                },
+                "MIN_COMMIT_DEPOSIT": {
+                  "$ref": "#/$defs/dec"
+                },
+                "MAX_COMMIT_DEPOSIT": {
+                  "$ref": "#/$defs/dec"
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
+        },
+        "bondCount": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/dec"
+            }
+          ]
+        },
+        "creationChecked": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": true
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "ok",
+          "detail"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          }
+        },
+        "anyOf": [
+          {
+            "properties": {
+              "ok": {
+                "const": true
+              },
+              "state": {
+                "const": "passed"
+              }
+            }
+          },
+          {
+            "properties": {
+              "ok": {
+                "const": false
+              },
+              "state": {
+                "const": "failed"
+              }
+            }
+          },
+          {
+            "required": [
+              "state"
+            ],
+            "properties": {
+              "ok": {
+                "type": "null"
+              },
+              "state": {
+                "const": "not_checked"
+              }
+            }
+          }
+        ],
+        "additionalProperties": true
+      }
+    }
+  },
+  "additionalProperties": true
+}
