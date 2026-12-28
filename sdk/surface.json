@@ -510,6 +510,17 @@
     "readBondForPolicy",
     "serializePolicyFile"
   ],
+  "txDecode": [
+    "CALL_CATALOG",
+    "MAX_CALLDATA_BYTES",
+    "REDACTED",
+    "SELECTOR_TABLE",
+    "decodeCalldata",
+    "getActionDescriptor",
+    "isRevealSelector",
+    "isSafeForbiddenSelector",
+    "lookupSelector"
+  ],
   "txExport": [
     "ACTION_GAS",
     "GAS_APPROVE",
@@ -523,6 +534,11 @@
     "buildUnsignedTx",
     "safeChecksum",
     "txFromDueAction"
+  ],
+  "txReview": [
+    "MAX_REVIEW_BYTES",
+    "REVIEW_FORMATS",
+    "reviewTransaction"
   ],
   "txStatus": [
     "DEFAULT_CONFIRMATIONS",

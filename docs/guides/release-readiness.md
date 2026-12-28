@@ -110,11 +110,12 @@ owner's plan for which code a human audit would cover, not a result. The scope i
 `target-probe.mjs`, `rehearse-local.mjs`.
 
 **In no wave**, so each needs an owner decision before real use: `build-manifest.mjs`, `deploy-evidence.mjs`,
-`deploy-plan-extensions.mjs`, `popper-anchor.mjs`, `popper-backup.mjs`, `popper-bond.mjs`, `popper-cert-manifest.mjs`,
-`popper-claim-doc.mjs`, `popper-config-check.mjs`, `popper-doctor.mjs`, `popper-ext-tx.mjs`, `popper-hunt.mjs`,
-`popper-journal.mjs`, `popper-policy.mjs`, `popper-pool-keeper.mjs`, `popper-release.mjs`, `popper-track.mjs`, `popper-verify-current.mjs`,
-`popper-verify.mjs`, `popper.mjs` and `verify-extension.mjs`. Everything else not named under a wave is in none either, including
-`sdk/`, `examples/` and `tools/py/`.
+`deploy-plan-extensions.mjs`, `popper-anchor.mjs`, `popper-backup.mjs`, `popper-bond.mjs`,
+`popper-cert-manifest.mjs`, `popper-claim-doc.mjs`, `popper-config-check.mjs`, `popper-doctor.mjs`, `popper-ext-tx.mjs`,
+`popper-hunt.mjs`, `popper-journal.mjs`, `popper-ledger.mjs`, `popper-policy.mjs`, `popper-pool-keeper.mjs`,
+`popper-release.mjs`, `popper-seal.mjs`, `popper-track.mjs`, `popper-tx-review.mjs`, `popper-verify-current.mjs`,
+`popper-verify.mjs`, `popper.mjs`, `verify-extension.mjs` and `watch-resume.mjs`. Everything else not named under a wave
+is in none either, including `tools/gen-vectors.mjs`, `sdk/`, `examples/` and `tools/py/`.
 
 One thing is unsettled. The wave lines name `client/` as a whole, but modules and pages have been added under `client/`
 since, and the open decision list treats added work as being in no wave. Don't assume a newer client module is covered.

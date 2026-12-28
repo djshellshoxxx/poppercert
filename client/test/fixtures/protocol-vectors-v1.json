@@ -1,0 +1,3170 @@
+{
+  "schema": "popper-protocol-vectors/v1",
+  "description": "Deterministic cross-language protocol test vectors for PopperRegistry commit hashes, all five falsifiers, core and extension unsigned transactions, Safe Transaction Builder batches, and PopperTrustGate policy evaluation.",
+  "generator": "node tools/gen-vectors.mjs --write",
+  "commitHashes": {
+    "domainString": "POPPER/Commit/v1",
+    "domainHash": "0xb09446441f778c04911c0e58b764cb03a1249a8e6a91b48f5073696039a0a550",
+    "vectors": [
+      {
+        "id": "empty-proof-anvil-31337",
+        "description": "Empty proof (0 bytes) on local Anvil chainId 31337, bondId 1.",
+        "input": {
+          "chainId": "31337",
+          "registry": "0x1000000000000000000000000000000000000001",
+          "bondId": "1",
+          "hunter": "0x6000000000000000000000000000000000000001",
+          "proofHex": "0x",
+          "salt": "0x1111111111111111111111111111111111111111111111111111111111111111"
+        },
+        "expected": {
+          "proofDigest": "0xb569321de72d0af89c2fb48a484de3fc9343f31600ae1f3e13d633cb48cbf816",
+          "commitHash": "0xdc728d29d30d70e9c72e3dccdfd2e800f14e67a7f0cc32c11e13b1744228bfd4"
+        }
+      },
+      {
+        "id": "short-proof-mainnet-1",
+        "description": "Short 16-byte proof on Ethereum mainnet chainId 1, bondId 1.",
+        "input": {
+          "chainId": "1",
+          "registry": "0x1000000000000000000000000000000000000001",
+          "bondId": "1",
+          "hunter": "0x6000000000000000000000000000000000000001",
+          "proofHex": "0x1c2d3e4f60718293a4b5c6d7e8f90a1b",
+          "salt": "0x2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        "expected": {
+          "proofDigest": "0x1faad6a3dab9b88cf334db7049b588b4d3a2a0c147d205559c025b9d4ef309e8",
+          "commitHash": "0xd75fb8a1ce6e297076b42dad43ed9ceb68917a229196ee3df9803d2fc2ad3e50"
+        }
+      },
+      {
+        "id": "single-word-proof-base-8453",
+        "description": "Exact 32-byte proof on Base mainnet chainId 8453, bondId 42.",
+        "input": {
+          "chainId": "8453",
+          "registry": "0x1000000000000000000000000000000000000001",
+          "bondId": "42",
+          "hunter": "0x6000000000000000000000000000000000000002",
+          "proofHex": "0x3e4f60718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d",
+          "salt": "0x3333333333333333333333333333333333333333333333333333333333333333"
+        },
+        "expected": {
+          "proofDigest": "0x742b4187eb0081e5a402267e6c70f8f68fbcc5394b87ba5dcf54cbefed567d3b",
+          "commitHash": "0x90537d0bb7ac173b92b1e9986d5322402b6a8eb63565dc9680b7d4ebeb1bc05e"
+        }
+      },
+      {
+        "id": "multi-word-proof-base-sepolia-84532",
+        "description": "Multi-word 97-byte proof (unaligned) on Base Sepolia chainId 84532, bondId 7.",
+        "input": {
+          "chainId": "84532",
+          "registry": "0x1000000000000000000000000000000000000002",
+          "bondId": "7",
+          "hunter": "0x6000000000000000000000000000000000000001",
+          "proofHex": "0x60718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f405162738495a6b7c8d9eafc0",
+          "salt": "0x4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "expected": {
+          "proofDigest": "0xfbc1240707cddfad8fc26aeb92908d3a006d96902bc8524b13b6e756d0f1aea4",
+          "commitHash": "0x79784b5c3aceefe4913a3f5d6a9d16d1bedce9dd62510966f8a13a8f37010643"
+        }
+      },
+      {
+        "id": "max-uint256-bond-id-anvil-31337",
+        "description": "65-byte signature-sized proof with max uint256 bondId on chainId 31337.",
+        "input": {
+          "chainId": "31337",
+          "registry": "0x1000000000000000000000000000000000000002",
+          "bondId": "115792089237316195423570985008687907853269984665640564039457584007913129639935",
+          "hunter": "0x6000000000000000000000000000000000000002",
+          "proofHex": "0xa4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4",
+          "salt": "0xabababababababababababababababababababababababababababababababab"
+        },
+        "expected": {
+          "proofDigest": "0xfd246a899733b7deb352f5a4f71a5475501097f64543d06b74a3d996e6c28052",
+          "commitHash": "0x0820ab82a0f36e95eed52d8941e8b2ad0e9289ac6c65fcb93151a1212579f0fb"
+        }
+      },
+      {
+        "id": "zero-salt-1-byte-proof-anvil-31337",
+        "description": "1-byte proof with all-zero salt and 10^18 bondId on chainId 31337.",
+        "input": {
+          "chainId": "31337",
+          "registry": "0x1000000000000000000000000000000000000001",
+          "bondId": "1000000000000000000",
+          "hunter": "0x6000000000000000000000000000000000000001",
+          "proofHex": "0x01",
+          "salt": "0x0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "expected": {
+          "proofDigest": "0xc13ad76448cbefd1ee83b801bcd8f33061f2577d6118395e7b44ea21c7ef62e0",
+          "commitHash": "0x3b3fdb5e642c6692badb0cfb8c07da2631507015364137beef482962943284ea"
+        }
+      }
+    ]
+  },
+  "claims": {
+    "domains": {
+      "keyCompromise": {
+        "domainString": "POPPER/KeyCompromise/v1",
+        "domainHash": "0xe96fe5e0fb70c349a8098176e65f7e01f6d90c9d15100096886bfa044fc86fa6"
+      },
+      "signedRelease": {
+        "domainString": "POPPER/Release/v1",
+        "domainHash": "0x612b36f7423903093664cb175685273bdf4ac7f18bc47f354e824d37e2b656d6"
+      }
+    },
+    "testSigners": {
+      "primary": "0xcB18ffe5DBe56bbC56E9EE139F49ef686062d051",
+      "other": "0xC5FaC12ff590236f8cFcbf5496d3d4c888A16951"
+    },
+    "canary": {
+      "vectors": [
+        {
+          "id": "canary-16-bytes",
+          "description": "Minimum 16-byte canary preimage.",
+          "input": {
+            "preimageHex": "0x2d3e4f60718293a4b5c6d7e8f90a1b2c",
+            "canaryHash": "0x6304438174d29f4a574636a734d812753fb9041e83bedf9b318dcfa539f75c6f"
+          },
+          "claimParams": "0x6304438174d29f4a574636a734d812753fb9041e83bedf9b318dcfa539f75c6f",
+          "validProof": {
+            "proofHex": "0x2d3e4f60718293a4b5c6d7e8f90a1b2c",
+            "expectedFalsified": true
+          },
+          "invalidProofs": [
+            {
+              "id": "empty-proof",
+              "reason": "Empty preimage is rejected.",
+              "proofHex": "0x",
+              "expectedFalsified": false
+            },
+            {
+              "id": "trailing-newline",
+              "reason": "Appended 0x0a newline breaks hash equality.",
+              "proofHex": "0x2d3e4f60718293a4b5c6d7e8f90a1b2c0a",
+              "expectedFalsified": false
+            },
+            {
+              "id": "flipped-first-byte",
+              "reason": "Wrong preimage of same length.",
+              "proofHex": "0xd23e4f60718293a4b5c6d7e8f90a1b2c",
+              "expectedFalsified": false
+            }
+          ]
+        },
+        {
+          "id": "canary-32-bytes",
+          "description": "Standard 32-byte canary preimage.",
+          "input": {
+            "preimageHex": "0x4f60718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e",
+            "canaryHash": "0x70740ef11ab5c87b5198e27655bae673f2c715b5edf4154c24410201f6b72c21"
+          },
+          "claimParams": "0x70740ef11ab5c87b5198e27655bae673f2c715b5edf4154c24410201f6b72c21",
+          "validProof": {
+            "proofHex": "0x4f60718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e",
+            "expectedFalsified": true
+          },
+          "invalidProofs": [
+            {
+              "id": "empty-proof",
+              "reason": "Empty preimage is rejected.",
+              "proofHex": "0x",
+              "expectedFalsified": false
+            },
+            {
+              "id": "trailing-newline",
+              "reason": "Appended 0x0a newline breaks hash equality.",
+              "proofHex": "0x4f60718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e0a",
+              "expectedFalsified": false
+            },
+            {
+              "id": "flipped-first-byte",
+              "reason": "Wrong preimage of same length.",
+              "proofHex": "0xb060718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e",
+              "expectedFalsified": false
+            }
+          ]
+        },
+        {
+          "id": "canary-1024-bytes",
+          "description": "Maximum 1024-byte canary preimage (MAX_PREIMAGE).",
+          "input": {
+            "preimageHex": "0x718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f405162738495a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f2031425364758697a8b9cadbecfe0f102132435465768798a9bacbdcedff00112233445566778899aabbccddeef00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031425364758697a8b9cadbecfd0e1f30415263748596a7b8c9daebfc0d1e2f405162738495a6b7c8d9eafb0c1d2e3f5061728394a5b6c7d8e9fa0b1c2d3e4f60718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f405162738495a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f2031425364758697a8b9cadbecfe0f102132435465768798a9bacbdcedff00112233445566778899aabbccddeef00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031425364758697a8b9cadbecfd0e1f30415263748596a7b8c9daebfc0d1e2f405162738495a6b7c8d9eafb0c1d2e3f5061728394a5b6c7d8e9fa0b1c2d3e4f60718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f405162738495a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f2031425364758697a8b9cadbecfe0f102132435465768798a9bacbdcedff00112233445566778899aabbccddeef00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031425364758697a8b9cadbecfd0e1f30415263748596a7b8c9daebfc0d1e2f405162738495a6b7c8d9eafb0c1d2e3f5061728394a5b6c7d8e9fa0b1c2d3e4f60718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f405162738495a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f2031425364758697a8b9cadbecfe0f102132435465768798a9bacbdcedff00112233445566778899aabbccddeef00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031425364758697a8b9cadbecfd0e1f30415263748596a7b8c9daebfc0d1e2f405162738495a6b7c8d9eafb0c1d2e3f5061728394a5b6c7d8e9fa0b1c2d3e4f60",
+            "canaryHash": "0xcb4fdca0841f499825194ac35e24c72f21badacf93bfdf3d2561f320b2a5d923"
+          },
+          "claimParams": "0xcb4fdca0841f499825194ac35e24c72f21badacf93bfdf3d2561f320b2a5d923",
+          "validProof": {
+            "proofHex": "0x718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f405162738495a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f2031425364758697a8b9cadbecfe0f102132435465768798a9bacbdcedff00112233445566778899aabbccddeef00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031425364758697a8b9cadbecfd0e1f30415263748596a7b8c9daebfc0d1e2f405162738495a6b7c8d9eafb0c1d2e3f5061728394a5b6c7d8e9fa0b1c2d3e4f60718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f405162738495a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f2031425364758697a8b9cadbecfe0f102132435465768798a9bacbdcedff00112233445566778899aabbccddeef00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031425364758697a8b9cadbecfd0e1f30415263748596a7b8c9daebfc0d1e2f405162738495a6b7c8d9eafb0c1d2e3f5061728394a5b6c7d8e9fa0b1c2d3e4f60718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f405162738495a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f2031425364758697a8b9cadbecfe0f102132435465768798a9bacbdcedff00112233445566778899aabbccddeef00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031425364758697a8b9cadbecfd0e1f30415263748596a7b8c9daebfc0d1e2f405162738495a6b7c8d9eafb0c1d2e3f5061728394a5b6c7d8e9fa0b1c2d3e4f60718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f405162738495a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f2031425364758697a8b9cadbecfe0f102132435465768798a9bacbdcedff00112233445566778899aabbccddeef00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031425364758697a8b9cadbecfd0e1f30415263748596a7b8c9daebfc0d1e2f405162738495a6b7c8d9eafb0c1d2e3f5061728394a5b6c7d8e9fa0b1c2d3e4f60",
+            "expectedFalsified": true
+          },
+          "invalidProofs": [
+            {
+              "id": "empty-proof",
+              "reason": "Empty preimage is rejected.",
+              "proofHex": "0x",
+              "expectedFalsified": false
+            },
+            {
+              "id": "trailing-newline",
+              "reason": "Appended 0x0a newline breaks hash equality.",
+              "proofHex": "0x718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f405162738495a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f2031425364758697a8b9cadbecfe0f102132435465768798a9bacbdcedff00112233445566778899aabbccddeef00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031425364758697a8b9cadbecfd0e1f30415263748596a7b8c9daebfc0d1e2f405162738495a6b7c8d9eafb0c1d2e3f5061728394a5b6c7d8e9fa0b1c2d3e4f60718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f405162738495a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f2031425364758697a8b9cadbecfe0f102132435465768798a9bacbdcedff00112233445566778899aabbccddeef00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031425364758697a8b9cadbecfd0e1f30415263748596a7b8c9daebfc0d1e2f405162738495a6b7c8d9eafb0c1d2e3f5061728394a5b6c7d8e9fa0b1c2d3e4f60718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f405162738495a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f2031425364758697a8b9cadbecfe0f102132435465768798a9bacbdcedff00112233445566778899aabbccddeef00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031425364758697a8b9cadbecfd0e1f30415263748596a7b8c9daebfc0d1e2f405162738495a6b7c8d9eafb0c1d2e3f5061728394a5b6c7d8e9fa0b1c2d3e4f60718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f405162738495a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f2031425364758697a8b9cadbecfe0f102132435465768798a9bacbdcedff00112233445566778899aabbccddeef00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031425364758697a8b9cadbecfd0e1f30415263748596a7b8c9daebfc0d1e2f405162738495a6b7c8d9eafb0c1d2e3f5061728394a5b6c7d8e9fa0b1c2d3e4f600a",
+              "expectedFalsified": false
+            },
+            {
+              "id": "flipped-first-byte",
+              "reason": "Wrong preimage of same length.",
+              "proofHex": "0x8e8293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f405162738495a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f2031425364758697a8b9cadbecfe0f102132435465768798a9bacbdcedff00112233445566778899aabbccddeef00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031425364758697a8b9cadbecfd0e1f30415263748596a7b8c9daebfc0d1e2f405162738495a6b7c8d9eafb0c1d2e3f5061728394a5b6c7d8e9fa0b1c2d3e4f60718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f405162738495a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f2031425364758697a8b9cadbecfe0f102132435465768798a9bacbdcedff00112233445566778899aabbccddeef00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031425364758697a8b9cadbecfd0e1f30415263748596a7b8c9daebfc0d1e2f405162738495a6b7c8d9eafb0c1d2e3f5061728394a5b6c7d8e9fa0b1c2d3e4f60718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f405162738495a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f2031425364758697a8b9cadbecfe0f102132435465768798a9bacbdcedff00112233445566778899aabbccddeef00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031425364758697a8b9cadbecfd0e1f30415263748596a7b8c9daebfc0d1e2f405162738495a6b7c8d9eafb0c1d2e3f5061728394a5b6c7d8e9fa0b1c2d3e4f60718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f405162738495a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f2031425364758697a8b9cadbecfe0f102132435465768798a9bacbdcedff00112233445566778899aabbccddeef00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031425364758697a8b9cadbecfd0e1f30415263748596a7b8c9daebfc0d1e2f405162738495a6b7c8d9eafb0c1d2e3f5061728394a5b6c7d8e9fa0b1c2d3e4f60",
+              "expectedFalsified": false
+            },
+            {
+              "id": "over-max-1025-bytes",
+              "reason": "Preimage longer than MAX_PREIMAGE (1024) is rejected.",
+              "proofHex": "0x718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f405162738495a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f2031425364758697a8b9cadbecfe0f102132435465768798a9bacbdcedff00112233445566778899aabbccddeef00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031425364758697a8b9cadbecfd0e1f30415263748596a7b8c9daebfc0d1e2f405162738495a6b7c8d9eafb0c1d2e3f5061728394a5b6c7d8e9fa0b1c2d3e4f60718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f405162738495a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f2031425364758697a8b9cadbecfe0f102132435465768798a9bacbdcedff00112233445566778899aabbccddeef00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031425364758697a8b9cadbecfd0e1f30415263748596a7b8c9daebfc0d1e2f405162738495a6b7c8d9eafb0c1d2e3f5061728394a5b6c7d8e9fa0b1c2d3e4f60718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f405162738495a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f2031425364758697a8b9cadbecfe0f102132435465768798a9bacbdcedff00112233445566778899aabbccddeef00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031425364758697a8b9cadbecfd0e1f30415263748596a7b8c9daebfc0d1e2f405162738495a6b7c8d9eafb0c1d2e3f5061728394a5b6c7d8e9fa0b1c2d3e4f60718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f90a1b2c3d4e5f60718293a4b5c6d7e8fa0b1c2d3e4f5061728394a5b6c7d8e9fb0c1d2e3f405162738495a6b7c8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f2031425364758697a8b9cadbecfe0f102132435465768798a9bacbdcedff00112233445566778899aabbccddeef00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f2031425364758697a8b9cadbecfd0e1f30415263748596a7b8c9daebfc0d1e2f405162738495a6b7c8d9eafb0c1d2e3f5061728394a5b6c7d8e9fa0b1c2d3e4f6000",
+              "expectedFalsified": false
+            }
+          ]
+        }
+      ],
+      "invalidClaims": [
+        {
+          "id": "canary-zero-hash",
+          "description": "All-zero bytes32 hash.",
+          "claimParams": "0x0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "id": "canary-empty-hash",
+          "description": "keccak256(\"\") cannot match any non-empty proof.",
+          "claimParams": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+        },
+        {
+          "id": "canary-short-31-bytes",
+          "description": "Truncated 31-byte claimParams.",
+          "claimParams": "0xababababababababababababababababababababababababababababababab"
+        },
+        {
+          "id": "canary-long-33-bytes",
+          "description": "Oversized 33-byte claimParams.",
+          "claimParams": "0xababababababababababababababababababababababababababababababababab"
+        }
+      ]
+    },
+    "keyCompromise": {
+      "vectors": [
+        {
+          "id": "key-compromise-standard-tag",
+          "description": "Non-zero tag with canonical raw secp256k1 proof and near-miss rejections.",
+          "input": {
+            "key": "0xcB18ffe5DBe56bbC56E9EE139F49ef686062d051",
+            "tag": "0x7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a"
+          },
+          "claimParams": "0x000000000000000000000000cb18ffe5dbe56bbc56e9ee139f49ef686062d0517a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a",
+          "digest": "0x02aa29de7f6c439826bb5b283a8b313a76720d3de871890b08c2a31eb330014e",
+          "validProof": {
+            "proofHex": "0x2d49cc33ee28db106475a9ec0b7187cdcaaf3e00fc1de768dea0dde3698e9d8278fb657d96260bfa7a5a6f0b3d2b50dbfc7c3e6c3eae4eebf205caf63988d7361c",
+            "expectedFalsified": true
+          },
+          "invalidProofs": [
+            {
+              "id": "eip191-prefixed",
+              "reason": "EIP-191 Ethereum Signed Message prefix is rejected.",
+              "proofHex": "0x0a6cf1529b5916282bef3608e9329ec18dc20e671a8779009f117ea5b81f6301664d928694011815ebee194bc4a52d724adcb40d3b28daf438ab07e10f8dfbf71c",
+              "expectedFalsified": false
+            },
+            {
+              "id": "wrong-signer",
+              "reason": "Raw signature from another key.",
+              "proofHex": "0x27103c5bd1bb0636768dacc1badc5500a07a2cc56d9455fcb909930810eeb3c329dce3853b943faf86bf37161e11da48eb7b95423b97267041a598e60a256bcf1c",
+              "expectedFalsified": false
+            },
+            {
+              "id": "wrong-tag",
+              "reason": "Raw signature over a different tag.",
+              "proofHex": "0x0dcd9745ffe86eb84bf2c66af37bcd646e05a136239973c2921b2d976afc0c365ec0247694665d5b221c2febff789f35b25feb4393c10a2680471bcd4f243a731b",
+              "expectedFalsified": false
+            },
+            {
+              "id": "high-s-twin",
+              "reason": "Malleable high-s signature rejected by StrictSig.",
+              "proofHex": "0x2d49cc33ee28db106475a9ec0b7187cdcaaf3e00fc1de768dea0dde3698e9d8287049a8269d9f40585a590f4c2d4af22be329e7a709a514fcdcc939696ad6a0b1b",
+              "expectedFalsified": false
+            },
+            {
+              "id": "v-zero-or-one",
+              "reason": "Unnormalized v in {0,1} instead of {27,28}.",
+              "proofHex": "0x2d49cc33ee28db106475a9ec0b7187cdcaaf3e00fc1de768dea0dde3698e9d8278fb657d96260bfa7a5a6f0b3d2b50dbfc7c3e6c3eae4eebf205caf63988d73601",
+              "expectedFalsified": false
+            },
+            {
+              "id": "compact-64-bytes",
+              "reason": "64-byte compact signature without v.",
+              "proofHex": "0x2d49cc33ee28db106475a9ec0b7187cdcaaf3e00fc1de768dea0dde3698e9d8278fb657d96260bfa7a5a6f0b3d2b50dbfc7c3e6c3eae4eebf205caf63988d736",
+              "expectedFalsified": false
+            },
+            {
+              "id": "trailing-zero-byte",
+              "reason": "66-byte oversized signature.",
+              "proofHex": "0x2d49cc33ee28db106475a9ec0b7187cdcaaf3e00fc1de768dea0dde3698e9d8278fb657d96260bfa7a5a6f0b3d2b50dbfc7c3e6c3eae4eebf205caf63988d7361c00",
+              "expectedFalsified": false
+            }
+          ]
+        },
+        {
+          "id": "key-compromise-zero-tag",
+          "description": "Zero bytes32 tag is legal and verifiable.",
+          "input": {
+            "key": "0xcB18ffe5DBe56bbC56E9EE139F49ef686062d051",
+            "tag": "0x0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "claimParams": "0x000000000000000000000000cb18ffe5dbe56bbc56e9ee139f49ef686062d0510000000000000000000000000000000000000000000000000000000000000000",
+          "digest": "0x88159122d3562e3c4a3283f9a95da4eb48288907010252b3b98c782f34b9b1fa",
+          "validProof": {
+            "proofHex": "0xd21e076469fd29ebc8138ae0642ceb88b7f63d263cd6a3f3b2467a457050815f7fb5d72535be8cfa7747721c6185f2a334928d3aca81049dc7ec4b87a71c64e61b",
+            "expectedFalsified": true
+          },
+          "invalidProofs": [
+            {
+              "id": "eip191-prefixed",
+              "reason": "EIP-191 Ethereum Signed Message prefix is rejected.",
+              "proofHex": "0x41a0f802cec0715ab433ac91633fcd3cc539bad3f28a620289a8e95aa39c02950760a239cfe252e07e14a9c8f0eb77696c13d07a514c7271dea7e038c16ef19d1b",
+              "expectedFalsified": false
+            },
+            {
+              "id": "wrong-signer",
+              "reason": "Raw signature from another key.",
+              "proofHex": "0x4b697a4de571d63825bbb668b6635ceba19202ef9adc06154983135db48c63072534db15a64b7e3563336c876274b8dd9f1bb1ed7353e423b893a201dd4a5aad1b",
+              "expectedFalsified": false
+            }
+          ]
+        }
+      ],
+      "invalidClaims": [
+        {
+          "id": "kc-zero-key",
+          "description": "Zero address key.",
+          "claimParams": "0x00000000000000000000000000000000000000000000000000000000000000007a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a"
+        },
+        {
+          "id": "kc-dirty-key-word",
+          "description": "Dirty upper 12 bytes in address word.",
+          "claimParams": "0x000000000000000000000001cb18ffe5dbe56bbc56e9ee139f49ef686062d0517a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a"
+        },
+        {
+          "id": "kc-truncated-32-bytes",
+          "description": "Missing tag word (only 32 bytes).",
+          "claimParams": "0x000000000000000000000000cb18ffe5dbe56bbc56e9ee139f49ef686062d051"
+        }
+      ]
+    },
+    "signedRelease": {
+      "vectors": [
+        {
+          "id": "signed-release-single-entry",
+          "description": "Single-entry manifest (empty Merkle path, root == leaf).",
+          "manifest": {
+            "schema": "popper-release-manifest/v1",
+            "hashAlgorithm": "sha256",
+            "entries": [
+              {
+                "name": "popper-cli-linux-amd64",
+                "version": "1.0.0",
+                "hash": "0x3131313131313131313131313131313131313131313131313131313131313131"
+              }
+            ]
+          },
+          "input": {
+            "releaseKey": "0xcB18ffe5DBe56bbC56E9EE139F49ef686062d051",
+            "manifestRoot": "0xd71d2d7f9f362518b9dbc550865acb53d8f8e9cc16e6ff5a6fae9421fb61ff5c"
+          },
+          "claimParams": "0x000000000000000000000000cb18ffe5dbe56bbc56e9ee139f49ef686062d051d71d2d7f9f362518b9dbc550865acb53d8f8e9cc16e6ff5a6fae9421fb61ff5c",
+          "release": {
+            "name": "popper-cli-linux-amd64",
+            "version": "1.0.0",
+            "nameHash": "0xd97ee2e613ee52d7a85f7a2bb14cacf241a0a1e00734f908a2808a3e649f6a02",
+            "versionHash": "0x06c015bd22b4c69690933c1058878ebdfef31f9aaae40bbe86d8a09fe1b2972c",
+            "expectedHash": "0x3131313131313131313131313131313131313131313131313131313131313131",
+            "signedHash": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "leaf": "0xd71d2d7f9f362518b9dbc550865acb53d8f8e9cc16e6ff5a6fae9421fb61ff5c",
+            "merklePath": [],
+            "digest": "0xe14458dd0b95e3f9056245bb3998c1bca6994e299ee5b569149b59562a360b30",
+            "signature": "0x2c4d4834773689d62401bfba8096f597d8bc32566121ee93c393badb18c6fbc13f9f36a8ce8324331357ab5a227fd38e442e711049a17c0f901466ec6d172f4a1c"
+          },
+          "validProof": {
+            "proofHex": "0xd97ee2e613ee52d7a85f7a2bb14cacf241a0a1e00734f908a2808a3e649f6a0206c015bd22b4c69690933c1058878ebdfef31f9aaae40bbe86d8a09fe1b2972ceeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee313131313131313131313131313131313131313131313131313131313131313100000000000000000000000000000000000000000000000000000000000000c0000000000000000000000000000000000000000000000000000000000000014000000000000000000000000000000000000000000000000000000000000000412c4d4834773689d62401bfba8096f597d8bc32566121ee93c393badb18c6fbc13f9f36a8ce8324331357ab5a227fd38e442e711049a17c0f901466ec6d172f4a1c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            "expectedFalsified": true
+          },
+          "invalidProofs": [
+            {
+              "id": "signed-matches-expected",
+              "reason": "Legitimate release matching expectedHash does not falsify.",
+              "proofHex": "0xd97ee2e613ee52d7a85f7a2bb14cacf241a0a1e00734f908a2808a3e649f6a0206c015bd22b4c69690933c1058878ebdfef31f9aaae40bbe86d8a09fe1b2972c3131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313100000000000000000000000000000000000000000000000000000000000000c000000000000000000000000000000000000000000000000000000000000001400000000000000000000000000000000000000000000000000000000000000041371bc3dce56fc4a08bf297d6139155d3f4e4092ffe178ef4306b3d1382f394124812dd25d76f17507f69bd3e174d1b51ff1795f1a7bd20121f9bf0b4ec80434f1c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+              "expectedFalsified": false
+            },
+            {
+              "id": "wrong-signer",
+              "reason": "Deviating release signed by another key.",
+              "proofHex": "0xd97ee2e613ee52d7a85f7a2bb14cacf241a0a1e00734f908a2808a3e649f6a0206c015bd22b4c69690933c1058878ebdfef31f9aaae40bbe86d8a09fe1b2972ceeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee313131313131313131313131313131313131313131313131313131313131313100000000000000000000000000000000000000000000000000000000000000c000000000000000000000000000000000000000000000000000000000000001400000000000000000000000000000000000000000000000000000000000000041a9618fce4331c3a15fbe9ead5b393d1a69fc830c6e5f099880f4b462e2aa3fd81be53ec3a58ab53f80ddad6b207a35b879b4399148c15c3cf1b44923f599ed671b000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+              "expectedFalsified": false
+            },
+            {
+              "id": "eip191-prefixed-sig",
+              "reason": "Signature made with EIP-191 prefix instead of raw digest.",
+              "proofHex": "0xd97ee2e613ee52d7a85f7a2bb14cacf241a0a1e00734f908a2808a3e649f6a0206c015bd22b4c69690933c1058878ebdfef31f9aaae40bbe86d8a09fe1b2972ceeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee313131313131313131313131313131313131313131313131313131313131313100000000000000000000000000000000000000000000000000000000000000c000000000000000000000000000000000000000000000000000000000000001400000000000000000000000000000000000000000000000000000000000000041b3ea9770e185060eb130da196585f613e86097b7aede1cfe009bbdedc2ccf16a44a0f096f7248d5c56788b65abe661868e7db71579ab8548fb0720ab6d4ae2b01c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+              "expectedFalsified": false
+            },
+            {
+              "id": "non-canonical-trailing-byte",
+              "reason": "Canonical ABI check rejects trailing bytes.",
+              "proofHex": "0xd97ee2e613ee52d7a85f7a2bb14cacf241a0a1e00734f908a2808a3e649f6a0206c015bd22b4c69690933c1058878ebdfef31f9aaae40bbe86d8a09fe1b2972ceeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee313131313131313131313131313131313131313131313131313131313131313100000000000000000000000000000000000000000000000000000000000000c0000000000000000000000000000000000000000000000000000000000000014000000000000000000000000000000000000000000000000000000000000000412c4d4834773689d62401bfba8096f597d8bc32566121ee93c393badb18c6fbc13f9f36a8ce8324331357ab5a227fd38e442e711049a17c0f901466ec6d172f4a1c00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+              "expectedFalsified": false
+            },
+            {
+              "id": "spurious-merkle-sibling",
+              "reason": "Extra sibling breaks single-leaf root verification.",
+              "proofHex": "0xd97ee2e613ee52d7a85f7a2bb14cacf241a0a1e00734f908a2808a3e649f6a0206c015bd22b4c69690933c1058878ebdfef31f9aaae40bbe86d8a09fe1b2972ceeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee313131313131313131313131313131313131313131313131313131313131313100000000000000000000000000000000000000000000000000000000000000c0000000000000000000000000000000000000000000000000000000000000014000000000000000000000000000000000000000000000000000000000000000412c4d4834773689d62401bfba8096f597d8bc32566121ee93c393badb18c6fbc13f9f36a8ce8324331357ab5a227fd38e442e711049a17c0f901466ec6d172f4a1c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010101010101010101010101010101010101010101010101010101010101010101",
+              "expectedFalsified": false
+            }
+          ]
+        },
+        {
+          "id": "signed-release-five-entries-odd-tree",
+          "description": "Five-entry manifest exercising canonical sorting, odd-node promotion, and a multi-level Merkle path.",
+          "manifest": {
+            "schema": "popper-release-manifest/v1",
+            "hashAlgorithm": "sha256",
+            "entries": [
+              {
+                "name": "popper-cli-darwin-arm64",
+                "version": "1.2.0",
+                "hash": "0x4141414141414141414141414141414141414141414141414141414141414141"
+              },
+              {
+                "name": "popper-cli-linux-amd64",
+                "version": "1.2.0",
+                "hash": "0x4242424242424242424242424242424242424242424242424242424242424242"
+              },
+              {
+                "name": "popper-cli-linux-arm64",
+                "version": "1.2.0",
+                "hash": "0x4343434343434343434343434343434343434343434343434343434343434343"
+              },
+              {
+                "name": "popper-cli-windows-amd64",
+                "version": "1.2.0",
+                "hash": "0x4444444444444444444444444444444444444444444444444444444444444444"
+              },
+              {
+                "name": "popper-sdk-tarball",
+                "version": "1.2.0",
+                "hash": "0x4545454545454545454545454545454545454545454545454545454545454545"
+              }
+            ]
+          },
+          "input": {
+            "releaseKey": "0xcB18ffe5DBe56bbC56E9EE139F49ef686062d051",
+            "manifestRoot": "0x57e92c14f6c561cf3a219517c4760ee78e60b4d1ba2b280217b5692f503dbf4b"
+          },
+          "claimParams": "0x000000000000000000000000cb18ffe5dbe56bbc56e9ee139f49ef686062d05157e92c14f6c561cf3a219517c4760ee78e60b4d1ba2b280217b5692f503dbf4b",
+          "release": {
+            "name": "popper-cli-linux-arm64",
+            "version": "1.2.0",
+            "nameHash": "0xf6600068e81a50990a7ffe81094f027315484d260d72c4cd03b4887c20918d5b",
+            "versionHash": "0xe374587661e69268352d25204d81b23ce801573f4b09f3545e69536dc085a37a",
+            "expectedHash": "0x4343434343434343434343434343434343434343434343434343434343434343",
+            "signedHash": "0xefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+            "leaf": "0x8dc8f8c4490575ba2b639f4650bb8f2c37233fc73b15fb70a3c7acd49c4a59eb",
+            "merklePath": [
+              "0x952c3644a4a93ceb7b47f4ef46c01ee55641f3bbb036b0ee479d32340d29ac20",
+              "0xe1ec544561b262d16594338f8e3c30c38656451e0a7fe78f238ca283ebddf663",
+              "0x875d579e144e3da13fc4ad12ac533e6138becd767db977fbaa7277137a4a483f"
+            ],
+            "digest": "0x3f10e217c683522edc77eeeb33f2b21da99c09b65e4a0bf8601c4b467dca6cbf",
+            "signature": "0xff4e06f291bb12136c2945e885f2f86d9e54341ed612454b9e90ff2a3ee526933a1232c9f0d2466189026c7c42081380dd2c5f414c438ac008088bf3f12f332a1c"
+          },
+          "validProof": {
+            "proofHex": "0xf6600068e81a50990a7ffe81094f027315484d260d72c4cd03b4887c20918d5be374587661e69268352d25204d81b23ce801573f4b09f3545e69536dc085a37aefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef434343434343434343434343434343434343434343434343434343434343434300000000000000000000000000000000000000000000000000000000000000c000000000000000000000000000000000000000000000000000000000000001400000000000000000000000000000000000000000000000000000000000000041ff4e06f291bb12136c2945e885f2f86d9e54341ed612454b9e90ff2a3ee526933a1232c9f0d2466189026c7c42081380dd2c5f414c438ac008088bf3f12f332a1c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003952c3644a4a93ceb7b47f4ef46c01ee55641f3bbb036b0ee479d32340d29ac20e1ec544561b262d16594338f8e3c30c38656451e0a7fe78f238ca283ebddf663875d579e144e3da13fc4ad12ac533e6138becd767db977fbaa7277137a4a483f",
+            "expectedFalsified": true
+          },
+          "invalidProofs": [
+            {
+              "id": "signed-matches-expected",
+              "reason": "Legitimate release matching expectedHash does not falsify.",
+              "proofHex": "0xf6600068e81a50990a7ffe81094f027315484d260d72c4cd03b4887c20918d5be374587661e69268352d25204d81b23ce801573f4b09f3545e69536dc085a37a4343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434300000000000000000000000000000000000000000000000000000000000000c00000000000000000000000000000000000000000000000000000000000000140000000000000000000000000000000000000000000000000000000000000004104b6b62d2f3b1b45bcb1a10bdef60abff21b16176587af273f8e69c0edbfc2180e11bb6d30c4112ba98de9eeaf9b98d2af990444102f8b78c1849e977fe4906f1b000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003952c3644a4a93ceb7b47f4ef46c01ee55641f3bbb036b0ee479d32340d29ac20e1ec544561b262d16594338f8e3c30c38656451e0a7fe78f238ca283ebddf663875d579e144e3da13fc4ad12ac533e6138becd767db977fbaa7277137a4a483f",
+              "expectedFalsified": false
+            },
+            {
+              "id": "wrong-signer",
+              "reason": "Deviating release signed by another key.",
+              "proofHex": "0xf6600068e81a50990a7ffe81094f027315484d260d72c4cd03b4887c20918d5be374587661e69268352d25204d81b23ce801573f4b09f3545e69536dc085a37aefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef434343434343434343434343434343434343434343434343434343434343434300000000000000000000000000000000000000000000000000000000000000c000000000000000000000000000000000000000000000000000000000000001400000000000000000000000000000000000000000000000000000000000000041b7e07dd638d27049f4f9cae72b0692322dfb0021640f02299fe56755abbc393a3b188bc5be1555db955c1d5ff90863c38e942fe182068041bad070c8c87145b51c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003952c3644a4a93ceb7b47f4ef46c01ee55641f3bbb036b0ee479d32340d29ac20e1ec544561b262d16594338f8e3c30c38656451e0a7fe78f238ca283ebddf663875d579e144e3da13fc4ad12ac533e6138becd767db977fbaa7277137a4a483f",
+              "expectedFalsified": false
+            },
+            {
+              "id": "eip191-prefixed-sig",
+              "reason": "Signature made with EIP-191 prefix instead of raw digest.",
+              "proofHex": "0xf6600068e81a50990a7ffe81094f027315484d260d72c4cd03b4887c20918d5be374587661e69268352d25204d81b23ce801573f4b09f3545e69536dc085a37aefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef434343434343434343434343434343434343434343434343434343434343434300000000000000000000000000000000000000000000000000000000000000c000000000000000000000000000000000000000000000000000000000000001400000000000000000000000000000000000000000000000000000000000000041ad0fce7b394c063ed0235bda8df582443f30c6fb39bddd051241180dd64641706b8cadaf97682977b353ccbfef231b3d726c53b53e126dd4ca566705d8ac73031b000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003952c3644a4a93ceb7b47f4ef46c01ee55641f3bbb036b0ee479d32340d29ac20e1ec544561b262d16594338f8e3c30c38656451e0a7fe78f238ca283ebddf663875d579e144e3da13fc4ad12ac533e6138becd767db977fbaa7277137a4a483f",
+              "expectedFalsified": false
+            },
+            {
+              "id": "non-canonical-trailing-byte",
+              "reason": "Canonical ABI check rejects trailing bytes.",
+              "proofHex": "0xf6600068e81a50990a7ffe81094f027315484d260d72c4cd03b4887c20918d5be374587661e69268352d25204d81b23ce801573f4b09f3545e69536dc085a37aefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef434343434343434343434343434343434343434343434343434343434343434300000000000000000000000000000000000000000000000000000000000000c000000000000000000000000000000000000000000000000000000000000001400000000000000000000000000000000000000000000000000000000000000041ff4e06f291bb12136c2945e885f2f86d9e54341ed612454b9e90ff2a3ee526933a1232c9f0d2466189026c7c42081380dd2c5f414c438ac008088bf3f12f332a1c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003952c3644a4a93ceb7b47f4ef46c01ee55641f3bbb036b0ee479d32340d29ac20e1ec544561b262d16594338f8e3c30c38656451e0a7fe78f238ca283ebddf663875d579e144e3da13fc4ad12ac533e6138becd767db977fbaa7277137a4a483f00",
+              "expectedFalsified": false
+            },
+            {
+              "id": "truncated-merkle-path",
+              "reason": "Incomplete Merkle inclusion proof fails root verification.",
+              "proofHex": "0xf6600068e81a50990a7ffe81094f027315484d260d72c4cd03b4887c20918d5be374587661e69268352d25204d81b23ce801573f4b09f3545e69536dc085a37aefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef434343434343434343434343434343434343434343434343434343434343434300000000000000000000000000000000000000000000000000000000000000c000000000000000000000000000000000000000000000000000000000000001400000000000000000000000000000000000000000000000000000000000000041ff4e06f291bb12136c2945e885f2f86d9e54341ed612454b9e90ff2a3ee526933a1232c9f0d2466189026c7c42081380dd2c5f414c438ac008088bf3f12f332a1c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002e1ec544561b262d16594338f8e3c30c38656451e0a7fe78f238ca283ebddf663875d579e144e3da13fc4ad12ac533e6138becd767db977fbaa7277137a4a483f",
+              "expectedFalsified": false
+            }
+          ]
+        }
+      ],
+      "invalidClaims": [
+        {
+          "id": "sr-zero-key",
+          "description": "Zero releaseKey.",
+          "claimParams": "0x00000000000000000000000000000000000000000000000000000000000000005555555555555555555555555555555555555555555555555555555555555555"
+        },
+        {
+          "id": "sr-zero-root",
+          "description": "Zero manifestRoot.",
+          "claimParams": "0x000000000000000000000000cb18ffe5dbe56bbc56e9ee139f49ef686062d0510000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "id": "sr-dirty-key-word",
+          "description": "Dirty upper 12 bytes in releaseKey word.",
+          "claimParams": "0x0000000000000000000000ffcb18ffe5dbe56bbc56e9ee139f49ef686062d0515555555555555555555555555555555555555555555555555555555555555555"
+        }
+      ]
+    },
+    "onChainInvariant": {
+      "vectors": [
+        {
+          "id": "invariant-op-0",
+          "description": "OnChainInvariant op=0 (<) evaluated below, at, and above bound=1000.",
+          "input": {
+            "target": "0x5000000000000000000000000000000000000001",
+            "targetCodehash": "0xb652beaf2d74754067c0898af4667d2f629e241971dc0cdaab1069a9ac7da709",
+            "callData": "0x01e1d114",
+            "op": 0,
+            "opSymbol": "<",
+            "bound": "1000"
+          },
+          "claimParams": "0x0000000000000000000000005000000000000000000000000000000000000001b652beaf2d74754067c0898af4667d2f629e241971dc0cdaab1069a9ac7da70900000000000000000000000000000000000000000000000000000000000000a0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003e8000000000000000000000000000000000000000000000000000000000000000401e1d11400000000000000000000000000000000000000000000000000000000",
+          "proofHex": "0x",
+          "targetRuntimeCode": "0x60005460005260206000f3",
+          "codehashMatches": true,
+          "evaluations": [
+            {
+              "observedValue": "999",
+              "holds": true,
+              "expectedFalsified": false
+            },
+            {
+              "observedValue": "1000",
+              "holds": false,
+              "expectedFalsified": true
+            },
+            {
+              "observedValue": "1001",
+              "holds": false,
+              "expectedFalsified": true
+            }
+          ]
+        },
+        {
+          "id": "invariant-op-1",
+          "description": "OnChainInvariant op=1 (<=) evaluated below, at, and above bound=1000.",
+          "input": {
+            "target": "0x5000000000000000000000000000000000000001",
+            "targetCodehash": "0xb652beaf2d74754067c0898af4667d2f629e241971dc0cdaab1069a9ac7da709",
+            "callData": "0x01e1d114",
+            "op": 1,
+            "opSymbol": "<=",
+            "bound": "1000"
+          },
+          "claimParams": "0x0000000000000000000000005000000000000000000000000000000000000001b652beaf2d74754067c0898af4667d2f629e241971dc0cdaab1069a9ac7da70900000000000000000000000000000000000000000000000000000000000000a0000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000003e8000000000000000000000000000000000000000000000000000000000000000401e1d11400000000000000000000000000000000000000000000000000000000",
+          "proofHex": "0x",
+          "targetRuntimeCode": "0x60005460005260206000f3",
+          "codehashMatches": true,
+          "evaluations": [
+            {
+              "observedValue": "999",
+              "holds": true,
+              "expectedFalsified": false
+            },
+            {
+              "observedValue": "1000",
+              "holds": true,
+              "expectedFalsified": false
+            },
+            {
+              "observedValue": "1001",
+              "holds": false,
+              "expectedFalsified": true
+            }
+          ]
+        },
+        {
+          "id": "invariant-op-2",
+          "description": "OnChainInvariant op=2 (>) evaluated below, at, and above bound=1000.",
+          "input": {
+            "target": "0x5000000000000000000000000000000000000001",
+            "targetCodehash": "0xb652beaf2d74754067c0898af4667d2f629e241971dc0cdaab1069a9ac7da709",
+            "callData": "0x01e1d114",
+            "op": 2,
+            "opSymbol": ">",
+            "bound": "1000"
+          },
+          "claimParams": "0x0000000000000000000000005000000000000000000000000000000000000001b652beaf2d74754067c0898af4667d2f629e241971dc0cdaab1069a9ac7da70900000000000000000000000000000000000000000000000000000000000000a0000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000003e8000000000000000000000000000000000000000000000000000000000000000401e1d11400000000000000000000000000000000000000000000000000000000",
+          "proofHex": "0x",
+          "targetRuntimeCode": "0x60005460005260206000f3",
+          "codehashMatches": true,
+          "evaluations": [
+            {
+              "observedValue": "999",
+              "holds": false,
+              "expectedFalsified": true
+            },
+            {
+              "observedValue": "1000",
+              "holds": false,
+              "expectedFalsified": true
+            },
+            {
+              "observedValue": "1001",
+              "holds": true,
+              "expectedFalsified": false
+            }
+          ]
+        },
+        {
+          "id": "invariant-op-3",
+          "description": "OnChainInvariant op=3 (>=) evaluated below, at, and above bound=1000.",
+          "input": {
+            "target": "0x5000000000000000000000000000000000000001",
+            "targetCodehash": "0xb652beaf2d74754067c0898af4667d2f629e241971dc0cdaab1069a9ac7da709",
+            "callData": "0x01e1d114",
+            "op": 3,
+            "opSymbol": ">=",
+            "bound": "1000"
+          },
+          "claimParams": "0x0000000000000000000000005000000000000000000000000000000000000001b652beaf2d74754067c0898af4667d2f629e241971dc0cdaab1069a9ac7da70900000000000000000000000000000000000000000000000000000000000000a0000000000000000000000000000000000000000000000000000000000000000300000000000000000000000000000000000000000000000000000000000003e8000000000000000000000000000000000000000000000000000000000000000401e1d11400000000000000000000000000000000000000000000000000000000",
+          "proofHex": "0x",
+          "targetRuntimeCode": "0x60005460005260206000f3",
+          "codehashMatches": true,
+          "evaluations": [
+            {
+              "observedValue": "999",
+              "holds": false,
+              "expectedFalsified": true
+            },
+            {
+              "observedValue": "1000",
+              "holds": true,
+              "expectedFalsified": false
+            },
+            {
+              "observedValue": "1001",
+              "holds": true,
+              "expectedFalsified": false
+            }
+          ]
+        },
+        {
+          "id": "invariant-op-4",
+          "description": "OnChainInvariant op=4 (==) evaluated below, at, and above bound=1000.",
+          "input": {
+            "target": "0x5000000000000000000000000000000000000001",
+            "targetCodehash": "0xb652beaf2d74754067c0898af4667d2f629e241971dc0cdaab1069a9ac7da709",
+            "callData": "0x01e1d114",
+            "op": 4,
+            "opSymbol": "==",
+            "bound": "1000"
+          },
+          "claimParams": "0x0000000000000000000000005000000000000000000000000000000000000001b652beaf2d74754067c0898af4667d2f629e241971dc0cdaab1069a9ac7da70900000000000000000000000000000000000000000000000000000000000000a0000000000000000000000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000000000000000003e8000000000000000000000000000000000000000000000000000000000000000401e1d11400000000000000000000000000000000000000000000000000000000",
+          "proofHex": "0x",
+          "targetRuntimeCode": "0x60005460005260206000f3",
+          "codehashMatches": true,
+          "evaluations": [
+            {
+              "observedValue": "999",
+              "holds": false,
+              "expectedFalsified": true
+            },
+            {
+              "observedValue": "1000",
+              "holds": true,
+              "expectedFalsified": false
+            },
+            {
+              "observedValue": "1001",
+              "holds": false,
+              "expectedFalsified": true
+            }
+          ]
+        },
+        {
+          "id": "invariant-op-5",
+          "description": "OnChainInvariant op=5 (!=) evaluated below, at, and above bound=1000.",
+          "input": {
+            "target": "0x5000000000000000000000000000000000000001",
+            "targetCodehash": "0xb652beaf2d74754067c0898af4667d2f629e241971dc0cdaab1069a9ac7da709",
+            "callData": "0x01e1d114",
+            "op": 5,
+            "opSymbol": "!=",
+            "bound": "1000"
+          },
+          "claimParams": "0x0000000000000000000000005000000000000000000000000000000000000001b652beaf2d74754067c0898af4667d2f629e241971dc0cdaab1069a9ac7da70900000000000000000000000000000000000000000000000000000000000000a0000000000000000000000000000000000000000000000000000000000000000500000000000000000000000000000000000000000000000000000000000003e8000000000000000000000000000000000000000000000000000000000000000401e1d11400000000000000000000000000000000000000000000000000000000",
+          "proofHex": "0x",
+          "targetRuntimeCode": "0x60005460005260206000f3",
+          "codehashMatches": true,
+          "evaluations": [
+            {
+              "observedValue": "999",
+              "holds": true,
+              "expectedFalsified": false
+            },
+            {
+              "observedValue": "1000",
+              "holds": false,
+              "expectedFalsified": true
+            },
+            {
+              "observedValue": "1001",
+              "holds": true,
+              "expectedFalsified": false
+            }
+          ]
+        },
+        {
+          "id": "invariant-calldata-36-bytes",
+          "description": "OnChainInvariant with 36-byte callData (4-byte selector + 32-byte argument, zero-padded to 64 bytes).",
+          "input": {
+            "target": "0x5000000000000000000000000000000000000001",
+            "targetCodehash": "0xb652beaf2d74754067c0898af4667d2f629e241971dc0cdaab1069a9ac7da709",
+            "callData": "0x70a082310000000000000000000000002000000000000000000000000000000000000001",
+            "op": 3,
+            "opSymbol": ">=",
+            "bound": "500000"
+          },
+          "claimParams": "0x0000000000000000000000005000000000000000000000000000000000000001b652beaf2d74754067c0898af4667d2f629e241971dc0cdaab1069a9ac7da70900000000000000000000000000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000000000000000000003000000000000000000000000000000000000000000000000000000000007a120000000000000000000000000000000000000000000000000000000000000002470a08231000000000000000000000000200000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000",
+          "proofHex": "0x",
+          "targetRuntimeCode": "0x60005460005260206000f3",
+          "codehashMatches": true,
+          "evaluations": [
+            {
+              "observedValue": "499999",
+              "holds": false,
+              "expectedFalsified": true
+            },
+            {
+              "observedValue": "500000",
+              "holds": true,
+              "expectedFalsified": false
+            }
+          ]
+        },
+        {
+          "id": "invariant-wrong-codehash-pin",
+          "description": "Valid claimParams whose pinned targetCodehash does not match deployed code: never falsified.",
+          "input": {
+            "target": "0x5000000000000000000000000000000000000001",
+            "targetCodehash": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+            "callData": "0x01e1d114",
+            "op": 0,
+            "opSymbol": "<",
+            "bound": "1000"
+          },
+          "claimParams": "0x0000000000000000000000005000000000000000000000000000000000000001cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd00000000000000000000000000000000000000000000000000000000000000a0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003e8000000000000000000000000000000000000000000000000000000000000000401e1d11400000000000000000000000000000000000000000000000000000000",
+          "proofHex": "0x",
+          "targetRuntimeCode": "0x60005460005260206000f3",
+          "codehashMatches": false,
+          "evaluations": [
+            {
+              "observedValue": "1001",
+              "holds": false,
+              "expectedFalsified": false
+            }
+          ]
+        }
+      ],
+      "invalidClaims": [
+        {
+          "id": "inv-zero-target",
+          "description": "Zero target address.",
+          "claimParams": "0x0000000000000000000000000000000000000000000000000000000000000000b652beaf2d74754067c0898af4667d2f629e241971dc0cdaab1069a9ac7da70900000000000000000000000000000000000000000000000000000000000000a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000401e1d11400000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "id": "inv-zero-codehash",
+          "description": "Zero targetCodehash.",
+          "claimParams": "0x0000000000000000000000005000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000401e1d11400000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "id": "inv-short-calldata",
+          "description": "3-byte callData (< 4-byte selector minimum).",
+          "claimParams": "0x0000000000000000000000005000000000000000000000000000000000000001b652beaf2d74754067c0898af4667d2f629e241971dc0cdaab1069a9ac7da70900000000000000000000000000000000000000000000000000000000000000a00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000030102030000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "id": "inv-op-out-of-range",
+          "description": "op = 6 exceeds OP_NEQ (5).",
+          "claimParams": "0x0000000000000000000000005000000000000000000000000000000000000001b652beaf2d74754067c0898af4667d2f629e241971dc0cdaab1069a9ac7da70900000000000000000000000000000000000000000000000000000000000000a000000000000000000000000000000000000000000000000000000000000000060000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000401e1d11400000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "id": "inv-trailing-word",
+          "description": "Non-canonical trailing 32-byte word.",
+          "claimParams": "0x0000000000000000000000005000000000000000000000000000000000000001b652beaf2d74754067c0898af4667d2f629e241971dc0cdaab1069a9ac7da70900000000000000000000000000000000000000000000000000000000000000a000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000401e1d114000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ]
+    },
+    "registrySolvency": {
+      "vectors": [
+        {
+          "id": "solvency-share-and-eth-vault",
+          "description": "Pinned registry and ERC-4626 vault (proves share or ETH insolvency).",
+          "mode": "share-and-eth",
+          "input": {
+            "registry": "0x1000000000000000000000000000000000000001",
+            "vault": "0x2000000000000000000000000000000000000001"
+          },
+          "claimParams": "0x00000000000000000000000010000000000000000000000000000000000000010000000000000000000000002000000000000000000000000000000000000001"
+        },
+        {
+          "id": "solvency-eth-only-zero-vault",
+          "description": "Pinned registry with zero vault address (ETH-only solvency mode).",
+          "mode": "eth-only",
+          "input": {
+            "registry": "0x1000000000000000000000000000000000000001",
+            "vault": "0x0000000000000000000000000000000000000000"
+          },
+          "claimParams": "0x00000000000000000000000010000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ],
+      "invalidClaims": [
+        {
+          "id": "solvency-zero-registry",
+          "description": "Zero registry address.",
+          "claimParams": "0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000001"
+        },
+        {
+          "id": "solvency-dirty-registry-word",
+          "description": "Dirty upper 12 bytes in registry word.",
+          "claimParams": "0x00000000000000000000000110000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000"
+        },
+        {
+          "id": "solvency-short-32-bytes",
+          "description": "Truncated 32-byte claimParams.",
+          "claimParams": "0x0000000000000000000000001000000000000000000000000000000000000001"
+        }
+      ]
+    }
+  },
+  "unsignedTransactions": {
+    "core": [
+      {
+        "id": "core-createBond",
+        "action": "createBond",
+        "chainId": "8453",
+        "registry": "0x1000000000000000000000000000000000000001",
+        "params": {
+          "input": {
+            "vault": "0x2000000000000000000000000000000000000001",
+            "verifier": "0x4000000000000000000000000000000000000001",
+            "claimParams": "0x6304438174d29f4a574636a734d812753fb9041e83bedf9b318dcfa539f75c6f",
+            "specHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "metadataRef": "https://example.org/bonds/canary-v1.json",
+            "unbondingDays": "30",
+            "trancheBps": "500",
+            "commitDepositWei": "10000000000000000",
+            "assets": "1000000000",
+            "minSharesOut": "990000000"
+          }
+        },
+        "expected": {
+          "functionSignature": "createBond((address,address,bytes,bytes32,string,uint40,uint16,uint96,uint256,uint256))",
+          "selector": "0x3048d495",
+          "chainId": "8453",
+          "to": "0x1000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0x3048d4950000000000000000000000000000000000000000000000000000000000000020000000000000000000000000200000000000000000000000000000000000000100000000000000000000000040000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000140aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00000000000000000000000000000000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000278d0000000000000000000000000000000000000000000000000000000000000001f4000000000000000000000000000000000000000000000000002386f26fc10000000000000000000000000000000000000000000000000000000000003b9aca00000000000000000000000000000000000000000000000000000000003b02338000000000000000000000000000000000000000000000000000000000000000206304438174d29f4a574636a734d812753fb9041e83bedf9b318dcfa539f75c6f000000000000000000000000000000000000000000000000000000000000002868747470733a2f2f6578616d706c652e6f72672f626f6e64732f63616e6172792d76312e6a736f6e000000000000000000000000000000000000000000000000",
+          "gas": "3000000",
+          "secret": false
+        }
+      },
+      {
+        "id": "core-approve",
+        "action": "approve",
+        "chainId": "8453",
+        "registry": "0x1000000000000000000000000000000000000001",
+        "params": {
+          "token": "0x3000000000000000000000000000000000000001",
+          "amount": "1000000000"
+        },
+        "expected": {
+          "functionSignature": "approve(address,uint256)",
+          "selector": "0x095ea7b3",
+          "chainId": "8453",
+          "to": "0x3000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0x095ea7b30000000000000000000000001000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000003b9aca00",
+          "gas": "100000",
+          "secret": false
+        }
+      },
+      {
+        "id": "core-topUp",
+        "action": "topUp",
+        "chainId": "8453",
+        "registry": "0x1000000000000000000000000000000000000001",
+        "params": {
+          "bondId": "1",
+          "assets": "250000000",
+          "minSharesOut": "245000000"
+        },
+        "expected": {
+          "functionSignature": "topUp(uint256,uint256,uint256)",
+          "selector": "0x5cdd48be",
+          "chainId": "8453",
+          "to": "0x1000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0x5cdd48be0000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000ee6b280000000000000000000000000000000000000000000000000000000000e9a6740",
+          "gas": "3000000",
+          "secret": false
+        }
+      },
+      {
+        "id": "core-harvestYield",
+        "action": "harvestYield",
+        "chainId": "8453",
+        "registry": "0x1000000000000000000000000000000000000001",
+        "params": {
+          "bondId": "1"
+        },
+        "expected": {
+          "functionSignature": "harvestYield(uint256)",
+          "selector": "0x5c63ac59",
+          "chainId": "8453",
+          "to": "0x1000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0x5c63ac590000000000000000000000000000000000000000000000000000000000000001",
+          "gas": "3000000",
+          "secret": false
+        }
+      },
+      {
+        "id": "core-skimYield",
+        "action": "skimYield",
+        "chainId": "8453",
+        "registry": "0x1000000000000000000000000000000000000001",
+        "params": {
+          "bondId": "1"
+        },
+        "expected": {
+          "functionSignature": "skimYield(uint256)",
+          "selector": "0x819a5867",
+          "chainId": "8453",
+          "to": "0x1000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0x819a58670000000000000000000000000000000000000000000000000000000000000001",
+          "gas": "3000000",
+          "secret": false
+        }
+      },
+      {
+        "id": "core-initiateUnbond",
+        "action": "initiateUnbond",
+        "chainId": "8453",
+        "registry": "0x1000000000000000000000000000000000000001",
+        "params": {
+          "bondId": "1"
+        },
+        "expected": {
+          "functionSignature": "initiateUnbond(uint256)",
+          "selector": "0xe8cf96d2",
+          "chainId": "8453",
+          "to": "0x1000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0xe8cf96d20000000000000000000000000000000000000000000000000000000000000001",
+          "gas": "500000",
+          "secret": false
+        }
+      },
+      {
+        "id": "core-settle",
+        "action": "settle",
+        "chainId": "8453",
+        "registry": "0x1000000000000000000000000000000000000001",
+        "params": {
+          "bondId": "1"
+        },
+        "expected": {
+          "functionSignature": "settle(uint256)",
+          "selector": "0x8df82800",
+          "chainId": "8453",
+          "to": "0x1000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0x8df828000000000000000000000000000000000000000000000000000000000000000001",
+          "gas": "3000000",
+          "secret": false
+        }
+      },
+      {
+        "id": "core-withdrawShares",
+        "action": "withdrawShares",
+        "chainId": "8453",
+        "registry": "0x1000000000000000000000000000000000000001",
+        "params": {
+          "vault": "0x2000000000000000000000000000000000000001",
+          "to": "0x8000000000000000000000000000000000000001",
+          "amount": "500000000"
+        },
+        "expected": {
+          "functionSignature": "withdrawShares(address,address,uint256)",
+          "selector": "0x0c98d198",
+          "chainId": "8453",
+          "to": "0x1000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0x0c98d19800000000000000000000000020000000000000000000000000000000000000010000000000000000000000008000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000001dcd6500",
+          "gas": "1000000",
+          "secret": false
+        }
+      },
+      {
+        "id": "core-withdrawEth",
+        "action": "withdrawEth",
+        "chainId": "8453",
+        "registry": "0x1000000000000000000000000000000000000001",
+        "params": {
+          "to": "0x8000000000000000000000000000000000000001",
+          "amount": "10000000000000000"
+        },
+        "expected": {
+          "functionSignature": "withdrawEth(address,uint256)",
+          "selector": "0x1b9a91a4",
+          "chainId": "8453",
+          "to": "0x1000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0x1b9a91a40000000000000000000000008000000000000000000000000000000000000001000000000000000000000000000000000000000000000000002386f26fc10000",
+          "gas": "300000",
+          "secret": false
+        }
+      },
+      {
+        "id": "core-sweepFees",
+        "action": "sweepFees",
+        "chainId": "8453",
+        "registry": "0x1000000000000000000000000000000000000001",
+        "params": {
+          "vault": "0x2000000000000000000000000000000000000001"
+        },
+        "expected": {
+          "functionSignature": "sweepFees(address)",
+          "selector": "0x8d4b5cd2",
+          "chainId": "8453",
+          "to": "0x1000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0x8d4b5cd20000000000000000000000002000000000000000000000000000000000000001",
+          "gas": "1000000",
+          "secret": false
+        }
+      },
+      {
+        "id": "core-commitChallenge",
+        "action": "commitChallenge",
+        "chainId": "8453",
+        "registry": "0x1000000000000000000000000000000000000001",
+        "params": {
+          "bondId": "1",
+          "commitHash": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "depositWei": "10000000000000000"
+        },
+        "expected": {
+          "functionSignature": "commitChallenge(uint256,bytes32)",
+          "selector": "0x51652084",
+          "chainId": "8453",
+          "to": "0x1000000000000000000000000000000000000001",
+          "value": "10000000000000000",
+          "data": "0x516520840000000000000000000000000000000000000000000000000000000000000001bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "gas": "500000",
+          "secret": false
+        }
+      },
+      {
+        "id": "core-resolveCommit",
+        "action": "resolveCommit",
+        "chainId": "8453",
+        "registry": "0x1000000000000000000000000000000000000001",
+        "params": {
+          "bondId": "1",
+          "hunter": "0x6000000000000000000000000000000000000001",
+          "commitHash": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "expected": {
+          "functionSignature": "resolveCommit(uint256,address,bytes32)",
+          "selector": "0xe3b0abb2",
+          "chainId": "8453",
+          "to": "0x1000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0xe3b0abb200000000000000000000000000000000000000000000000000000000000000010000000000000000000000006000000000000000000000000000000000000001bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "gas": "500000",
+          "secret": false
+        }
+      },
+      {
+        "id": "core-revealAndFalsify-default",
+        "action": "revealAndFalsify",
+        "chainId": "8453",
+        "registry": "0x1000000000000000000000000000000000000001",
+        "params": {
+          "bondId": "1",
+          "proof": "0x2d3e4f60718293a4b5c6d7e8f90a1b2c",
+          "salt": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+        },
+        "expected": {
+          "functionSignature": "revealAndFalsify(uint256,bytes,bytes32)",
+          "selector": "0xc80cc12d",
+          "chainId": "8453",
+          "to": "0x1000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0xc80cc12d00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000060dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd00000000000000000000000000000000000000000000000000000000000000102d3e4f60718293a4b5c6d7e8f90a1b2c00000000000000000000000000000000",
+          "gas": "642000",
+          "secret": true
+        }
+      },
+      {
+        "id": "core-revealAndFalsify-sized",
+        "action": "revealAndFalsify",
+        "chainId": "8453",
+        "registry": "0x1000000000000000000000000000000000000001",
+        "params": {
+          "bondId": "1",
+          "proof": "0x2d49cc33ee28db106475a9ec0b7187cdcaaf3e00fc1de768dea0dde3698e9d8278fb657d96260bfa7a5a6f0b3d2b50dbfc7c3e6c3eae4eebf205caf63988d7361c",
+          "salt": "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "claimParams": "0x000000000000000000000000cb18ffe5dbe56bbc56e9ee139f49ef686062d0517a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a"
+        },
+        "expected": {
+          "functionSignature": "revealAndFalsify(uint256,bytes,bytes32)",
+          "selector": "0xc80cc12d",
+          "chainId": "8453",
+          "to": "0x1000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0xc80cc12d00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000060dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd00000000000000000000000000000000000000000000000000000000000000412d49cc33ee28db106475a9ec0b7187cdcaaf3e00fc1de768dea0dde3698e9d8278fb657d96260bfa7a5a6f0b3d2b50dbfc7c3e6c3eae4eebf205caf63988d7361c00000000000000000000000000000000000000000000000000000000000000",
+          "gas": "503000",
+          "secret": true
+        }
+      }
+    ],
+    "extensions": [
+      {
+        "id": "ext-hunt-approve",
+        "action": "hunt.approve",
+        "chainId": "8453",
+        "contract": "0xA000000000000000000000000000000000000001",
+        "params": {
+          "token": "0x3000000000000000000000000000000000000001",
+          "amount": "50000000"
+        },
+        "expected": {
+          "functionSignature": "approve(address,uint256)",
+          "selector": "0x095ea7b3",
+          "chainId": "8453",
+          "to": "0x3000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0x095ea7b3000000000000000000000000a0000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000002faf080",
+          "gas": "100000",
+          "secret": false
+        }
+      },
+      {
+        "id": "ext-hunt-pledge",
+        "action": "hunt.pledge",
+        "chainId": "8453",
+        "contract": "0xA000000000000000000000000000000000000001",
+        "params": {
+          "amount": "50000000"
+        },
+        "expected": {
+          "functionSignature": "pledge(uint256)",
+          "selector": "0x7326c9c0",
+          "chainId": "8453",
+          "to": "0xA000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0x7326c9c00000000000000000000000000000000000000000000000000000000002faf080",
+          "gas": "1000000",
+          "secret": false
+        }
+      },
+      {
+        "id": "ext-hunt-commit",
+        "action": "hunt.commit",
+        "chainId": "8453",
+        "contract": "0xA000000000000000000000000000000000000001",
+        "params": {
+          "commitNonce": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "commitHash": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "depositWei": "10000000000000000"
+        },
+        "expected": {
+          "functionSignature": "commitChallenge(bytes32,bytes32)",
+          "selector": "0x64222c0c",
+          "chainId": "8453",
+          "to": "0xA000000000000000000000000000000000000001",
+          "value": "10000000000000000",
+          "data": "0x64222c0cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "gas": "2000000",
+          "secret": false
+        }
+      },
+      {
+        "id": "ext-hunt-resolve",
+        "action": "hunt.resolve",
+        "chainId": "8453",
+        "contract": "0xA000000000000000000000000000000000000001",
+        "params": {
+          "committer": "0x6000000000000000000000000000000000000001",
+          "commitNonce": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        },
+        "expected": {
+          "functionSignature": "resolveCommit(address,bytes32)",
+          "selector": "0x97a1a723",
+          "chainId": "8453",
+          "to": "0xA000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0x97a1a7230000000000000000000000006000000000000000000000000000000000000001cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "gas": "500000",
+          "secret": false
+        }
+      },
+      {
+        "id": "ext-hunt-claimBounty",
+        "action": "hunt.claimBounty",
+        "chainId": "8453",
+        "contract": "0xA000000000000000000000000000000000000001",
+        "params": {
+          "to": "0x8000000000000000000000000000000000000001"
+        },
+        "expected": {
+          "functionSignature": "claimBounty(address)",
+          "selector": "0x98ff8075",
+          "chainId": "8453",
+          "to": "0xA000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0x98ff80750000000000000000000000008000000000000000000000000000000000000001",
+          "gas": "500000",
+          "secret": false
+        }
+      },
+      {
+        "id": "ext-hunt-claimShares",
+        "action": "hunt.claimShares",
+        "chainId": "8453",
+        "contract": "0xA000000000000000000000000000000000000001",
+        "params": {
+          "to": "0x8000000000000000000000000000000000000001",
+          "amount": "250000000"
+        },
+        "expected": {
+          "functionSignature": "claimRegistryShares(address,uint256)",
+          "selector": "0xa77ab403",
+          "chainId": "8453",
+          "to": "0xA000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0xa77ab4030000000000000000000000008000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000ee6b280",
+          "gas": "1000000",
+          "secret": false
+        }
+      },
+      {
+        "id": "ext-hunt-withdrawEth",
+        "action": "hunt.withdrawEth",
+        "chainId": "8453",
+        "contract": "0xA000000000000000000000000000000000000001",
+        "params": {
+          "commitNonce": "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "to": "0x8000000000000000000000000000000000000001",
+          "amount": "10000000000000000"
+        },
+        "expected": {
+          "functionSignature": "withdrawEth(bytes32,address,uint256)",
+          "selector": "0x6d784aab",
+          "chainId": "8453",
+          "to": "0xA000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0x6d784aabcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc0000000000000000000000008000000000000000000000000000000000000001000000000000000000000000000000000000000000000000002386f26fc10000",
+          "gas": "300000",
+          "secret": false
+        }
+      },
+      {
+        "id": "ext-hunt-refund",
+        "action": "hunt.refund",
+        "chainId": "8453",
+        "contract": "0xA000000000000000000000000000000000000001",
+        "params": {
+          "to": "0x8000000000000000000000000000000000000001"
+        },
+        "expected": {
+          "functionSignature": "refundPledge(address)",
+          "selector": "0x851c85c1",
+          "chainId": "8453",
+          "to": "0xA000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0x851c85c10000000000000000000000008000000000000000000000000000000000000001",
+          "gas": "1000000",
+          "secret": false
+        }
+      },
+      {
+        "id": "ext-escrow-withdrawEth",
+        "action": "escrow.withdrawEth",
+        "chainId": "8453",
+        "contract": "0xa000000000000000000000000000000000000002",
+        "params": {
+          "to": "0x8000000000000000000000000000000000000001",
+          "amount": "10000000000000000"
+        },
+        "expected": {
+          "functionSignature": "withdrawEth(address,uint256)",
+          "selector": "0x1b9a91a4",
+          "chainId": "8453",
+          "to": "0xa000000000000000000000000000000000000002",
+          "value": "0",
+          "data": "0x1b9a91a40000000000000000000000008000000000000000000000000000000000000001000000000000000000000000000000000000000000000000002386f26fc10000",
+          "gas": "300000",
+          "secret": false
+        }
+      },
+      {
+        "id": "ext-co-approve",
+        "action": "co.approve",
+        "chainId": "8453",
+        "contract": "0xb000000000000000000000000000000000000001",
+        "params": {
+          "token": "0x3000000000000000000000000000000000000001",
+          "amount": "350000000"
+        },
+        "expected": {
+          "functionSignature": "approve(address,uint256)",
+          "selector": "0x095ea7b3",
+          "chainId": "8453",
+          "to": "0x3000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0x095ea7b3000000000000000000000000b0000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000014dc9380",
+          "gas": "100000",
+          "secret": false
+        }
+      },
+      {
+        "id": "ext-co-fundSponsor",
+        "action": "co.fundSponsor",
+        "chainId": "8453",
+        "contract": "0xb000000000000000000000000000000000000001",
+        "params": {
+          "firstLoss": "300000000",
+          "premium": "50000000"
+        },
+        "expected": {
+          "functionSignature": "fundSponsor(uint256,uint256)",
+          "selector": "0x97f626e7",
+          "chainId": "8453",
+          "to": "0xb000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0x97f626e70000000000000000000000000000000000000000000000000000000011e1a3000000000000000000000000000000000000000000000000000000000002faf080",
+          "gas": "500000",
+          "secret": false
+        }
+      },
+      {
+        "id": "ext-co-underwrite",
+        "action": "co.underwrite",
+        "chainId": "8453",
+        "contract": "0xb000000000000000000000000000000000000001",
+        "params": {
+          "assets": "700000000"
+        },
+        "expected": {
+          "functionSignature": "underwrite(uint256)",
+          "selector": "0x6be60f8b",
+          "chainId": "8453",
+          "to": "0xb000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0x6be60f8b0000000000000000000000000000000000000000000000000000000029b92700",
+          "gas": "500000",
+          "secret": false
+        }
+      },
+      {
+        "id": "ext-co-withdrawUnderwriting",
+        "action": "co.withdrawUnderwriting",
+        "chainId": "8453",
+        "contract": "0xb000000000000000000000000000000000000001",
+        "params": {
+          "assets": "100000000",
+          "to": "0x8000000000000000000000000000000000000001"
+        },
+        "expected": {
+          "functionSignature": "withdrawUnderwriting(uint256,address)",
+          "selector": "0x4c32b20a",
+          "chainId": "8453",
+          "to": "0xb000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0x4c32b20a0000000000000000000000000000000000000000000000000000000005f5e1000000000000000000000000008000000000000000000000000000000000000001",
+          "gas": "1000000",
+          "secret": false
+        }
+      },
+      {
+        "id": "ext-co-cancelFunding",
+        "action": "co.cancelFunding",
+        "chainId": "8453",
+        "contract": "0xb000000000000000000000000000000000000001",
+        "params": {},
+        "expected": {
+          "functionSignature": "cancelFunding()",
+          "selector": "0xf4913534",
+          "chainId": "8453",
+          "to": "0xb000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0xf4913534",
+          "gas": "200000",
+          "secret": false
+        }
+      },
+      {
+        "id": "ext-co-launchBond",
+        "action": "co.launchBond",
+        "chainId": "8453",
+        "contract": "0xb000000000000000000000000000000000000001",
+        "params": {
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "claimParams": "0x6304438174d29f4a574636a734d812753fb9041e83bedf9b318dcfa539f75c6f",
+          "specHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "uri": "https://example.org/pools/co-launch-v1.json",
+          "minShares": "980000000",
+          "minUnderwritten": "500000000"
+        },
+        "expected": {
+          "functionSignature": "launchBond(address,bytes,bytes32,string,uint256,uint256)",
+          "selector": "0x54c61ea0",
+          "chainId": "8453",
+          "to": "0xb000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0x54c61ea0000000000000000000000000400000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000c0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000003a699d00000000000000000000000000000000000000000000000000000000001dcd650000000000000000000000000000000000000000000000000000000000000000206304438174d29f4a574636a734d812753fb9041e83bedf9b318dcfa539f75c6f000000000000000000000000000000000000000000000000000000000000002b68747470733a2f2f6578616d706c652e6f72672f706f6f6c732f636f2d6c61756e63682d76312e6a736f6e000000000000000000000000000000000000000000",
+          "gas": "4000000",
+          "secret": false
+        }
+      },
+      {
+        "id": "ext-co-initiateUnbond",
+        "action": "co.initiateUnbond",
+        "chainId": "8453",
+        "contract": "0xb000000000000000000000000000000000000001",
+        "params": {},
+        "expected": {
+          "functionSignature": "initiateUnbond()",
+          "selector": "0x39761b8d",
+          "chainId": "8453",
+          "to": "0xb000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0x39761b8d",
+          "gas": "500000",
+          "secret": false
+        }
+      },
+      {
+        "id": "ext-co-finalize",
+        "action": "co.finalize",
+        "chainId": "8453",
+        "contract": "0xb000000000000000000000000000000000000001",
+        "params": {},
+        "expected": {
+          "functionSignature": "finalize()",
+          "selector": "0x4bb278f3",
+          "chainId": "8453",
+          "to": "0xb000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0x4bb278f3",
+          "gas": "3000000",
+          "secret": false
+        }
+      },
+      {
+        "id": "ext-co-claimUnderwriter",
+        "action": "co.claimUnderwriter",
+        "chainId": "8453",
+        "contract": "0xb000000000000000000000000000000000000001",
+        "params": {
+          "to": "0x8000000000000000000000000000000000000001"
+        },
+        "expected": {
+          "functionSignature": "claimUnderwriter(address)",
+          "selector": "0x308a5040",
+          "chainId": "8453",
+          "to": "0xb000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0x308a50400000000000000000000000008000000000000000000000000000000000000001",
+          "gas": "1000000",
+          "secret": false
+        }
+      },
+      {
+        "id": "ext-co-claimSponsor",
+        "action": "co.claimSponsor",
+        "chainId": "8453",
+        "contract": "0xb000000000000000000000000000000000000001",
+        "params": {
+          "to": "0x8000000000000000000000000000000000000001"
+        },
+        "expected": {
+          "functionSignature": "claimSponsor(address)",
+          "selector": "0xa07c63fe",
+          "chainId": "8453",
+          "to": "0xb000000000000000000000000000000000000001",
+          "value": "0",
+          "data": "0xa07c63fe0000000000000000000000008000000000000000000000000000000000000001",
+          "gas": "1000000",
+          "secret": false
+        }
+      }
+    ],
+    "safeBatches": [
+      {
+        "id": "safe-core-approve-and-createBond",
+        "description": "Core ERC-20 approve + createBond batch with createdFromSafeAddress.",
+        "txIds": [
+          "core-approve",
+          "core-createBond"
+        ],
+        "options": {
+          "name": "Popper createBond",
+          "createdAt": 1700000000000,
+          "safeAddress": "0x9000000000000000000000000000000000000001"
+        },
+        "expectedBatch": {
+          "version": "1.0",
+          "chainId": "8453",
+          "createdAt": 1700000000000,
+          "meta": {
+            "name": "Popper createBond",
+            "description": "approve: let the registry 0x1000000000000000000000000000000000000001 take up to 1000000000 raw units of token 0x3000000000000000000000000000000000000001 [suggested gas 100000]; createBond: stake 1000000000 raw asset units in vault 0x2000000000000000000000000000000000000001 behind verifier 0x4000000000000000000000000000000000000001 [suggested gas 3000000]",
+            "createdFromSafeAddress": "0x9000000000000000000000000000000000000001",
+            "checksum": "0x2e6c7887ebf8587589ac76666fd6028d92470bc0466efafefb9e1ba12892c976"
+          },
+          "transactions": [
+            {
+              "to": "0x3000000000000000000000000000000000000001",
+              "value": "0",
+              "data": "0x095ea7b30000000000000000000000001000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000003b9aca00"
+            },
+            {
+              "to": "0x1000000000000000000000000000000000000001",
+              "value": "0",
+              "data": "0x3048d4950000000000000000000000000000000000000000000000000000000000000020000000000000000000000000200000000000000000000000000000000000000100000000000000000000000040000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000140aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa00000000000000000000000000000000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000278d0000000000000000000000000000000000000000000000000000000000000001f4000000000000000000000000000000000000000000000000002386f26fc10000000000000000000000000000000000000000000000000000000000003b9aca00000000000000000000000000000000000000000000000000000000003b02338000000000000000000000000000000000000000000000000000000000000000206304438174d29f4a574636a734d812753fb9041e83bedf9b318dcfa539f75c6f000000000000000000000000000000000000000000000000000000000000002868747470733a2f2f6578616d706c652e6f72672f626f6e64732f63616e6172792d76312e6a736f6e000000000000000000000000000000000000000000000000"
+            }
+          ]
+        },
+        "expectedChecksum": "0x2e6c7887ebf8587589ac76666fd6028d92470bc0466efafefb9e1ba12892c976"
+      },
+      {
+        "id": "safe-core-single-settle",
+        "description": "Single-transaction core settle batch without Safe address.",
+        "txIds": [
+          "core-settle"
+        ],
+        "options": {
+          "name": "Popper settle",
+          "createdAt": 1700000000000,
+          "safeAddress": null
+        },
+        "expectedBatch": {
+          "version": "1.0",
+          "chainId": "8453",
+          "createdAt": 1700000000000,
+          "meta": {
+            "name": "Popper settle",
+            "description": "settle: bond #1 (close an unbonded bond and credit the claimant; anyone may call) [suggested gas 3000000]",
+            "checksum": "0x4e588b41d07aa80a29ecc9e398f236509dfed9fbfd6ebf70d34ccf87cbaf99fe"
+          },
+          "transactions": [
+            {
+              "to": "0x1000000000000000000000000000000000000001",
+              "value": "0",
+              "data": "0x8df828000000000000000000000000000000000000000000000000000000000000000001"
+            }
+          ]
+        },
+        "expectedChecksum": "0x4e588b41d07aa80a29ecc9e398f236509dfed9fbfd6ebf70d34ccf87cbaf99fe"
+      },
+      {
+        "id": "safe-ext-hunt-approve-and-pledge",
+        "description": "HuntPool approve + pledge batch produced via buildApprovedExtensionTxs.",
+        "txIds": [
+          "ext-hunt-approve",
+          "ext-hunt-pledge"
+        ],
+        "options": {
+          "name": "Popper hunt pledge",
+          "createdAt": 1700000000000,
+          "safeAddress": "0x9000000000000000000000000000000000000001"
+        },
+        "expectedBatch": {
+          "version": "1.0",
+          "chainId": "8453",
+          "createdAt": 1700000000000,
+          "meta": {
+            "name": "Popper hunt pledge",
+            "description": "approve: let the hunt pool 0xA000000000000000000000000000000000000001 take up to 50000000 raw units of token 0x3000000000000000000000000000000000000001 [suggested gas 100000]; pledge: add 50000000 raw token units to the side bounty of pool 0xA000000000000000000000000000000000000001 [suggested gas 1000000]",
+            "createdFromSafeAddress": "0x9000000000000000000000000000000000000001",
+            "checksum": "0x9133d548fa990fa28bc97fde16f6530c0c0d0548b91e1847fcfe4695838ae2b3"
+          },
+          "transactions": [
+            {
+              "to": "0x3000000000000000000000000000000000000001",
+              "value": "0",
+              "data": "0x095ea7b3000000000000000000000000a0000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000002faf080"
+            },
+            {
+              "to": "0xA000000000000000000000000000000000000001",
+              "value": "0",
+              "data": "0x7326c9c00000000000000000000000000000000000000000000000000000000002faf080"
+            }
+          ]
+        },
+        "expectedChecksum": "0x9133d548fa990fa28bc97fde16f6530c0c0d0548b91e1847fcfe4695838ae2b3"
+      },
+      {
+        "id": "safe-ext-co-approve-and-fundSponsor",
+        "description": "CoUnderwritingPool approve + fundSponsor batch (firstLoss + premium).",
+        "txIds": [
+          "ext-co-approve",
+          "ext-co-fundSponsor"
+        ],
+        "options": {
+          "name": "Popper co-underwrite sponsor",
+          "createdAt": 1700000000000,
+          "safeAddress": "0x9000000000000000000000000000000000000001"
+        },
+        "expectedBatch": {
+          "version": "1.0",
+          "chainId": "8453",
+          "createdAt": 1700000000000,
+          "meta": {
+            "name": "Popper co-underwrite sponsor",
+            "description": "approve: let the co-underwriting pool 0xb000000000000000000000000000000000000001 take up to 350000000 raw units of token 0x3000000000000000000000000000000000000001; it stays in force until it is used or replaced [suggested gas 100000]; fundSponsor: add 300000000 raw units of first loss and 50000000 of premium to pool 0xb000000000000000000000000000000000000001; locked until the pool is canceled or finalized; after a launch the premium goes to the underwriters, if there are any, and a falsified bond takes the first loss [suggested gas 500000]",
+            "createdFromSafeAddress": "0x9000000000000000000000000000000000000001",
+            "checksum": "0xa7683c76feaebb7d88d8b6e4f9dec4eccd6fe574cbf0fdf3bb551d013ffd0d2f"
+          },
+          "transactions": [
+            {
+              "to": "0x3000000000000000000000000000000000000001",
+              "value": "0",
+              "data": "0x095ea7b3000000000000000000000000b0000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000014dc9380"
+            },
+            {
+              "to": "0xb000000000000000000000000000000000000001",
+              "value": "0",
+              "data": "0x97f626e70000000000000000000000000000000000000000000000000000000011e1a3000000000000000000000000000000000000000000000000000000000002faf080"
+            }
+          ]
+        },
+        "expectedChecksum": "0xa7683c76feaebb7d88d8b6e4f9dec4eccd6fe574cbf0fdf3bb551d013ffd0d2f"
+      },
+      {
+        "id": "safe-ext-co-approve-and-underwrite",
+        "description": "CoUnderwritingPool approve + underwrite batch without Safe address.",
+        "txIds": null,
+        "options": {
+          "name": "Popper co-underwrite stake",
+          "createdAt": 1700000000000,
+          "safeAddress": null
+        },
+        "expectedBatch": {
+          "version": "1.0",
+          "chainId": "8453",
+          "createdAt": 1700000000000,
+          "meta": {
+            "name": "Popper co-underwrite stake",
+            "description": "approve: let the co-underwriting pool 0xb000000000000000000000000000000000000001 take up to 700000000 raw units of token 0x3000000000000000000000000000000000000001; it stays in force until it is used or replaced [suggested gas 100000]; underwrite: put 700000000 raw units at risk in pool 0xb000000000000000000000000000000000000001; they can be taken back only until the sponsor launches the bond [suggested gas 500000]",
+            "checksum": "0x911f6967a4536474cd9195142eee4c738ad2a0b1ddee8e46135fbcb34712192a"
+          },
+          "transactions": [
+            {
+              "to": "0x3000000000000000000000000000000000000001",
+              "value": "0",
+              "data": "0x095ea7b3000000000000000000000000b0000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000029b92700"
+            },
+            {
+              "to": "0xb000000000000000000000000000000000000001",
+              "value": "0",
+              "data": "0x6be60f8b0000000000000000000000000000000000000000000000000000000029b92700"
+            }
+          ]
+        },
+        "expectedChecksum": "0x911f6967a4536474cd9195142eee4c738ad2a0b1ddee8e46135fbcb34712192a"
+      }
+    ]
+  },
+  "trustPolicies": {
+    "failBits": [
+      {
+        "bit": 0,
+        "mask": "1",
+        "name": "FAIL_NOT_ACTIVE"
+      },
+      {
+        "bit": 1,
+        "mask": "2",
+        "name": "FAIL_NOT_OPEN"
+      },
+      {
+        "bit": 2,
+        "mask": "4",
+        "name": "FAIL_VAULT_MISMATCH"
+      },
+      {
+        "bit": 3,
+        "mask": "8",
+        "name": "FAIL_VERIFIER_CODEHASH"
+      },
+      {
+        "bit": 4,
+        "mask": "16",
+        "name": "FAIL_VERIFIER_CHANGED"
+      },
+      {
+        "bit": 5,
+        "mask": "32",
+        "name": "FAIL_PRINCIPAL_LOW"
+      },
+      {
+        "bit": 6,
+        "mask": "64",
+        "name": "FAIL_LIVE_UNAVAILABLE"
+      },
+      {
+        "bit": 7,
+        "mask": "128",
+        "name": "FAIL_LIVE_LOW"
+      },
+      {
+        "bit": 8,
+        "mask": "256",
+        "name": "FAIL_SCD_LOW"
+      },
+      {
+        "bit": 9,
+        "mask": "512",
+        "name": "FAIL_UNBONDING_LOW"
+      },
+      {
+        "bit": 10,
+        "mask": "1024",
+        "name": "FAIL_TRANCHE_HIGH"
+      },
+      {
+        "bit": 11,
+        "mask": "2048",
+        "name": "FAIL_CHALLENGED"
+      },
+      {
+        "bit": 12,
+        "mask": "4096",
+        "name": "FAIL_CLAIM_HASH"
+      },
+      {
+        "bit": 13,
+        "mask": "8192",
+        "name": "FAIL_SPEC_HASH"
+      },
+      {
+        "bit": 14,
+        "mask": "16384",
+        "name": "FAIL_CLAIMANT_MISMATCH"
+      },
+      {
+        "bit": 15,
+        "mask": "32768",
+        "name": "FAIL_COMMIT_DEPOSIT_HIGH"
+      },
+      {
+        "bit": 16,
+        "mask": "65536",
+        "name": "FAIL_VAULT_UNPINNED"
+      }
+    ],
+    "policyFields": [
+      {
+        "name": "requiredVault",
+        "type": "address"
+      },
+      {
+        "name": "expectedVerifierCodehash",
+        "type": "bytes32"
+      },
+      {
+        "name": "minPrincipalAssets",
+        "type": "uint256"
+      },
+      {
+        "name": "minLiveSlashableAssets",
+        "type": "uint256"
+      },
+      {
+        "name": "minSurvivalCapitalSeconds",
+        "type": "uint256"
+      },
+      {
+        "name": "minUnbondingPeriod",
+        "type": "uint40"
+      },
+      {
+        "name": "maxTrancheBps",
+        "type": "uint16"
+      },
+      {
+        "name": "requireActive",
+        "type": "bool"
+      },
+      {
+        "name": "requireUnchallenged",
+        "type": "bool"
+      },
+      {
+        "name": "requireVerifierIntact",
+        "type": "bool"
+      },
+      {
+        "name": "expectedClaimHash",
+        "type": "bytes32"
+      },
+      {
+        "name": "expectedSpecHash",
+        "type": "bytes32"
+      },
+      {
+        "name": "requiredClaimant",
+        "type": "address"
+      },
+      {
+        "name": "maxCommitDepositWei",
+        "type": "uint96"
+      }
+    ],
+    "vectors": [
+      {
+        "id": "pass-active-open",
+        "description": "ACTIVE bond passes fully open policy.",
+        "bondState": {
+          "state": 1,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "liveVerifierCode": "0x60016000",
+          "liveVerifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0xabababababababababababababababababababababababababababababababab",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": true,
+            "assets": "950000"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": false
+        },
+        "policy": {
+          "requiredVault": "0x0000000000000000000000000000000000000000",
+          "expectedVerifierCodehash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "minPrincipalAssets": "0",
+          "minLiveSlashableAssets": "0",
+          "minSurvivalCapitalSeconds": "0",
+          "minUnbondingPeriod": "0",
+          "maxTrancheBps": "10000",
+          "requireActive": false,
+          "requireUnchallenged": false,
+          "requireVerifierIntact": false,
+          "expectedClaimHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "expectedSpecHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "requiredClaimant": "0x0000000000000000000000000000000000000000",
+          "maxCommitDepositWei": "0"
+        },
+        "expected": {
+          "ok": true,
+          "failMask": "0",
+          "failMaskHex": "0x0",
+          "failures": []
+        }
+      },
+      {
+        "id": "pass-active-all-pinned-exact-bounds",
+        "description": "ACTIVE bond passes when every pin and threshold equals the bond value exactly.",
+        "bondState": {
+          "state": 1,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "liveVerifierCode": "0x60016000",
+          "liveVerifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0xabababababababababababababababababababababababababababababababab",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": true,
+            "assets": "950000"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": false
+        },
+        "policy": {
+          "requiredVault": "0x2000000000000000000000000000000000000001",
+          "expectedVerifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "minPrincipalAssets": "1000000",
+          "minLiveSlashableAssets": "950000",
+          "minSurvivalCapitalSeconds": "259200000000",
+          "minUnbondingPeriod": "1209600",
+          "maxTrancheBps": "500",
+          "requireActive": true,
+          "requireUnchallenged": true,
+          "requireVerifierIntact": true,
+          "expectedClaimHash": "0x7d3a608bb850f47c2d77d6be73b8f93c94a80264b7bb3cc5c7d2fb54d07ef6b9",
+          "expectedSpecHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "requiredClaimant": "0x7000000000000000000000000000000000000001",
+          "maxCommitDepositWei": "10000000000000000"
+        },
+        "expected": {
+          "ok": true,
+          "failMask": "0",
+          "failMaskHex": "0x0",
+          "failures": []
+        }
+      },
+      {
+        "id": "pass-unbonding-require-active-false",
+        "description": "UNBONDING bond (state=2) passes when requireActive is false.",
+        "bondState": {
+          "state": 2,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "liveVerifierCode": "0x60016000",
+          "liveVerifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0xabababababababababababababababababababababababababababababababab",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": true,
+            "assets": "950000"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": false
+        },
+        "policy": {
+          "requiredVault": "0x2000000000000000000000000000000000000001",
+          "expectedVerifierCodehash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "minPrincipalAssets": "0",
+          "minLiveSlashableAssets": "0",
+          "minSurvivalCapitalSeconds": "0",
+          "minUnbondingPeriod": "0",
+          "maxTrancheBps": "10000",
+          "requireActive": false,
+          "requireUnchallenged": false,
+          "requireVerifierIntact": true,
+          "expectedClaimHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "expectedSpecHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "requiredClaimant": "0x0000000000000000000000000000000000000000",
+          "maxCommitDepositWei": "0"
+        },
+        "expected": {
+          "ok": true,
+          "failMask": "0",
+          "failMaskHex": "0x0",
+          "failures": []
+        }
+      },
+      {
+        "id": "fail-bit-0-not-active",
+        "description": "UNBONDING bond with requireActive=true triggers only FAIL_NOT_ACTIVE (1<<0).",
+        "bondState": {
+          "state": 2,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "liveVerifierCode": "0x60016000",
+          "liveVerifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0xabababababababababababababababababababababababababababababababab",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": true,
+            "assets": "950000"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": false
+        },
+        "policy": {
+          "requiredVault": "0x0000000000000000000000000000000000000000",
+          "expectedVerifierCodehash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "minPrincipalAssets": "0",
+          "minLiveSlashableAssets": "0",
+          "minSurvivalCapitalSeconds": "0",
+          "minUnbondingPeriod": "0",
+          "maxTrancheBps": "10000",
+          "requireActive": true,
+          "requireUnchallenged": false,
+          "requireVerifierIntact": false,
+          "expectedClaimHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "expectedSpecHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "requiredClaimant": "0x0000000000000000000000000000000000000000",
+          "maxCommitDepositWei": "0"
+        },
+        "expected": {
+          "ok": false,
+          "failMask": "1",
+          "failMaskHex": "0x1",
+          "failures": [
+            "FAIL_NOT_ACTIVE"
+          ]
+        }
+      },
+      {
+        "id": "fail-bit-1-not-open-falsified",
+        "description": "FALSIFIED bond (state=3) with requireActive=false triggers only FAIL_NOT_OPEN (1<<1).",
+        "bondState": {
+          "state": 3,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "liveVerifierCode": "0x60016000",
+          "liveVerifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0xabababababababababababababababababababababababababababababababab",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": true,
+            "assets": "950000"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": false
+        },
+        "policy": {
+          "requiredVault": "0x0000000000000000000000000000000000000000",
+          "expectedVerifierCodehash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "minPrincipalAssets": "0",
+          "minLiveSlashableAssets": "0",
+          "minSurvivalCapitalSeconds": "0",
+          "minUnbondingPeriod": "0",
+          "maxTrancheBps": "10000",
+          "requireActive": false,
+          "requireUnchallenged": false,
+          "requireVerifierIntact": false,
+          "expectedClaimHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "expectedSpecHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "requiredClaimant": "0x0000000000000000000000000000000000000000",
+          "maxCommitDepositWei": "0"
+        },
+        "expected": {
+          "ok": false,
+          "failMask": "2",
+          "failMaskHex": "0x2",
+          "failures": [
+            "FAIL_NOT_OPEN"
+          ]
+        }
+      },
+      {
+        "id": "fail-bit-1-not-open-withdrawn",
+        "description": "WITHDRAWN bond (state=4) with requireActive=false triggers only FAIL_NOT_OPEN (1<<1).",
+        "bondState": {
+          "state": 4,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "liveVerifierCode": "0x60016000",
+          "liveVerifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0xabababababababababababababababababababababababababababababababab",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": true,
+            "assets": "950000"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": false
+        },
+        "policy": {
+          "requiredVault": "0x0000000000000000000000000000000000000000",
+          "expectedVerifierCodehash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "minPrincipalAssets": "0",
+          "minLiveSlashableAssets": "0",
+          "minSurvivalCapitalSeconds": "0",
+          "minUnbondingPeriod": "0",
+          "maxTrancheBps": "10000",
+          "requireActive": false,
+          "requireUnchallenged": false,
+          "requireVerifierIntact": false,
+          "expectedClaimHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "expectedSpecHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "requiredClaimant": "0x0000000000000000000000000000000000000000",
+          "maxCommitDepositWei": "0"
+        },
+        "expected": {
+          "ok": false,
+          "failMask": "2",
+          "failMaskHex": "0x2",
+          "failures": [
+            "FAIL_NOT_OPEN"
+          ]
+        }
+      },
+      {
+        "id": "fail-bit-2-vault-mismatch",
+        "description": "Different requiredVault triggers only FAIL_VAULT_MISMATCH (1<<2).",
+        "bondState": {
+          "state": 1,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "liveVerifierCode": "0x60016000",
+          "liveVerifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0xabababababababababababababababababababababababababababababababab",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": true,
+            "assets": "950000"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": false
+        },
+        "policy": {
+          "requiredVault": "0x2000000000000000000000000000000000000002",
+          "expectedVerifierCodehash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "minPrincipalAssets": "0",
+          "minLiveSlashableAssets": "0",
+          "minSurvivalCapitalSeconds": "0",
+          "minUnbondingPeriod": "0",
+          "maxTrancheBps": "10000",
+          "requireActive": false,
+          "requireUnchallenged": false,
+          "requireVerifierIntact": false,
+          "expectedClaimHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "expectedSpecHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "requiredClaimant": "0x0000000000000000000000000000000000000000",
+          "maxCommitDepositWei": "0"
+        },
+        "expected": {
+          "ok": false,
+          "failMask": "4",
+          "failMaskHex": "0x4",
+          "failures": [
+            "FAIL_VAULT_MISMATCH"
+          ]
+        }
+      },
+      {
+        "id": "fail-bit-3-verifier-codehash",
+        "description": "Different expectedVerifierCodehash triggers only FAIL_VERIFIER_CODEHASH (1<<3).",
+        "bondState": {
+          "state": 1,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "liveVerifierCode": "0x60016000",
+          "liveVerifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0xabababababababababababababababababababababababababababababababab",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": true,
+            "assets": "950000"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": false
+        },
+        "policy": {
+          "requiredVault": "0x0000000000000000000000000000000000000000",
+          "expectedVerifierCodehash": "0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+          "minPrincipalAssets": "0",
+          "minLiveSlashableAssets": "0",
+          "minSurvivalCapitalSeconds": "0",
+          "minUnbondingPeriod": "0",
+          "maxTrancheBps": "10000",
+          "requireActive": false,
+          "requireUnchallenged": false,
+          "requireVerifierIntact": false,
+          "expectedClaimHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "expectedSpecHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "requiredClaimant": "0x0000000000000000000000000000000000000000",
+          "maxCommitDepositWei": "0"
+        },
+        "expected": {
+          "ok": false,
+          "failMask": "8",
+          "failMaskHex": "0x8",
+          "failures": [
+            "FAIL_VERIFIER_CODEHASH"
+          ]
+        }
+      },
+      {
+        "id": "fail-bit-4-verifier-changed",
+        "description": "Live verifier bytecode hash differs from recorded verifierCodehash: FAIL_VERIFIER_CHANGED (1<<4).",
+        "bondState": {
+          "state": 1,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "liveVerifierCode": "0x60026000",
+          "liveVerifierCodehash": "0xaae8eb8dfeaf13dc886c94e5ff8e4b7ac6207de0edf706b5a78c218d5a717eb0",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0xabababababababababababababababababababababababababababababababab",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": true,
+            "assets": "950000"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": false
+        },
+        "policy": {
+          "requiredVault": "0x0000000000000000000000000000000000000000",
+          "expectedVerifierCodehash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "minPrincipalAssets": "0",
+          "minLiveSlashableAssets": "0",
+          "minSurvivalCapitalSeconds": "0",
+          "minUnbondingPeriod": "0",
+          "maxTrancheBps": "10000",
+          "requireActive": false,
+          "requireUnchallenged": false,
+          "requireVerifierIntact": true,
+          "expectedClaimHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "expectedSpecHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "requiredClaimant": "0x0000000000000000000000000000000000000000",
+          "maxCommitDepositWei": "0"
+        },
+        "expected": {
+          "ok": false,
+          "failMask": "16",
+          "failMaskHex": "0x10",
+          "failures": [
+            "FAIL_VERIFIER_CHANGED"
+          ]
+        }
+      },
+      {
+        "id": "fail-bit-5-principal-low",
+        "description": "principalAssets below minPrincipalAssets (with pinned vault): FAIL_PRINCIPAL_LOW (1<<5).",
+        "bondState": {
+          "state": 1,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "liveVerifierCode": "0x60016000",
+          "liveVerifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0xabababababababababababababababababababababababababababababababab",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": true,
+            "assets": "950000"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": false
+        },
+        "policy": {
+          "requiredVault": "0x2000000000000000000000000000000000000001",
+          "expectedVerifierCodehash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "minPrincipalAssets": "1000001",
+          "minLiveSlashableAssets": "0",
+          "minSurvivalCapitalSeconds": "0",
+          "minUnbondingPeriod": "0",
+          "maxTrancheBps": "10000",
+          "requireActive": false,
+          "requireUnchallenged": false,
+          "requireVerifierIntact": false,
+          "expectedClaimHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "expectedSpecHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "requiredClaimant": "0x0000000000000000000000000000000000000000",
+          "maxCommitDepositWei": "0"
+        },
+        "expected": {
+          "ok": false,
+          "failMask": "32",
+          "failMaskHex": "0x20",
+          "failures": [
+            "FAIL_PRINCIPAL_LOW"
+          ]
+        }
+      },
+      {
+        "id": "fail-bit-6-live-unavailable",
+        "description": "slashableAssets returns ok=false when minLiveSlashableAssets>0: FAIL_LIVE_UNAVAILABLE (1<<6), not FAIL_LIVE_LOW.",
+        "bondState": {
+          "state": 1,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "liveVerifierCode": "0x60016000",
+          "liveVerifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0xabababababababababababababababababababababababababababababababab",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": false,
+            "assets": "0"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": false
+        },
+        "policy": {
+          "requiredVault": "0x2000000000000000000000000000000000000001",
+          "expectedVerifierCodehash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "minPrincipalAssets": "0",
+          "minLiveSlashableAssets": "1",
+          "minSurvivalCapitalSeconds": "0",
+          "minUnbondingPeriod": "0",
+          "maxTrancheBps": "10000",
+          "requireActive": false,
+          "requireUnchallenged": false,
+          "requireVerifierIntact": false,
+          "expectedClaimHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "expectedSpecHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "requiredClaimant": "0x0000000000000000000000000000000000000000",
+          "maxCommitDepositWei": "0"
+        },
+        "expected": {
+          "ok": false,
+          "failMask": "64",
+          "failMaskHex": "0x40",
+          "failures": [
+            "FAIL_LIVE_UNAVAILABLE"
+          ]
+        }
+      },
+      {
+        "id": "fail-bit-7-live-low",
+        "description": "slashableAssets returns ok=true below minLiveSlashableAssets: FAIL_LIVE_LOW (1<<7).",
+        "bondState": {
+          "state": 1,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "liveVerifierCode": "0x60016000",
+          "liveVerifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0xabababababababababababababababababababababababababababababababab",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": true,
+            "assets": "950000"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": false
+        },
+        "policy": {
+          "requiredVault": "0x2000000000000000000000000000000000000001",
+          "expectedVerifierCodehash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "minPrincipalAssets": "0",
+          "minLiveSlashableAssets": "950001",
+          "minSurvivalCapitalSeconds": "0",
+          "minUnbondingPeriod": "0",
+          "maxTrancheBps": "10000",
+          "requireActive": false,
+          "requireUnchallenged": false,
+          "requireVerifierIntact": false,
+          "expectedClaimHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "expectedSpecHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "requiredClaimant": "0x0000000000000000000000000000000000000000",
+          "maxCommitDepositWei": "0"
+        },
+        "expected": {
+          "ok": false,
+          "failMask": "128",
+          "failMaskHex": "0x80",
+          "failures": [
+            "FAIL_LIVE_LOW"
+          ]
+        }
+      },
+      {
+        "id": "fail-bit-8-scd-low",
+        "description": "survivalCapitalSeconds below minSurvivalCapitalSeconds: FAIL_SCD_LOW (1<<8).",
+        "bondState": {
+          "state": 1,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "liveVerifierCode": "0x60016000",
+          "liveVerifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0xabababababababababababababababababababababababababababababababab",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": true,
+            "assets": "950000"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": false
+        },
+        "policy": {
+          "requiredVault": "0x2000000000000000000000000000000000000001",
+          "expectedVerifierCodehash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "minPrincipalAssets": "0",
+          "minLiveSlashableAssets": "0",
+          "minSurvivalCapitalSeconds": "259200000001",
+          "minUnbondingPeriod": "0",
+          "maxTrancheBps": "10000",
+          "requireActive": false,
+          "requireUnchallenged": false,
+          "requireVerifierIntact": false,
+          "expectedClaimHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "expectedSpecHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "requiredClaimant": "0x0000000000000000000000000000000000000000",
+          "maxCommitDepositWei": "0"
+        },
+        "expected": {
+          "ok": false,
+          "failMask": "256",
+          "failMaskHex": "0x100",
+          "failures": [
+            "FAIL_SCD_LOW"
+          ]
+        }
+      },
+      {
+        "id": "fail-bit-9-unbonding-low",
+        "description": "unbondingPeriod below minUnbondingPeriod: FAIL_UNBONDING_LOW (1<<9).",
+        "bondState": {
+          "state": 1,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "liveVerifierCode": "0x60016000",
+          "liveVerifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0xabababababababababababababababababababababababababababababababab",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": true,
+            "assets": "950000"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": false
+        },
+        "policy": {
+          "requiredVault": "0x0000000000000000000000000000000000000000",
+          "expectedVerifierCodehash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "minPrincipalAssets": "0",
+          "minLiveSlashableAssets": "0",
+          "minSurvivalCapitalSeconds": "0",
+          "minUnbondingPeriod": "1209601",
+          "maxTrancheBps": "10000",
+          "requireActive": false,
+          "requireUnchallenged": false,
+          "requireVerifierIntact": false,
+          "expectedClaimHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "expectedSpecHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "requiredClaimant": "0x0000000000000000000000000000000000000000",
+          "maxCommitDepositWei": "0"
+        },
+        "expected": {
+          "ok": false,
+          "failMask": "512",
+          "failMaskHex": "0x200",
+          "failures": [
+            "FAIL_UNBONDING_LOW"
+          ]
+        }
+      },
+      {
+        "id": "fail-bit-10-tranche-high",
+        "description": "trancheBps above maxTrancheBps: FAIL_TRANCHE_HIGH (1<<10).",
+        "bondState": {
+          "state": 1,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "liveVerifierCode": "0x60016000",
+          "liveVerifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0xabababababababababababababababababababababababababababababababab",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": true,
+            "assets": "950000"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": false
+        },
+        "policy": {
+          "requiredVault": "0x0000000000000000000000000000000000000000",
+          "expectedVerifierCodehash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "minPrincipalAssets": "0",
+          "minLiveSlashableAssets": "0",
+          "minSurvivalCapitalSeconds": "0",
+          "minUnbondingPeriod": "0",
+          "maxTrancheBps": "499",
+          "requireActive": false,
+          "requireUnchallenged": false,
+          "requireVerifierIntact": false,
+          "expectedClaimHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "expectedSpecHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "requiredClaimant": "0x0000000000000000000000000000000000000000",
+          "maxCommitDepositWei": "0"
+        },
+        "expected": {
+          "ok": false,
+          "failMask": "1024",
+          "failMaskHex": "0x400",
+          "failures": [
+            "FAIL_TRANCHE_HIGH"
+          ]
+        }
+      },
+      {
+        "id": "fail-bit-11-challenged",
+        "description": "isChallenged=true with requireUnchallenged=true: FAIL_CHALLENGED (1<<11).",
+        "bondState": {
+          "state": 1,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "liveVerifierCode": "0x60016000",
+          "liveVerifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0xabababababababababababababababababababababababababababababababab",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": true,
+            "assets": "950000"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": true
+        },
+        "policy": {
+          "requiredVault": "0x0000000000000000000000000000000000000000",
+          "expectedVerifierCodehash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "minPrincipalAssets": "0",
+          "minLiveSlashableAssets": "0",
+          "minSurvivalCapitalSeconds": "0",
+          "minUnbondingPeriod": "0",
+          "maxTrancheBps": "10000",
+          "requireActive": false,
+          "requireUnchallenged": true,
+          "requireVerifierIntact": false,
+          "expectedClaimHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "expectedSpecHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "requiredClaimant": "0x0000000000000000000000000000000000000000",
+          "maxCommitDepositWei": "0"
+        },
+        "expected": {
+          "ok": false,
+          "failMask": "2048",
+          "failMaskHex": "0x800",
+          "failures": [
+            "FAIL_CHALLENGED"
+          ]
+        }
+      },
+      {
+        "id": "fail-bit-12-claim-hash",
+        "description": "expectedClaimHash differs from keccak256(claimParams): FAIL_CLAIM_HASH (1<<12).",
+        "bondState": {
+          "state": 1,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "liveVerifierCode": "0x60016000",
+          "liveVerifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0xabababababababababababababababababababababababababababababababab",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": true,
+            "assets": "950000"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": false
+        },
+        "policy": {
+          "requiredVault": "0x0000000000000000000000000000000000000000",
+          "expectedVerifierCodehash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "minPrincipalAssets": "0",
+          "minLiveSlashableAssets": "0",
+          "minSurvivalCapitalSeconds": "0",
+          "minUnbondingPeriod": "0",
+          "maxTrancheBps": "10000",
+          "requireActive": false,
+          "requireUnchallenged": false,
+          "requireVerifierIntact": false,
+          "expectedClaimHash": "0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+          "expectedSpecHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "requiredClaimant": "0x0000000000000000000000000000000000000000",
+          "maxCommitDepositWei": "0"
+        },
+        "expected": {
+          "ok": false,
+          "failMask": "4096",
+          "failMaskHex": "0x1000",
+          "failures": [
+            "FAIL_CLAIM_HASH"
+          ]
+        }
+      },
+      {
+        "id": "fail-bit-13-spec-hash",
+        "description": "expectedSpecHash differs from bond.specHash: FAIL_SPEC_HASH (1<<13).",
+        "bondState": {
+          "state": 1,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "liveVerifierCode": "0x60016000",
+          "liveVerifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0xabababababababababababababababababababababababababababababababab",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": true,
+            "assets": "950000"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": false
+        },
+        "policy": {
+          "requiredVault": "0x0000000000000000000000000000000000000000",
+          "expectedVerifierCodehash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "minPrincipalAssets": "0",
+          "minLiveSlashableAssets": "0",
+          "minSurvivalCapitalSeconds": "0",
+          "minUnbondingPeriod": "0",
+          "maxTrancheBps": "10000",
+          "requireActive": false,
+          "requireUnchallenged": false,
+          "requireVerifierIntact": false,
+          "expectedClaimHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "expectedSpecHash": "0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+          "requiredClaimant": "0x0000000000000000000000000000000000000000",
+          "maxCommitDepositWei": "0"
+        },
+        "expected": {
+          "ok": false,
+          "failMask": "8192",
+          "failMaskHex": "0x2000",
+          "failures": [
+            "FAIL_SPEC_HASH"
+          ]
+        }
+      },
+      {
+        "id": "fail-bit-14-claimant-mismatch",
+        "description": "requiredClaimant differs from bond.claimant: FAIL_CLAIMANT_MISMATCH (1<<14).",
+        "bondState": {
+          "state": 1,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "liveVerifierCode": "0x60016000",
+          "liveVerifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0xabababababababababababababababababababababababababababababababab",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": true,
+            "assets": "950000"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": false
+        },
+        "policy": {
+          "requiredVault": "0x0000000000000000000000000000000000000000",
+          "expectedVerifierCodehash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "minPrincipalAssets": "0",
+          "minLiveSlashableAssets": "0",
+          "minSurvivalCapitalSeconds": "0",
+          "minUnbondingPeriod": "0",
+          "maxTrancheBps": "10000",
+          "requireActive": false,
+          "requireUnchallenged": false,
+          "requireVerifierIntact": false,
+          "expectedClaimHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "expectedSpecHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "requiredClaimant": "0x7000000000000000000000000000000000000002",
+          "maxCommitDepositWei": "0"
+        },
+        "expected": {
+          "ok": false,
+          "failMask": "16384",
+          "failMaskHex": "0x4000",
+          "failures": [
+            "FAIL_CLAIMANT_MISMATCH"
+          ]
+        }
+      },
+      {
+        "id": "fail-bit-15-commit-deposit-high",
+        "description": "commitDepositWei above maxCommitDepositWei: FAIL_COMMIT_DEPOSIT_HIGH (1<<15).",
+        "bondState": {
+          "state": 1,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "liveVerifierCode": "0x60016000",
+          "liveVerifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0xabababababababababababababababababababababababababababababababab",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": true,
+            "assets": "950000"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": false
+        },
+        "policy": {
+          "requiredVault": "0x0000000000000000000000000000000000000000",
+          "expectedVerifierCodehash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "minPrincipalAssets": "0",
+          "minLiveSlashableAssets": "0",
+          "minSurvivalCapitalSeconds": "0",
+          "minUnbondingPeriod": "0",
+          "maxTrancheBps": "10000",
+          "requireActive": false,
+          "requireUnchallenged": false,
+          "requireVerifierIntact": false,
+          "expectedClaimHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "expectedSpecHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "requiredClaimant": "0x0000000000000000000000000000000000000000",
+          "maxCommitDepositWei": "9999999999999999"
+        },
+        "expected": {
+          "ok": false,
+          "failMask": "32768",
+          "failMaskHex": "0x8000",
+          "failures": [
+            "FAIL_COMMIT_DEPOSIT_HIGH"
+          ]
+        }
+      },
+      {
+        "id": "fail-bit-16-vault-unpinned-principal",
+        "description": "minPrincipalAssets > 0 with requiredVault = address(0): FAIL_VAULT_UNPINNED (1<<16).",
+        "bondState": {
+          "state": 1,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "liveVerifierCode": "0x60016000",
+          "liveVerifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0xabababababababababababababababababababababababababababababababab",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": true,
+            "assets": "950000"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": false
+        },
+        "policy": {
+          "requiredVault": "0x0000000000000000000000000000000000000000",
+          "expectedVerifierCodehash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "minPrincipalAssets": "1",
+          "minLiveSlashableAssets": "0",
+          "minSurvivalCapitalSeconds": "0",
+          "minUnbondingPeriod": "0",
+          "maxTrancheBps": "10000",
+          "requireActive": false,
+          "requireUnchallenged": false,
+          "requireVerifierIntact": false,
+          "expectedClaimHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "expectedSpecHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "requiredClaimant": "0x0000000000000000000000000000000000000000",
+          "maxCommitDepositWei": "0"
+        },
+        "expected": {
+          "ok": false,
+          "failMask": "65536",
+          "failMaskHex": "0x10000",
+          "failures": [
+            "FAIL_VAULT_UNPINNED"
+          ]
+        }
+      },
+      {
+        "id": "fail-bit-16-vault-unpinned-live",
+        "description": "minLiveSlashableAssets > 0 with requiredVault = address(0): FAIL_VAULT_UNPINNED (1<<16).",
+        "bondState": {
+          "state": 1,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "liveVerifierCode": "0x60016000",
+          "liveVerifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0xabababababababababababababababababababababababababababababababab",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": true,
+            "assets": "950000"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": false
+        },
+        "policy": {
+          "requiredVault": "0x0000000000000000000000000000000000000000",
+          "expectedVerifierCodehash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "minPrincipalAssets": "0",
+          "minLiveSlashableAssets": "1",
+          "minSurvivalCapitalSeconds": "0",
+          "minUnbondingPeriod": "0",
+          "maxTrancheBps": "10000",
+          "requireActive": false,
+          "requireUnchallenged": false,
+          "requireVerifierIntact": false,
+          "expectedClaimHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "expectedSpecHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "requiredClaimant": "0x0000000000000000000000000000000000000000",
+          "maxCommitDepositWei": "0"
+        },
+        "expected": {
+          "ok": false,
+          "failMask": "65536",
+          "failMaskHex": "0x10000",
+          "failures": [
+            "FAIL_VAULT_UNPINNED"
+          ]
+        }
+      },
+      {
+        "id": "fail-bit-16-vault-unpinned-scd",
+        "description": "minSurvivalCapitalSeconds > 0 with requiredVault = address(0): FAIL_VAULT_UNPINNED (1<<16).",
+        "bondState": {
+          "state": 1,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "liveVerifierCode": "0x60016000",
+          "liveVerifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0xabababababababababababababababababababababababababababababababab",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": true,
+            "assets": "950000"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": false
+        },
+        "policy": {
+          "requiredVault": "0x0000000000000000000000000000000000000000",
+          "expectedVerifierCodehash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "minPrincipalAssets": "0",
+          "minLiveSlashableAssets": "0",
+          "minSurvivalCapitalSeconds": "1",
+          "minUnbondingPeriod": "0",
+          "maxTrancheBps": "10000",
+          "requireActive": false,
+          "requireUnchallenged": false,
+          "requireVerifierIntact": false,
+          "expectedClaimHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "expectedSpecHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "requiredClaimant": "0x0000000000000000000000000000000000000000",
+          "maxCommitDepositWei": "0"
+        },
+        "expected": {
+          "ok": false,
+          "failMask": "65536",
+          "failMaskHex": "0x10000",
+          "failures": [
+            "FAIL_VAULT_UNPINNED"
+          ]
+        }
+      },
+      {
+        "id": "fail-multi-none-bond-zero-verifier",
+        "description": "Non-existent bond (state=0, verifierCodehash=0) with requireActive and requireVerifierIntact.",
+        "bondState": {
+          "state": 0,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x0000000000000000000000000000000000000000",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "liveVerifierCode": "0x",
+          "liveVerifierCodehash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0x",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": true,
+            "assets": "950000"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": false
+        },
+        "policy": {
+          "requiredVault": "0x0000000000000000000000000000000000000000",
+          "expectedVerifierCodehash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "minPrincipalAssets": "0",
+          "minLiveSlashableAssets": "0",
+          "minSurvivalCapitalSeconds": "0",
+          "minUnbondingPeriod": "0",
+          "maxTrancheBps": "10000",
+          "requireActive": true,
+          "requireUnchallenged": false,
+          "requireVerifierIntact": true,
+          "expectedClaimHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "expectedSpecHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "requiredClaimant": "0x0000000000000000000000000000000000000000",
+          "maxCommitDepositWei": "0"
+        },
+        "expected": {
+          "ok": false,
+          "failMask": "19",
+          "failMaskHex": "0x13",
+          "failures": [
+            "FAIL_NOT_ACTIVE",
+            "FAIL_NOT_OPEN",
+            "FAIL_VERIFIER_CHANGED"
+          ]
+        }
+      },
+      {
+        "id": "fail-multi-unpinned-and-economic-lows",
+        "description": "All three economic minimums fail while requiredVault is address(0).",
+        "bondState": {
+          "state": 1,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "liveVerifierCode": "0x60016000",
+          "liveVerifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0xabababababababababababababababababababababababababababababababab",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": true,
+            "assets": "950000"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": false
+        },
+        "policy": {
+          "requiredVault": "0x0000000000000000000000000000000000000000",
+          "expectedVerifierCodehash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "minPrincipalAssets": "1000001",
+          "minLiveSlashableAssets": "950001",
+          "minSurvivalCapitalSeconds": "259200000001",
+          "minUnbondingPeriod": "0",
+          "maxTrancheBps": "10000",
+          "requireActive": false,
+          "requireUnchallenged": false,
+          "requireVerifierIntact": false,
+          "expectedClaimHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "expectedSpecHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "requiredClaimant": "0x0000000000000000000000000000000000000000",
+          "maxCommitDepositWei": "0"
+        },
+        "expected": {
+          "ok": false,
+          "failMask": "65952",
+          "failMaskHex": "0x101a0",
+          "failures": [
+            "FAIL_PRINCIPAL_LOW",
+            "FAIL_LIVE_LOW",
+            "FAIL_SCD_LOW",
+            "FAIL_VAULT_UNPINNED"
+          ]
+        }
+      },
+      {
+        "id": "fail-multi-wide-combination",
+        "description": "FALSIFIED bond failing state, vault, verifier, economic, challenge, metadata, claimant, and deposit checks simultaneously.",
+        "bondState": {
+          "state": 3,
+          "claimant": "0x7000000000000000000000000000000000000001",
+          "vault": "0x2000000000000000000000000000000000000001",
+          "verifier": "0x4000000000000000000000000000000000000001",
+          "asset": "0x3000000000000000000000000000000000000001",
+          "verifierCodehash": "0xcf61a6eb3b9b89e75f1dadf3dcd16509616896cb50eac765a68fa27bbbc6de82",
+          "liveVerifierCode": "0x60026000",
+          "liveVerifierCodehash": "0xaae8eb8dfeaf13dc886c94e5ff8e4b7ac6207de0edf706b5a78c218d5a717eb0",
+          "specHash": "0x2222222222222222222222222222222222222222222222222222222222222222",
+          "claimParams": "0xabababababababababababababababababababababababababababababababab",
+          "principalAssets": "1000000",
+          "unbondingPeriod": "1209600",
+          "trancheBps": "500",
+          "commitDepositWei": "10000000000000000",
+          "liveSlashable": {
+            "ok": false,
+            "assets": "0"
+          },
+          "survivalCapitalSeconds": "259200000000",
+          "isChallenged": true
+        },
+        "policy": {
+          "requiredVault": "0x2000000000000000000000000000000000000002",
+          "expectedVerifierCodehash": "0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+          "minPrincipalAssets": "1000001",
+          "minLiveSlashableAssets": "1",
+          "minSurvivalCapitalSeconds": "259200000001",
+          "minUnbondingPeriod": "1209601",
+          "maxTrancheBps": "499",
+          "requireActive": true,
+          "requireUnchallenged": true,
+          "requireVerifierIntact": true,
+          "expectedClaimHash": "0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+          "expectedSpecHash": "0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+          "requiredClaimant": "0x7000000000000000000000000000000000000002",
+          "maxCommitDepositWei": "9999999999999999"
+        },
+        "expected": {
+          "ok": false,
+          "failMask": "65407",
+          "failMaskHex": "0xff7f",
+          "failures": [
+            "FAIL_NOT_ACTIVE",
+            "FAIL_NOT_OPEN",
+            "FAIL_VAULT_MISMATCH",
+            "FAIL_VERIFIER_CODEHASH",
+            "FAIL_VERIFIER_CHANGED",
+            "FAIL_PRINCIPAL_LOW",
+            "FAIL_LIVE_UNAVAILABLE",
+            "FAIL_SCD_LOW",
+            "FAIL_UNBONDING_LOW",
+            "FAIL_TRANCHE_HIGH",
+            "FAIL_CHALLENGED",
+            "FAIL_CLAIM_HASH",
+            "FAIL_SPEC_HASH",
+            "FAIL_CLAIMANT_MISMATCH",
+            "FAIL_COMMIT_DEPOSIT_HIGH"
+          ]
+        }
+      }
+    ]
+  }
+}
