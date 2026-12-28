@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:release-manifest",
+  "title": "popper-release-manifest/v1",
+  "description": "The release manifest behind a SignedReleaseFalsifier bond, parsed by normalizeManifest (client/js/release-manifest.js) and written canonically by serializeManifest (client/js/release-manifest.js). Entries may be in any order and hex in any case on input. Passing this schema means the file is well formed, it is NOT verification; the 2 MiB file limit, duplicate JSON keys, one entry per (name, version) and the all-zero hash are refused by parseManifest (client/js/release-manifest.js), and the Merkle root is computed by manifestRoot.",
+  "type": "object",
+  "required": [
+    "schema",
+    "hashAlgorithm",
+    "entries"
+  ],
+  "properties": {
+    "schema": {
+      "const": "popper-release-manifest/v1"
+    },
+    "hashAlgorithm": {
+      "enum": [
+        "sha256",
+        "keccak256"
+      ]
+    },
+    "entries": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 4096,
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "version",
+          "hash"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[\\x21-\\x7e](?:[\\x20-\\x7e]*[\\x21-\\x7e])?$",
+            "maxLength": 200
+          },
+          "version": {
+            "type": "string",
+            "pattern": "^[\\x21-\\x7e](?:[\\x20-\\x7e]*[\\x21-\\x7e])?$",
+            "maxLength": 100
+          },
+          "hash": {
+            "type": "string",
+            "pattern": "^0x[0-9a-fA-F]{64}$"
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

@@ -18,6 +18,7 @@ import { redactRpcUrl } from './display.js';
 import { renderList, renderListSkeleton, renderDetail, renderHunt, renderClaimant, decorate, inputCarry, PAGE_SIZE } from './views.js';
 import { renderTx, stopTxViews } from './views-tx.js';
 import { renderCertificate, certConnection, resetCertDraft } from './views-cert.js';
+import { resolveRoute, renderRouted, addExtraNav, stopExtraRoutes } from './routes.js';
 import { isCompact, settingsOpen, detailsOpen, settingsBrief } from './layout.js';
 
 const $ = (id) => document.getElementById(id);
@@ -140,6 +141,7 @@ async function startConnect(settings, source) {
   const conn = ++state.connSeq;
   state.renderSeq++; // anything still rendering for the previous connection is now stale
   stopTxViews();
+  stopExtraRoutes();
   carry.hold(scopeOf(settings));
   if (state.settings && scopeOf(state.settings) !== scopeOf(settings)) resetCertDraft();
   state.settings = settings;
@@ -361,6 +363,8 @@ function parseRoute() {
   if (path === '/certificate') return { name: 'certificate' };
   const tx = /^\/tx(?:\/([^/]*))?$/.exec(path);
   if (tx) return { name: 'tx', hash: (tx[1] || '').slice(0, 80) }; // the page validates it and says what is wrong
+  const extra = resolveRoute(path, q); // pages registered in routes.js, and the "no such page" state
+  if (extra) return extra;
   const p = /^[1-9][0-9]{0,9}$/.test(q.get('page') || '') ? Number(q.get('page')) : 1;
   return { name: 'list', page: p };
 }
@@ -380,6 +384,7 @@ async function renderRoute() {
   const conn = state.connSeq;
   const stale = () => token !== state.renderSeq || conn !== state.connSeq;
   stopTxViews(); // leaving (or redrawing) the transaction page ends its auto-refresh
+  stopExtraRoutes(); // the same for every page registered in routes.js
   // the verdict and the age are as of NOW (DCO-2); the live region is redrawn only if it says something new (CJ-8)
   if (state.sources && state.info) {
     const verdict = connectionVerdict();
@@ -428,6 +433,8 @@ async function renderRoute() {
         if (stale()) return;
         page.append(renderDetail(ctx, view));
       }
+    } else if (route.name === 'extra') {
+      page.append(renderRouted(route, ctx));
     } else {
       await renderListInto(page, ctx, route.page);
       if (stale()) return;
@@ -471,7 +478,8 @@ async function renderListInto(page, ctx, pageNo) {
 }
 
 function sectionNav() {
-  return el('nav', { 'aria-label': 'Sections', class: 'section-nav' }, navLink('Bonds', '#/'), ' | ', navLink('Claimant CLI', '#/claimant'), ' | ', navLink('How to hunt', '#/hunt'), ' | ', navLink('Transaction status', '#/tx'), ' | ', navLink('Check a certificate', '#/certificate'));
+  const nav = el('nav', { 'aria-label': 'Sections', class: 'section-nav' }, navLink('Bonds', '#/'), ' | ', navLink('Claimant CLI', '#/claimant'), ' | ', navLink('How to hunt', '#/hunt'), ' | ', navLink('Transaction status', '#/tx'), ' | ', navLink('Check a certificate', '#/certificate'));
+  return addExtraNav(nav, location.hash); // links for the pages registered in routes.js; marks the current one
 }
 
 /** What the certificate page may take from the connection (views-cert.js certConnection decides). */

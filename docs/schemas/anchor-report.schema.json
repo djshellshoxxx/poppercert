@@ -1,0 +1,153 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:popper:schema:anchor-report",
+  "title": "Popper anchor report",
+  "description": "The one JSON line of popper-anchor verify --json or popper-anchor collect --json (tools/popper-anchor.mjs), for success or failure. It is the report about an anchor file, not the file: that one is block-anchor.schema.json. error carries a code when the tool or the anchor check named one, not for a usage error or a failed RPC call. Passing this schema means the file is well formed, it is NOT verification: a saved report is only as honest as whoever saved it, so rerun popper-anchor verify with a block hash from your own source. declaredChainId is only what the anchor file says, and the collect line only repeats what the RPC said. No answer here says anything about whether the claim behind a bond is true.",
+  "$defs": {
+    "dec": {
+      "type": "string",
+      "pattern": "^(?:0|[1-9][0-9]{0,77})$"
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^0x[0-9a-f]{64}$"
+    },
+    "block": {
+      "type": "object",
+      "required": [
+        "number",
+        "hash"
+      ],
+      "properties": {
+        "number": {
+          "$ref": "#/$defs/dec"
+        },
+        "hash": {
+          "$ref": "#/$defs/hash"
+        }
+      },
+      "additionalProperties": false
+    },
+    "verified": {
+      "type": "object",
+      "required": [
+        "ok",
+        "blockNumber",
+        "blockHash",
+        "declaredChainId",
+        "anchor"
+      ],
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "blockNumber": {
+          "$ref": "#/$defs/dec"
+        },
+        "blockHash": {
+          "$ref": "#/$defs/hash"
+        },
+        "declaredChainId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,77}$"
+        },
+        "anchor": {
+          "type": "object",
+          "required": [
+            "kind",
+            "fromNumber",
+            "fromHash",
+            "depth"
+          ],
+          "properties": {
+            "kind": {
+              "const": "PARENT_CHAIN"
+            },
+            "fromNumber": {
+              "$ref": "#/$defs/dec"
+            },
+            "fromHash": {
+              "$ref": "#/$defs/hash"
+            },
+            "depth": {
+              "type": "integer"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "collected": {
+      "type": "object",
+      "required": [
+        "ok",
+        "format",
+        "chainId",
+        "from",
+        "to",
+        "headers",
+        "sources"
+      ],
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "format": {
+          "const": "popper-block-anchor/v1"
+        },
+        "chainId": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,77}$"
+        },
+        "from": {
+          "$ref": "#/$defs/block"
+        },
+        "to": {
+          "$ref": "#/$defs/block"
+        },
+        "headers": {
+          "type": "integer"
+        },
+        "sources": {
+          "enum": [
+            1,
+            2
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "error": {
+      "type": "object",
+      "required": [
+        "ok",
+        "error"
+      ],
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "error": {
+          "type": "string"
+        },
+        "code": {
+          "type": "string",
+          "pattern": "^[A-Z][A-Z0-9_]*$"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/verified"
+    },
+    {
+      "$ref": "#/$defs/collected"
+    },
+    {
+      "$ref": "#/$defs/error"
+    }
+  ]
+}

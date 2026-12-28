@@ -1,0 +1,70 @@
+{
+  "format": "popper-build-manifest/v1",
+  "note": "PopperRegistry and the four Phase-1 verifiers only. Extension contracts are not pinned here: their pins follow later.",
+  "srcTree": "b795854cae81b53a6b9c5cf65d79faa7ce6612be",
+  "compiler": {
+    "solc": "0.8.28+commit.7893614a",
+    "evmVersion": "shanghai",
+    "optimizer": true,
+    "optimizerRuns": 20000,
+    "bytecodeHash": "none",
+    "cborMetadata": false,
+    "viaIr": false
+  },
+  "contracts": [
+    {
+      "name": "PopperRegistry",
+      "sourcePath": "src/PopperRegistry.sol",
+      "runtimeSha256": "14e0169692a85ad7a63ab623af80f202e4c3218d41fbf992d4cb3cdcff0d7f9d",
+      "runtimeKeccak256": "0xe524b2ac6c809eeaca7cc285814eb44ea5d4a4d07d927791a1b10de5b9ae9575",
+      "runtimeSize": 21361,
+      "creationKeccak256": "0xc597d4b894a339a445e7604a5b7458f59829a4db7fdda42299b3dfea7ac3bd44",
+      "creationSize": 21720,
+      "immutableOffsets": [
+        [756, 8447, 8590, 8671, 16099, 17161],
+        [1623, 3873],
+        [1787, 3802]
+      ]
+    },
+    {
+      "name": "CanaryPreimageFalsifier",
+      "sourcePath": "src/falsifiers/CanaryPreimageFalsifier.sol",
+      "runtimeSha256": "2a05ce78ea5170f6de6b32679ea47968b839e0bdcef9c209aa76a340f21f6e4d",
+      "runtimeKeccak256": "0xe0c145df87d2d98ed57c57a0129acca7aae460a3efe306546d9c0434b55310c6",
+      "runtimeSize": 723,
+      "creationKeccak256": "0x54142f3ae2ade2c23718c53d25fb8f253e422174369b98d42d9861c86f67a50b",
+      "creationSize": 751,
+      "immutableOffsets": []
+    },
+    {
+      "name": "KeyCompromiseFalsifier",
+      "sourcePath": "src/falsifiers/KeyCompromiseFalsifier.sol",
+      "runtimeSha256": "8128a88f9d7171efead4d57f87108a5396a137665cedfa1377320d70141fa6ce",
+      "runtimeKeccak256": "0x2fe13953e45f9762f98f6a9ffe76fc5d4c8ec65636d1d6638475bd802d904371",
+      "runtimeSize": 1501,
+      "creationKeccak256": "0xf307efa5567e41dc8fbc60dadcac8743f46d4276ffdd50a3f63b2abc0b7a0754",
+      "creationSize": 1529,
+      "immutableOffsets": []
+    },
+    {
+      "name": "SignedReleaseFalsifier",
+      "sourcePath": "src/falsifiers/SignedReleaseFalsifier.sol",
+      "runtimeSha256": "582f5c7802bfd92d832ed5209d0a34370bc8745d517fc648b0769094e006b4e7",
+      "runtimeKeccak256": "0xea7679698129e0d68faa1cbf95deba3d21c4e6c700ee351aaeee65f5db22881f",
+      "runtimeSize": 2889,
+      "creationKeccak256": "0x446cb93328aedf51c659cb951893b45327108a73649748ce5f8b742eecc3fd5f",
+      "creationSize": 2917,
+      "immutableOffsets": []
+    },
+    {
+      "name": "OnChainInvariantFalsifier",
+      "sourcePath": "src/falsifiers/OnChainInvariantFalsifier.sol",
+      "runtimeSha256": "fcb0d47c27478363583e156670ecced799015b956cc7f89b224656ae8389888f",
+      "runtimeKeccak256": "0x158f19dae3dbc00beecd79c5f6b0973ae97299d8ba3791560f2fe0c7ddf1d415",
+      "runtimeSize": 2305,
+      "creationKeccak256": "0xdfcfb13b4c3e461d841e3ab434aa002fe5690698a5c5102254d8f97336ee77c9",
+      "creationSize": 2333,
+      "immutableOffsets": []
+    }
+  ]
+}

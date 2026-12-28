@@ -1,0 +1,21 @@
+{
+  "_comments": {
+    "chainId": "84532 (Base Sepolia) or 31337 (local anvil). Every other chain is refused.",
+    "rpcEnvVar": "Name of the environment variable that holds the RPC URL. Never put the URL here.",
+    "extensions": "deployTrustGate true also deploys PopperTrustGate. Optional deploySalt (bytes32) selects CREATE2.",
+    "huntPool": "One pool per bond. Replace every placeholder, or delete this section. bondId is a decimal string, deadline is unix seconds as a number, addresses need their EIP-55 checksum. Optional deploySalt.",
+    "testVault": "Worthless test asset and vault, local and testnet rehearsal only. Optional deploySalt."
+  },
+  "chainId": 84532,
+  "rpcEnvVar": "RPC_URL",
+  "extensions": {
+    "deployTrustGate": false
+  },
+  "huntPool": {
+    "registry": "0x<REGISTRY_ADDRESS>",
+    "bondId": "<BOND_ID>",
+    "bountyToken": "0x<BOUNTY_TOKEN_ADDRESS>",
+    "deadline": "<UNIX_SECONDS_AS_A_NUMBER>"
+  },
+  "testVault": {}
+}

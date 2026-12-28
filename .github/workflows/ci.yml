@@ -6,9 +6,28 @@ name: ci
 on:
   push:
     branches: [main]
-    # Prose does not start a run, except the runbook: tools/rehearse-local.test.mjs reads it. Order matters, the last match wins.
-    # Keep in step with the `changes` job.
-    paths: ["**", "!docs/**", "!**/*.md", "!LICENSE", "!THIRD-PARTY-NOTICES", "docs/base-sepolia-runbook.md"]
+    # Prose does not start a run, except the files that a test of the contracts job reads: the runbook, the checklist, the generated
+    # reference, the JSON schemas, the integration guide (its Solidity snippet is compiled), the two quickstarts (their commands
+    # are run on a local chain) and four READMEs.
+    # Order matters, the last match wins.
+    # Keep in step with the `changes` job; client/test/ci-paths.test.js compares the two lists.
+    paths:
+      - "**"
+      - "!docs/**"
+      - "!**/*.md"
+      - "!LICENSE"
+      - "!THIRD-PARTY-NOTICES"
+      - "docs/base-sepolia-runbook.md"
+      - "docs/deployment-checklist.md"
+      - "docs/guides/integration.md"
+      - "docs/guides/claimant-quickstart.md"
+      - "docs/guides/hunter-quickstart.md"
+      - "docs/reference/**"
+      - "docs/schemas/**"
+      - "sdk/README.md"
+      - "examples/README.md"
+      - "tools/README.md"
+      - "tools/py/README.md"
   # No path filter here: contracts, static-analysis and client are required checks, and a workflow skipped by a path filter
   # never reports them, so a docs-only pull request could never merge. The `changes` job skips the heavy jobs instead
   # (a job skipped by `if` counts as passed).
@@ -59,10 +78,14 @@ jobs:
           set -euo pipefail
           code=true
           if [ "$EVENT" = pull_request ]; then
-            # --no-renames: a file moved into docs/ must still show up under its old path. The runbook counts as code (a test reads it).
+            # --no-renames: a file moved into docs/ must still show up under its old path.
             files="$(git diff --no-renames --name-only HEAD^1 HEAD)"
             printf '%s\n' "$files"
-            if [ -n "$files" ] && ! grep -qxF 'docs/base-sepolia-runbook.md' <<<"$files" \
+            # Prose that counts as code, because a test that only the contracts job runs reads it: the runbook, the checklist, the
+            # integration guide (its Solidity snippet is compiled), the two quickstarts (their commands are run on a local
+            # chain), the generated reference (ABI files, interface and CLI pages), the JSON schemas and four READMEs.
+            pinned='^docs/(base-sepolia-runbook|deployment-checklist|guides/integration|guides/claimant-quickstart|guides/hunter-quickstart)\.md$|^docs/reference/|^docs/schemas/|^(sdk|examples|tools|tools/py)/README\.md$'
+            if [ -n "$files" ] && ! grep -qE "$pinned" <<<"$files" \
               && ! grep -qvE '^docs/|\.md$|^LICENSE$|^THIRD-PARTY-NOTICES$' <<<"$files"; then code=false; fi
           fi
           echo "code=$code" | tee -a "$GITHUB_OUTPUT"
@@ -150,6 +173,7 @@ jobs:
           node client/tools/gen-abi.mjs --check
           node client/tools/gen-storage-layout.mjs --check
           node client/tools/gen-extensions-abi.mjs --check
+          node client/tools/gen-extensions-code.mjs --check
           node client/tools/verifier-codehashes.mjs --check
           (cd client && CI_REQUIRE_BUILD=1 node --test test/*.test.js)
 
@@ -160,6 +184,10 @@ jobs:
       - name: All operator tool tests (anvil + artifacts)
         env:
           CI_REQUIRE_BUILD: "1"
+          # Builds src/ once more from a clean copy of the sources and compares it with the pinned manifest
+          # (tools/build-manifest.test.mjs, a few seconds). It runs where the deep campaign runs: main, nightly and manual
+          # runs. An empty value leaves that one test skipped on pull requests.
+          POPPER_CLEAN_COPY: ${{ github.event_name != 'pull_request' && '1' || '' }}
         run: node --test tools/*.test.mjs
 
       - name: Test (parallel; default profile; pull requests only, main runs the deep profile instead)
@@ -333,8 +361,12 @@ jobs:
       - name: Install JS dependencies (lockfile, no scripts)
         run: npm ci --ignore-scripts --no-audit --no-fund
 
+      # The second build is for the registered-pages run, which deploys the extension contracts too (about 10 s).
       - name: Build contracts for local Anvil E2E seed
-        run: forge build
+        run: |
+          set -euo pipefail
+          forge build
+          FOUNDRY_PROFILE=extensions forge build
 
       - name: Install pinned playwright-core (out of repo, uses preinstalled Chrome)
         run: |
@@ -351,3 +383,16 @@ jobs:
           CHROME_BIN="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
           test -n "$CHROME_BIN"
           CHROME_EXECUTABLE_PATH="$CHROME_BIN" node client/e2e/e2e.mjs /tmp/popper-client-e2e.png
+
+      # The pages registered in client/js/routes.js (account, deadlines, discover, prepare, create, extensions, verify):
+      # values against the node, real extension contracts and a real certificate, unsigned exports against the tools, a
+      # lying second endpoint, keyboard and a 390 px screen, and a check that nothing was sent. About one minute.
+      - name: Run the registered pages in Chrome against local Anvil
+        env:
+          PLAYWRIGHT_MODULE: /tmp/pw-e2e/node_modules/playwright-core
+          E2E_NO_SANDBOX: "1"
+        run: |
+          set -euo pipefail
+          CHROME_BIN="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
+          test -n "$CHROME_BIN"
+          CHROME_EXECUTABLE_PATH="$CHROME_BIN" node client/e2e/routes-e2e.mjs /tmp/popper-routes-e2e.png
