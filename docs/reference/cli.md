@@ -616,6 +616,31 @@ one: this tool never broadcasts. Exit codes: 0 = scan done, also when bonds are 
 records or the summary count), 1 = runtime / RPC / disagreement error, 2 = usage error.
 ```
 
+## tools/popper-ledger.mjs
+
+```text
+PopperRegistry ledger replay and solvency verifier. Read-only: never signs or sends.
+
+Usage: node tools/popper-ledger.mjs --rpc <url> --registry <0x..> [options]
+
+  --rpc <url>        JSON-RPC endpoint (https://, or http:// for localhost / 127.0.0.1)
+  --rpc2 <url>       second independent RPC on a different host: every read must match at the same block hash
+  --registry <0x..>  PopperRegistry address to verify
+  --chain <id>       expected chain id (fail if the RPC reports another chain)
+  --from-block <n>   first block of the log scan (default 0; must be at or before registry deployment)
+  --block <n>        pin this block (default: latest; with --rpc2 the lower of the two heads)
+  --max-range <n>    blocks per eth_getLogs request (default 2000, max 100000)
+  --json             emit one JSON line on stdout
+  --help, -h         print this usage text
+
+Exit codes:
+  0  replay matches stored state, vault/ETH backing is solvent, and deployment coverage is confirmed
+  1  state mismatch, insolvency, incomplete/unknown deployment coverage, RPC error, or endpoint disagreement
+  2  CLI usage error
+
+In no audit wave: needs an owner decision before real use.
+```
+
 ## tools/popper-policy.mjs
 
 ```text
@@ -768,6 +793,35 @@ Exit codes: 0 = ok, 1 = a changed or unlisted artifact, or a file error, 2 = usa
 In no audit wave: needs an owner decision before real use.
 ```
 
+## tools/popper-seal.mjs
+
+```text
+popper-seal - offline authenticated encryption for Popper secret backups (scrypt + AES-256-GCM).
+
+Usage:
+  node tools/popper-seal.mjs seal    --in <backup.json> --out <sealed.json> (--passphrase-file <file> | --passphrase-fd <n>) [--json]
+  node tools/popper-seal.mjs unseal  --in <sealed.json> --out <backup.json> (--passphrase-file <file> | --passphrase-fd <n>) [--json]
+  node tools/popper-seal.mjs inspect --in <sealed.json> [--json]
+
+Supported backup schemas: popper-commit-backup/v1, popper-canary-secret/v1, popper-hunt-backup/v1
+Sealed envelope schema:   popper-sealed-backup/v1 (aes-256-gcm, default scrypt N=131072, r=8, p=1)
+
+Security rules:
+  - Passphrases are NEVER accepted as command-line arguments; use --passphrase-file (mode 0600) or --passphrase-fd <n>.
+  - At most one trailing newline (LF or CRLF) is stripped from the passphrase input; empty passphrases are refused.
+  - --in and --passphrase-file must be regular files (no symlinks, pipes, FIFOs, devices, or directories).
+  - --out is create-only with mode 0600 and will never overwrite an existing file.
+  - inspect checks sealed envelope structure, KDF bounds, and innerSchema offline without needing a passphrase.
+  - Plaintext backup contents, secrets, proofs, salts, and passphrases are never printed to stdout or stderr.
+
+Options:
+  --json      Print one compact JSON object on stdout
+  --help, -h  Print this usage text and exit 0
+
+Exit codes: 0 = ok, 1 = crypto, validation, or file error, 2 = CLI usage error.
+In no audit wave: needs an owner decision before real use.
+```
+
 ## tools/popper-track.mjs
 
 ```text
@@ -796,6 +850,40 @@ An escrow call emits no event, and a call that is not recognised has none to loo
 If the reader closes the output before the answer is known, the tool stops quietly and exits 1.
 Exit 0 says the transaction went through, not that any claim is true. Read the "call:" line: it may not be a registry call.
 
+In no audit wave: needs an owner decision before real use.
+```
+
+## tools/popper-tx-review.mjs
+
+```text
+popper-tx-review: offline review for unsigned Popper transactions and Safe Transaction Builder batches.
+Read-only: never holds keys, never signs, never sends, never reads a network.
+
+  node tools/popper-tx-review.mjs <file> [--chain <id>] [--to <0x..>] [--action <name>] [--json]
+  node tools/popper-tx-review.mjs --file <path> [--chain <id>] [--to <0x..>] [--action <name>] [--json]
+  node tools/popper-tx-review.mjs --help | -h
+
+Options:
+  --file <path>    path to an unsigned-tx, ext-unsigned-tx, or safe-batch JSON file (or pass as positional <file>)
+  --chain <id>     fail if the transaction or batch chainId does not match this positive chain id
+  --to <0x..>      fail if the target address does not match this address
+  --action <name>  fail if the decoded action does not match this Popper core or extension action
+  --json           print one JSON line with the structured review result (or {ok: false, error})
+  -h, --help       print this help and exit 0
+
+Checks:
+  - Strict JSON parsing (rejects duplicate keys and deep nesting; regular files only, max 4 MiB).
+  - Canonical ABI decoding and re-encoding (rejects dirty padding, trailing bytes, non-canonical offsets).
+  - Single unsigned tx: rebuilds via buildUnsignedTx / buildExtensionTx and checks action, to, value, data, chainId, gas, secret, description.
+  - Safe batch: verifies version 1.0, chainId, 1..16 transactions, meta.checksum, and refuses reveals and hunt.commit.
+  - Secrets (proof, salt) are redacted and never echoed.
+
+Exit codes:
+  0 = review passed ("ok": true)
+  1 = review failed ("ok": false, tampered/invalid/unreadable file, duplicate key, or expectation mismatch)
+  2 = usage error (unknown or duplicate option, invalid flag, or missing file argument)
+
+Offline review checks encoding and internal consistency only; it does not check chain state or contract code.
 In no audit wave: needs an owner decision before real use.
 ```
 
@@ -1056,6 +1144,50 @@ printed again.
 REORG_DEEPER_THAN_HISTORY: the fork point is unknown, older events may be missing; rescan from an earlier block.
 
 Exit codes: 0 = clean pass/shutdown, 1 = runtime/RPC/disagreement error, 2 = CLI usage error.
+```
+
+## tools/watch-resume.mjs
+
+```text
+watch-resume: durable checkpointing, restart reorg reconciliation, and health checks for watch-bonds.
+
+Usage:
+  node tools/watch-resume.mjs run --checkpoint <file> --rpc <url> [--rpc2 <url>] --registry <0x..>
+    [--chain <id>] [--from-block <n|latest>] [--poll-ms <ms>] [--max-reorg-depth <n>]
+    [--max-range <n>] [--forced-inclusion-s <sec>] [--once] [--json]
+
+  node tools/watch-resume.mjs status --checkpoint <file> --registry <0x..>
+    [--chain <id>] [--rpc <url> [--rpc2 <url>]] [--max-age-s <sec>] [--max-lag-blocks <n>]
+    [--allow-partial-history] [--json]
+
+Subcommands:
+  run       Initialize or resume watcher from a durable checkpoint, reconciling offline reorgs.
+  status    Evaluate checkpoint completeness, freshness, and optional live canonical chain agreement.
+
+Common options:
+  --checkpoint <file>          Path to durable JSON checkpoint file (regular file, no symlinks)
+  --registry <0x..>            PopperRegistry contract address (EIP-55 checksum enforced if mixed-case)
+  --chain <id>                 Optional expected chain ID
+  --rpc <url>                  Primary JSON-RPC URL (https://, or http:// for localhost / 127.0.0.1)
+  --rpc2 <url>                 Optional second independent RPC URL (must use a distinct normalized host)
+  --json                       Emit NDJSON stream (run) or single JSON object (status / errors)
+  --help, -h                   Show this help message
+
+Run options:
+  --from-block <n|latest>      Origin start block for a fresh checkpoint (must match existing if given)
+  --poll-ms <ms>               Streaming poll interval in ms (default: 12000, min: 250)
+  --max-reorg-depth <n>        Reorg lookback window in blocks (default: 16, max: 4095)
+  --max-range <n>              Max eth_getLogs block span per request (default: 2000)
+  --forced-inclusion-s <sec>   L2 forced-inclusion delay in seconds (A11 warn window = value + 3600s)
+  --once                       Run one scan pass, update checkpoint, and exit
+
+Status options:
+  --max-age-s <sec>            Maximum allowed age of last confirmed heartbeat (default: 300)
+  --max-lag-blocks <n>         Maximum allowed block lag behind live head (default: 64)
+  --allow-partial-history      Do not fail status when coversDeployment is false or null
+
+Exit codes: 0 = clean pass / healthy, 1 = unhealthy / runtime / RPC / checkpoint / disagreement error, 2 = usage error.
+In no audit wave: needs an owner decision before real use.
 ```
 
 ## client/tools (generators and helpers)

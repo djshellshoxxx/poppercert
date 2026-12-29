@@ -31,7 +31,10 @@ import { PLACEHOLDER_RPC, revealGasLimit, shellQuote } from '../client/js/claima
 import { BURN_ADDRESS, DEFAULT_COMMIT_MATURITY, DEFAULT_REVEAL_WINDOW } from '../client/js/actions.js';
 import { STATE, stateName, DEFAULT_SLASH_FEE_BPS } from '../client/js/metrics.js';
 import { hostKey } from '../client/js/sources.js';
-import { DisagreementError, DEFAULTS as WATCH_DEFAULTS, WATCHED_EVENTS, canonicalizeLogs, splitBlockRanges } from './watch-bonds.mjs';
+import { DEFAULTS as WATCH_DEFAULTS, WATCHED_EVENTS } from './watch-bonds.mjs';
+import { Sources, UsageError, pinBlock, scanLogs, coversDeployment } from './lib/pinned-source.mjs';
+
+export { UsageError };
 
 /* ------------------------------------------------------------------ limits mirrored from the contracts */
 
@@ -52,8 +55,6 @@ const MAX_SKIM_FEE_BPS = 247n;
  */
 export const REVEAL_MODEL = Object.freeze({ before: 30_000, floor: Math.ceil((VERIFIER_GAS * 64) / 63) + 10_000, after: 122_000, tranche: 22_000 });
 const MAX_BONDS = 100_000n;
-const MAX_CANDIDATES = 100_000;
-const MAX_CHUNKS = 100_000n;
 
 /**
  * Cold-gas model fitted to isFalsified measured on anvil with the mock vault (8 bonds x 64-byte claims 290.8k, x 32-byte claims
@@ -98,13 +99,6 @@ const EVENTS = [
 const EVENT_BY_TOPIC = new Map(EVENTS.map((e) => [topic0(e).toLowerCase(), e]));
 
 /* ------------------------------------------------------------------ errors and arguments */
-
-export class UsageError extends Error {
-  constructor(message) {
-    super(message);
-    this.name = 'UsageError';
-  }
-}
 
 const VALUE_FLAGS = new Set(['rpc', 'rpc2', 'registry', 'vault', 'from-block', 'block', 'bond', 'verifier', 'out', 'local-rpc', 'max-range']);
 const BOOL_FLAGS = new Set(['eth', 'json', 'help']);
@@ -203,76 +197,6 @@ export function validateConfig(f) {
 
 /* ------------------------------------------------------------------ reads from one or two sources */
 
-/** The same read on every endpoint; any difference is an error, never a silent pick. */
-class Sources {
-  constructor(clients) {
-    this.clients = clients;
-  }
-
-  async same(what, fn, key = (v) => String(v)) {
-    const rs = await Promise.all(this.clients.map(fn));
-    if (rs.length > 1 && key(rs[0]) !== key(rs[1])) throw new DisagreementError(what, `the two RPC endpoints disagree on ${what}`);
-    return rs[0];
-  }
-
-  /** Batched eth_call, decoded. specs: {to, fn, args}. A failed call is fatal: a liability that cannot be read is not zero. */
-  async calls(specs, tag) {
-    if (specs.length === 0) return [];
-    const data = specs.map((s) => ({ to: s.to, data: encodeCall(s.fn, s.args ?? []) }));
-    const raw = await this.same('eth_call results', async (c) => {
-      const rs = await c.ethCallBatch(data, tag);
-      return rs.map((r) => {
-        if (!r.ok) throw r.error;
-        return r.data;
-      });
-    }, (a) => a.join(','));
-    return raw.map((d, i) => decodeOutputs(specs[i].fn, d)[0]);
-  }
-}
-
-/** Fix the block every read is made at, and make sure both endpoints mean the same one (number AND hash). */
-async function pinBlock(src, cfg) {
-  const chainId = await src.same('the chain id', (c) => c.chainId());
-  let number = cfg.block;
-  if (number === null) {
-    const heads = await Promise.all(src.clients.map((c) => c.latestBlock()));
-    number = heads.reduce((m, h) => (h.number < m ? h.number : m), heads[0].number);
-  }
-  const tag = '0x' + number.toString(16);
-  const block = await src.same(`the hash of block ${number}`, (c) => c.blockAt(tag), (b) => `${b.number}:${b.hash}`);
-  if (block.number !== number) throw new RpcError('shape', 'the RPC answered with a different block than requested');
-  if (block.hash === null) throw new RpcError('shape', 'the RPC omitted the block hash');
-  if (cfg.fromBlock > number) throw new UsageError('--from-block is after the pinned block');
-  return { chainId, number, tag, hash: block.hash, timestamp: block.timestamp };
-}
-
-const isSplittable = (e) =>
-  e instanceof RpcError && (e.kind === 'size' || (e.kind === 'rpc' && !/rate|too many requests/i.test(e.message)
-    && (e.code === -32005 || /more than|exceed|too large|block range|max range|response size/i.test(e.message))));
-
-async function scanLogs(src, cfg, pin) {
-  if ((pin.number - cfg.fromBlock) / BigInt(cfg.maxRange) >= MAX_CHUNKS) throw new Error('log range too large: raise --max-range or --from-block');
-  const topics = [[...EVENT_BY_TOPIC.keys()]];
-  const queue = splitBlockRanges(cfg.fromBlock, pin.number, cfg.maxRange);
-  const logs = [];
-  while (queue.length > 0) {
-    const range = queue.shift();
-    const filter = { address: cfg.registry, fromBlock: '0x' + range.fromBlock.toString(16), toBlock: '0x' + range.toBlock.toString(16), topics };
-    let got;
-    try {
-      got = await src.same('eth_getLogs', async (c) => canonicalizeLogs(await c.request('eth_getLogs', [filter]), cfg.registry, range), (r) => r.keys.join('\n'));
-    } catch (e) {
-      if (!isSplittable(e) || range.fromBlock === range.toBlock) throw e;
-      const mid = (range.fromBlock + range.toBlock) / 2n;
-      queue.unshift({ fromBlock: range.fromBlock, toBlock: mid }, { fromBlock: mid + 1n, toBlock: range.toBlock });
-      continue;
-    }
-    for (const l of got.logs) logs.push(l);
-    if (logs.length > MAX_CANDIDATES) throw new Error('too many events to enumerate');
-  }
-  return logs;
-}
-
 /** Accounts and commit keys named by the scanned events. */
 function discover(logs) {
   const accounts = new Set();
@@ -294,24 +218,12 @@ function discover(logs) {
   return { accounts, commits: [...commits.values()] };
 }
 
-/** Does the log scan start at or before the deployment? true / false, or null when the RPC cannot say (no historical code). */
-async function coversDeployment(src, cfg) {
-  if (cfg.fromBlock === 0n) return true;
-  try {
-    const code = await src.same('historical registry code', (c) => c.getCode(cfg.registry, '0x' + (cfg.fromBlock - 1n).toString(16)));
-    return code === '0x';
-  } catch (e) {
-    if (e instanceof DisagreementError) throw e;
-    return null;
-  }
-}
-
 /** Every enumerable liability of the chosen ledger at the pinned block, plus what was looked at. */
 export async function enumerate(src, cfg, pin) {
   const registry = cfg.registry;
   const code = await src.same('the registry code', (c) => c.getCode(registry, pin.tag));
   if (code === '0x') throw new Error(`no contract code at the registry at block ${pin.number}`);
-  const found = discover(await scanLogs(src, cfg, pin));
+  const found = discover(await scanLogs(src, cfg, pin, [...EVENT_BY_TOPIC.keys()]));
   const [bondCount, feeSink, minDeposit] = await src.calls(
     [{ to: registry, fn: FN_BOND_COUNT }, { to: registry, fn: FN_FEE_SINK }, { to: registry, fn: FN_MIN_DEPOSIT }], pin.tag);
   const coverage = {

@@ -74,7 +74,9 @@ surface is repository-local and unversioned until the owner decides otherwise.
 | `topupTx` | the reads before a top-up: balance, allowance, the vault's preview and limit, and what blocks it | reads |
 | `trustGateRead` | check a `PopperTrustGate` policy and ask the gate about one bond | reads |
 | `trustPolicy` | pin a `PopperTrustGate` policy to a bond, read and write policy files, decide a policy without the gate | reads |
+| `txDecode` | decode Popper core and extension calldata and check canonical ABI encoding | reads |
 | `txExport` | unsigned registry transactions and Safe batches | unsigned data |
+| `txReview` | verify an unsigned transaction or Safe batch against the canonical exporter before signing | reads |
 | `txStatus` | follow a transaction hash | reads |
 
 A few export names look like they sign or send. None does: `abi.signature`, `abi.typeSignature` and `actions.SIGNATURE` are

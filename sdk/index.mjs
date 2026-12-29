@@ -51,7 +51,9 @@ export * as timeline from '../client/js/timeline.js';
 export * as topupTx from '../client/js/topup-tx.js';
 export * as trustGateRead from '../client/js/trust-gate-read.js';
 export * as trustPolicy from '../client/js/trust-policy.js';
+export * as txDecode from '../client/js/tx-decode.js';
 export * as txExport from '../client/js/tx-export.js';
+export * as txReview from '../client/js/tx-review.js';
 export * as txStatus from '../client/js/tx-status.js';
 
 // Views (views-*.js) and routes.js are left out on purpose: they are page code. After adding a line here, add the namespace

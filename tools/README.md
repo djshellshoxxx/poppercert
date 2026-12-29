@@ -33,12 +33,15 @@ human audit, whatever its row says below.
 | `popper-hunt.mjs` | hunter | which bonds are open (filter by claimant, vault or verifier), what they might pay, the claimant's unverified metadata reference, next step | node | no | none |
 | `popper-journal.mjs` | hunter | where your commitments stand, from their backup files, or from the event logs with `commits` | node; `verify` is offline | no | none |
 | `popper-keeper.mjs` | keeper | which calls are due now, printed as `cast` lines | node | no | 2 |
+| `popper-ledger.mjs` | reviewer, hunter, keeper | replays every registry accounting event and compares balances, credits, commits and holdings at a pinned block | node | no | none |
 | `popper-policy.mjs` | integrator | pins a `PopperTrustGate` policy to a bond, validates a policy file, decides it locally and compares an on-chain gate with `--gate` | node; `validate` is offline; `--gate` needs `out-extensions/` | policy file with `pin --out` | none |
 | `popper-pool-keeper.mjs` | pool keeper, pool users | which HuntPool and CoUnderwritingPool calls are due, where a HuntPool's commitments stand (no reveal) | node | no | none |
 | `popper-pools.mjs` | pool users, integrator | HuntPool, co-underwriting and trust gate commands and checks | optional node; `status` needs one | pool commit backup | 2 |
 | `popper-release.mjs` | release publisher | hashes artifacts into a release manifest, or checks them | offline | manifest (`create`) | none |
+| `popper-seal.mjs` | claimant, hunter | opt-in scrypt + AES-256-GCM sealed copy of a Popper secret backup (`seal`, `unseal`, `inspect`) | offline | sealed or unsealed file (`--out`, mode 0600) | none |
 | `popper-track.mjs` | anyone who sent a transaction | waits until it is final, exit code says if it worked | node | no | none |
 | `popper-tx.mjs` | anyone signing elsewhere | transaction status, unsigned transaction or Safe batch | `status` needs a node, `export` is offline | the export with `--out` | 2 |
+| `popper-tx-review.mjs` | anyone signing elsewhere | decodes and checks an unsigned transaction or Safe batch against the canonical exporter before signing | offline | no | none |
 | `popper-verify-current.mjs` | certificate reader | is the bond still as the certificate shows it | node | no | none |
 | `popper-verify.mjs` | certificate reader | offline verification report for a certificate | offline | no | none |
 | `rehearse-local.mjs` | deployer | runs the testnet runbook flow on a throwaway local chain | starts its own anvil; needs forge and cast | report files with `--out` | 2 |
@@ -47,12 +50,16 @@ human audit, whatever its row says below.
 | `verify-deployment.mjs` | deployer, anyone checking a registry | compares deployed code and constants with the local build | node; needs `out/` | no | 1 |
 | `verify-extension.mjs` | integrator | compares one extension instance with the local build, and its creation transaction with `--deploy-tx` | node; needs `out-extensions/` | no | none |
 | `watch-bonds.mjs` | hunter, keeper | follows registry events | node | no | 2 |
+| `watch-resume.mjs` | hunter, keeper | wraps `watch-bonds.mjs` with a durable checkpoint, restart reorg recovery and a fail-closed `status` check | node | checkpoint file (`--checkpoint`, atomic) | none |
 
-`lib/` holds shared code, not commands. `gen-cli-docs.mjs` writes the CLI reference:
+`lib/` holds shared code, not commands. `gen-cli-docs.mjs` writes the CLI reference and `gen-vectors.mjs` writes the
+cross-language protocol vector fixture (`client/test/fixtures/protocol-vectors-v1.json`):
 
 ```sh
 node tools/gen-cli-docs.mjs --write
 node tools/gen-cli-docs.mjs --check
+node tools/gen-vectors.mjs --write
+node tools/gen-vectors.mjs --check
 ```
 
 Run the first after changing any tool's help text. The second is what tells you it went stale.

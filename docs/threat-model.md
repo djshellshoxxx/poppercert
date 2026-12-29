@@ -79,12 +79,16 @@ The per-task advice is in the [hunter quickstart](guides/hunter-quickstart.md), 
 - **Today:** `popper-claim.mjs` (`--generate-secret`, `proof`), `popper-cli.mjs hunter commit`, `popper-pools.mjs hunt commit`,
   `solvency-witness.mjs` and `popper-tx.mjs export revealAndFalsify` write these files with mode 0600 and refuse to
   overwrite one. `popper-backup.mjs verify`, `popper-journal.mjs` and `popper-config-check.mjs` warn when a backup is open
-  to group or others. For a lost commit backup, `popper-journal.mjs commits` and `popper-pool-keeper.mjs commits` can find
+  to group or others. `popper-seal.mjs` makes an opt-in scrypt + AES-256-GCM encrypted copy (`seal`, `unseal`, `inspect`,
+  mode 0600, never overwriting, passphrase read only from a file or descriptor) without changing existing tool defaults.
+  For a lost commit backup, `popper-journal.mjs commits` and `popper-pool-keeper.mjs commits` can find
   the commit in the logs so it can be resolved.
-- **What remains:** nothing encrypts the files, and nothing sets the mode of the folder they are in. The other tools that
-  read a backup, the reveal commands included, do not look at its permissions. A mode means little on some filesystems, and
-  a sync or backup agent running as you reads it anyway. `solvency-witness.mjs` writes into the current folder unless you
-  give `--out`. A lost canary secret or commit backup cannot be rebuilt from the chain, and the commit can never be revealed.
+- **What remains:** backup files written by the existing tools remain unencrypted by default (sealing with `popper-seal.mjs`
+  is opt-in and leaves the unsealed source file on disk until you remove it), and nothing sets the mode of the folder they
+  are in. The other tools that read a backup, the reveal commands included, do not look at its permissions. A mode means
+  little on some filesystems, and a sync or backup agent running as you reads it anyway. `solvency-witness.mjs` writes into
+  the current folder unless you give `--out`. A lost canary secret or commit backup cannot be rebuilt from the chain, and
+  the commit can never be revealed.
 
 ### OT2. Proof or salt leaving your machine before the reveal
 
@@ -154,12 +158,14 @@ The per-task advice is in the [hunter quickstart](guides/hunter-quickstart.md), 
 - **What can go wrong:** you sign a wrong address or amount, or somebody edits the export file or Safe batch between export
   and signing.
 - **Today:** `popper-tx.mjs export` and `popper-ext-tx.mjs export` write unsigned data, to a new mode 0600 file with `--out`,
-  and never overwrite one. `popper-bond.mjs preflight` checks a create or top up first. `popper-track.mjs wait` says
-  afterwards whether the transaction did what the call should do.
-- **What remains:** apart from a reveal exported with `--rpc`, these two exports check your inputs only, so the contract may still revert, and a wrong but
-  well formed address is exported happily. No tool here reads an export file back to check it. The checksum inside a Safe
-  batch is not a signature: whoever can edit the file can recompute it. Decode and compare `to`, `value` and `data` on the
-  device or Safe that signs. Keeping the file from being changed is up to you.
+  and never overwrite one. `popper-tx-review.mjs` decodes an unsigned transaction or Safe batch file offline and verifies that
+  `to`, `value`, `data`, `chainId`, `gas`, Safe checksum and canonical ABI encoding match the canonical exporter (redacting
+  reveal proof and salt by default and refusing reveals or `hunt.commit` inside a Safe batch). `popper-bond.mjs preflight`
+  checks a create or top up first. `popper-track.mjs wait` says afterwards whether the transaction did what the call should do.
+- **What remains:** apart from a reveal exported with `--rpc`, these exports and `popper-tx-review.mjs` check input shape and
+  canonical encoding only, so the contract may still revert, and a wrong but well formed address is exported happily. The
+  checksum inside a Safe batch is not a signature: whoever can edit the file can recompute it. Decode and compare `to`, `value`
+  and `data` on the device or Safe that signs. Keeping the file from being changed is up to you.
 
 ### OT7. A stale checkout or stale build output
 
