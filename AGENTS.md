@@ -47,22 +47,12 @@ Before committing changes, respect these test-enforced invariants:
 ```bash
 export PATH="$HOME/.foundry/bin:$PATH"
 
-# 1. Build both profiles (use plain `forge build`, not only `--sizes`, so script/test artifacts exist for abi-drift)
+# 1. Build both profiles (use plain `forge build`, and re-run it after Slither, so script/test artifacts exist for abi-drift)
 forge build
 FOUNDRY_PROFILE=extensions forge build
 
-# 2. All generator & drift checks
-node client/tools/gen-abi.mjs --check
-node client/tools/gen-storage-layout.mjs --check
-node client/tools/gen-extensions-abi.mjs --check
-node client/tools/gen-extensions-code.mjs --check
-node client/tools/gen-registry-code.mjs --check
-node client/tools/gen-interface.mjs --check
-node client/tools/verifier-codehashes.mjs --check
-node tools/build-manifest.mjs --check
-node tools/gen-vectors.mjs --check
-node sdk/gen-surface.mjs --check
-node tools/gen-cli-docs.mjs --check
+# 2. All 11 generator & drift checks + frozen-source check in one read-only command
+node tools/popper-doctor.mjs --base origin/main
 
 # 3. Focused tests (prefer targeted runs from docs/engineering/COMPONENT-INDEX.md during iteration)
 forge test

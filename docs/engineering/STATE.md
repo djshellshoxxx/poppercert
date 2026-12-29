@@ -46,7 +46,7 @@ Verified on `chore/p1-p3-consolidation-and-completion` with frozen core unchange
   - Real-vault integration (`FOUNDRY_PROFILE=realvault forge test`): `80 passed, 0 failed`.
   - Fork (`FOUNDRY_PROFILE=fork forge test`, no `FORK_RPC_URL` set): `5 passed, 7 skipped`.
 - **Static analysis (Slither `0.11.6`, `--fail-medium`):** pass on `src/` (with documented exclusions) and `extensions/` (zero exclusions).
-- **Generator & drift checks (11/11 pass) + `popper-doctor.mjs`:** `gen-abi`, `gen-storage-layout`, `gen-extensions-abi`, `gen-extensions-code`, `gen-registry-code`, `gen-interface`, `verifier-codehashes`, `build-manifest`, `gen-vectors`, `sdk/gen-surface`, `gen-cli-docs` all clean (`18 passed, 0 failed` without `--base`).
+- **Generator & drift checks (11/11 pass) + `popper-doctor.mjs`:** `gen-abi`, `gen-storage-layout`, `gen-extensions-abi`, `gen-extensions-code`, `gen-registry-code`, `gen-interface`, `verifier-codehashes`, `build-manifest`, `gen-vectors`, `sdk/gen-surface`, `gen-cli-docs` all clean (`20 passed, 0 failed, 0 skipped` with `--base origin/main`).
 - **Client tests (`CI_REQUIRE_BUILD=1 CI_REQUIRE_PYTHON=1 node --test test/*.test.js`):** `1740 passed, 0 failed, 0 skipped, 0 todo`.
 - **Tools tests (`CI_REQUIRE_BUILD=1 CI_REQUIRE_PYTHON=1 node --test tools/*.test.mjs`):** `1493 passed, 0 failed, 2 skipped, 0 todo` (after plain `forge build` + `extensions` build; skips are opt-in `POPPER_CLEAN_COPY=1` and Playwright-gated `browser-routes.e2e.test.mjs`, covered directly below).
 - **Headless Chrome E2E:**
