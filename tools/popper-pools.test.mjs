@@ -530,10 +530,18 @@ test('underwrite: an already false claim is reported only for proof-ignoring ver
     const bad = await go(argv, mockNode({ co: funded(), falsified: true }));
     assert.equal(bad.code, 0, bad.err);
     assert.ok(warned(bad, /ALREADY FALSE/), bad.out);
-    assert.ok(!warned(await go(argv, mockNode({ co: funded(), falsified: false })), /ALREADY FALSE/));
-    assert.ok(!warned(await go(argv, mockNode({ co: funded() })), /ALREADY FALSE/), 'a reverting verifier is not falsified');
+    const holds = await go(argv, mockNode({ co: funded(), falsified: false }));
+    assert.ok(!warned(holds, /ALREADY FALSE|NOT CHECKED whether/));
+    assert.match(holds.out, /the claim is not false at block 5/);
+    // A failed read (malformed claim, or an endpoint with a low eth_call gas cap) must not look like a claim that was checked and holds.
+    const unread = await go(argv, mockNode({ co: funded() }));
+    assert.ok(!warned(unread, /ALREADY FALSE/), 'a reverting verifier is not falsified');
+    assert.ok(warned(unread, /NOT CHECKED whether the claim is false already/), unread.out);
+    assert.ok(!unread.out.includes('the claim is not false'), unread.out);
     const log = [];
-    assert.ok(!warned(await go(argv, mockNode({ co: funded(), falsified: true, log }), {}), /ALREADY FALSE/));
+    const needsProof = await go(argv, mockNode({ co: funded(), falsified: true, log }), {});
+    assert.ok(!warned(needsProof, /ALREADY FALSE/));
+    assert.match(needsProof.out, /was not checked: this verifier is not known to answer without a proof/);
     assert.ok(!log.join('').includes(selector({ name: 'isFalsified', inputs: [{ type: 'bytes' }, { type: 'bytes' }] })), 'not a state-only verifier: not called');
   }
   const hint = await go(depositArgs, mockNode({ co: funded(), falsified: true }));

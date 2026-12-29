@@ -225,8 +225,9 @@ cast codehash "$REGISTRY" --rpc-url "$RPC_URL_2"
 ```
 
 Runtime code does not show what a constructor wrote into storage: a contract with another constructor can hold the exact
-registry code and still give somebody ETH or share credit. The strict report in Step 3 does not check this. So compare the
-input of the creating transaction with this build and the approved arguments. Continue only on `CREATION CODE OK`:
+registry code and still give somebody ETH or share credit. Step 3 verifies the creating transaction via `--deploy-tx`, and
+`check_creation` below gives an independent shell check of the same input against this build and the approved arguments.
+Continue only on `CREATION CODE OK`:
 
 ```bash
 export DEPLOY_TX="0x<hash that check_run confirmed for PopperRegistry>"
@@ -272,11 +273,14 @@ The solvency verifier is verified in Step 5a. Record the result for each of the 
 Run `tools/verify-deployment.mjs --strict` against **both** independent Base Sepolia RPCs. This pins one common block
 and checks exact runtime bytecode (masking only `immutableReferences`), all 4 Phase-1 verifier bytecodes, zero proxy /
 delegation slots (EIP-1967, EIP-1822, ERC-7201, EIP-1167, EIP-7702), zero forbidden opcodes (`CREATE`, `CREATE2`,
-`CALLCODE`, `DELEGATECALL`, `SELFDESTRUCT`), and every immutable / protocol constant.
+`CALLCODE`, `DELEGATECALL`, `SELFDESTRUCT`), every immutable / protocol constant, the fee-sink account kind
+(`--fee-sink-kind eoa` for a throwaway testnet EOA, or `contract` when `ALLOW_CONTRACT_SINK=1`), and the creating
+transaction (`--deploy-tx "$DEPLOY_TX"`).
 
 ```bash
 EVIDENCE="$(umask 077; mktemp -d)"
 printf 'Private evidence directory %s\n' "$EVIDENCE"
+export FEE_SINK_KIND="${FEE_SINK_KIND:-eoa}"   # set to "contract" when ALLOW_CONTRACT_SINK=1 (e.g. a Base Sepolia Safe)
 # Same subshell pattern as Step 1: a failed check leaves the terminal, its variables and report.partial in place
 (
   set -euo pipefail
@@ -288,13 +292,16 @@ printf 'Private evidence directory %s\n' "$EVIDENCE"
     --registry "$REGISTRY" \
     --chain 84532 \
     --fee-sink "$FEE_SINK" \
+    --fee-sink-kind "$FEE_SINK_KIND" \
+    --deploy-tx "$DEPLOY_TX" \
     --min-deposit "$MIN_COMMIT_DEPOSIT" \
     --max-deposit "$MAX_COMMIT_DEPOSIT" \
     --verifiers "CanaryPreimageFalsifier=${CANARY_VERIFIER},KeyCompromiseFalsifier=${KEY_VERIFIER},SignedReleaseFalsifier=${RELEASE_VERIFIER},OnChainInvariantFalsifier=${INVARIANT_VERIFIER}" \
     --strict --json > "$EVIDENCE/report.partial"
   jq -e '.strictOk == true and .exitCode == 0 and .failed == 0 and .warnings == [] and
-         .summary.chainId == "84532" and .summary.sources == 2 and
+         .summary.chainId == "84532" and .summary.sources == 2 and .summary.creationChecked == true and
          (.summary.blockHash | test("^0x[0-9a-fA-F]{64}$")) and
+         ([.checks[] | select(.id == "deploy_tx" and .ok == true)] | length == 1) and
          ([.checks[] | select(.id == "verifier_bytecodes" and .ok) | .verifiers[]] | length == 4)' \
     "$EVIDENCE/report.partial"
   mv "$EVIDENCE/report.partial" "$EVIDENCE/deployment.json"
@@ -676,12 +683,13 @@ Bond #3 enters its final verified F + 1h window. Investigate and record any of t
 Do **not** commit testnet addresses into the repository's shipped `client/tiers.json`. Pin into an isolated local copy:
 
 ```bash
-# 1. Generate the pinned registries[] JSON entry using two independent RPCs
+# 1. Generate the pinned registries[] JSON entry using two independent RPCs and the Step 3 strict report
 node client/tools/pin-registry.mjs \
   --rpc "$RPC_URL" \
   --rpc2 "$RPC_URL_2" \
   --registry "$REGISTRY" \
   --chain 84532 \
+  --report "$EVIDENCE/deployment.json" \
   --name "PopperRegistry (Base Sepolia soak)" \
   --source "https://sepolia.basescan.org/address/${REGISTRY}"
 

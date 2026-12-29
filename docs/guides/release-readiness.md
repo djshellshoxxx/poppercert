@@ -262,6 +262,6 @@ Each was checked against the files named.
   and [build-manifest.json](../../deploy/build-manifest.json) pins no extension.
 - **The interface reference lists the extension contracts too.** They are unaudited and outside the frozen registry.
   See [interface.md](../reference/interface.md).
-- **The runbook is behind the tools.** [It](../base-sepolia-runbook.md) does not use `--deploy-tx` or `--fee-sink-kind` of
-  `tools/verify-deployment.mjs`, or `--report` of `client/tools/pin-registry.mjs`.
+- **The runbook uses the strict creation check and report-gated pin.** [It](../base-sepolia-runbook.md) passes
+  `--deploy-tx` and `--fee-sink-kind` to `tools/verify-deployment.mjs` and `--report` to `client/tools/pin-registry.mjs`.
 - **No changelog file and no release process.**

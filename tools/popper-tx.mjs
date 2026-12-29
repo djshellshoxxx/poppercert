@@ -18,6 +18,7 @@ import { parseChainId } from '../client/js/config.js';
 import { parseAddress } from '../client/js/address.js';
 import { parseBondId, sanitizeLine, formatTimestamp } from '../client/js/format.js';
 import { hexToBytes } from '../client/js/bytes.js';
+import { parseStrictJson } from '../client/js/strict-json.js';
 import { buildCommitBackup } from '../client/js/commit.js';
 import { describeFailure } from '../client/js/registry.js';
 import { checkTransaction, parseTxHash, parseConfirmations, DEFAULT_CONFIRMATIONS, MAX_CONFIRMATIONS } from '../client/js/tx-status.js';
@@ -174,7 +175,7 @@ function readBounded(path) {
 function readBackup(path, { registry, chainId }, bondId, env) {
   let b;
   try {
-    b = JSON.parse(env.read(path));
+    b = parseStrictJson(env.read(path));
     if (b?.schema !== 'popper-commit-backup/v1') throw new Error('schema');
     const again = buildCommitBackup({ ...b, proof: hexToBytes(b.proofHex, MAX_BACKUP_BYTES), proofDigest: undefined, commitHash: undefined });
     if (again.commitHash !== String(b.commitHash).toLowerCase()) throw new Error('hash');
