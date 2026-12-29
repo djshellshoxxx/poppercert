@@ -138,9 +138,15 @@ export function diffPhase1Table(actual, entries) {
   return problems;
 }
 
+const USAGE = 'usage: node client/tools/verifier-codehashes.mjs [--check | --write | --help]   (no argument prints the entries)';
+
 async function main(argv) {
+  if (argv.length === 1 && (argv[0] === '--help' || argv[0] === '-h')) {
+    console.log(USAGE);
+    return 0;
+  }
   if (argv.length > 1 || (argv.length === 1 && argv[0] !== '--check' && argv[0] !== '--write')) {
-    console.error('usage: node client/tools/verifier-codehashes.mjs [--check | --write]   (no argument prints the entries)');
+    console.error(USAGE);
     return 2;
   }
   const coreEntries = phase1Entries();

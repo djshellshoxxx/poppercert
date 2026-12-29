@@ -532,8 +532,9 @@ const REVEAL_NAME = 'node tools/popper-pools.mjs hunt reveal --backup <backup.js
 
 /** Every endpoint call the pages made since `from` (an index into seen.methods) only reads. */
 const READ_METHODS = new Set(['eth_chainId', 'eth_blockNumber', 'eth_getBlockByNumber', 'eth_getCode', 'eth_call']);
-const readOnly = (name, from) => {
-  const other = [...new Set(seen.methods.slice(from).filter((m) => !READ_METHODS.has(m)))];
+const readOnly = (name, from, extra = []) => {
+  const allowed = extra.length ? new Set([...READ_METHODS, ...extra]) : READ_METHODS;
+  const other = [...new Set(seen.methods.slice(from).filter((m) => !allowed.has(m)))];
   check(other.length === 0, `${name}: the data checks used read methods only`, other.join(' '));
 };
 
@@ -1175,7 +1176,35 @@ const DATA = {
     check(bad.status === 1 && bad.report.ok === false && !/PROVEN: CHAIN STATE/.test(bad.headline) && /INVALID|NOT PROVEN|NOT OK/.test(bad.headline),
       'verify: with a wrong typed block hash the certificate is not shown as proven', bad.headline);
     check(!bad.parts[0]?.text.includes('The file is proven') && bad.parts[1]?.rows.Claimant === undefined, 'verify: and no bond state is shown as proven', bad.parts[0]?.text);
+    const verifyBanners = await view.page.$$eval('#main .banner', (es) => es.map((e) => e.textContent));
+    check(!verifyBanners.some((b) => b.includes('This view shows chain data as of block')), 'verify: offline page shows no chain-data-as-of-block warning banner', verifyBanners.join(' | '));
     readOnly('verify', methodsFrom);
+  },
+
+  async export(env, view) {
+    const { seed } = env;
+    const methodsFrom = seen.methods.length;
+    const block = cast('block-number', '--rpc-url', env.rpcUrl);
+    const hash = cast('block', block, '-f', 'hash', '--rpc-url', env.rpcUrl);
+    await typeInto(view, '#export-bond', '2');
+    await typeInto(view, '#export-block', block);
+    await act(view, '.export-view form button[type="submit"]', 'Enter', 'export "Build certificate"');
+    await waitText(view, '#export-live', /^Certificate ready/, 'the exported certificate');
+    const summary = await view.page.$$eval('#export-out .kv', (ks) => Object.fromEntries(ks.map((k) => [k.querySelector('dt').textContent, k.querySelector('dd').textContent])));
+    check(summary.Registry === toChecksumAddress(seed.registry) && summary['Block hash'] === hash && /^#2, /.test(summary.Bond || ''),
+      'export: shows proven bond #2 summary matching pinned registry and block hash', JSON.stringify(summary));
+    check(summary['Cross-check'] === 'both RPC endpoints gave this block hash', 'export: cross-check confirms both RPC endpoints agreed', summary['Cross-check']);
+    const [dl] = await mark(view, 'button', 'Download certificate', 'exp-dl');
+    const certObj = await download(view, dl, 'Enter');
+    check(certObj?.format === 'popper-certificate/v1' && String(certObj.bondId) === '2' && String(certObj.block?.number) === block,
+      'export: downloaded certificate JSON matches format, bondId 2, and block number');
+    const saved = join(env.tmp, 'browser-exported-cert.json');
+    writeFileSync(saved, JSON.stringify(certObj) + '\n');
+    const ver = spawnSync(process.execPath, [join(repo, 'tools', 'popper-verify.mjs'), 'report', saved, '--registry', seed.registry, '--block-hash', hash, '--json'], { cwd: repo, env: ENV, encoding: 'utf8' });
+    const parsed = ver.status === 0 ? JSON.parse(ver.stdout) : null;
+    check(ver.status === 0 && parsed?.ok === true && parsed.certificateId === summary['Certificate id'],
+      'export: browser-exported certificate verifies PROVEN offline with popper-verify report and matching certificateId', ver.stderr || ver.stdout);
+    readOnly('export', methodsFrom, ['eth_getProof']);
   },
 };
 

@@ -40,6 +40,7 @@ export const GENERATORS = Object.freeze([
   // Never suggest --write here: the manifest pins the frozen build, so a mismatch means the build is wrong, not the pin.
   { path: 'tools/build-manifest.mjs', needs: ['out'], fix: 'forge clean && forge build && node tools/build-manifest.mjs --check' },
   { path: 'tools/gen-cli-docs.mjs', needs: [], fix: 'node tools/gen-cli-docs.mjs --write' },
+  { path: 'tools/gen-vectors.mjs', needs: [], fix: 'node tools/gen-vectors.mjs --write' },
 ]);
 
 export const USAGE = [

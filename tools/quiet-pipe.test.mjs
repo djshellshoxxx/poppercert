@@ -73,6 +73,13 @@ test('every other stream error is rethrown and aborts nothing', () => {
   }
 });
 
+test('ERR_STREAM_DESTROYED is handled the same way as EPIPE', () => {
+  const { exits, proc } = fake();
+  const signal = quietPipe({ proc, exitCode: 5 });
+  proc.stdout.emit('error', fault('ERR_STREAM_DESTROYED'));
+  assert.deepEqual([signal.aborted, exits], [true, [5]]);
+});
+
 test('an exit code that cannot be one is refused', () => {
   for (const exitCode of [-1, 256, 1.5, '1', null, NaN]) assert.throws(() => quietPipe({ proc: fake().proc, exitCode }), TypeError);
 });

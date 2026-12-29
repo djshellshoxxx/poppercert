@@ -85,6 +85,10 @@ not been falsified is only not falsified so far. That is never proof that its cl
 - [Command line reference](reference/cli.md): every tool's `--help`, generated.
 - [Original brief](SPEC.md): the owner's product intent. Where the design differs, the design wins.
 - [Working notes](../NOTES.md): commands and pitfalls for contributors.
+- [Agent instructions](../AGENTS.md): compact invariants, targeted context lookup and verification commands.
+- [Engineering architecture map](engineering/ARCHITECTURE-MAP.md): layers, trust boundaries and tool/page overlap guide.
+- [Component index](engineering/COMPONENT-INDEX.md): subsystems, audit waves and focused test commands.
+- [Engineering state](engineering/STATE.md): merged work, engineering decisions, verified baselines and release blockers.
 - [Operator tools QA handoff](handoffs/2026-12-22-operator-tools-qa.md): a dated note from one pull request.
 - Research notes: [index](research/README.md), [implications](research/implications.md),
   [DECO](research/01-deco-tls-oracles.md), [Chiang part 1](research/02-chiang-thesis-part1.md),
