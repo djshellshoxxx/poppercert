@@ -107,22 +107,17 @@ for (const { file, usageArgs, failure } of TOOLS) {
 
 const root = resolve(here, '..');
 const mjs = (dir) => readdirSync(join(root, dir)).filter((f) => f.endsWith('.mjs') && !f.endsWith('.test.mjs')).map((f) => `${dir}/${f}`);
-const ENTRY_POINTS = [...mjs('tools'), ...mjs('client/tools'), 'sdk/gen-surface.mjs', ...mjs('examples')].sort();
+const LIBRARY_MODULES = new Set(['client/tools/phase1.mjs']);
+const ENTRY_POINTS = [...mjs('tools'), ...mjs('client/tools'), 'sdk/gen-surface.mjs', ...mjs('examples')]
+  .filter((f) => !LIBRARY_MODULES.has(f))
+  .sort();
 const UNKNOWN_OPTION = '--no-such-option-popper';
 
 /**
  * Real gaps found by running the checks below, per file and half ('help' or 'unknown'). They are reported as todo. An
  * entry whose check starts passing fails the test until it is removed from here.
  */
-const UNGUARDED = 'entry guard compares argv[1] unresolved: through a symlink it does nothing and exits 0';
-const UNPARSED = 'does not parse its arguments: any argument starts the capture (anvil, then forge)';
-const KNOWN = {
-  'client/tools/capture-fixture.mjs': { help: UNPARSED, unknown: UNPARSED },
-  'client/tools/gen-extensions-abi.mjs': { help: 'no --help' },
-  'client/tools/gen-storage-layout.mjs': { help: 'no --help: it prints the usage line as an error, exit 2' },
-  'client/tools/phase1.mjs': { help: 'a library module in a tools directory: it has no command line', unknown: 'a library module in a tools directory: it has no command line' },
-  'client/tools/verifier-codehashes.mjs': { help: 'no --help' },
-};
+const KNOWN = {};
 
 /** path below `dir` -> size and modification time, so that any create, delete or rewrite shows. */
 function snapshot(dir, prefix = '', out = new Map()) {

@@ -20,10 +20,7 @@ const ROOT = fileURLToPath(new URL('..', import.meta.url));
  */
 const SYMLINK_IGNORED = []; // empty since the last five tools took the shared guard
 /** Scripts without any entry guard: they start through every path, but importing one runs it. Same rule: fixed means off the list. */
-const RUNS_ON_IMPORT = [
-  'client/tools/gen-abi.mjs',
-  'client/tools/capture-fixture.mjs',
-];
+const RUNS_ON_IMPORT = []; // empty since gen-abi.mjs and capture-fixture.mjs took the shared guard
 
 const files = ['tools', 'client/tools'].flatMap((dir) => readdirSync(join(ROOT, dir))
   .filter((f) => f.endsWith('.mjs') && !f.endsWith('.test.mjs')).sort().map((f) => `${dir}/${f}`));

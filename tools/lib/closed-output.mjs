@@ -6,13 +6,15 @@
 // the 4 of `popper-tx status` for a transaction that failed. A tool that runs until it is stopped has another rule: end when nobody reads.
 // Licence: MIT.
 
-const GONE = new Set(['EPIPE', 'ERR_STREAM_DESTROYED']);
+export const CLOSED_PIPE_CODES = Object.freeze(new Set(['EPIPE', 'ERR_STREAM_DESTROYED']));
+
+export const isClosedPipeError = (e) => CLOSED_PIPE_CODES.has(e?.code);
 
 /** Call once, before main(), when the tool was started from the command line. Any other write error (a full disk) stays fatal. */
 export function ignoreClosedOutput(streams = [process.stdout, process.stderr]) {
   for (const stream of streams) {
     stream.on('error', (e) => {
-      if (!GONE.has(e.code)) throw e;
+      if (!isClosedPipeError(e)) throw e;
     });
   }
 }
@@ -21,7 +23,7 @@ export function ignoreClosedOutput(streams = [process.stdout, process.stderr]) {
 export function stopOnClosedOutput(streams = [process.stdout, process.stderr]) {
   for (const stream of streams) {
     stream.on('error', (e) => {
-      if (!GONE.has(e.code)) throw e;
+      if (!isClosedPipeError(e)) throw e;
       if (stream !== process.stderr) process.stderr.write('error: stopped, because the program that read the output has gone and nobody would see an alert\n');
       process.exit(1);
     });

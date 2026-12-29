@@ -144,7 +144,7 @@ test('help for a client/tools command prints its row and runs nothing', () => {
   return main(['help', 'capture-fixture'], { writeOut: (l) => out.push(l), writeErr: () => {}, spawn: (...a) => calls.push(a) }).then((code) => {
     assert.equal(code, 0);
     assert.deepEqual(calls, []);
-    assert.match(out.join('\n'), /any run rewrites the fixture/);
+    assert.match(out.join('\n'), /no flag captures; --help/);
     assert.match(out.join('\n'), /not run/);
   });
 });

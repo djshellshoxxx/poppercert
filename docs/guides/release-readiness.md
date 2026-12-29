@@ -54,15 +54,14 @@ The manifest pins no extension contract, so the extension tables are checked by 
 - [x] SDK surface list. Shown by: `node sdk/gen-surface.mjs --check`. State: passed.
 - [x] Command line reference. Shown by: `node tools/gen-cli-docs.mjs --check`. State: passed.
 
-Don't add `--help` to `client/tools/gen-extensions-abi.mjs` or `client/tools/capture-fixture.mjs` to find out what they do.
-The first treats any argument other than `--check` as "write the file", the second rewrites its fixture on every run.
+All command scripts under `client/tools/` accept `--help` without writing any file and refuse unknown arguments with exit 2.
 
 ### The three test suites
 
 - [ ] Contracts. Shown by: `forge test`, plus `FOUNDRY_PROFILE=extensions forge test` for the extensions. State: not run
       for this page.
 - [x] Client. Shown by: `(cd client && CI_REQUIRE_BUILD=1 node --test test/*.test.js)`. State: passed with build output
-      present. Some accessibility gaps are kept as `todo` tests in [a11y.test.js](../../client/test/a11y.test.js).
+      present (`a11y.test.js` has 0 `todo` tests).
 - [ ] Tools. Shown by: `CI_REQUIRE_BUILD=1 node --test tools/*.test.mjs`. State: not run for this page. Several start a
       local anvil.
 
@@ -236,18 +235,17 @@ Each was checked against the files named.
 
 - **Eight pages are new.** [routes.js](../../client/js/routes.js) registers `#/account`, `#/deadlines`, `#/discover`,
   `#/prepare`, `#/create`, `#/extensions`, `#/verify` and `#/export`, and [app.js](../../client/js/app.js) links them.
-  [routes-e2e.mjs](../../client/e2e/routes-e2e.mjs) opens the first seven in Chrome against a local chain. `#/export`
-  is not in that browser run yet: [cert-export-browser.e2e.test.mjs](../../tools/cert-export-browser.e2e.test.mjs) runs
-  its module and its page code on a local chain, outside a browser, and compares the certificate with the one
-  `popper-cert export` writes. For `#/extensions` it
+  [routes-e2e.mjs](../../client/e2e/routes-e2e.mjs) opens all eight in Chrome against a local chain with real data checks
+  (and [cert-export-browser.e2e.test.mjs](../../tools/cert-export-browser.e2e.test.mjs) also compares the `#/export`
+  certificate with `popper-cert export`). For `#/extensions` it
   compares every value row, deadline and printed command with real pool, escrow, co-pool and gate contracts, and for
   `#/verify` the report with a real certificate; text such as reasons and limits is not compared. It also gives
   `#/extensions` a pool with one byte more and a co-pool of a second registry, and both are refused. The claim rows are
   compared with the claim decoded from what `cast` reads, and the commit rows with `cast` calls.
 - **There are three certificate pages.** `#/certificate` gives one verdict and can read the block hash from two endpoints.
-  `#/verify` makes the four-part report from files, offline, with the JSON download. `#/export` makes a certificate
-  from the connected endpoints, which need to serve `eth_getProof`. Whether to merge them is the owner's call. The app prints its "This view shows chain data as of block N" warning above `#/verify` too, although that
-  page shows no chain data.
+  `#/verify` makes the four-part report from files, offline, with the JSON download (and no longer displays the chain-data
+  staleness warning banner). `#/export` makes a certificate from the connected endpoints, which need to serve
+  `eth_getProof`. Whether to merge them is the owner's call.
 - **The extensions page reads and prints commands, nothing more.** `#/extensions` shows a `HuntPool`, a
   `HuntCommitEscrow`, a `CoUnderwritingPool` or a `PopperTrustGate` verdict, and the `cast` commands for the calls that
   are open. It compares the code at the address with the unaudited build the client was generated from, and shows

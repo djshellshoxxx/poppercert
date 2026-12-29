@@ -14,10 +14,12 @@ import { createServer } from 'node:net';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isMain } from '../../tools/lib/is-main.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..', '..');
 const OUT = resolve(here, '..', 'test', 'fixtures', 'getbond-anvil.json');
+const USAGE = 'usage: node client/tools/capture-fixture.mjs [--help]   (no argument re-captures client/test/fixtures/getbond-anvil.json from a fresh local anvil)';
 
 const cast = (...a) => execFileSync('cast', a, { encoding: 'utf8', env: process.env }).trim();
 
@@ -43,7 +45,15 @@ function splitTuple(text) {
   return t.split(', ');
 }
 
-async function main() {
+async function main(args = []) {
+  if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) {
+    console.log(USAGE);
+    return 0;
+  }
+  if (args.length > 0) {
+    console.error(USAGE);
+    return 2;
+  }
   const abi = JSON.parse(readFileSync(resolve(root, 'out', 'PopperRegistry.sol', 'PopperRegistry.json'), 'utf8')).abi;
   const getBond = abi.find((i) => i.type === 'function' && i.name === 'getBond');
   const comps = getBond.outputs[0].components;
@@ -90,6 +100,7 @@ async function main() {
     };
     writeFileSync(OUT, JSON.stringify(fixture, null, 1) + '\n');
     console.log('wrote', OUT, 'with', seed.bondCount, 'bonds');
+    return 0;
   } finally {
     try {
       process.kill(anvil.pid, 'SIGTERM');
@@ -99,7 +110,11 @@ async function main() {
   }
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exitCode = 1;
-});
+if (isMain(import.meta.url)) {
+  main(process.argv.slice(2))
+    .then((code) => { process.exitCode = code ?? 0; })
+    .catch((e) => {
+      console.error(e);
+      process.exitCode = 1;
+    });
+}

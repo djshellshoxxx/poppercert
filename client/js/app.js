@@ -447,7 +447,8 @@ async function renderRoute() {
   if (stale()) return;
   // This view reads the block pinned at connect (never "latest"): say so, and say it loudly once that block is no longer fresh.
   const age = connectionVerdict().age;
-  if (age.level !== 'ok' && route.name !== 'tx') page.prepend(el('div', { class: 'banner banner-amber', role: 'note' }, el('strong', { text: 'WARNING: ' }), `This view shows chain data as of block ${state.info.block.number} (${age.text}). It does not update by itself: press "Refresh from chain" before relying on it.`));
+  const offlineRoute = route.name === 'tx' || (route.name === 'extra' && route.match?.route?.name === 'verify');
+  if (age.level !== 'ok' && !offlineRoute) page.prepend(el('div', { class: 'banner banner-amber', role: 'note' }, el('strong', { text: 'WARNING: ' }), `This view shows chain data as of block ${state.info.block.number} (${age.text}). It does not update by itself: press "Refresh from chain" before relying on it.`));
   if (place) carry.shown(...place, page, builder);
   setChildren(main, nav, page);
   const t = $('view-title');

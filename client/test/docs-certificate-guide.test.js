@@ -328,7 +328,7 @@ test('the page, driven as the guide says: typed values prove the demo file, and 
 
 const python = spawnSync('python3', ['--version']).status === 0;
 
-test('the Python command in the guide gives PROVEN for the demo certificate', { skip: !python && 'python3 is not on PATH' }, () => {
+test('the Python command in the guide gives PROVEN for the demo certificate', { skip: !python && !process.env.CI_REQUIRE_PYTHON && 'python3 is not on PATH' }, () => {
   const line = shell.find((l) => l.startsWith('python3 -I tools/py/popper_cert_verify.py '));
   assert.ok(line);
   writeFileSync(demo, canonicalJson(fixture.certificate));

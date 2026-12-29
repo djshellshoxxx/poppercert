@@ -1197,13 +1197,13 @@ an unknown flag on them to see what happens.
 
 | file in client/tools | what it does | flags | needs |
 |---|---|---|---|
-| capture-fixture.mjs | re-captures client/test/fixtures/getbond-anvil.json from a fresh local anvil | no argument check: any run rewrites the fixture | forge, cast, anvil, out/ |
+| capture-fixture.mjs | re-captures client/test/fixtures/getbond-anvil.json from a fresh local anvil | no flag captures; `--help`; anything else is refused | forge, cast, anvil, out/ |
 | gen-abi.mjs | writes client/js/registry-abi.js | no flag writes; `--check`; `--help`; anything else is refused | out/ |
-| gen-extensions-abi.mjs | writes client/js/extensions-abi.js | `--check`; any other argument, or none, writes | out-extensions/ |
+| gen-extensions-abi.mjs | writes client/js/extensions-abi.js | no flag writes; `--check`; `--help`; anything else is refused | out-extensions/ |
 | gen-extensions-code.mjs | writes client/js/extensions-code.js | `--write` or no flag writes; `--check`; `--help`; anything else is refused | out-extensions/ |
 | gen-interface.mjs | writes docs/reference/abi/*.abi.json and docs/reference/interface.md | `--write`, `--check` or `--help`, exactly one | out/, out-extensions/ |
-| gen-registry-code.mjs | writes client/js/registry-code.js | `--write` or no flag writes; `--check` | out/ |
-| gen-storage-layout.mjs | writes client/js/storage-layout.js | `--write` or no flag writes; `--check` | forge |
+| gen-registry-code.mjs | writes client/js/registry-code.js | `--write` or no flag writes; `--check`; `--help`; anything else is refused | out/ |
+| gen-storage-layout.mjs | writes client/js/storage-layout.js | `--write` or no flag writes; `--check`; `--help`; anything else is refused | forge |
 | phase1.mjs | library used by verifier-codehashes.mjs | not a command | out/ when called |
 | pin-registry.mjs | prints a tiers.json registry entry read from an endpoint; writes no file | `--rpc`, `--registry` and optional flags such as `--report` and `--json` (see `--help`) | a node |
-| verifier-codehashes.mjs | prints, checks or writes the verifier entries in client/tiers.json and client/js/phase1.js | no flag prints; `--check`; `--write` | out/, out-extensions/ |
+| verifier-codehashes.mjs | prints, checks or writes the verifier entries in client/tiers.json and client/js/phase1.js | no flag prints; `--check`; `--write`; `--help`; anything else is refused | out/, out-extensions/ |

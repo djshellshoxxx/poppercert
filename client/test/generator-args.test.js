@@ -32,10 +32,20 @@ const generated = () => Object.fromEntries([...readdirSync(join(work, 'client', 
 const OUT = () => join(work, 'client', 'js', 'extensions-abi.js');
 
 for (const [script, bad] of [
-  ['gen-extensions-abi.mjs', [['--help'], ['-h'], ['--chekc'], ['--write'], ['check'], ['--check=1'], ['--check', '--check'], ['--check', 'x'], ['']]],
-  ['gen-storage-layout.mjs', [['--help'], ['--chekc'], ['--check', '--write'], ['']]],
-  ['verifier-codehashes.mjs', [['--help'], ['--chekc'], ['--wirte'], ['write'], ['--check', '--write'], ['--write', '--verbose'], ['']]],
+  ['gen-extensions-abi.mjs', [['--chekc'], ['--write'], ['check'], ['--check=1'], ['--check', '--check'], ['--check', 'x'], ['']]],
+  ['gen-storage-layout.mjs', [['--chekc'], ['--check', '--write'], ['']]],
+  ['verifier-codehashes.mjs', [['--chekc'], ['--wirte'], ['write'], ['--check', '--write'], ['--write', '--verbose'], ['']]],
 ]) {
+  test(`${script}: --help and -h print the usage on stdout, exit 0 and write nothing`, () => {
+    const was = generated();
+    for (const flag of ['--help', '-h']) {
+      const r = run(script, flag);
+      assert.deepEqual([r.status, r.stderr], [0, ''], `${script} ${flag}: ${r.stderr}`);
+      assert.match(r.stdout, new RegExp(`^usage: node client/tools/${script.replace('.', '\\.')}`), flag);
+      assert.deepEqual(generated(), was, `${script} ${flag} changed a file`);
+    }
+  });
+
   test(`${script}: an unknown, misspelled or extra argument prints the usage, exits 2 and writes nothing`, () => {
     const was = generated();
     for (const args of bad) {

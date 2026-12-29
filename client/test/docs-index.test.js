@@ -95,13 +95,14 @@ test('the invariant gate does not take calls for runs', () => {
   assert.match(gate, /calls, not (1,000,000 )?runs/);
 });
 
-test('the warning about client/tools names the scripts that write on --help, and only those', () => {
+test('no client/tools script writes on --help, and release-readiness reflects that', () => {
   const rows = [...read('docs/reference/cli.md').matchAll(/^\| ([\w-]+\.mjs) \|(.*)$/gm)];
+  assert.ok(rows.length > 0, 'client/tools table not found');
   const writers = rows.filter((m) => /any other argument|any run rewrites/.test(m[2])).map((m) => m[1]).sort();
-  assert.ok(writers.length > 0, 'client/tools table not found');
-  const warning = read(READY).split(/\n\n/).find((p) => p.includes('--help') && p.includes('client/tools/'));
-  assert.ok(warning, 'the warning is missing');
-  assert.deepEqual([...warning.matchAll(/client\/tools\/([\w-]+\.mjs)/g)].map((m) => m[1]).sort(), writers);
+  assert.deepEqual(writers, []);
+  const note = read(READY).split(/\n\n/).find((p) => p.includes('--help') && p.includes('client/tools/'));
+  assert.ok(note, 'the client/tools --help note is missing');
+  assert.match(note, /accept `--help` without writing/);
 });
 
 test('every tool or script named exists', () => {

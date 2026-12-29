@@ -82,9 +82,15 @@ function render() {
   );
 }
 
+const USAGE = 'usage: node client/tools/gen-extensions-abi.mjs [--check | --help]   (no argument writes client/js/extensions-abi.js)';
+
 function main(args) {
+  if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) {
+    console.log(USAGE);
+    return 0;
+  }
   if (args.length > 1 || (args.length === 1 && args[0] !== '--check')) {
-    console.error('usage: node client/tools/gen-extensions-abi.mjs [--check]   (no argument writes client/js/extensions-abi.js)');
+    console.error(USAGE);
     return 2;
   }
   const text = render();

@@ -84,9 +84,15 @@ function render() {
   );
 }
 
+const USAGE = 'usage: node client/tools/gen-storage-layout.mjs [--write | --check | --help]';
+
 function main(args) {
+  if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) {
+    console.log(USAGE);
+    return 0;
+  }
   if (args.length > 1 || (args.length === 1 && args[0] !== '--check' && args[0] !== '--write')) {
-    console.error('usage: node client/tools/gen-storage-layout.mjs [--write | --check]');
+    console.error(USAGE);
     return 2;
   }
   const text = render();
